@@ -1,0 +1,175 @@
+package proxy
+
+import (
+	"context"
+	"crypto/tls"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// upstream returns a test server that replies with body and records the
+// X-Forwarded-For header it received.
+func upstream(t *testing.T, body string, xff *string) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if xff != nil {
+			*xff = req.Header.Get("X-Forwarded-For")
+		}
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func addr(s *httptest.Server) string { return strings.TrimPrefix(s.URL, "http://") }
+
+func do(t *testing.T, r *Router, host string, mutate func(*http.Request)) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest("GET", "http://"+host+"/", nil)
+	req.Host = host
+	if mutate != nil {
+		mutate(req)
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRouterRoutes(t *testing.T) {
+	r := NewRouter()
+	r.Set("a.test", addr(upstream(t, "A", nil)))
+	r.Set("b.test", addr(upstream(t, "B", nil)))
+	for host, want := range map[string]string{"a.test": "A", "b.test": "B"} {
+		rec := do(t, r, host, nil)
+		if rec.Code != 200 || rec.Body.String() != want {
+			t.Fatalf("%s: got %d %q, want 200 %q", host, rec.Code, rec.Body.String(), want)
+		}
+	}
+	if !r.Has("a.test") || r.Has("c.test") {
+		t.Fatal("Has reports wrong membership")
+	}
+}
+
+func TestRouterSwap(t *testing.T) {
+	r := NewRouter()
+	r.Set("a.test", addr(upstream(t, "old", nil)))
+	r.Set("a.test", addr(upstream(t, "new", nil)))
+	if got := do(t, r, "a.test", nil).Body.String(); got != "new" {
+		t.Fatalf("after swap got %q, want new", got)
+	}
+	r.Delete("A.TEST")
+	if r.Has("a.test") || do(t, r, "a.test", nil).Code != 404 {
+		t.Fatal("deleted host still routes")
+	}
+}
+
+func TestRouterNormalizesHost(t *testing.T) {
+	r := NewRouter()
+	r.Set("a.test", addr(upstream(t, "A", nil)))
+	if !r.Has("A.Test:443") {
+		t.Fatal("Has did not normalize")
+	}
+	if rec := do(t, r, "A.Test:443", nil); rec.Code != 200 || rec.Body.String() != "A" {
+		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUnknownHost404(t *testing.T) {
+	r := NewRouter()
+	rec := do(t, r, "nope.test", nil)
+	if rec.Code != 404 || rec.Body.String() != "no deployment for nope.test\n" {
+		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
+	}
+	// Hostile host: escaped and capped at 253 chars.
+	rec = do(t, r, "x", func(req *http.Request) { req.Host = "<b>" + strings.Repeat("y", 400) })
+	want := "no deployment for &lt;b&gt;" + strings.Repeat("y", 250) + "\n"
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("host not escaped and capped at 253 chars: %q", got)
+	}
+}
+
+func TestUpstreamDown502(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := l.Addr().String()
+	l.Close()
+	r := NewRouter()
+	r.Set("a.test", dead)
+	if rec := do(t, r, "a.test", nil); rec.Code != http.StatusBadGateway {
+		t.Fatalf("got %d, want 502", rec.Code)
+	}
+}
+
+func TestForwardedHeadersNotSpoofable(t *testing.T) {
+	var xff string
+	r := NewRouter()
+	r.Set("a.test", addr(upstream(t, "A", &xff)))
+	do(t, r, "a.test", func(req *http.Request) {
+		req.RemoteAddr = "203.0.113.7:5555"
+		req.Header.Set("X-Forwarded-For", "1.2.3.4")
+	})
+	if xff != "203.0.113.7" {
+		t.Fatalf("upstream saw X-Forwarded-For %q, want only the real client IP", xff)
+	}
+}
+
+func TestHSTSOnlyOverTLS(t *testing.T) {
+	r := NewRouter()
+	r.Set("a.test", addr(upstream(t, "A", nil)))
+	if h := do(t, r, "a.test", nil).Header().Get("Strict-Transport-Security"); h != "" {
+		t.Fatalf("HSTS set on plain HTTP: %q", h)
+	}
+	rec := do(t, r, "a.test", func(req *http.Request) { req.TLS = &tls.ConnectionState{} })
+	if h := rec.Header().Get("Strict-Transport-Security"); h != "max-age=31536000" {
+		t.Fatalf("HSTS over TLS = %q", h)
+	}
+}
+
+func TestServeWithoutTLS(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := l.Addr().String()
+	l.Close()
+
+	r := NewRouter()
+	r.Set("a.test", addr(upstream(t, "A", nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, r, Config{HTTPAddr: listen}) }()
+
+	req, _ := http.NewRequest("GET", "http://"+listen+"/", nil)
+	req.Host = "a.test"
+	var resp *http.Response
+	for i := 0; i < 100; i++ {
+		if resp, err = http.DefaultClient.Do(req); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(b) != "A" {
+		t.Fatalf("got %q", b)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned %v after cancel", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not stop after cancel")
+	}
+}
