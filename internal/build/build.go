@@ -52,6 +52,13 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	}
 	local := b.AllowLocal && filepath.IsAbs(r.RepoURL)
 	var pin []string
+	if !local && !strings.HasPrefix(r.RepoURL, "https://") {
+		// ponytail: ssh (ssh:// and git@host:path) is refused in phase 1. OpenSSH
+		// reads the hanrel user's ~/.ssh keys and config from the passwd home, so it
+		// would offer them to any host a tenant names. Phase 3 adds ssh with isolated
+		// per-project deploy keys, -F /dev/null, IdentitiesOnly and its own known_hosts.
+		return Result{}, fmt.Errorf("%w: git url: only https repository URLs are supported; ssh is not supported until deploy keys arrive (phase 3)", validate.ErrInvalid)
+	}
 	if !local {
 		if err := validate.GitURL(ctx, r.RepoURL, b.Resolve); err != nil {
 			return Result{}, err
@@ -133,7 +140,7 @@ func fetchArgs(repoURL, ref string, pin []string, local bool) []string {
 	if local {
 		file = "always"
 	}
-	args := []string{"-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=" + file, "-c", "http.followRedirects=false"}
+	args := []string{"-c", "protocol.ext.allow=never", "-c", "protocol.ssh.allow=never", "-c", "protocol.file.allow=" + file, "-c", "http.followRedirects=false"}
 	args = append(args, pin...)
 	return append(args, "fetch", "--depth", "1", "--no-tags", "--", repoURL, ref)
 }
@@ -143,10 +150,7 @@ func fetchArgs(repoURL, ref string, pin []string, local bool) []string {
 func pinArgs(ctx context.Context, raw string, resolve validate.Resolver) ([]string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" {
-		// ponytail: ssh (and git@host:path) URLs are not pinned in phase 1, so DNS
-		// can rebind between GitURL's check and ssh's own lookup. ssh auth, deploy
-		// keys, known_hosts and pinning arrive in phase 3.
-		return nil, nil
+		return nil, fmt.Errorf("%w: git url: only https can be pinned", validate.ErrInvalid)
 	}
 	host := u.Hostname()
 	if _, err := netip.ParseAddr(host); err == nil {
@@ -174,19 +178,19 @@ func pinArgs(ctx context.Context, raw string, resolve validate.Resolver) ([]stri
 }
 
 // childEnv is the whole environment a build subprocess sees: PATH, the docker
-// client variables if set, and for git the variables that keep it away from
-// the hanrel user's config and from ever prompting. hanrel's own environment
-// may hold secrets, so nothing else is inherited.
+// client variables if set (XDG_RUNTIME_DIR locates the rootless socket), and
+// for git the variables that keep it away from the hanrel user's config and
+// from ever prompting. hanrel's own environment may hold secrets, so nothing
+// else is inherited.
 func childEnv(git bool, home string) []string {
 	env := []string{}
-	for _, k := range []string{"PATH", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT"} {
+	for _, k := range []string{"PATH", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR"} {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}
 	}
 	if git {
-		env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "HOME="+home,
-			"GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+		env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "HOME="+home)
 	}
 	return env
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/blameharry/hanrel/internal/validate"
@@ -29,8 +30,6 @@ func TestPinArgs(t *testing.T) {
 	}{
 		{"https://github.com/a/b.git", []string{"140.82.112.3"}, []string{"-c", "http.curloptResolve=github.com:443:140.82.112.3"}},
 		{"https://git.example.com:8443/a/b", []string{"2606:50c0:8000::153", "140.82.112.3"}, []string{"-c", "http.curloptResolve=git.example.com:8443:[2606:50c0:8000::153]"}},
-		{"git@github.com:a/b.git", []string{"140.82.112.3"}, nil},
-		{"ssh://git@github.com/a/b", []string{"140.82.112.3"}, nil},
 	} {
 		got, err := pinArgs(ctx, c.url, resolver(c.ips...))
 		if err != nil || !slices.Equal(got, c.want) {
@@ -48,7 +47,7 @@ func TestPinArgs(t *testing.T) {
 func TestFetchArgs(t *testing.T) {
 	pin := []string{"-c", "http.curloptResolve=h:443:1.2.3.4"}
 	got := fetchArgs("https://h/a", "main", pin, false)
-	want := []string{"-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false",
+	want := []string{"-c", "protocol.ext.allow=never", "-c", "protocol.ssh.allow=never", "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false",
 		"-c", "http.curloptResolve=h:443:1.2.3.4", "fetch", "--depth", "1", "--no-tags", "--", "https://h/a", "main"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q\nwant %q", got, want)
@@ -61,18 +60,19 @@ func TestFetchArgs(t *testing.T) {
 func TestGitEnvIsMinimal(t *testing.T) {
 	t.Setenv("HANREL_SECRET", "x")
 	t.Setenv("DOCKER_HOST", "unix:///d.sock")
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
 	env := childEnv(true, "/tmp/home")
 	for _, kv := range env {
 		if kv == "HANREL_SECRET=x" {
 			t.Fatal("leaked parent env")
 		}
 	}
-	for _, kv := range []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "HOME=/tmp/home", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"} {
+	for _, kv := range []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "HOME=/tmp/home"} {
 		if !slices.Contains(env, kv) {
 			t.Errorf("git env missing %s: %q", kv, env)
 		}
 	}
-	if d := childEnv(false, ""); !slices.Contains(d, "DOCKER_HOST=unix:///d.sock") || slices.Contains(d, "GIT_TERMINAL_PROMPT=0") {
+	if d := childEnv(false, ""); !slices.Contains(d, "DOCKER_HOST=unix:///d.sock") || !slices.Contains(d, "XDG_RUNTIME_DIR=/run/user/1000") || slices.Contains(d, "GIT_TERMINAL_PROMPT=0") {
 		t.Errorf("docker env wrong: %q", d)
 	}
 }
@@ -83,5 +83,27 @@ func TestBuildRejectsBadImageTag(t *testing.T) {
 		if _, err := b.Build(context.Background(), Request{RepoURL: "/nonexistent", Ref: "main", ImageTag: tag}); !errors.Is(err, validate.ErrInvalid) {
 			t.Errorf("%q: got %v, want ErrInvalid", tag, err)
 		}
+	}
+}
+
+// Phase 1 has no deploy keys, so ssh URLs are refused before any resolve or
+// subprocess: ssh would offer the hanrel user's own keys to any host.
+func TestBuildRejectsSSH(t *testing.T) {
+	resolved := false
+	b := &Builder{Resolve: func(context.Context, string) ([]netip.Addr, error) {
+		resolved = true
+		return []netip.Addr{netip.MustParseAddr("140.82.112.3")}, nil
+	}}
+	for _, u := range []string{"ssh://git@github.com/a/b", "git@github.com:a/b.git"} {
+		_, err := b.Build(context.Background(), Request{RepoURL: u, Ref: "main", ImageTag: "hanrel/x:y"})
+		if !errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), "ssh") {
+			t.Errorf("%s: got %v, want ErrInvalid naming ssh", u, err)
+		}
+	}
+	if resolved {
+		t.Error("ssh URL reached the resolver")
+	}
+	if _, err := pinArgs(context.Background(), "ssh://git@github.com/a/b", resolver("140.82.112.3")); !errors.Is(err, validate.ErrInvalid) {
+		t.Errorf("pinArgs ssh: got %v, want ErrInvalid", err)
 	}
 }
