@@ -78,21 +78,43 @@ func plannerSpec(src, out string) runtime.OnceSpec {
 	}
 }
 
+// errPlannerTimeout is the cause when the planner's own 2 minute limit ends
+// it, as opposed to the caller's context (deploy timeout, shutdown).
+var errPlannerTimeout = fmt.Errorf("railpack prepare: timed out after %s", plannerTimeout)
+
 // prepare runs railpack prepare on src in the planner container and returns
 // plan.json. out must be a fresh dir the container uid can write.
 func (b *Builder) prepare(ctx context.Context, src, out string, log io.Writer) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, plannerTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, plannerTimeout, errPlannerTimeout)
 	defer cancel()
 	// The planner prints attacker-influenced output: cap what reaches the log.
 	code, err := b.Runtime.RunOnce(ctx, plannerSpec(src, out), &capWriter{w: log, left: maxPlannerLog})
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return nil, fmt.Errorf("railpack prepare: timed out after %s", plannerTimeout)
+	if cerr := plannerCtxErr(ctx); cerr != nil {
+		return nil, cerr
 	}
 	if err != nil {
 		return nil, fmt.Errorf("railpack prepare: %w", err)
 	}
-	// readCapped: the container wrote these files, so they must be regular
-	// files (never a symlink to a hanrel file) and size-capped.
+	return planFromOut(out, code)
+}
+
+// plannerCtxErr says why ctx ended: the planner's own limit, or the caller's
+// context (whose cause is kept, so deploy can report its own timeout).
+func plannerCtxErr(ctx context.Context) error {
+	if ctx.Err() == nil {
+		return nil
+	}
+	cause := context.Cause(ctx)
+	if errors.Is(cause, errPlannerTimeout) {
+		return errPlannerTimeout
+	}
+	return fmt.Errorf("railpack prepare: %w", cause)
+}
+
+// planFromOut turns the planner's exit code and out dir into a plan or an
+// error. The container wrote out, so files are read with readCapped: regular
+// files only (never a symlink to a hanrel file), size-capped.
+func planFromOut(out string, code int) ([]byte, error) {
 	switch code {
 	case 0:
 		plan, ok, err := readCapped(out, "plan.json", maxPlan)
@@ -136,17 +158,26 @@ func plannerErrors(info []byte) string {
 	return strings.Join(msgs, "; ")
 }
 
-// postProcess rewrites a railpack plan for hanrel, keeping every unknown field:
-//   - every "image" naming a railpack image is replaced by its digest pin in
-//     railpackImages, or the plan is refused; other images pass through (a
-//     repo railpack.json has the same power as a repo Dockerfile);
+// postProcess rewrites a railpack plan for hanrel, keeping every unknown field.
+// The frontend decodes the plan with encoding/json, which matches object keys
+// to struct fields case-insensitively (the same folding as strings.EqualFold),
+// so every key hanrel reads or writes is found with field: renamed to its
+// canonical spelling, and refused when two keys fold to the same field.
+//   - every image field (step and deploy layers, copy commands) naming a
+//     railpack image is replaced by its digest pin in railpackImages, or the
+//     plan is refused; other images pass through (a repo railpack.json has the
+//     same power as a repo Dockerfile). Map values that happen to be keyed
+//     "image" (variables, assets, caches) are data, not images;
 //   - top level secrets are exactly the user's env keys; install* steps get
-//     none (dependency install scripts never see user secrets);
+//     none (dependency install scripts never see user secrets); any other
+//     step with secrets gets ["*"]: for a partial list the frontend pulls
+//     alpine:latest by tag and writes a plain sha256 of the values into a
+//     layer, which breaks the digest pin and HMAC rules;
 //   - every step gets HANREL_CACHE_KEY=<cacheKey> in its variables: the
 //     frontend's cache-key only names cache mounts, and BuildKit's layer key
 //     ignores mount ids, so without it two projects with identical inputs
-//     would share layers (cross-tenant poisoning). It is the project ID, not
-//     a secret; no user key is ever added to variables;
+//     would share layers (cross-tenant poisoning). cacheKey is deploy's
+//     per-project HMAC, not a secret; no user key is ever added to variables;
 //   - .git is excluded from the build context.
 func postProcess(plan []byte, secretKeys []string, cacheKey string) ([]byte, error) {
 	if !cacheKeyRe.MatchString(cacheKey) {
@@ -156,7 +187,8 @@ func postProcess(plan []byte, secretKeys []string, cacheKey string) ([]byte, err
 	if err := json.Unmarshal(plan, &m); err != nil {
 		return nil, fmt.Errorf("railpack plan: %w", err)
 	}
-	if err := pinImages(m); err != nil {
+	top, err := fields(m, "steps", "secrets", "exclude", "deploy")
+	if err != nil {
 		return nil, err
 	}
 	secrets := make([]any, 0, len(secretKeys))
@@ -165,17 +197,35 @@ func postProcess(plan []byte, secretKeys []string, cacheKey string) ([]byte, err
 	}
 	m["secrets"] = secrets
 
-	steps, ok := m["steps"].([]any)
-	if m["steps"] != nil && !ok {
-		return nil, errors.New("railpack plan: steps is not a list")
+	steps, err := list(top["steps"], "steps")
+	if err != nil {
+		return nil, err
 	}
 	for _, s := range steps {
 		step, ok := s.(map[string]any)
 		if !ok {
 			return nil, errors.New("railpack plan: step is not an object")
 		}
-		vars, ok := step["variables"].(map[string]any)
-		if step["variables"] != nil && !ok {
+		f, err := fields(step, "name", "inputs", "secrets", "variables", "commands")
+		if err != nil {
+			return nil, err
+		}
+		if err := pinLayers(f["inputs"], "step inputs"); err != nil {
+			return nil, err
+		}
+		cmds, err := list(f["commands"], "step commands")
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cmds {
+			if obj, ok := c.(map[string]any); ok { // strings are commands with no image
+				if err := pinImage(obj); err != nil {
+					return nil, err
+				}
+			}
+		}
+		vars, ok := f["variables"].(map[string]any)
+		if f["variables"] != nil && !ok {
 			return nil, errors.New("railpack plan: step variables is not an object")
 		}
 		if vars == nil {
@@ -183,45 +233,114 @@ func postProcess(plan []byte, secretKeys []string, cacheKey string) ([]byte, err
 		}
 		vars["HANREL_CACHE_KEY"] = cacheKey
 		step["variables"] = vars
-		if name, _ := step["name"].(string); strings.HasPrefix(name, "install") {
+		used, err := list(f["secrets"], "step secrets")
+		if err != nil {
+			return nil, err
+		}
+		switch name, _ := f["name"].(string); {
+		case strings.HasPrefix(name, "install"):
 			step["secrets"] = []any{}
+		case len(used) > 0:
+			step["secrets"] = []any{"*"}
 		}
 	}
-	exclude, _ := m["exclude"].([]any)
+
+	if top["deploy"] != nil {
+		deploy, ok := top["deploy"].(map[string]any)
+		if !ok {
+			return nil, errors.New("railpack plan: deploy is not an object")
+		}
+		f, err := fields(deploy, "base", "inputs")
+		if err != nil {
+			return nil, err
+		}
+		if f["base"] != nil {
+			if err := pinLayers([]any{f["base"]}, "deploy base"); err != nil {
+				return nil, err
+			}
+		}
+		if err := pinLayers(f["inputs"], "deploy inputs"); err != nil {
+			return nil, err
+		}
+	}
+	exclude, err := list(top["exclude"], "exclude")
+	if err != nil {
+		return nil, err
+	}
 	m["exclude"] = append(exclude, ".git")
 	return json.Marshal(m)
 }
 
-// pinImages walks the whole plan: an "image" key anywhere is checked, so a
-// new place railpack puts images (deploy.base, deploy.inputs) is covered.
-func pinImages(v any) error {
-	switch v := v.(type) {
-	case map[string]any:
-		for k, x := range v {
-			if k == "image" {
-				img, ok := x.(string)
-				if !ok {
-					return errors.New("railpack plan: image is not a string")
-				}
-				if strings.HasPrefix(img, railpackPrefix) {
-					ref, known := railpackImages[img]
-					if !known {
-						return fmt.Errorf("railpack image %s has no recorded digest (pins.go)", img)
-					}
-					v[k] = ref
-				}
-				continue
-			}
-			if err := pinImages(x); err != nil {
-				return err
+// fields finds each name in obj the way encoding/json matches a struct field
+// (strings.EqualFold), renames the key to name and returns the values. Two
+// keys folding to one name are refused: which one the frontend used would
+// depend on their order in the file.
+func fields(obj map[string]any, names ...string) (map[string]any, error) {
+	out := make(map[string]any, len(names))
+	for _, name := range names {
+		var found []string
+		for k := range obj {
+			if strings.EqualFold(k, name) {
+				found = append(found, k)
 			}
 		}
-	case []any:
-		for _, x := range v {
-			if err := pinImages(x); err != nil {
-				return err
-			}
+		if len(found) > 1 {
+			return nil, fmt.Errorf("railpack plan: duplicate key %q (%s)", name, strings.Join(slices.Sorted(slices.Values(found)), ", "))
 		}
+		if len(found) == 1 {
+			v := obj[found[0]]
+			delete(obj, found[0])
+			obj[name] = v
+			out[name] = v
+		}
+	}
+	return out, nil
+}
+
+// list returns v as a JSON array; absent (nil) is empty.
+func list(v any, what string) ([]any, error) {
+	l, ok := v.([]any)
+	if v != nil && !ok {
+		return nil, fmt.Errorf("railpack plan: %s is not a list", what)
+	}
+	return l, nil
+}
+
+// pinLayers pins the image of every layer object in v.
+func pinLayers(v any, what string) error {
+	layers, err := list(v, what)
+	if err != nil {
+		return err
+	}
+	for _, l := range layers {
+		obj, ok := l.(map[string]any)
+		if !ok {
+			return fmt.Errorf("railpack plan: %s entry is not an object", what)
+		}
+		if err := pinImage(obj); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pinImage replaces obj's image field, if it names a railpack image, with
+// its digest pin, or refuses an image hanrel has no digest for.
+func pinImage(obj map[string]any) error {
+	f, err := fields(obj, "image")
+	if err != nil || f["image"] == nil {
+		return err
+	}
+	img, ok := f["image"].(string)
+	if !ok {
+		return errors.New("railpack plan: image is not a string")
+	}
+	if strings.HasPrefix(img, railpackPrefix) {
+		ref, known := railpackImages[img]
+		if !known {
+			return fmt.Errorf("railpack image %s has no recorded digest (pins.go)", img)
+		}
+		obj["image"] = ref
 	}
 	return nil
 }

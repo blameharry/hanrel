@@ -113,6 +113,19 @@ host's shared `/tmp`. The checkout is removed after each build.
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 
+## Build cache isolation
+
+BuildKit's cache is shared by every build on the box. hanrel keeps projects
+apart with a per-project cache key: the first 32 hex characters of
+HMAC-SHA256(master key, "hanrel-cache-key\0" + project ID). It names every
+cache mount hanrel's templates and Railpack plans use, and it is set in every
+build step's environment (`HANREL_CACHE_KEY`), so two projects with identical
+inputs never share a layer either. A repo Dockerfile or `railpack.json` can
+name any cache mount id or variable it likes, so this isolation rests on the
+key being unguessable to other tenants: it is derived from the master key and
+never shown to users. It is not a secret in the image sense (it ends up in the
+image environment of its own project).
+
 ## Railpack planner
 
 Repos that fall through to Railpack are planned by `railpack prepare` in a

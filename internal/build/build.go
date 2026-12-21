@@ -28,7 +28,7 @@ import (
 var (
 	// dockerTagRe is the tag part of hanrel/<project>:<tag>.
 	dockerTagRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
-	// cacheKeyRe is a project ID, the only thing that names a cache mount.
+	// cacheKeyRe is the per-project cache key, the only thing that names a cache mount.
 	cacheKeyRe = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
 )
 
@@ -50,7 +50,7 @@ const waitDelay = 5 * time.Second
 type Request struct {
 	RepoURL, Ref, ImageTag string
 	Env                    map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
-	CacheKey               string            // ^[a-z0-9_-]{1,64}$, the project ID
+	CacheKey               string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
 	SecretsHash            string            // hex HMAC from deploy, changes when any env value changes
 	Log                    io.Writer
 }

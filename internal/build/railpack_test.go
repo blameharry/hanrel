@@ -1,9 +1,12 @@
 package build
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -284,5 +287,194 @@ func TestCapWriter(t *testing.T) {
 	}
 	if got := buf.String(); !strings.HasPrefix(got, "abcde") || !strings.Contains(got, "truncated") || strings.Count(got, "truncated") != 1 {
 		t.Errorf("got %q", got)
+	}
+}
+
+// A partial secrets list makes the frontend pull alpine:latest by tag and
+// write a plain sha256 of the values into a layer: it must become ["*"].
+func TestPostProcessPartialSecretsBecomeAll(t *testing.T) {
+	m := decodePlan(t, nodePlan(t))
+	for _, s := range steps(t, m) {
+		s["secrets"] = []any{"API_KEY"}
+	}
+	in, _ := json.Marshal(m)
+	out, err := postProcess(in, []string{"API_KEY"}, "proj-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range steps(t, decodePlan(t, out)) {
+		want := []any{"*"}
+		if strings.HasPrefix(s["name"].(string), "install") {
+			want = []any{}
+		}
+		if !reflect.DeepEqual(s["secrets"], want) {
+			t.Errorf("step %v secrets %v, want %v", s["name"], s["secrets"], want)
+		}
+	}
+	bad := `{"steps":[{"name":"build","secrets":"API_KEY"}]}`
+	if _, err := postProcess([]byte(bad), nil, "proj-a"); err == nil {
+		t.Error("secrets as a string accepted")
+	}
+}
+
+// The frontend decodes with encoding/json, which matches keys
+// case-insensitively (strings.EqualFold, including U+017F and U+212A): every
+// key hanrel reads or writes is matched the same way and canonicalized.
+func TestPostProcessMixedCaseKeys(t *testing.T) {
+	const tagged = "ghcr.io/railwayapp/railpack-builder:mise-2026.12.3"
+	plan := `{
+	  "Steps": [
+	    {"NAME": "install", "Inputs": [{"Image": "` + tagged + `"}], "Secrets": ["*"], "Variables": {"X": "1"},
+	     "Commands": [{"src": "/a", "dest": "/b", "IMAGE": "` + tagged + `"}]},
+	    {"name": "build", "inputs": [{"ımage": "debian:12"}], "ſecrets": ["API_KEY"]}
+	  ],
+	  "DEPLOY": {"Base": {"Image": "` + tagged + `"}, "Inputs": [{"image": "` + tagged + `"}]},
+	  "Exclude": ["node_modules"],
+	  "SECRETS": ["OLD"]
+	}`
+	out, err := postProcess([]byte(plan), []string{"K"}, "proj-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), `"`+tagged+`"`) {
+		t.Errorf("a tag-only railpack image survived:\n%s", out)
+	}
+	for _, k := range []string{`"Steps"`, `"Image"`, `"IMAGE"`, `"Secrets"`, `"SECRETS"`, `"DEPLOY"`, `"Exclude"`, `"Variables"`, `"ſecrets"`, `"NAME"`, `"Inputs"`, `"Base"`, `"Commands"`} {
+		if strings.Contains(string(out), k) {
+			t.Errorf("non-canonical key %s left in output:\n%s", k, out)
+		}
+	}
+	m := decodePlan(t, out)
+	if !reflect.DeepEqual(m["secrets"], []any{"K"}) {
+		t.Errorf("secrets %v", m["secrets"])
+	}
+	st := steps(t, m)
+	if !reflect.DeepEqual(st[0]["secrets"], []any{}) || !reflect.DeepEqual(st[1]["secrets"], []any{"*"}) {
+		t.Errorf("step secrets %v %v", st[0]["secrets"], st[1]["secrets"])
+	}
+	if v := st[0]["variables"].(map[string]any); v["HANREL_CACHE_KEY"] != "proj-a" || v["X"] != "1" {
+		t.Errorf("variables %v", v)
+	}
+	if ex := m["exclude"].([]any); !slices.Contains(ex, any(".git")) || !slices.Contains(ex, any("node_modules")) {
+		t.Errorf("exclude %v", ex)
+	}
+	// "ımage" (dotless i) does not fold to "image": left alone, as the frontend does.
+	if in := st[1]["inputs"].([]any)[0].(map[string]any); in["ımage"] != "debian:12" {
+		t.Errorf("input %v", in)
+	}
+}
+
+func TestPostProcessDuplicateFoldedKeys(t *testing.T) {
+	for name, p := range map[string]string{ //nolint:gosec // G101: plan JSON fixtures, no credentials.
+		"image":     `{"steps":[{"inputs":[{"image":"debian:12","Image":"ghcr.io/railwayapp/railpack-builder:x"}]}]}`,
+		"steps":     `{"steps":[],"Steps":[{"inputs":[{"image":"ghcr.io/railwayapp/railpack-builder:x"}]}]}`,
+		"secrets":   `{"steps":[{"name":"build","secrets":["*"],"ſecrets":["A"]}]}`,
+		"variables": `{"steps":[{"variables":{},"VARIABLES":{"A":"1"}}]}`,
+		"deploy":    `{"deploy":{},"Deploy":{"base":{"image":"x"}}}`,
+	} {
+		if _, err := postProcess([]byte(p), nil, "proj-a"); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Errorf("%s: err %v, want a duplicate key error", name, err)
+		}
+	}
+}
+
+// Only real image fields (layers and copy commands) are images; an "image"
+// entry in variables, assets or caches is data.
+func TestPostProcessImageNamesInDataIgnored(t *testing.T) {
+	const bad = "ghcr.io/railwayapp/railpack-builder:mise-0.0.0"
+	p := `{"caches":{"image":{"directory":"/c","type":"shared"}},
+	  "steps":[{"name":"build","variables":{"image":"` + bad + `"},"assets":{"image":"` + bad + `"}}],
+	  "deploy":{"variables":{"image":"` + bad + `"}}}`
+	out, err := postProcess([]byte(p), nil, "proj-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(out), bad) != 3 {
+		t.Errorf("data entries changed:\n%s", out)
+	}
+}
+
+func TestPlannerCtxErr(t *testing.T) {
+	if plannerCtxErr(t.Context()) != nil {
+		t.Error("live ctx gave an error")
+	}
+	own, cancel := context.WithTimeoutCause(t.Context(), 0, errPlannerTimeout)
+	defer cancel()
+	<-own.Done()
+	if err := plannerCtxErr(own); err == nil || !strings.Contains(err.Error(), "timed out after 2m0s") {
+		t.Errorf("planner deadline: %v", err)
+	}
+	parent, cancel2 := context.WithTimeout(t.Context(), 0)
+	defer cancel2()
+	child, cancel3 := context.WithTimeoutCause(parent, plannerTimeout, errPlannerTimeout)
+	defer cancel3()
+	<-child.Done()
+	if err := plannerCtxErr(child); err == nil || strings.Contains(err.Error(), "2m0s") || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("parent deadline: %v", err)
+	}
+}
+
+func TestPlanFromOutRefusesSymlinks(t *testing.T) {
+	secret := filepath.Join(t.TempDir(), "master.key")
+	if err := os.WriteFile(secret, []byte(`{"logs":[{"Level":"error","Msg":"SECRETVALUE"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	for _, n := range []string{"plan.json", "info.json"} {
+		if err := os.Symlink(secret, filepath.Join(out, n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p, err := planFromOut(out, 0); err == nil || p != nil {
+		t.Errorf("symlinked plan.json read: %q %v", p, err)
+	}
+	_, err := planFromOut(out, 1)
+	if !errors.Is(err, ErrNoBuildPlan) || strings.Contains(err.Error(), "SECRETVALUE") {
+		t.Errorf("symlinked info.json: %v", err)
+	}
+	if _, err := planFromOut(out, 75); err == nil || !strings.Contains(err.Error(), "transient") {
+		t.Errorf("exit 75: %v", err)
+	}
+	real := t.TempDir()
+	if err := os.WriteFile(filepath.Join(real, "plan.json"), []byte(`{}`), 0o644); err != nil { //nolint:gosec // test file
+		t.Fatal(err)
+	}
+	if p, err := planFromOut(real, 0); err != nil || string(p) != "{}" {
+		t.Errorf("regular plan.json: %q %v", p, err)
+	}
+}
+
+func TestShareRead(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	target := filepath.Join(outside, "target")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "f"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "x"), nil, 0o700); err != nil { //nolint:gosec // test file
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: a dir needs x; the test checks shareRead adds o+rx.
+		t.Fatal(err)
+	}
+	if err := shareRead(dir); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]os.FileMode{".": 0o705, "sub": 0o705, "sub/f": 0o604, "x": 0o704} {
+		fi, err := os.Stat(filepath.Join(dir, p))
+		if err != nil || fi.Mode().Perm() != want {
+			t.Errorf("%s: mode %v %v, want %v", p, fi.Mode().Perm(), err, want)
+		}
+	}
+	if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o600 {
+		t.Errorf("symlink target outside dir changed to %v", fi.Mode().Perm())
 	}
 }

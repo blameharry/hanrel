@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -644,7 +645,7 @@ func TestDeployPassesBuildEnv(t *testing.T) {
 	deployOK(t, e)
 	reqs := e.b.Requests()
 	r := reqs[len(reqs)-1]
-	if len(r.Env) != 1 || r.Env["K"] != "v" || r.CacheKey != e.p.ID {
+	if len(r.Env) != 1 || r.Env["K"] != "v" || r.CacheKey != cacheKey(e.d.Key, e.p.ID) {
 		t.Fatalf("request env %v, cache key %q (project %q)", r.Env, r.CacheKey, e.p.ID)
 	}
 	if b, err := hex.DecodeString(r.SecretsHash); err != nil || len(b) != 32 {
@@ -652,6 +653,32 @@ func TestDeployPassesBuildEnv(t *testing.T) {
 	}
 	if r.SecretsHash != secretsHash(e.d.Key, e.p.ID, map[string]string{"K": "v"}) {
 		t.Fatal("secrets hash does not match the env")
+	}
+}
+
+// The cache key is unguessable without the master key: not the project ID,
+// different per project, different per master key, and a valid build cache key.
+func TestCacheKeyIsUnguessable(t *testing.T) {
+	key := make([]byte, 32)
+	a, b := cacheKey(key, "proj-a"), cacheKey(key, "proj-b")
+	other := cacheKey(append([]byte{1}, key[1:]...), "proj-a")
+	valid := regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+	for _, k := range []string{a, b, other} {
+		if len(k) != 32 || !valid.MatchString(k) {
+			t.Fatalf("cache key %q: want 32 chars matching %s", k, valid)
+		}
+	}
+	if a == b || a == other || a == "proj-a" || strings.Contains(a, "proj") {
+		t.Fatalf("keys a=%q b=%q other=%q", a, b, other)
+	}
+	if a != cacheKey(key, "proj-a") {
+		t.Fatal("cache key is not stable")
+	}
+	e := setup(t)
+	deployOK(t, e)
+	reqs := e.b.Requests()
+	if got := reqs[len(reqs)-1].CacheKey; got == e.p.ID || got != cacheKey(e.d.Key, e.p.ID) {
+		t.Fatalf("deploy cache key %q (project %q)", got, e.p.ID)
 	}
 }
 
