@@ -45,7 +45,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel deploys NAME
   hanrel rollback DEPLOY_ID
   hanrel logs DEPLOY_ID [--build] [-f]
-  hanrel env set NAME KEY        (value read from stdin; KEY=VALUE works but exposes it in argv)
+  hanrel env set NAME KEY [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
   hanrel token create [--project NAME] --actions a,b [--ttl-days N]
   hanrel token revoke ID
   hanrel audit
@@ -506,16 +506,20 @@ func (c *client) command(args []string) error {
 		}
 		return c.logs("/api/deploys/" + esc(pos[0]) + "/logs?" + q.Encode())
 	case name == "env set":
+		allowEmpty := fs.Bool("allow-empty", false, "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
 		}
-		if err := need(2, pos, "env set NAME KEY (value on stdin)"); err != nil {
+		if err := need(2, pos, "env set NAME KEY [--allow-empty] (value on stdin)"); err != nil {
 			return err
 		}
 		k, v, err := c.envValue(pos[1])
 		if err != nil {
 			return err
+		}
+		if v == "" && !*allowEmpty {
+			return fmt.Errorf("%w: the value for %s is empty (was stdin closed?); pass --allow-empty to set an empty value", errUsage, k)
 		}
 		return c.call("PUT", "/api/projects/"+esc(pos[0])+"/env/"+esc(k), map[string]string{"value": v}, nil)
 	case name == "token create":

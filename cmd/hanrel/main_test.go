@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -175,5 +176,32 @@ func TestEnvSetFromStdin(t *testing.T) {
 		if (c.warn == "") != (errOut.Len() == 0) || !strings.Contains(errOut.String(), c.warn) {
 			t.Errorf("%v: stderr %q", c.args, errOut.String())
 		}
+	}
+}
+
+// An empty value (say, stdin closed by mistake) is refused unless asked for.
+func TestEnvSetRefusesEmpty(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Value string }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		got = append(got, in.Value)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	for _, args := range [][]string{{"env", "set", "app", "K"}, {"env", "set", "app", "K=-"}, {"env", "set", "app", "K="}} {
+		for _, stdin := range []string{"", "\n"} {
+			if err := run(args, strings.NewReader(stdin), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "--allow-empty") {
+				t.Errorf("%v stdin %q: err %v, want a refusal naming --allow-empty", args, stdin, err)
+			}
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("sent %q", got)
+	}
+	if err := run([]string{"env", "set", "app", "K", "--allow-empty"}, strings.NewReader(""), io.Discard, io.Discard); err != nil || len(got) != 1 || got[0] != "" {
+		t.Fatalf("--allow-empty: %v, sent %q", err, got)
 	}
 }
