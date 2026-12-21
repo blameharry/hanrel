@@ -48,6 +48,8 @@ as_hanrel() {
 	(cd /home/hanrel && sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" \
 		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@")
 }
+# On failure, show why: the user journal is readable by root only.
+trap '[ $? -eq 0 ] || journalctl --no-pager -n 80 _UID="$uid"' EXIT
 as_hanrel dockerd-rootless-setuptool.sh install
 
 conf=/home/hanrel/.config/docker/daemon.json
