@@ -339,3 +339,23 @@ func TestStopRemovesVolumes(t *testing.T) {
 		}
 	}
 }
+
+// A restart (unless-stopped after a crash or a daemon restart) must keep the
+// published address, or the router would keep a dead upstream.
+func TestRestartKeepsAddr(t *testing.T) {
+	r, id := setup(t, nginxImage)
+	ctx := context.Background()
+	c, err := r.Run(ctx, spec(id, nginxImage))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for i := range 3 {
+		if _, err := r.cli.ContainerRestart(ctx, c.ID, client.ContainerRestartOptions{}); err != nil {
+			t.Fatalf("restart: %v", err)
+		}
+		got, running, err := r.Inspect(ctx, c.ID)
+		if err != nil || !running || got.Addr != c.Addr {
+			t.Fatalf("after restart %d: Inspect = %+v, %v, %v; want running at %s", i, got, running, err, c.Addr)
+		}
+	}
+}

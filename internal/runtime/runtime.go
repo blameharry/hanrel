@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -201,33 +202,67 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 		cfg.ExposedPorts = network.PortSet{port: {}}
 		// ponytail: loopback publish works rootless and on Docker Desktop; on
 		// Linux, bridge IPs would save the NAT hop if proxy benchmarks say it matters.
-		hc.PortBindings = network.PortMap{port: {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: "0"}}}
 	}
 
-	created, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc})
-	if err != nil {
-		return Container{}, fmt.Errorf("create container: %w", err)
-	}
-	if _, err := r.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		r.discard(ctx, created.ID)
-		return Container{}, fmt.Errorf("start container: %w", err)
+	// The host port is picked here and published explicitly: with HostPort
+	// "0" Docker picks a new ephemeral port on every restart, and the router
+	// would keep pointing at the old one. Another process can take the port
+	// between the pick and the start, so a port clash is retried.
+	var id string
+	for attempt := 1; ; attempt++ {
+		if s.Port > 0 {
+			hp, err := freePort()
+			if err != nil {
+				return Container{}, err
+			}
+			hc.PortBindings = network.PortMap{port: {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: strconv.Itoa(hp)}}}
+		}
+		res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc})
+		if err != nil {
+			return Container{}, fmt.Errorf("create container: %w", err)
+		}
+		id = res.ID
+		_, err = r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{})
+		if err == nil {
+			break
+		}
+		r.discard(ctx, id)
+		if s.Port == 0 || attempt == 5 || !portClash(err) {
+			return Container{}, fmt.Errorf("start container: %w", err)
+		}
 	}
 	if s.Port == 0 {
-		return Container{ID: created.ID}, nil
+		return Container{ID: id}, nil
 	}
-	got, _, err := r.Inspect(ctx, created.ID)
+	got, _, err := r.Inspect(ctx, id)
 	if err == nil && got.Addr == "" {
 		err = errors.New("container exited before its port was published")
 	}
 	if err != nil {
 		// No log tail in the error: logs are unredacted here and errors get logged.
-		r.discard(ctx, created.ID)
+		r.discard(ctx, id)
 		return Container{}, err
 	}
 	r.mu.Lock()
-	r.addrs[got.Addr] = created.ID
+	r.addrs[got.Addr] = id
 	r.mu.Unlock()
 	return got, nil
+}
+
+// freePort returns a loopback TCP port that was free a moment ago.
+func freePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, fmt.Errorf("pick host port: %w", err)
+	}
+	defer func() { _ = ln.Close() }()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+// portClash reports whether a start failed because the host port was taken.
+func portClash(err error) bool {
+	m := err.Error()
+	return strings.Contains(m, "port is already allocated") || strings.Contains(m, "address already in use")
 }
 
 // discard force removes a container and its anonymous volumes, even if ctx
