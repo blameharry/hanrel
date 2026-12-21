@@ -297,6 +297,27 @@ func TestRestore(t *testing.T) {
 	}
 }
 
+func TestRestoreRoutesUnhealthyLive(t *testing.T) {
+	e := setup(t)
+	d := deployOK(t, e)
+	e.r.Kill(d.ContainerID)
+	e.d.Router = proxy.NewRouter()
+	e.r.SetHealthErr(errors.New("slow to warm"))
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	got := status(t, e, d.ID)
+	if !e.d.Router.Has(e.host) || got.Status != "live" {
+		t.Fatalf("route missing or status %s", got.Status)
+	}
+	if run := e.r.Running(); len(run) != 1 || run[0] != got.ContainerID {
+		t.Fatalf("running = %v, want [%s]", run, got.ContainerID)
+	}
+	if s := served(t, e.d.Router, e.host); s != containerName(d) {
+		t.Fatalf("route serves %q", s)
+	}
+}
+
 func TestEnvInjectedNotLeaked(t *testing.T) {
 	e := setup(t)
 	e.setEnv(t, "VERSION", "2")

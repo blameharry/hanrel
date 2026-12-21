@@ -240,24 +240,17 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 			d.Router.Delete(host)
 		}
 	}
+	prevID := ""
 	if hasPrev {
-		prev.Status = "superseded"
-		if err := d.Store.UpdateDeploy(prev); err != nil {
-			unroute()
-			stopNew()
-			return d.fail(dep, "record", err, vals)
-		}
+		prevID = prev.ID
 	}
-	dep.Status = "live"
-	if err := d.Store.UpdateDeploy(dep); err != nil {
+	// One transaction, so a crash can never leave the project with no live deploy.
+	if err := d.Store.PromoteDeploy(dep.ID, prevID); err != nil {
 		unroute()
 		stopNew()
-		if hasPrev {
-			prev.Status = "live"
-			_ = d.Store.UpdateDeploy(prev) // best effort; the store is already failing
-		}
 		return d.fail(dep, "record", err, vals)
 	}
+	dep.Status = "live"
 
 	// The old container is stopped only once the store agrees the new one is
 	// live, so a failure above never leaves the project with nothing running.
@@ -398,8 +391,10 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 			return errors.New(redact(err.Error(), vals))
 		}
 	}
+	// The live version is routed even if not healthy yet: it may be slow to
+	// warm, and a running live container must never be left unrouted.
 	if err := d.Runner.WaitHealthy(ctx, c.Addr, healthTimeout); err != nil {
-		return errors.New(redact(err.Error(), vals))
+		slog.Warn("restored deploy not healthy, routing anyway", "deploy", x.ID, "err", redact(err.Error(), vals))
 	}
 	d.Router.Set(Host(p, d.BaseDomain), c.Addr)
 	if c.ID != x.ContainerID || c.Addr != x.Addr {

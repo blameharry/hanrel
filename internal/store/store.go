@@ -197,6 +197,25 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 	return d, nil
 }
 
+// PromoteDeploy marks newID live and, when prevID is not empty, prevID
+// superseded, in one transaction: either both change or neither does.
+func (s *Store) PromoteDeploy(newID, prevID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if prevID != "" {
+		if err := mustAffect(tx.Exec(`UPDATE deploys SET status = 'superseded' WHERE id = ?`, prevID)); err != nil {
+			return err
+		}
+	}
+	if err := mustAffect(tx.Exec(`UPDATE deploys SET status = 'live', error = '' WHERE id = ?`, newID)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // UpdateDeploy overwrites every mutable field of the deploy with ID d.ID.
 func (s *Store) UpdateDeploy(d Deploy) error {
 	return mustAffect(s.db.Exec(`UPDATE deploys SET commit_sha = ?, image = ?, container_id = ?, addr = ?, status = ?, error = ? WHERE id = ?`,

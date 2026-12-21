@@ -84,6 +84,29 @@ func TestLiveDeploy(t *testing.T) {
 	require(t, errors.Is(err, ErrNotFound), "project by name must not match: %v", err)
 }
 
+func TestPromoteDeployAtomic(t *testing.T) {
+	s, _ := open(t)
+	p, err := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
+	require(t, err == nil, "project: %v", err)
+	d1, err := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main", Status: "starting"})
+	require(t, err == nil, "d1: %v", err)
+	require(t, s.PromoteDeploy(d1.ID, "") == nil, "promote first")
+	d2, err := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main", Status: "starting"})
+	require(t, err == nil, "d2: %v", err)
+
+	// The second statement fails (unknown new ID): the first must roll back.
+	err = s.PromoteDeploy("d_missing", d1.ID)
+	require(t, errors.Is(err, ErrNotFound), "promote missing: %v", err)
+	live, err := s.ListLiveDeploys()
+	require(t, err == nil && len(live) == 1 && live[0].ID == d1.ID, "after failed promote: %+v %v", live, err)
+
+	require(t, s.PromoteDeploy(d2.ID, d1.ID) == nil, "promote second")
+	live, err = s.ListLiveDeploys()
+	require(t, err == nil && len(live) == 1 && live[0].ID == d2.ID, "after promote: %+v %v", live, err)
+	got, err := s.GetDeploy(d1.ID)
+	require(t, err == nil && got.Status == "superseded", "d1: %+v %v", got, err)
+}
+
 func TestEnv(t *testing.T) {
 	s, _ := open(t)
 	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
