@@ -1,0 +1,177 @@
+# hanrel: design
+
+Name: `hanrel`.
+
+## Intent
+
+A self-hosted hosting platform that gives a company Vercel level and Render level capabilities on infrastructure it owns, with no dependence on Vercel or Render. It should feel as smooth as both. Its headline is speed: deploys and previews that are noticeably faster than the hosted platforms.
+
+It is a product, not a service: blameharry publishes it as open source and does not run a hosted instance. There is no launch audience to sequence for; the target is both capability sets, done well.
+
+## Goals
+
+Everything below runs on one Linux VM.
+
+**Vercel parity**
+- One-click deploy: connect GitHub in the dashboard (install the GitHub App), pick a repo, and hanrel detects the framework and deploys it with no config.
+- Git push deploys. `main` (configurable) goes to production. Every other branch gets its own preview: each push gets an immutable URL, plus a stable branch URL `<project>-git-<branch>.<base-domain>` that always points at the branch's latest deploy. When a branch has an open PR, the PR gets a comment and a status check with the preview link.
+- Next.js with full fidelity: App and Pages router, SSR, ISR and on-demand revalidation, middleware, server actions, image optimization, streaming.
+- Other frameworks auto-detected (Vite/SPA, Astro, Remix/React Router, SvelteKit, Nuxt, plain static).
+- Functions: request-driven services that scale to zero when idle and wake on the first request.
+- Instant rollback to any recent deploy; deploys are immutable.
+- Env vars per environment (production, preview, development), custom domains, automatic TLS, live build and runtime logs.
+
+**Render parity**
+- Service types: web service, private service (internal network only), background worker, cron job, static site.
+- Managed Postgres and Redis with automated backups and restore.
+- Persistent disks attached to a service.
+- A blueprint file in the repo (`hanrel.yaml`, same role as `render.yaml`) that declares every service, database, env var and cron schedule; dashboard-created services can be exported to it.
+- Full-stack previews: a preview branch gets its own copy of every service in the blueprint plus its own database.
+- Any language via Dockerfile, plus auto-detected Node, Python, Go, Ruby, PHP, Rust, Java.
+
+**Speed (the headline)**
+- Warm push to live preview URL for a typical Next.js app with unchanged dependencies: under 20 seconds.
+- Sleeping service or function cold start: under 1 second for a typical Node app.
+- Rollback: under 2 seconds (re-point traffic, no rebuild).
+- Dashboard pages and log streams feel instant (no spinners on navigation over cached data).
+
+**Smoothness**
+- Install: one command on a fresh Ubuntu 24.04 VM, ending with a URL to the dashboard.
+- Dashboard polished to Vercel's bar: clear deploy timeline, live logs, one-click rollback, preview links everywhere they're useful.
+- A `hanrel` CLI: link a repo, deploy a local directory, tail logs, manage env vars.
+
+## Non-goals (v1)
+
+- More than one machine. No cluster scheduler, no Kubernetes.
+- A global edge CDN. A company can put Cloudflare or any CDN in front.
+- Hosting it for others, billing, usage metering.
+- Hard multi-tenant isolation between hostile tenants (users are one company's engineers).
+- microVM or V8 isolate runtimes.
+
+## Anti-goals
+
+- Feeling like a generic Docker control panel (the Coolify/CapRover feel). If it works but feels like that, it failed.
+- Builds that ignore cache and take minutes.
+- Requiring Kubernetes, an external database, or a cloud account to run.
+- Config sprawl: a typical app should deploy with zero config.
+
+## Constraints
+
+- One Linux VM (Ubuntu 24.04 LTS, x86_64 and arm64), Docker in rootless mode, installed by the installer if missing.
+- Single Go binary for the control plane; SQLite for state.
+- Must keep working if the dashboard is closed; everything the dashboard does is an API call.
+
+## Approaches considered
+
+1. **Containers (chosen).** Docker Engine and BuildKit for builds and runtime; the platform's own proxy for routing, TLS, and wake-on-request; Postgres and Redis as managed containers with volumes. Fastest path to both feature sets with proven parts. Cold starts are container starts (about 300 ms to 1 s).
+2. **Firecracker microVMs.** Snapshot and restore gives ~100 ms cold starts and real isolation, but needs KVM and a much larger systems build (image pipeline, networking, storage). Not now; the runtime is isolated in one package so it could be swapped later.
+3. **Containers plus V8 isolates (workerd).** Near-zero cold starts for edge code, but a second runtime to maintain and Next.js split across two. Rejected.
+
+Picked: 1. Reason: gets both capability sets smooth soonest; speed comes from build caching, which is runtime-independent.
+
+## Architecture (decided)
+
+**`hanreld`**, one Go binary, owns:
+- HTTP API (dashboard, CLI, webhooks all use it).
+- Git integration: GitHub App first (webhooks, PR comments with preview URLs, commit status checks). GitLab and generic git later.
+- Build queue and builder driver.
+- Reconciler: desired state in SQLite, actual state in Docker; loops until they match.
+- Edge proxy: listens on 80/443, terminates TLS (certmagic; Let's Encrypt; on-demand certs for custom domains, wildcard cert for `*.<base-domain>` previews via DNS-01 when a DNS provider token is given), routes by host to containers, and holds requests while waking a sleeping service. Built into the binary so wake-on-request is native. (Decision: own proxy over Caddy/Traefik, because scale-to-zero needs request holding.)
+- Log collection and live streaming (SSE).
+- Embedded dashboard (React, Vite, TypeScript SPA compiled into the binary).
+
+**Builds**
+- BuildKit with persistent cache mounts for package managers (npm/pnpm/yarn store, pip, go mod, cargo) and layer cache kept on local disk.
+- Framework detection generates a Dockerfile; a repo Dockerfile always wins.
+- Previews build from the same cache as production, so a PR that doesn't touch dependencies reuses every dependency layer.
+- Builder evaluates Railpack (BuildKit-native detector) before writing detectors by hand.
+
+**Runtime**
+- Docker Engine in **rootless mode** with **crun** as the OCI runtime (faster container start and lower memory than runc). All container runtime calls live in one Go package so a later move to driving containerd directly (dropping `dockerd`) stays contained; do it only if measurements show `dockerd` is a bottleneck.
+- One Docker network per project; private services and databases reachable only by service name inside it.
+- Zero-downtime deploys: start new container, pass health check, switch the route, drain and stop the old one.
+- Keep the last N images per service (default 10) for instant rollback.
+- Scale-to-zero: any web service or function can be marked sleepable; the proxy stops it after an idle timeout and starts it on the next request. Previews are sleepable by default.
+- Cron jobs: run a one-off container from the service image on schedule; history and logs kept.
+- Resource limits (CPU, memory) per service via Docker.
+
+**Next.js fidelity on one box**
+- Build with `output: "standalone"`; run with Node.
+- ISR and the data cache use a custom cache handler backed by the project's managed Redis (or the filesystem if none), so cache survives redeploys and on-demand revalidation works.
+- Image optimization runs inside Next (sharp installed in the image).
+- Middleware runs in Next's own server (single region, so no edge split is needed).
+
+**Data**
+- Postgres and Redis run as containers with named volumes; versions selectable.
+- Nightly backups to local disk and optionally to any S3-compatible bucket; one-click restore.
+- Preview databases: an empty database per preview, migrated and seeded by a `preview.seed` command from the blueprint. Optional: copy from a production backup.
+
+**Secrets**: env vars encrypted at rest in SQLite with a key file created at install (see Security).
+
+**Auth**: owner account created at install; teams; invited users; GitHub OAuth login, passkeys, TOTP. Roles: owner, member. API tokens are scoped and expire (see Security).
+
+## Security (decided)
+
+`SECURITY-RULES.md` in the repo root is non-negotiable and overrides anything in this document. If a feature needs to weaken a rule, stop and ask Harshit first. How the rules shape this design:
+
+- **Privileges:** Docker runs rootless. hanrel runs as an unprivileged `hanrel` user. Its only extra privilege is `CAP_NET_BIND_SERVICE` (granted through systemd `AmbientCapabilities`) so it can bind ports 80 and 443. `docs/privileges.md` lists every privilege and the reason for it.
+- **User containers:**
+  - Hardening: `cap-drop ALL`, `no-new-privileges`, and the default seccomp profile.
+  - Default limits: 1 CPU, 1 GiB memory, 512 PIDs. Each service can override them.
+  - Never privileged, never host networking, never the Docker socket mounted.
+  - Managed Postgres and Redis add back only the specific capabilities their images need.
+- **Input validation:** every external input is checked against an allowlist.
+  - Project names: `^[a-z0-9][a-z0-9-]{0,62}$`.
+  - Git URLs: `https://` or `ssh` only, and the host must resolve to public IPs. Private, loopback, link-local, and metadata addresses such as `169.254.169.254` are blocked (SSRF).
+  - Refs: git ref rules, with no leading `-`.
+  - Env keys: `^[A-Za-z_][A-Za-z0-9_]*$`.
+  - Subprocesses use `exec.Command` with separate args only. Docker is driven only through its API.
+- **Secrets:**
+  - The master key file has mode 0600 and is owned by `hanrel`. It never goes in the database or the repo.
+  - Known secret values are redacted from build logs, runtime log streams, and error messages.
+  - The API never returns a secret value after it's created. "Reveal" needs re-auth (Phase 9).
+- **API tokens:**
+  - Generated as 32 random bytes. Only SHA-256 hashes are stored.
+  - Scoped to a team, optionally to one project, and to a list of actions.
+  - Expire after 90 days by default.
+  - The bootstrap token is printed once and never written to disk.
+- **Authorization:** every resource has a `team_id` from day one. Every endpoint checks authorization, not just authentication. Tests prove that cross-team and cross-project access is denied for every resource type. A resource from another team returns 404, so its existence isn't leaked.
+- **Audit log:** an append-only table, enforced by SQLite triggers that reject UPDATE and DELETE. Each entry records who, what, when, and from which IP. It covers logins, deploys, rollbacks, env changes, token create and revoke, and permission changes.
+- **HTTP:**
+  - Request bodies are limited (1 MiB on the API).
+  - Headers on every response: CSP, HSTS, `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff`.
+  - Phase 9 (dashboard) adds cookie sessions (`HttpOnly`, `Secure`, `SameSite=Strict`, rotated on login, idle expiry), CSRF protection, argon2id, passkeys, TOTP, and auth rate limits.
+  - Phase 3 adds GitHub webhook HMAC checks, with constant-time comparison, and rejects unsigned webhooks.
+- **Agents:** a single VM has no agents, so mTLS between the control plane and agents doesn't apply yet. It becomes required when multi-node arrives.
+- **Supply chain:**
+  - CI runs go vet, golangci-lint, gosec, govulncheck, gitleaks, and `npm audit` once the dashboard exists. Every merge must pass.
+  - Dependencies and Actions are pinned. hanrel's own images are distroless or alpine.
+  - Releases are signed with cosign, with checksums and SBOMs. The installer verifies before running anything.
+  - Self-update verifies signatures and reverts automatically if health checks fail (Phase 8).
+- **Default deny:** fail closed everywhere.
+
+## Networking (decided)
+
+Public and internal (firewalled) VMs are both supported with one setup:
+- Install requires a domain the company controls and a DNS provider API token. TLS uses DNS-01, including a wildcard cert for `*.<base-domain>` that covers every preview URL. Custom domains on public installs may also use HTTP-01.
+- GitHub: webhooks when the VM is reachable from GitHub; otherwise hanrel polls the GitHub API for pushes and PR events. The installer detects which mode applies and the dashboard shows it.
+
+## Calls made after review
+
+- **Reference box:** 8 vCPU, 32 GB RAM, NVMe. Target: 20 concurrent full-stack previews alongside production.
+- **Sleep is two tiers:** `docker pause` after 5 min idle (resume is instant, memory kept); `docker stop` after 30 min idle (memory freed). The under 1 s cold start target applies to the paused tier and to small Node services from stopped; a stopped Next.js app may take 1 to 2 s.
+- **Speed target scope:** the 20 s preview target includes `next build`, with `.next/cache` and package stores kept in BuildKit cache mounts across builds. First build of a repo is excluded.
+- **Functions mean both:** (a) any web service with sleep on, and (b) Vercel style per-file functions (`api/*` in non-Next repos), packaged into one sleepable service per deploy that routes by file path. "Deploys what Vercel deploys" requires (b).
+- **Preview contents:** web, private services and workers run; cron jobs do not run in previews unless marked `previews: true`. Fork PRs build only after a maintainer approves in the PR (GitHub check), and never get production secrets; previews get the preview environment's env vars.
+- **Preview databases:** one Postgres server per project; each preview gets its own database inside it. Redis: one server per project; previews get a key prefix via env var (`REDIS_PREFIX`) plus their own logical DB number when free.
+- **Next.js support matrix:** 15 and 16 are required and tested; 14 is best effort. hanrel may inject config at build time (`output: "standalone"`, the cache handler) by wrapping `next.config` without editing the repo.
+- **Blueprint wins:** resources declared in `hanrel.yaml` are read-only in the dashboard (Render's model). Dashboard-created resources are editable and can be exported to the file.
+
+## Left to the builder
+
+- SQLite schema, Go package layout, API shape.
+- Exact `hanrel.yaml` schema (mirror `render.yaml` concepts).
+- Dashboard visual design within the bar above (blameharry palette is available in `../brand`).
+- Detector choice after the Railpack evaluation.
+- Log retention defaults.
+- Order of work, as long as the end state covers every goal.

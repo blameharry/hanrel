@@ -1,0 +1,6 @@
+.superpowers/
+/hanrel
+/dist
+*.db
+.env*
+.DS_Store
