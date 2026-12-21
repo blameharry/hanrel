@@ -31,9 +31,14 @@ func TestValidateGitURL(t *testing.T) {
 		err := GitURL(ctx, u, public)
 		require(t, errors.Is(err, ErrInvalid), "%q should fail with ErrInvalid, got %v", u, err)
 	}
-	for _, ip := range []string{"127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fd00:ec2::254"} {
+	for _, ip := range []string{"127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fd00:ec2::254",
+		"::7f00:1", "2002:7f00:1::1", "2001:0:4136:e378::1", "fec0::1", "192.0.0.8", "198.18.0.1"} {
 		err := GitURL(ctx, "https://evil.test/x", fixed(ip))
 		require(t, errors.Is(err, ErrInvalid), "host resolving to %s should fail, got %v", ip, err)
+	}
+	for _, u := range []string{"https://127.1/x", "https://0x7f.1/x", "https://2130706433/x", "git@127.1:a/b", "ssh://git@0X7F000001/a", "https://evil.017/x"} {
+		err := GitURL(ctx, u, public)
+		require(t, errors.Is(err, ErrInvalid), "numeric host %q must be rejected before resolving, got %v", u, err)
 	}
 	err := GitURL(ctx, "https://user:pw@github.com/a/b", public)
 	require(t, err != nil && !strings.Contains(err.Error(), "pw"), "error must not echo secrets: %v", err)

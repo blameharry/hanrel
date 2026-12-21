@@ -106,7 +106,7 @@ func GitURL(ctx context.Context, raw string, resolve Resolver) error {
 	var addrs []netip.Addr
 	if ip, err := netip.ParseAddr(host); err == nil {
 		addrs = []netip.Addr{ip}
-	} else if !hostRe.MatchString(host) {
+	} else if !hostRe.MatchString(host) || numericHost(host) {
 		return invalid("git url", "bad host")
 	} else if addrs, err = resolve(ctx, host); err != nil || len(addrs) == 0 {
 		return invalid("git url", "host does not resolve")
@@ -123,13 +123,19 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),     // "this network", routes to localhost on Linux
 	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT
 	netip.MustParsePrefix("240.0.0.0/4"),   // reserved and broadcast
+	netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"), // benchmarking
+	netip.MustParsePrefix("::/96"),         // IPv4-compatible ::a.b.c.d
+	netip.MustParsePrefix("2002::/16"),     // 6to4, embeds an IPv4 address
+	netip.MustParsePrefix("2001::/32"),     // Teredo, embeds an IPv4 address
+	netip.MustParsePrefix("fec0::/10"),     // deprecated site-local
 	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64, can embed any IPv4 address
 	netip.MustParsePrefix("fd00:ec2::254/128"),
 	netip.MustParsePrefix("169.254.169.254/32"),
 }
 
-// ponytail: covers loopback, RFC1918/ULA, link-local, CGNAT, NAT64, multicast and
-// metadata; add 6to4 (2002::/16) and benchmark/doc ranges if a deployment needs them.
+// ponytail: covers loopback, RFC1918/ULA, link-local, CGNAT, IPv4-embedding IPv6
+// ranges, multicast, reserved and metadata; documentation ranges are not blocked.
 func blocked(a netip.Addr) bool {
 	a = a.Unmap()
 	if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
@@ -142,4 +148,12 @@ func blocked(a netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// numericHost reports hosts whose last label is all digits or hex (127.1,
+// 0x7f.1, 2130706433). Some resolvers read these as IPv4 addresses.
+func numericHost(host string) bool {
+	host = strings.TrimSuffix(host, ".")
+	last := strings.ToLower(host[strings.LastIndexByte(host, '.')+1:])
+	return strings.HasPrefix(last, "0x") || strings.TrimLeft(last, "0123456789") == ""
 }

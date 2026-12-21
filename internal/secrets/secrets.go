@@ -105,25 +105,62 @@ type redactor struct {
 }
 
 // Redactor returns a writer that buffers by line and replaces each value of
-// length >= 4 with "[redacted]" before writing to w. Close flushes the rest.
+// length >= 4 with "[redacted]" before writing to w. Each line of a multi-line
+// value is also redacted on its own, since output is flushed per line.
+// Overlapping or adjacent matches collapse into one "[redacted]". Close flushes the rest.
 func Redactor(w io.Writer, values [][]byte) io.WriteCloser {
 	r := &redactor{w: w}
-	for _, v := range values {
+	add := func(v []byte) {
 		if len(v) >= 4 {
 			r.values = append(r.values, bytes.Clone(v))
 			r.keep = max(r.keep, len(v)-1)
 		}
 	}
-	// Longest first, so a value that contains another is replaced whole.
-	slices.SortFunc(r.values, func(a, b []byte) int { return len(b) - len(a) })
+	for _, v := range values {
+		add(v)
+		if bytes.IndexByte(v, '\n') >= 0 {
+			for _, part := range bytes.Split(v, []byte("\n")) {
+				add(part)
+			}
+		}
+	}
 	return r
 }
 
+// redact marks every match of every value (overlaps included) on the original
+// bytes, then replaces each maximal marked run with a single "[redacted]".
+// ponytail: O(len(b) * values) scan; switch to Aho-Corasick if value counts get large.
 func (r *redactor) redact(b []byte) []byte {
+	hit := make([]bool, len(b))
+	found := false
 	for _, v := range r.values {
-		b = bytes.ReplaceAll(b, v, redacted)
+		for i := 0; ; {
+			j := bytes.Index(b[i:], v)
+			if j < 0 {
+				break
+			}
+			for k := i + j; k < i+j+len(v); k++ {
+				hit[k] = true
+			}
+			found = true
+			i += j + 1
+		}
 	}
-	return b
+	if !found {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		if !hit[i] {
+			out = append(out, b[i])
+			continue
+		}
+		out = append(out, redacted...)
+		for i+1 < len(b) && hit[i+1] {
+			i++
+		}
+	}
+	return out
 }
 
 func (r *redactor) Write(p []byte) (int, error) {

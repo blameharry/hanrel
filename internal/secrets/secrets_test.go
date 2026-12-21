@@ -69,4 +69,17 @@ func TestRedactor(t *testing.T) {
 	w.Write([]byte("ter2 and more"))
 	w.Close()
 	require(t, !bytes.Contains(out.Bytes(), []byte("hunter2")) && bytes.HasSuffix(out.Bytes(), []byte("[redacted] and more")), "secret across the line cap leaked")
+
+	out.Reset()
+	w = Redactor(&out, [][]byte{[]byte("line-one-key\nline-two-key")})
+	w.Write([]byte("x line-one-key\n"))
+	w.Write([]byte("line-two-key\n"))
+	w.Close()
+	require(t, !bytes.Contains(out.Bytes(), []byte("line-one")) && !bytes.Contains(out.Bytes(), []byte("line-two")), "multi-line secret leaked: %q", out.String())
+
+	out.Reset()
+	w = Redactor(&out, [][]byte{[]byte("xyzhunter"), []byte("hunter2pass")})
+	w.Write([]byte("xyzhunter2pass"))
+	w.Close()
+	require(t, out.String() == "[redacted]", "overlapping secrets leaked: %q", out.String())
 }
