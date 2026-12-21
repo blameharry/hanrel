@@ -26,6 +26,7 @@ go build ./cmd/hanrel
 ```
 
 - `--data` must be an absolute path. It is created with mode 0700 and holds the SQLite database, the master key, certificates and build logs.
+- Back up `master.key` together with `hanrel.db`: the database's env values are sealed under that key and cannot be recovered without it. `serve` creates a key only while the database holds no sealed values; if the key is missing later it refuses to start until you restore it.
 - The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`).
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
 - When no valid token exists (the first start, or after every token expired or was revoked), `serve` prints a new admin token for the default team, with every action and a 90 day expiry. It is shown once and never written to disk.
@@ -50,7 +51,7 @@ hanrel token revoke TOKEN_ID
 hanrel audit
 ```
 
-`env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
+`env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
 
 `deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on the project's port, which is also passed in as `PORT`.
 
@@ -84,4 +85,11 @@ go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end test in test/e2e
 ```
 
-The end-to-end test runs the API, deployer and proxy in process against the local Docker daemon, deploys `test/e2e/testdata/app`, redeploys under load with no failed requests, checks log redaction, rolls back, and removes every container, image and network it created.
+The end-to-end test starts the real serve path in process (`serve.Run`, what `hanrel serve` calls, with the `--allow-rootful` semantics and test only local repo builds) on loopback listeners against the local Docker daemon. It deploys `test/e2e/testdata/app`, redeploys under load with no failed requests, checks log redaction, rolls back, restarts serve on the same data dir and checks the app is routed again at the rolled back version, and removes every container, image and network it created.
+
+## Known limitations (Phase 1)
+
+- Repos must be public `https://` URLs. No credentials are supported, and URLs with userinfo are rejected.
+- On Linux, `DOCKER_HOST` must point at the rootless daemon's socket (for example `unix://$XDG_RUNTIME_DIR/docker.sock`).
+- Build steps and app containers can still reach cloud metadata (`169.254.169.254`) and private networks until the Phase 2 egress policy. Do not run hanrel on a cloud VM whose metadata service grants real credentials.
+- The bootstrap admin token is printed to stdout, so under systemd it is captured by journald, until the Phase 8 installer hands it over another way.

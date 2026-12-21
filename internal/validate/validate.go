@@ -73,7 +73,7 @@ func Ref(s string) error {
 }
 
 // GitURL allows https://host/path, ssh://user@host/path and git@host:path.
-// Every other scheme, any password in userinfo, and any host that resolves to
+// Every other scheme, any userinfo on https, any password in userinfo, and any host that resolves to
 // a non-public address are rejected.
 func GitURL(ctx context.Context, raw string, resolve Resolver) error {
 	if raw == "" || strings.HasPrefix(raw, "-") || strings.ContainsFunc(raw, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
@@ -89,6 +89,10 @@ func GitURL(ctx context.Context, raw string, resolve Resolver) error {
 		}
 		if u.Scheme != "https" && u.Scheme != "ssh" {
 			return invalid("git url", "scheme must be https or ssh")
+		}
+		if u.Scheme == "https" && u.User != nil {
+			// A user part on https is usually a token: no credentials in Phase 1.
+			return invalid("git url", "https url must not contain userinfo (credentials are not supported)")
 		}
 		if u.User != nil {
 			if _, hasPw := u.User.Password(); hasPw {

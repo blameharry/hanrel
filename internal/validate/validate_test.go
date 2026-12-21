@@ -27,7 +27,7 @@ func TestValidateGitURL(t *testing.T) {
 	for _, u := range []string{"https://github.com/a/b.git", "git@github.com:a/b.git", "ssh://git@github.com/a/b"} {
 		require(t, GitURL(ctx, u, public) == nil, "%q should pass: %v", u, GitURL(ctx, u, public))
 	}
-	for _, u := range []string{"ext::sh -c id", "file:///etc", "http://github.com/a/b", "https://user:pw@github.com/a/b", "--upload-pack=x"} {
+	for _, u := range []string{"ext::sh -c id", "file:///etc", "http://github.com/a/b", "https://user:pw@github.com/a/b", "https://ghp_token@github.com/a/b", "--upload-pack=x"} {
 		err := GitURL(ctx, u, public)
 		require(t, errors.Is(err, ErrInvalid), "%q should fail with ErrInvalid, got %v", u, err)
 	}

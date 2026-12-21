@@ -25,8 +25,8 @@ PrivateTmp=true
 ```
 
 The bounding set limits the process to this one capability. `PrivateTmp=true`
-gives hanrel its own `/tmp`, invisible to other host processes (see build
-checkouts below).
+gives hanrel its own `/tmp`, invisible to unprivileged host processes (see
+build checkouts below).
 
 ## The rootless Docker socket
 
@@ -45,9 +45,11 @@ it registered.
 
 On Linux, `hanrel serve` refuses to start against a rootful daemon. The
 `--allow-rootful` flag overrides this and exists for CI only: GitHub's
-`ubuntu-24.04` runners ship a rootful Docker, so the `integration` job in
-`.github/workflows/ci.yml` passes it to the e2e test. That is the only place
-it is used. Never pass it on a real host.
+`ubuntu-24.04` runners ship a rootful Docker. The `integration` job in
+`.github/workflows/ci.yml` runs the e2e test, which starts the real serve
+path in process (`serve.Run`, the function `hanrel serve` calls) with
+`AllowRootful` set, the option `--allow-rootful` sets. Nothing else sets it.
+Never pass `--allow-rootful` on a real host.
 
 ## Rootless Docker host prerequisites
 
@@ -81,6 +83,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   token hashes, and the append-only audit log
 - the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if
   it is group or world accessible. It never goes in the database or the repo.
+  It is created only while the database holds no sealed values; if it goes
+  missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
 - `logs/` (0700): build logs (0600), with known secret values redacted
 
@@ -95,9 +99,10 @@ else on the host except what Docker itself stores for the `hanrel` user.
 
 ## Outbound network
 
-- **Git hosts** over `https://` or `ssh`, to clone project repos. Hosts must
-  resolve to public IPs: private, loopback, link-local and metadata addresses
-  (such as `169.254.169.254`) are blocked.
+- **Git hosts** over `https://` only in Phase 1 (`ssh` arrives with per-project
+  deploy keys in Phase 3), to clone project repos. Hosts must resolve to
+  public IPs: private, loopback, link-local and metadata addresses (such as
+  `169.254.169.254`) are blocked, and git is pinned to the checked address.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
   On-demand issuance is default deny: only hosts with a live deployment get one.
 - **Container registries** (Docker Hub and any registry a project's
@@ -117,4 +122,6 @@ loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
 - No privileged containers. User workloads get no capabilities back; managed
   Postgres and Redis (later phases) add back only what their images need.
 - No shell commands built from strings. Subprocesses use `exec.Command` with
-  separate args, and Docker is driven only through its API.
+  separate args. Docker is driven through its API for runtime control
+  (containers, networks, images, logs); builds run `docker buildx` via
+  `exec.Command` with separate args.
