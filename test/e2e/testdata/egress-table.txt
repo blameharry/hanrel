@@ -59,10 +59,11 @@ table inet hanrel_egress {
 
 	chain egress_out {
 		type filter hook output priority filter - 10; policy accept;
-		oifname "lo" return
-		oifname "docker0" return
-		oifname "br-*" return
 		ct state established,related accept
+		ct status dnat accept
+		oifname { "br-*", "docker0", "lo" } meta l4proto ipv6-icmp ip6 daddr { fe80::/10, ff02::/16 } accept
+		oifname { "br-*", "docker0" } meta l4proto igmp ip daddr 224.0.0.0/24 accept
+		oifname { "br-*", "docker0", "lo" } counter jump deny
 		ip daddr 10.0.2.3 meta l4proto { tcp, udp } th dport 53 accept
 		ip daddr @never4 counter jump deny
 		ip daddr @private4 counter jump deny

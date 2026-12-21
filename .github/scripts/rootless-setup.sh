@@ -112,6 +112,13 @@ echo ok >/run/hanrel-egress-fixture/index.html
 nonhost=10.214.0.2
 ip netns del hanrel-fix 2>/dev/null || true
 ip link del hfix0 2>/dev/null || true
+# The fixture subnet must be free on this host, or the probes would test a
+# real network instead of the fixture.
+if [ -n "$(ip -4 route show root 10.214.0.0/24)$(ip -4 route show match 10.214.0.0/24 | grep -v '^default')" ]; then
+	echo "10.214.0.0/24 overlaps an existing route on this host; egress fixture unusable:" >&2
+	ip -4 route >&2
+	exit 1
+fi
 ip netns add hanrel-fix
 ip link add hfix0 type veth peer name eth0 netns hanrel-fix
 ip addr add 10.214.0.1/24 dev hfix0

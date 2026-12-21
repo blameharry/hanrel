@@ -64,6 +64,7 @@ echo DONE
 const (
 	egressNet    = "hanrel-egresstest"
 	gatewayPort  = "18083"
+	loPort       = "18084"
 	listenerWait = 30 * time.Second
 )
 
@@ -83,7 +84,7 @@ func env(t *testing.T, k string) string {
 
 // egressTargets is every destination a container or build step must not
 // reach, plus the public controls (nc, wget and DNS) it must reach.
-// gateway is the bridge gateway, where gatewayListener listens.
+// gateway is the bridge gateway, where netnsListener listens.
 func egressTargets(t *testing.T, gateway string) []target {
 	ip, nonhost := env(t, "EGRESS_PRIVATE_IP"), env(t, "EGRESS_NONHOST_IP")
 	if os.Getenv("EGRESS_METADATA") != "1" {
@@ -273,29 +274,29 @@ func gateway(t *testing.T, network string) string {
 	return gw
 }
 
-// gatewayListener starts an HTTP server as hanrel inside the rootless netns
-// on every address (so on every bridge gateway), and checks from inside the
-// netns that gw:gatewayPort answers: a positive control for the egress_in
-// probe.
-func gatewayListener(t *testing.T, gw string) {
+// netnsListener starts an HTTP server as hanrel inside the rootless netns
+// on bind:port and waits until ss shows it listening there: the positive
+// control for the probes that expect it refused. (Connecting from inside
+// the netns is no control: egress_out refuses that too.) Bound to 0.0.0.0
+// it listens on every bridge gateway.
+func netnsListener(t *testing.T, bind, port string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	args := append(nsenterArgs(t), "python3", "-m", "http.server", "--bind", "0.0.0.0", "--directory", t.TempDir(), gatewayPort)
+	args := append(nsenterArgs(t), "python3", "-m", "http.server", "--bind", bind, "--directory", t.TempDir(), port)
 	cmd := command(ctx, "nsenter", args...)
 	if err := cmd.Start(); err != nil {
 		cancel()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cancel(); _ = cmd.Wait() })
-	check := append(nsenterArgs(t), "python3", "-c", "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 1)", gw, gatewayPort)
 	var out string
-	var err error
 	for deadline := time.Now().Add(listenerWait); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
-		if out, err = run(t, "nsenter", check...); err == nil {
+		out, _ = run(t, "nsenter", append(nsenterArgs(t), "ss", "-Hltn", "sport = :"+port)...)
+		if strings.Contains(out, bind+":"+port) {
 			return
 		}
 	}
-	t.Fatalf("gateway listener %s:%s did not answer inside the netns: %v\n%s", gw, gatewayPort, err, out)
+	t.Fatalf("listener %s:%s not up inside the netns: %q", bind, port, out)
 }
 
 // runtimeProbe runs the probe through runtime.Run (CapDrop ALL, the real
@@ -363,7 +364,7 @@ func TestEgressTableStructure(t *testing.T) {
 func TestEgressRuntime(t *testing.T) {
 	rt := newRuntime(t)
 	gw, _ := projectNet(t, rt)
-	gatewayListener(t, gw)
+	netnsListener(t, "0.0.0.0", gatewayPort)
 	ts := egressTargets(t, gw)
 	checkProbe(t, runtimeProbe(t, rt, ts), ts)
 }
@@ -371,7 +372,7 @@ func TestEgressRuntime(t *testing.T) {
 func TestEgressCountersMove(t *testing.T) {
 	rt := newRuntime(t)
 	gw, _ := projectNet(t, rt)
-	gatewayListener(t, gw)
+	netnsListener(t, "0.0.0.0", gatewayPort)
 	ts := egressTargets(t, gw)
 	before := denyCounters(t)
 	runtimeProbe(t, rt, ts)
@@ -453,7 +454,7 @@ func buildProbe(t *testing.T, tag string, ts []target) string {
 func TestEgressBuild(t *testing.T) {
 	newRuntime(t)
 	gw := gateway(t, "bridge") // RUN steps use the default bridge
-	gatewayListener(t, gw)
+	netnsListener(t, "0.0.0.0", gatewayPort)
 	ts := egressTargets(t, gw)
 	checkProbe(t, buildProbe(t, "build", ts), ts)
 }
@@ -497,6 +498,58 @@ func TestEgressBuildADD(t *testing.T) {
 		if after[k] <= before[k] {
 			t.Errorf("%s deny counter %d -> %d, want an increase", k, before[k], after[k])
 		}
+	}
+}
+
+// TestEgressBuildADDLocal: dockerd's own fetches cannot reach inside the
+// rootless netns: another project's container IP (on a published and a
+// non-published port), a bridge gateway listener and a loopback listener
+// are refused. A published port through 127.0.0.1 stays reachable, by
+// design: it is the same app the proxy serves at its public URL.
+func TestEgressBuildADDLocal(t *testing.T) {
+	rt := newRuntime(t)
+	gw, _ := projectNet(t, rt)
+	netnsListener(t, "0.0.0.0", gatewayPort)
+	netnsListener(t, "127.0.0.1", loPort)
+	// Another project's app: HTTP on 8080 (published) and 8081 (not).
+	serve := `serve() { while true; do printf 'HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n' | nc -l -p "$1" >/dev/null; done; }; serve 8081 & serve 8080`
+	ctx := context.Background()
+	c, err := rt.Run(ctx, runtime.RunSpec{Image: probeImage, Network: egressNet, Cmd: []string{"sh", "-c", serve}, Port: 8080, Labels: map[string]string{"hanrel.test": "egress"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Stop(ctx, c.ID) })
+	if err := rt.WaitHealthy(ctx, c.Addr, time.Minute); err != nil {
+		t.Fatalf("published port %s: %v", c.Addr, err)
+	}
+	cip := strings.TrimSpace(mustRun(t, "docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", c.ID))
+	// Positive control: both ports answer from a container on its bridge.
+	ctl := []target{{"tcp:" + cip + ":8080", true}, {"tcp:" + cip + ":8081", true}}
+	checkProbe(t, runtimeProbe(t, rt, ctl), ctl)
+
+	add := func(tag, u string) (string, error) {
+		return buildRepo(t, tag, map[string]string{"Dockerfile": "FROM " + probeImage + "\nADD " + u + " /x\n"})
+	}
+	_, port, _ := strings.Cut(c.Addr, ":")
+	if log, err := add("addpublished", "http://127.0.0.1:"+port+"/published"); err != nil {
+		t.Fatalf("ADD of a published port failed: %v\n%s", err, log)
+	}
+	for _, u := range []string{
+		"http://" + cip + ":8081/",
+		"http://" + cip + ":8080/",
+		"http://" + gw + ":" + gatewayPort + "/",
+		"http://127.0.0.1:" + loPort + "/",
+	} {
+		start := time.Now()
+		log, err := add("addlocal", u)
+		if err == nil {
+			t.Errorf("ADD %s built", u)
+			continue
+		}
+		if s := time.Since(start); s > 10*time.Second {
+			t.Errorf("ADD %s refused only after %s", u, s)
+		}
+		t.Logf("ADD %s refused: %s", u, lastLine(log))
 	}
 }
 

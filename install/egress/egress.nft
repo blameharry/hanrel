@@ -78,13 +78,29 @@ table inet hanrel_egress {
 	}
 
 	# dockerd's own connections: image pulls, ADD <url>, git build contexts.
-	# Public internet and the slirp4netns DNS only; no opt-in.
+	# Public internet and the slirp4netns DNS only; no opt-in. Inside the
+	# namespace only published ports pass: with "userland-proxy": false they
+	# are DNAT flows (the rootlesskit port driver dials 127.0.0.1:<port>,
+	# Docker's nat OUTPUT rule rewrites it to the container), which is the
+	# same reach as the app's public URL. Container IPs on any other flow,
+	# bridge gateways and every other listener in the namespace (local
+	# addresses all route through lo) are refused.
 	chain egress_out {
 		type filter hook output priority -10; policy accept;
-		oifname "lo" return
-		oifname "docker0" return
-		oifname "br-*" return
 		ct state established,related accept
+		# Published ports. At this hook the packet is already rewritten to the
+		# container but oifname still says lo (the pre-DNAT route), so match the
+		# DNAT itself; only Docker's publish rules DNAT in this namespace.
+		ct status dnat accept
+		# Neighbour discovery and MLD on the bridges and lo: ICMPv6 only, so
+		# no connection to a container's link-local address.
+		oifname { "lo", "docker0", "br-*" } meta l4proto ipv6-icmp ip6 daddr { fe80::/10, ff02::/16 } accept
+		# IGMP membership reports on the bridges.
+		oifname { "docker0", "br-*" } meta l4proto igmp ip daddr 224.0.0.0/24 accept
+		# Everything else inside the namespace: container IPs, bridge
+		# gateways, loopback listeners (also caught by the sets below for
+		# IPv4; this covers IPv6 and any bridge subnet outside them).
+		oifname { "lo", "docker0", "br-*" } counter jump deny
 		ip daddr 10.0.2.3 meta l4proto { tcp, udp } th dport 53 accept
 		ip daddr @never4 counter jump deny
 		ip daddr @private4 counter jump deny

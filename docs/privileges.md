@@ -140,11 +140,25 @@ chains at priority -10, ahead of Docker's own:
   6to4, documentation `2001:db8::/32` and `3fff::/20`).
 - `egress_in` (input) rejects new connections from the bridges to
   listeners in the namespace itself (dockerd, the bridge gateways).
-- `egress_out` (output: dockerd's own connections) allows loopback, the
-  bridges, established traffic and DNS to `10.0.2.3:53`, and rejects
-  `@never4`, `@private4` and IPv6 outside `2000::/3` or in `@never6`. There is
-  no opt-in here: a private registry or private `ADD` source for dockerd is a
+- `egress_out` (output: dockerd's own connections, which is where `ADD
+  <url>`, git contexts and pulls come from) allows established traffic,
+  published port flows (`ct status dnat`, see below), ICMPv6 neighbour
+  discovery and MLD and IGMP reports on lo and the bridges, and DNS to
+  `10.0.2.3:53`. It rejects every other connection to lo or a bridge
+  (container IPs, bridge gateways, loopback listeners), `@never4`,
+  `@private4`, and IPv6 outside `2000::/3` or in `@never6`. There is no
+  opt-in here: a private registry or private `ADD` source for dockerd is a
   later phase's opt-in.
+
+`daemon.json` sets `"userland-proxy": false`, so a published port is not a
+docker-proxy listener in the namespace but a DNAT rule: rootlesskit's port
+driver dials `127.0.0.1:<host port>` inside the namespace and Docker's nat
+`OUTPUT` rule rewrites it to the container. That is the one way in from
+`egress_out`, and it reaches exactly what the app's public URL reaches
+(hanrel publishes every app on `127.0.0.1` only). At the filter hook the
+packet still carries the pre-DNAT output interface (lo), so the rule matches
+the DNAT, not the interface; only Docker's publish rules DNAT in this
+namespace.
 
 Every refusal jumps to one `deny` chain: TCP gets a reset, so the caller
 fails at once (an ICMP error is a soft error to a connecting TCP socket, which
@@ -207,7 +221,8 @@ is the Layer 1 limit above.
   53 only). It sets the builder entitlements `network-host: false` and
   `security-insecure: false`: hanrel never passes `--allow`, and the daemon
   refuses `RUN --network=host` even if something did (with the entitlement a
-  build step would share dockerd's namespace, past Layer 1). It also sets
+  build step would share dockerd's namespace, past Layer 1). It sets
+  `"userland-proxy": false` (published ports become DNAT flows, above). It also sets
   BuildKit garbage collection (`defaultKeepStorage` 20GB), the containerd
   image store and the crun runtime.
 
@@ -219,9 +234,21 @@ manage `@optin` it runs `nsenter` and `nft` (separate args, no shell) as uid
 
 ## Outbound network
 
-- **Builds and user containers** reach only the public internet, plus DNS
-  through slirp4netns, and so do the daemon's own fetches for a build (`ADD
-  <url>`, image pulls). See Egress policy above.
+- **Builds, user containers and the daemon's own build fetches** (`ADD
+  <url>`, git contexts, image pulls) reach the public internet and DNS
+  through slirp4netns (`10.0.2.3:53`). Blocked for all of them: cloud
+  metadata and all of `169.254.0.0/16`, Azure WireServer, loopback, the
+  host's own addresses, the slirp4netns subnet, every private, shared,
+  reserved, documentation, multicast and class E IPv4 range, and IPv6
+  outside global unicast (plus Teredo, 6to4 and documentation). Inside the
+  rootless namespace, containers and build steps cannot open connections
+  to the bridge gateways or other listeners there, and the daemon's fetches
+  cannot reach container IPs, bridge gateways or loopback listeners.
+  Allowed on purpose: container to container traffic, which Docker's own
+  network isolation governs (same project bridge only); a runtime project
+  in `@optin` reaching private ranges (never metadata, never the host); and
+  a daemon fetch to `127.0.0.1:<published port>`, which reaches the same
+  app as its public URL. See Egress policy above.
 - **Git hosts** over `https://` only in Phase 1 (`ssh` arrives with per-project
   deploy keys in Phase 3), to clone project repos. Hosts must resolve to
   public IPs: private, loopback, link-local and metadata addresses (such as
