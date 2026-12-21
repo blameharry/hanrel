@@ -7,11 +7,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 )
 
@@ -159,6 +161,9 @@ func TestHardening(t *testing.T) {
 	if hc.Memory != 1<<30 {
 		t.Errorf("Memory = %d", hc.Memory)
 	}
+	if hc.MemorySwap != 1<<30 {
+		t.Errorf("MemorySwap = %d, want equal to Memory so swap adds nothing", hc.MemorySwap)
+	}
 	if hc.NanoCPUs != 1e9 {
 		t.Errorf("NanoCPUs = %d", hc.NanoCPUs)
 	}
@@ -281,10 +286,56 @@ func TestWaitHealthyFailsOnExit(t *testing.T) {
 			}
 		} else if i == 1 {
 			t.Fatalf("%v: Run: %v", cmd, err)
+		} else {
+			// Run's error path must not leave the restart looping container behind.
+			f := client.Filters{}.Add("label", testLabel+"="+id).Add("name", s.Name)
+			cs, lerr := r.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: f})
+			if lerr != nil || len(cs.Items) != 0 {
+				t.Fatalf("%v: Run failed but left %d containers (err %v)", cmd, len(cs.Items), lerr)
+			}
 		}
 		if d := time.Since(start); d > 3*time.Second {
 			t.Fatalf("%v: failure took %v, want under 3s", cmd, d)
 		}
 		t.Logf("%v: failed in %v: %v", cmd, time.Since(start), err)
+	}
+}
+
+func TestStopRemovesVolumes(t *testing.T) {
+	r, id := setup(t, alpineImage)
+	ctx := context.Background()
+	img := "hanrel-test-volume:" + id
+	build := exec.CommandContext(ctx, "docker", "build", "-q", "-t", img, "-") //nolint:gosec // img is a fixed prefix plus a random hex id, never user input
+	build.Stdin = strings.NewReader("FROM " + alpineImage + "\nVOLUME /data\n")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("docker build: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = r.RemoveImage(ctx, img) })
+	s := spec(id, img)
+	s.Port = 0
+	s.Cmd = []string{"sh", "-c", "trap 'exit 0' TERM; sleep 300 & wait"}
+	c, err := r.Run(ctx, s)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	res, err := r.cli.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vols []string
+	for _, m := range res.Container.Mounts {
+		vols = append(vols, m.Name)
+	}
+	if len(vols) == 0 {
+		t.Fatal("test image declared no anonymous volume")
+	}
+	if err := r.Stop(ctx, c.ID); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	for _, v := range vols {
+		if _, err := r.cli.VolumeInspect(ctx, v, client.VolumeInspectOptions{}); !cerrdefs.IsNotFound(err) {
+			_, _ = r.cli.VolumeRemove(ctx, v, client.VolumeRemoveOptions{Force: true})
+			t.Errorf("volume %s survived Stop (inspect err %v)", v, err)
+		}
 	}
 }

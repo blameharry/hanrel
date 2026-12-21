@@ -140,8 +140,8 @@ func (r *Runtime) checkBridge(ctx context.Context, name string) error {
 }
 
 // Run creates and starts a hardened container. If the container dies before
-// its port can be read, Run returns its ID along with the error so the caller
-// can read logs and Stop it.
+// its port can be read, Run removes it and returns an error. Run never leaves
+// a container behind on any error path.
 func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 	for _, c := range s.CapAdd {
 		if !slices.Contains(allowedCaps, c) {
@@ -189,7 +189,8 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 		Privileged:     false,
 		ReadonlyRootfs: false,
 		Runtime:        r.OCIRuntime(),
-		Resources:      container.Resources{NanoCPUs: lim.NanoCPUs, Memory: lim.MemoryBytes, PidsLimit: &pids},
+		// MemorySwap equal to Memory makes the memory cap hard (no extra swap).
+		Resources: container.Resources{NanoCPUs: lim.NanoCPUs, Memory: lim.MemoryBytes, MemorySwap: lim.MemoryBytes, PidsLimit: &pids},
 	}
 	var port network.Port
 	if s.Port > 0 {
@@ -208,24 +209,31 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 		return Container{}, fmt.Errorf("create container: %w", err)
 	}
 	if _, err := r.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), created.ID, client.ContainerRemoveOptions{Force: true})
+		r.discard(ctx, created.ID)
 		return Container{}, fmt.Errorf("start container: %w", err)
 	}
-	c := Container{ID: created.ID}
 	if s.Port == 0 {
-		return c, nil
+		return Container{ID: created.ID}, nil
 	}
 	got, _, err := r.Inspect(ctx, created.ID)
-	if err != nil {
-		return c, err
+	if err == nil && got.Addr == "" {
+		err = errors.New("container exited before its port was published")
 	}
-	if got.Addr == "" {
-		return c, errors.New("container exited before its port was published")
+	if err != nil {
+		// No log tail in the error: logs are unredacted here and errors get logged.
+		r.discard(ctx, created.ID)
+		return Container{}, err
 	}
 	r.mu.Lock()
 	r.addrs[got.Addr] = created.ID
 	r.mu.Unlock()
 	return got, nil
+}
+
+// discard force removes a container and its anonymous volumes, even if ctx
+// is already canceled. Run uses it so no error path leaves a container behind.
+func (r *Runtime) discard(ctx context.Context, id string) {
+	_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 }
 
 // Inspect returns the container and whether it is running. A missing
@@ -308,8 +316,8 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr string, timeout time.Dur
 	}
 }
 
-// Stop sends SIGTERM, waits up to 10s, then removes the container. A missing
-// container is not an error.
+// Stop sends SIGTERM, waits up to 10s, then removes the container and its
+// anonymous volumes. A missing container is not an error.
 func (r *Runtime) Stop(ctx context.Context, id string) error {
 	r.mu.Lock()
 	for a, cid := range r.addrs {
@@ -323,7 +331,7 @@ func (r *Runtime) Stop(ctx context.Context, id string) error {
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
 	}
-	_, err = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true})
+	_, err = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("remove container: %w", err)
 	}
