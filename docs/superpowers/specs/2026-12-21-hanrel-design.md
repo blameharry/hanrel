@@ -167,11 +167,29 @@ Public and internal (firewalled) VMs are both supported with one setup:
 - **Next.js support matrix:** 15 and 16 are required and tested; 14 is best effort. hanrel may inject config at build time (`output: "standalone"`, the cache handler) by wrapping `next.config` without editing the repo.
 - **Blueprint wins:** resources declared in `hanrel.yaml` are read-only in the dashboard (Render's model). Dashboard-created resources are editable and can be exported to the file.
 
+## Phase 2 decisions (2026-12-21)
+
+Research: `.superpowers/phase2-railpack.md` and `.superpowers/phase2-egress.md` (local, not committed; key points copied here).
+
+**Detection is hybrid** (Harshit's call, with both fixes below).
+- A repo Dockerfile always wins.
+- Next.js and static/SPA use hand-written Dockerfile templates: package manager detection (npm, pnpm, yarn, bun), cache mounts for the package store and `.next/cache`, `output: "standalone"` via a wrapped `next.config`, runtime as a non-root user, small image.
+- Everything else (Vite SSR frameworks, Astro, Remix/React Router, SvelteKit, Nuxt, Python, Go, Ruby, PHP, Rust, Java) uses Railpack, pinned to one version. hanrel post-processes the plan: builder and runtime image tags rewritten to digests, a per-project `cache-key`, user env passed as build secrets. It is built through the existing `docker buildx build` with the `railpack-frontend` image pinned by digest via `BUILDKIT_SYNTAX`.
+- Fix 1: `railpack prepare` never runs on the host. It runs in a hardened, network-isolated container built from a hanrel-owned image that has a checksum-verified, pinned `mise` baked in. The repo is mounted read only, with a timeout, no secrets and no GitHub token.
+- Fix 2 (accepted risk): Railpack-built images run as root inside the container (railpack#286). In rootless Docker that maps to an unprivileged host uid, with all caps dropped. Upgrade path: a hand-written template for a language when it matters.
+
+**Egress policy.**
+- An nftables `inet` table inside the rootlesskit network namespace filters traffic leaving `docker0`/`br-*`, so one ruleset covers runtime containers and BuildKit RUN steps. It blocks cloud metadata (169.254.0.0/16, 168.63.129.16, fd00:ec2::254), host loopback and the private and reserved ranges, and allows the public internet. Per-service opt-in for private ranges is per bridge, runtime only; builds are always denied.
+- A root-owned `DOCKERD=` wrapper loads the table before dockerd starts; if loading fails, dockerd does not start.
+- `daemon.json` sets `dns` to the rootlesskit resolver and the builder entitlement `network-host: false`.
+- hanrel serve gets no new capability. It verifies the table (via `nsenter` into its own user namespace) before every build and deploy and refuses if it is missing.
+- A static root-owned host nft rule matched on the hanrel uid blocks metadata and the host's own addresses as a second layer.
+- Proof is a CI job on a rootless Ubuntu 24.04 runner showing that a container and a build step cannot reach metadata or a private IP but can reach the internet.
+
 ## Left to the builder
 
 - SQLite schema, Go package layout, API shape.
 - Exact `hanrel.yaml` schema (mirror `render.yaml` concepts).
 - Dashboard visual design within the bar above (blameharry palette is available in `../brand`).
-- Detector choice after the Railpack evaluation.
 - Log retention defaults.
 - Order of work, as long as the end state covers every goal.
