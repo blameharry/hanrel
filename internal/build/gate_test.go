@@ -72,12 +72,14 @@ func TestRailpackGate(t *testing.T) {
 			// builds mise's env from scratch, so MISE_OFFLINE never reaches
 			// it; a warmed cache only helps until its TTL. Approved
 			// fallback: bridge network, behind the egress table from Task 9.
-			// /tmp/railpack is an anonymous volume, seeded from the image
-			// (the checked mise binary) and writable for mise's lock and
-			// cache files; a tmpfs there would hide the binary and railpack
-			// would download an unchecked one (issue #867).
-			log, err := dockerCmd(pctx, "run", "--rm", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-				"--mount", "type=volume,dst=/tmp/railpack",
+			// No --read-only: railpack writes mise's lock files next to the
+			// checked mise binary in /tmp/railpack/mise, so that dir must be
+			// writable and keep the image's contents. A tmpfs there hides
+			// the binary (railpack would download an unchecked one, issue
+			// #867), and an anonymous volume fails copy-up under rootless
+			// ("failed to set xattr system.posix_acl_default"). The
+			// writable layer is discarded by --rm.
+			log, err := dockerCmd(pctx, "run", "--rm", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
 				"-v", filepath.Join(fixtures, app)+":/src:ro", "-v", out+":/out",
 				planner, "prepare", "/src", "--plan-out", "/out/plan.json", "--info-out", "/out/info.json")
 			cancel()

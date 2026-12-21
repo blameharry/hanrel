@@ -32,7 +32,8 @@ RUN set -eu; \
 FROM gcr.io/distroless/static-debian12:latest@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
 COPY --from=fetch /dl/out/railpack-bin /usr/local/bin/railpack
 # railpack's constant mise install dir (core/mise InstallDir, issue #867).
-# It must be writable at run time (lock files, mise cache/data/state dirs).
+# It must be writable at run time (lock files, mise cache/data/state dirs),
+# so the planner runs without --read-only.
 COPY --from=fetch --chown=65532:65532 /dl/out/railpack /tmp/railpack
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/railpack"]
