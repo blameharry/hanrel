@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
@@ -392,4 +394,121 @@ func (r *Runtime) RemoveImage(ctx context.Context, ref string) error {
 		return fmt.Errorf("remove image: %w", err)
 	}
 	return nil
+}
+
+// OnceSpec describes a one-shot container. Every field comes from hanrel
+// code, never from a user.
+type OnceSpec struct {
+	Image string
+	Cmd   []string
+	// Binds are "hostAbs:containerAbs:ro" or ":rw". Both paths are absolute
+	// and Clean, with no ',' or ':'. A missing host path is an error.
+	Binds []string
+	// Tmpfs maps an absolute container path to mount options, e.g.
+	// "/root": "size=64m,mode=0700".
+	Tmpfs map[string]string
+	// Env is fixed K=V pairs from hanrel code, never user env.
+	Env []string
+	// Network is "" (no network) or "bridge" (the default Docker bridge,
+	// for the Railpack planner, which resolves versions with mise).
+	Network string
+	// WritableRootfs drops ReadonlyRootfs, for the Railpack planner, which
+	// writes lock files next to its baked mise. The layer dies with the container.
+	WritableRootfs bool
+}
+
+// RunOnce runs s to completion with no network (unless s.Network is
+// "bridge"), CapDrop ALL, no-new-privileges, a read-only rootfs (unless
+// s.WritableRootfs), DefaultLimits, labels hanrel=1 and hanrel.role=once. It
+// copies the output to log, removes the container on every path, and returns
+// the exit code. When ctx ends the container is killed and removed.
+func (r *Runtime) RunOnce(ctx context.Context, s OnceSpec, log io.Writer) (exit int, err error) {
+	if s.Image == "" {
+		return 0, errors.New("once: no image")
+	}
+	netMode := "none"
+	switch s.Network {
+	case "":
+	case "bridge":
+		netMode = "bridge"
+	default:
+		return 0, fmt.Errorf("once: network %q is not allowed", s.Network)
+	}
+	mounts := make([]mount.Mount, 0, len(s.Binds))
+	for _, b := range s.Binds {
+		m, err := parseBind(b)
+		if err != nil {
+			return 0, err
+		}
+		mounts = append(mounts, m)
+	}
+	for p := range s.Tmpfs {
+		if !cleanAbs(p) {
+			return 0, fmt.Errorf("once: tmpfs path %q must be absolute and clean", p)
+		}
+	}
+
+	lim := DefaultLimits
+	pids := lim.PIDs
+	hc := &container.HostConfig{
+		NetworkMode:    container.NetworkMode(netMode),
+		CapDrop:        []string{"ALL"},
+		SecurityOpt:    []string{"no-new-privileges:true"}, // daemon default seccomp
+		ReadonlyRootfs: !s.WritableRootfs,
+		Mounts:         mounts,
+		Tmpfs:          s.Tmpfs,
+		Runtime:        r.OCIRuntime(),
+		Resources:      container.Resources{NanoCPUs: lim.NanoCPUs, Memory: lim.MemoryBytes, MemorySwap: lim.MemoryBytes, PidsLimit: &pids},
+	}
+	cfg := &container.Config{Image: s.Image, Cmd: s.Cmd, Env: s.Env, Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"}}
+	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Config: cfg, HostConfig: hc})
+	if err != nil {
+		return 0, fmt.Errorf("once: create container: %w", err)
+	}
+	defer r.discard(ctx, res.ID) // force remove on a fresh context also kills it
+	wait := r.cli.ContainerWait(ctx, res.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
+	if _, err := r.cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+		return 0, fmt.Errorf("once: start container: %w", err)
+	}
+	// Follow ends when the container exits or ctx ends.
+	if err := r.Logs(ctx, res.ID, true, log); err != nil && ctx.Err() == nil {
+		return 0, fmt.Errorf("once: %w", err)
+	}
+	select {
+	case w := <-wait.Result:
+		if w.Error != nil {
+			return 0, fmt.Errorf("once: wait: %s", w.Error.Message)
+		}
+		return int(w.StatusCode), nil
+	case err := <-wait.Error:
+		return 0, fmt.Errorf("once: wait: %w", err)
+	}
+}
+
+// parseBind turns "hostAbs:containerAbs:ro|rw" into a bind mount.
+func parseBind(b string) (mount.Mount, error) {
+	parts := strings.Split(b, ":")
+	if len(parts) != 3 || !cleanAbs(parts[0]) || !cleanAbs(parts[1]) || strings.Contains(b, ",") {
+		return mount.Mount{}, fmt.Errorf("once: bind %q must be hostAbs:containerAbs:ro|rw with clean paths and no ','", b)
+	}
+	if parts[2] != "ro" && parts[2] != "rw" {
+		return mount.Mount{}, fmt.Errorf("once: bind %q mode must be ro or rw", b)
+	}
+	// Mounts, not Binds: a missing source is an error instead of a root owned
+	// directory the daemon creates.
+	return mount.Mount{Type: mount.TypeBind, Source: parts[0], Target: parts[1], ReadOnly: parts[2] == "ro"}, nil
+}
+
+func cleanAbs(p string) bool { return filepath.IsAbs(p) && filepath.Clean(p) == p }
+
+// ImageExists reports whether ref is present in the local image store.
+func (r *Runtime) ImageExists(ctx context.Context, ref string) (bool, error) {
+	_, err := r.cli.ImageInspect(ctx, ref)
+	if cerrdefs.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect image: %w", err)
+	}
+	return true, nil
 }

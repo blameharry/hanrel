@@ -7,13 +7,17 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
@@ -357,5 +361,181 @@ func TestRestartKeepsAddr(t *testing.T) {
 		if err != nil || !running || got.Addr != c.Addr {
 			t.Fatalf("after restart %d: Inspect = %+v, %v, %v; want running at %s", i, got, running, err, c.Addr)
 		}
+	}
+}
+
+// onceImage is pinned by index digest, like every image hanrel names.
+const onceImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+
+// onceContainers lists containers labeled hanrel.role=once. The runtime
+// tests are not parallel, so any found belong to the test running.
+func onceContainers(t *testing.T, r *Runtime) []container.Summary {
+	t.Helper()
+	cs, err := r.cli.ContainerList(context.Background(), client.ContainerListOptions{All: true, Filters: client.Filters{}.Add("label", "hanrel.role=once")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cs.Items
+}
+
+// inspectOnce runs s in the background and returns the HostConfig of its
+// container while it runs, then waits for RunOnce to return.
+func inspectOnce(t *testing.T, r *Runtime, s OnceSpec) *container.HostConfig {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { _, err := r.RunOnce(context.Background(), s, io.Discard); done <- err }()
+	defer func() {
+		if err := <-done; err != nil {
+			t.Errorf("RunOnce: %v", err)
+		}
+	}()
+	for range 100 {
+		if cs := onceContainers(t, r); len(cs) > 0 {
+			res, err := r.cli.ContainerInspect(context.Background(), cs[0].ID, client.ContainerInspectOptions{})
+			if err != nil {
+				t.Fatalf("inspect: %v", err)
+			}
+			if l := res.Container.Config.Labels; l["hanrel"] != "1" || l["hanrel.role"] != "once" {
+				t.Errorf("labels = %v", l)
+			}
+			return res.Container.HostConfig
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("no once container appeared")
+	return nil
+}
+
+func TestRunOnceHardening(t *testing.T) {
+	r, _ := setup(t, onceImage)
+	var log bytes.Buffer
+	exit, err := r.RunOnce(context.Background(), OnceSpec{Image: onceImage, Cmd: []string{"sh", "-c", "cat /proc/self/status; ip route || true; touch /x"}}, &log)
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	out := log.String()
+	if exit == 0 {
+		t.Errorf("exit = 0, want non-zero (touch on a read-only rootfs)\n%s", out)
+	}
+	for _, want := range []string{"CapEff:\t0000000000000000", "NoNewPrivs:\t1"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "default") {
+		t.Errorf("container has a default route:\n%s", out)
+	}
+
+	hc := inspectOnce(t, r, OnceSpec{Image: onceImage, Cmd: []string{"sleep", "2"}})
+	if hc.NetworkMode != "none" {
+		t.Errorf("NetworkMode = %q, want none", hc.NetworkMode)
+	}
+	if !hc.ReadonlyRootfs {
+		t.Error("ReadonlyRootfs = false")
+	}
+	if hc.PidsLimit == nil || *hc.PidsLimit != 512 {
+		t.Errorf("PidsLimit = %v", hc.PidsLimit)
+	}
+	if hc.Memory != 1<<30 || hc.MemorySwap != 1<<30 || hc.NanoCPUs != 1e9 {
+		t.Errorf("limits = %d/%d/%d", hc.Memory, hc.MemorySwap, hc.NanoCPUs)
+	}
+	if !slices.Equal(hc.CapDrop, []string{"ALL"}) || len(hc.CapAdd) != 0 {
+		t.Errorf("CapDrop = %v CapAdd = %v", hc.CapDrop, hc.CapAdd)
+	}
+	if !slices.Contains(hc.SecurityOpt, "no-new-privileges:true") || hc.Privileged {
+		t.Errorf("SecurityOpt = %v Privileged = %v", hc.SecurityOpt, hc.Privileged)
+	}
+	if len(onceContainers(t, r)) != 0 {
+		t.Error("once container left behind")
+	}
+}
+
+// The planner needs the default bridge and a writable rootfs; both are
+// opt-in and nothing else is loosened.
+func TestRunOnceBridgeWritable(t *testing.T) {
+	r, _ := setup(t, onceImage)
+	var log bytes.Buffer
+	exit, err := r.RunOnce(context.Background(), OnceSpec{Image: onceImage, Network: "bridge", WritableRootfs: true, Cmd: []string{"sh", "-c", "touch /x && ip route"}}, &log)
+	if err != nil || exit != 0 {
+		t.Fatalf("RunOnce = %d, %v\n%s", exit, err, log.String())
+	}
+	if !strings.Contains(log.String(), "default") {
+		t.Errorf("bridge container has no default route:\n%s", log.String())
+	}
+	hc := inspectOnce(t, r, OnceSpec{Image: onceImage, Network: "bridge", WritableRootfs: true, Cmd: []string{"sleep", "2"}})
+	if hc.NetworkMode != "bridge" || hc.ReadonlyRootfs {
+		t.Errorf("NetworkMode = %q ReadonlyRootfs = %v", hc.NetworkMode, hc.ReadonlyRootfs)
+	}
+	if !slices.Equal(hc.CapDrop, []string{"ALL"}) || !slices.Contains(hc.SecurityOpt, "no-new-privileges:true") {
+		t.Errorf("CapDrop = %v SecurityOpt = %v", hc.CapDrop, hc.SecurityOpt)
+	}
+}
+
+func TestRunOnceBinds(t *testing.T) {
+	r, _ := setup(t, onceImage)
+	ctx := context.Background()
+	ro, rw := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(ro, "in"), []byte("hello"), 0o644); err != nil { //nolint:gosec // the container must read it
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	s := OnceSpec{
+		Image: onceImage,
+		Binds: []string{ro + ":/src:ro", rw + ":/out:rw"},
+		Tmpfs: map[string]string{"/root": "size=64m,mode=0700"},
+		Env:   []string{"HOME=/root"},
+		Cmd:   []string{"sh", "-c", "cat /src/in && ! touch /src/y && cp /src/in /out/copy && touch $HOME/z"},
+	}
+	exit, err := r.RunOnce(ctx, s, &log)
+	if err != nil || exit != 0 {
+		t.Fatalf("RunOnce = %d, %v\n%s", exit, err, log.String())
+	}
+	if !strings.Contains(log.String(), "hello") {
+		t.Errorf("ro bind not readable:\n%s", log.String())
+	}
+	if b, err := os.ReadFile(filepath.Join(rw, "copy")); err != nil || string(b) != "hello" { //nolint:gosec // G304: our temp dir
+		t.Errorf("rw bind: %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(ro, "y")); err == nil {
+		t.Error("write through the ro bind reached the host")
+	}
+	for _, b := range []string{"rel/dir:/src:ro", ro + ",x:/src:ro", ro + "/../x:/src:ro", ro + ":/src:rx", ro + ":/src", filepath.Join(ro, "missing") + ":/src:ro"} {
+		if _, err := r.RunOnce(ctx, OnceSpec{Image: onceImage, Cmd: []string{"true"}, Binds: []string{b}}, io.Discard); err == nil {
+			t.Errorf("bind %q accepted", b)
+		}
+	}
+	if _, err := r.RunOnce(ctx, OnceSpec{Image: onceImage, Cmd: []string{"true"}, Network: "host"}, io.Discard); err == nil {
+		t.Error("network host accepted")
+	}
+	if n := len(onceContainers(t, r)); n != 0 {
+		t.Errorf("%d once containers left", n)
+	}
+}
+
+func TestRunOnceCancelRemoves(t *testing.T) {
+	r, _ := setup(t, onceImage)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(time.Second, cancel)
+	start := time.Now()
+	_, err := r.RunOnce(ctx, OnceSpec{Image: onceImage, Cmd: []string{"sleep", "60"}}, io.Discard)
+	if err == nil {
+		t.Error("RunOnce succeeded after cancel")
+	}
+	if d := time.Since(start); d > 15*time.Second {
+		t.Errorf("RunOnce returned after %v", d)
+	}
+	if n := len(onceContainers(t, r)); n != 0 {
+		t.Errorf("%d once containers left after cancel", n)
+	}
+}
+
+func TestImageExists(t *testing.T) {
+	r, _ := setup(t, onceImage)
+	ctx := context.Background()
+	if ok, err := r.ImageExists(ctx, onceImage); err != nil || !ok {
+		t.Errorf("ImageExists(alpine) = %v, %v", ok, err)
+	}
+	if ok, err := r.ImageExists(ctx, "hanrel-internal/nope:x"); err != nil || ok {
+		t.Errorf("ImageExists(nope) = %v, %v", ok, err)
 	}
 }
