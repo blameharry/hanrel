@@ -113,6 +113,43 @@ host's shared `/tmp`. The checkout is removed after each build.
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 
+## Railpack planner
+
+Repos that fall through to Railpack are planned by `railpack prepare` in a
+one-shot container, never on the host:
+
+- The image is built by hanrel from `internal/build/planner/Dockerfile`
+  (`hanrel-internal/railpack-planner:<version>-<hash>`), on pinned base images,
+  with railpack and mise checked against sha256 values recorded in that file.
+  The baked mise sits where railpack looks for it (`/tmp/railpack/mise`), so
+  railpack never downloads its own unchecked copy (railpack#867).
+- Network: the default bridge, behind the egress table. mise resolves tool
+  versions online (mise-versions, nodejs.org, GitHub) and railpack builds
+  mise's env from scratch, so it cannot run offline. Deploy checks the egress
+  table before every build, so the planner gets the same public internet only
+  policy as a build step.
+- Writable rootfs: railpack writes lock files and mise's cache, data and state
+  directories next to the checked mise binary in `/tmp/railpack/mise`. A
+  read-only rootfs fails, and a tmpfs there would hide the checked binary. The
+  writable layer is removed with the container.
+- All capabilities dropped, `no-new-privileges`, the daemon's default seccomp
+  profile, hanrel's default CPU, memory and PID limits.
+- Runs as uid 65532 (distroless nonroot), a subuid on the host.
+- The checkout is mounted read only at `/src`. The only writable mount is a
+  fresh output directory inside the build's 0700 temp directory (mode 0777 so
+  the subuid can write it; nothing outside hanrel's temp directory can reach
+  it). hanrel reads `plan.json` and `info.json` from it only as size-capped
+  regular files, never through a symlink, and writes the processed plan to a
+  separate 0700 directory. To let uid 65532 read the checkout, hanrel adds
+  world read to its files and dirs; the checkout stays inside the 0700 temp dir.
+- Killed and removed after 2 minutes. Its output in the build log is capped.
+- No env from hanrel: only `HOME=/root`. No secrets, no GitHub token.
+
+Railpack-built runtime images run as root inside the container (railpack#286,
+accepted). Under rootless Docker that root is an unprivileged host uid, with
+all capabilities dropped and `no-new-privileges`, like every user container.
+The upgrade path is a hand-written template for a language when it matters.
+
 ## Egress policy
 
 Builds and user containers reach the public internet and nothing else: no

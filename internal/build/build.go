@@ -18,8 +18,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
@@ -60,6 +62,9 @@ type Result struct{ Image, Commit string }
 type Builder struct {
 	Resolve    validate.Resolver
 	AllowLocal bool
+	Runtime    *runtime.Runtime // nil: Railpack repos fail with ErrNoBuildPlan
+
+	plannerMu sync.Mutex // one planner image build at a time
 }
 
 // Build validates r, fetches r.Ref at depth 1 into a fresh temp dir, and runs
@@ -157,8 +162,17 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		if dockerfile, extra, err = writeGenerated(gen, src, d, r); err != nil {
 			return Result{}, err
 		}
+	case KindRailpack:
+		// ponytail: Railpack images run as root in the container (railpack#286),
+		// mapped to an unprivileged host uid by rootless Docker with all caps
+		// dropped. Upgrade path: a hand-written template for a language when it matters.
+		if b.Runtime == nil {
+			return Result{}, ErrNoBuildPlan
+		}
+		if dockerfile, extra, err = b.planRailpack(ctx, tmp, src, r, log); err != nil {
+			return Result{}, err
+		}
 	default:
-		// ponytail: until the Railpack path lands (Task 7).
 		return Result{}, ErrNoBuildPlan
 	}
 	files, err := writeSecrets(secretDir, r.Env)

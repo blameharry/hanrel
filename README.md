@@ -105,6 +105,13 @@ Static site and SPA notes:
 - The image is `nginx-unprivileged` running as a non-root user, listening on `$PORT`. A path that is not a file falls back to `/index.html`, so client side routes work.
 - Dotfiles and dot directories (`.env`, `.git`, anything starting with `.`) are never served (404), symlinks are never followed, and `.git` is never copied into the image.
 
+Railpack notes:
+
+- Everything else Railpack can plan builds through Railpack v0.46.1, pinned: Node servers (Express and friends, with a `start` script), Astro, Remix and React Router, SvelteKit, Nuxt, TanStack Start, Angular SSR, Python, Go, Ruby, PHP, Rust, Java (Maven, Gradle), Elixir, Deno, .NET, Gleam, Zig, C++, shell scripts and Procfiles.
+- `railpack prepare` runs in a locked down container (see `docs/privileges.md`), never on the host. Railpack's builder and runtime images are pinned by digest; a plan naming one hanrel has no digest for is refused.
+- Project env vars reach the build only as BuildKit secrets; the dependency install never sees them. Caches and layers are per project.
+- Railpack images run as root inside the container (railpack#286). Under rootless Docker that is an unprivileged host uid with all capabilities dropped. Add a Dockerfile if you want a non-root image.
+
 ## Tests
 
 ```sh

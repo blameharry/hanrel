@@ -594,3 +594,101 @@ func TestStaticCacheKeyIsolatesInstallLayer(t *testing.T) {
 		t.Errorf("a second cache key reused the first key's install layer:\n%s", log)
 	}
 }
+
+// railpackBuilder is a Builder with a runtime, so Railpack repos build.
+func railpackBuilder(t *testing.T) (*build.Builder, *runtime.Runtime) {
+	t.Helper()
+	rt, err := runtime.New(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &build.Builder{AllowLocal: true, Runtime: rt}, rt
+}
+
+func buildRailpack(t *testing.T, b *build.Builder, dir, img, key string) (string, error) {
+	t.Helper()
+	var log bytes.Buffer
+	_, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: key, SecretsHash: randHex(t), Log: &log})
+	return log.String(), err
+}
+
+// railpackServes builds the fixture, runs it as deploy does (PORT=3000) and
+// checks GET / answers "hello <name>".
+func railpackServes(t *testing.T, fixture, name string) {
+	dir := fixtureRepo(t, fixture)
+	emptyTmp(t)
+	b, rt := railpackBuilder(t)
+	img := tag(t)
+	if log, err := buildRailpack(t, b, dir, img, "t-"+randHex(t)); err != nil {
+		t.Fatalf("Build: %v\n%s", err, log)
+	}
+	ctr, err := rt.Run(t.Context(), runtime.RunSpec{Name: "hanrel-buildtest-" + randHex(t), Image: img, Port: 3000, Env: map[string]string{"PORT": "3000"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Stop(context.Background(), ctr.ID) })
+	if err := rt.WaitHealthy(t.Context(), ctr.Addr, time.Minute); err != nil {
+		out, _ := exec.Command("docker", "logs", ctr.ID).CombinedOutput() //nolint:gosec // G204: container ID from the runtime.
+		t.Fatalf("%v\n%s", err, out)
+	}
+	resp, err := http.Get("http://" + ctr.Addr + "/") //nolint:gosec // G107: loopback address of the test container.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "hello "+name) {
+		t.Fatalf("GET /: %d %q, want hello %s", resp.StatusCode, body, name)
+	}
+}
+
+func TestRailpackPython(t *testing.T) { railpackServes(t, "python-http", "python") }
+func TestRailpackGo(t *testing.T)     { railpackServes(t, "go-http", "go") }
+func TestRailpackNode(t *testing.T)   { railpackServes(t, "node-http", "node") }
+
+func TestRailpackUnplannable(t *testing.T) {
+	dir := fixtureRepo(t, "unplannable")
+	b, _ := railpackBuilder(t)
+	log, err := buildRailpack(t, b, dir, tag(t), "t-"+randHex(t))
+	if !errors.Is(err, build.ErrNoBuildPlan) {
+		t.Fatalf("err %v, want ErrNoBuildPlan\n%s", err, log)
+	}
+	t.Logf("error shown to the user: %v", err)
+}
+
+// railpackStepCached reports whether the plan step running cmd was CACHED.
+// The frontend names exec steps by their command: "#12 npm install".
+func railpackStepCached(t *testing.T, log, cmd string) bool {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^(#\d+) ` + regexp.QuoteMeta(cmd) + `$`).FindStringSubmatch(log)
+	if m == nil {
+		t.Fatalf("no %q step in the build log:\n%s", cmd, log)
+	}
+	return strings.Contains(log, "\n"+m[1]+" CACHED\n")
+}
+
+// The Railpack frontend's cache-key only names cache mounts, so the plan
+// carries the project in every step (see TestCacheKeyIsolatesInstallLayer).
+func TestRailpackCacheKeyIsolatesInstallLayer(t *testing.T) {
+	dir := fixtureRepo(t, "node-http")
+	b, _ := railpackBuilder(t)
+	img := tag(t)
+	key := "t-" + randHex(t)
+	for i := range 2 {
+		log, err := buildRailpack(t, b, dir, img, key)
+		if err != nil {
+			t.Fatalf("Build: %v\n%s", err, log)
+		}
+		// Same key again: cached, so the check below is not vacuous.
+		if i == 1 && !railpackStepCached(t, log, "npm install") {
+			t.Errorf("same key did not reuse its install layer:\n%s", log)
+		}
+	}
+	log, err := buildRailpack(t, b, dir, img, "t-"+randHex(t))
+	if err != nil {
+		t.Fatalf("Build: %v\n%s", err, log)
+	}
+	if railpackStepCached(t, log, "npm install") {
+		t.Errorf("a second cache key reused the first key's install layer:\n%s", log)
+	}
+}

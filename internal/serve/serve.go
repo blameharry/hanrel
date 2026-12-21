@@ -94,7 +94,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	router := proxy.NewRouter()
 	d := &deploy.Deployer{
 		Store:      st,
-		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: o.AllowLocal},
+		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: o.AllowLocal, Runtime: rt},
 		Runner:     rt,
 		Router:     router,
 		Key:        key,

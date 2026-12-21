@@ -412,8 +412,11 @@ type OnceSpec struct {
 	// Network is "" (no network) or "bridge" (the default Docker bridge,
 	// for the Railpack planner, which resolves versions with mise).
 	Network string
-	// WritableRootfs drops ReadonlyRootfs, for the Railpack planner, which
-	// writes lock files next to its baked mise. The layer dies with the container.
+	// WritableRootfs drops ReadonlyRootfs, for the Railpack planner: railpack
+	// writes lock files and mise's cache, data and state dirs into
+	// /tmp/railpack/mise next to the baked, checked mise binary, so that dir
+	// must be writable and keep the image's contents (a tmpfs would hide the
+	// binary). The layer dies with the container.
 	WritableRootfs bool
 }
 
