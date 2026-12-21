@@ -45,7 +45,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel deploys NAME
   hanrel rollback DEPLOY_ID
   hanrel logs DEPLOY_ID [--build] [-f]
-  hanrel env set NAME KEY=VALUE
+  hanrel env set NAME KEY        (value read from stdin; KEY=VALUE works but exposes it in argv)
   hanrel token create [--project NAME] --actions a,b [--ttl-days N]
   hanrel token revoke ID
   hanrel audit
@@ -55,7 +55,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
 var errUsage = errors.New("usage")
 
 func main() {
-	err := run(os.Args[1:], os.Stdout)
+	err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	switch {
 	case err == nil:
 	case errors.Is(err, errUsage):
@@ -67,7 +67,7 @@ func main() {
 	}
 }
 
-func run(args []string, out io.Writer) error {
+func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("%w\n%s", errUsage, usage)
 	}
@@ -78,7 +78,7 @@ func run(args []string, out io.Writer) error {
 		_, err := io.WriteString(out, usage)
 		return err
 	}
-	c, err := newClient(out)
+	c, err := newClient(in, out, errOut)
 	if err != nil {
 		return err
 	}
@@ -231,12 +231,13 @@ func serve(args []string, out io.Writer) error {
 		slog.Warn("restore", "err", err)
 	}
 
+	apiSrv := api.New(d, rt)
 	errc := make(chan error, 2)
 	go func() {
 		errc <- proxy.Serve(ctx, router, proxy.Config{HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, TLS: *useTLS, Email: *email, DataDir: *data})
 	}()
 	go func() {
-		errc <- serveAPI(ctx, api.New(d, rt), *apiAddr, *useTLS, *email, *data, *baseDomain)
+		errc <- serveAPI(ctx, apiSrv, *apiAddr, *useTLS, *email, *data, *baseDomain)
 	}()
 	slog.Info("hanrel serving", "api", *apiAddr, "http", *httpAddr, "https", *httpsAddr, "tls", *useTLS)
 	var errs []error
@@ -250,6 +251,13 @@ func serve(args []string, out io.Writer) error {
 			errs = append(errs, err)
 		}
 		stop() // one server ending stops the other
+	}
+	// Both servers are down: cancel in flight deploys and wait for them before
+	// the deferred store close. Restore fails any that did not finish.
+	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := apiSrv.Shutdown(sctx); err != nil {
+		slog.Warn("shutdown", "err", err)
 	}
 	return errors.Join(errs...)
 }
@@ -314,7 +322,8 @@ func serveAPI(ctx context.Context, h http.Handler, addr string, useTLS bool, ema
 
 type client struct {
 	base, token string
-	out         io.Writer
+	in          io.Reader
+	out, errOut io.Writer
 	hc          *http.Client
 }
 
@@ -337,7 +346,7 @@ func checkClientURL(raw string) error {
 	return errors.New("HANREL_URL must be http or https")
 }
 
-func newClient(out io.Writer) (*client, error) {
+func newClient(in io.Reader, out, errOut io.Writer) (*client, error) {
 	base := os.Getenv("HANREL_URL")
 	if base == "" {
 		base = "http://127.0.0.1:7070"
@@ -349,7 +358,7 @@ func newClient(out io.Writer) (*client, error) {
 	if tok == "" {
 		return nil, fmt.Errorf("%w: HANREL_TOKEN is not set; use the admin token printed by the first `hanrel serve`, or one from `hanrel token create`", errUsage)
 	}
-	return &client{base: strings.TrimSuffix(base, "/"), token: tok, out: out, hc: &http.Client{}}, nil
+	return &client{base: strings.TrimSuffix(base, "/"), token: tok, in: in, out: out, errOut: errOut, hc: &http.Client{}}, nil
 }
 
 func (c *client) request(method, path string, in any) (*http.Response, error) {
@@ -501,12 +510,12 @@ func (c *client) command(args []string) error {
 		if err != nil {
 			return err
 		}
-		if err := need(2, pos, "env set NAME KEY=VALUE"); err != nil {
+		if err := need(2, pos, "env set NAME KEY (value on stdin)"); err != nil {
 			return err
 		}
-		k, v, ok := strings.Cut(pos[1], "=")
-		if !ok {
-			return fmt.Errorf("%w: hanrel env set NAME KEY=VALUE", errUsage)
+		k, v, err := c.envValue(pos[1])
+		if err != nil {
+			return err
 		}
 		return c.call("PUT", "/api/projects/"+esc(pos[0])+"/env/"+esc(k), map[string]string{"value": v}, nil)
 	case name == "token create":
@@ -534,6 +543,28 @@ func (c *client) command(args []string) error {
 		return c.show("GET", "/api/audit", nil)
 	}
 	return fmt.Errorf("%w: unknown command %q\n%s", errUsage, name, usage)
+}
+
+// envValue splits KEY, KEY=- or KEY=VALUE. The first two read the value from
+// stdin (one trailing newline stripped) so it never appears in argv or shell
+// history; the last still works but warns.
+func (c *client) envValue(arg string) (key, value string, err error) {
+	key, value, inline := strings.Cut(arg, "=")
+	if inline && value != "-" {
+		_, _ = fmt.Fprintln(c.errOut, "warning: KEY=VALUE exposes the value in the process list and shell history; use `hanrel env set NAME KEY` with the value on stdin")
+		return key, value, nil
+	}
+	if f, ok := c.in.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+			_, _ = fmt.Fprintf(c.errOut, "value for %s (end with Ctrl-D):\n", key)
+		}
+	}
+	b, err := io.ReadAll(io.LimitReader(c.in, 1<<20))
+	if err != nil {
+		return "", "", fmt.Errorf("read value from stdin: %w", err)
+	}
+	value = strings.TrimSuffix(string(b), "\n")
+	return key, strings.TrimSuffix(value, "\r"), nil
 }
 
 // wait polls a deploy every 500 ms until it is live or failed.

@@ -8,10 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -42,8 +44,11 @@ var allActions = []string{
 func AllActions() []string { return slices.Clone(allActions) }
 
 // Server is the API handler. Deploys and rollbacks it starts run in the
-// background, detached from the request; Wait blocks until they finish.
+// background under a server lifetime context, not the request's; Shutdown
+// cancels them and waits for them to finish.
 type Server struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
 	d          *deploy.Deployer
 	st         *store.Store
 	logs       LogSource
@@ -59,6 +64,7 @@ type Server struct {
 // production one never allows local paths; only the e2e test does).
 func New(d *deploy.Deployer, logs LogSource) *Server {
 	s := &Server{d: d, st: d.Store, logs: logs, mux: http.NewServeMux(), resolve: validate.SystemResolver}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if b, ok := d.Builder.(*build.Builder); ok {
 		s.allowLocal = b.AllowLocal
 		if b.Resolve != nil {
@@ -84,6 +90,24 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 
 // Wait blocks until every background deploy and rollback has finished.
 func (s *Server) Wait() { s.wg.Wait() }
+
+// Shutdown cancels background deploys and rollbacks (each records itself
+// failed) and waits for them until ctx ends. Call it after the HTTP server has
+// stopped and before the store closes.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.cancel()
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("background deploys still running: %w", ctx.Err())
+	}
+}
 
 type tokenKey struct{}
 
@@ -149,9 +173,12 @@ func remoteIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-// ipLimiter allows each IP 10 failed auths per minute, refilled evenly.
-// ponytail: token bucket approximates "10 per minute window"; entries idle
-// 10 minutes are swept on access. Bound the map size if IPv6 floods matter.
+// ipLimiter allows each client 10 failed auths per minute, refilled evenly.
+// Clients are keyed by IPv4 address or IPv6 /64, since one host usually
+// holds a whole /64. At most maxLimiters entries are kept: idle ones are
+// swept, and when full the least recently seen entry is evicted.
+// ponytail: token bucket approximates "10 per minute window"; eviction is an
+// O(n) scan only when the map is full. Use an LRU list if that gets hot.
 type ipLimiter struct {
 	mu    sync.Mutex
 	m     map[string]*ipEntry
@@ -166,37 +193,69 @@ type ipEntry struct {
 const (
 	failedAuthBurst = 10
 	limiterIdle     = 10 * time.Minute
+	maxLimiters     = 10000
 )
+
+// limitKey is the IPv4 address, or the /64 of an IPv6 address.
+func limitKey(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	a = a.Unmap().WithZone("")
+	if a.Is4() {
+		return a.String()
+	}
+	p, _ := a.Prefix(64) // cannot fail for a valid IPv6 address
+	return p.String()
+}
 
 func (l *ipLimiter) blocked(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	e, ok := l.m[ip]
+	e, ok := l.m[limitKey(ip)]
 	return ok && e.lim.Tokens() < 1
 }
 
 func (l *ipLimiter) fail(ip string) {
+	key := limitKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
 	if now.Sub(l.swept) > time.Minute {
-		for k, e := range l.m {
-			if now.Sub(e.seen) > limiterIdle {
-				delete(l.m, k)
-			}
-		}
-		l.swept = now
+		l.sweep(now)
 	}
 	if l.m == nil {
 		l.m = map[string]*ipEntry{}
 	}
-	e, ok := l.m[ip]
+	e, ok := l.m[key]
 	if !ok {
+		if len(l.m) >= maxLimiters {
+			l.sweep(now)
+		}
+		if len(l.m) >= maxLimiters {
+			oldest := ""
+			for k, x := range l.m {
+				if oldest == "" || x.seen.Before(l.m[oldest].seen) {
+					oldest = k
+				}
+			}
+			delete(l.m, oldest)
+		}
 		e = &ipEntry{lim: rate.NewLimiter(rate.Every(time.Minute/failedAuthBurst), failedAuthBurst)}
-		l.m[ip] = e
+		l.m[key] = e
 	}
 	e.seen = now
 	e.lim.Allow()
+}
+
+func (l *ipLimiter) sweep(now time.Time) {
+	for k, e := range l.m {
+		if now.Sub(e.seen) > limiterIdle {
+			delete(l.m, k)
+		}
+	}
+	l.swept = now
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

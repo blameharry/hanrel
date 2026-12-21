@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
 	"github.com/blameharry/hanrel/internal/proxy"
@@ -478,4 +480,96 @@ func TestJSONCamelCase(t *testing.T) {
 	check("/api/deploys/"+f.depA.ID, dep, hidden)
 	check("/api/projects/alpha/deploys", dep, hidden)
 	check("/api/audit", []string{"id", "teamId", "actor", "action", "target", "ip", "at"}, nil)
+}
+
+// blockingBuilder builds until its context is cancelled.
+type blockingBuilder struct{ started chan struct{} }
+
+func (b blockingBuilder) Build(ctx context.Context, _ build.Request) (build.Result, error) {
+	close(b.started)
+	<-ctx.Done()
+	return build.Result{}, ctx.Err()
+}
+
+// Shutdown cancels in flight deploys and returns only once they have
+// finished, so serve can close the store after it.
+func TestShutdownWaitsForDeploys(t *testing.T) {
+	f := setup(t)
+	bb := blockingBuilder{started: make(chan struct{})}
+	f.d.Builder = bb
+	w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`)
+	var dep store.Deploy
+	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &dep) != nil {
+		t.Fatalf("deploy: %d %s", w.Code, w.Body)
+	}
+	<-bb.started
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := f.s.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	// Execute has returned: the deploy is recorded failed while the store is still open.
+	if got, err := f.st.GetDeploy(dep.ID); err != nil || got.Status != "failed" {
+		t.Fatalf("after shutdown: %+v %v", got, err)
+	}
+}
+
+func TestShutdownTimesOut(t *testing.T) {
+	s := &Server{}
+	s.wg.Add(1) // a goroutine that never finishes
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	s.cancel = func() {}
+	if err := s.Shutdown(ctx); err == nil {
+		t.Fatal("shutdown did not time out")
+	}
+	s.wg.Done()
+}
+
+func TestRateLimitIPv6PrefixAndCap(t *testing.T) {
+	f := setup(t)
+	for i := range 10 {
+		addr := fmt.Sprintf("[2001:db8:1:2::%x]:1", i+1)
+		if w := f.reqFrom(t, addr, "GET", "/api/projects", "bad", ""); w.Code != 401 {
+			t.Fatalf("attempt %d: %d", i+1, w.Code)
+		}
+	}
+	if w := f.reqFrom(t, "[2001:db8:1:2:ffff::1]:1", "GET", "/api/projects", f.tokA, ""); w.Code != 429 {
+		t.Fatalf("same /64, new address: %d", w.Code)
+	}
+	if w := f.reqFrom(t, "[2001:db8:1:3::1]:1", "GET", "/api/projects", f.tokA, ""); w.Code != 200 {
+		t.Fatalf("other /64: %d", w.Code)
+	}
+
+	var l ipLimiter
+	for i := range maxLimiters + 500 {
+		l.fail(fmt.Sprintf("10.%d.%d.%d", i>>16&255, i>>8&255, i&255))
+		if len(l.m) > maxLimiters {
+			t.Fatalf("limiter map has %d entries", len(l.m))
+		}
+	}
+}
+
+func TestChildTokenCappedAtParentExpiry(t *testing.T) {
+	f := setup(t)
+	parentExp := time.Now().Add(time.Hour)
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"tokens:create", "deploys:read"}, ExpiresAt: parentExp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := f.req(t, "POST", "/api/tokens", plain, `{"actions":["deploys:read"],"ttlDays":365}`)
+	var out struct {
+		Token     string    `json:"token"`
+		ExpiresAt time.Time `json:"expiresAt"`
+	}
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	child, err := f.st.AuthToken(out.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.ExpiresAt.After(parentExp) || out.ExpiresAt.After(parentExp) {
+		t.Fatalf("child expires %v, after parent %v", child.ExpiresAt, parentExp)
+	}
 }

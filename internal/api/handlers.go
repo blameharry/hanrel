@@ -141,12 +141,11 @@ func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request, tok store.
 	writeJSON(w, http.StatusOK, out)
 }
 
-// background runs a prepared deploy detached from the request, so a client
-// disconnect never cancels a build or a swap.
-func (s *Server) background(r *http.Request, dep store.Deploy) {
-	ctx := context.WithoutCancel(r.Context())
+// background runs a prepared deploy under the server lifetime context, so a
+// client disconnect never cancels a build or a swap, but Shutdown does.
+func (s *Server) background(dep store.Deploy) {
 	s.wg.Go(func() {
-		if _, err := s.d.Execute(ctx, dep); err != nil { // errors from Execute are redacted
+		if _, err := s.d.Execute(s.ctx, dep); err != nil { // errors from Execute are redacted
 			slog.Warn("deploy failed", "deploy", dep.ID, "err", err)
 		}
 	})
@@ -163,7 +162,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, tok store.Token, 
 		internal(w, "audit", err)
 		return
 	}
-	s.background(r, dep)
+	s.background(dep)
 	writeJSON(w, http.StatusAccepted, dep)
 }
 
@@ -405,9 +404,15 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 		}
 		projectID = p.ID
 	}
+	// A minted token never outlives its parent, so a leaked short lived token
+	// cannot renew itself forever.
+	exp := time.Now().Add(time.Duration(in.TTLDays) * 24 * time.Hour)
+	if tok.ExpiresAt.Before(exp) {
+		exp = tok.ExpiresAt
+	}
 	plain, saved, err := s.st.CreateToken(store.Token{
 		TeamID: tok.TeamID, ProjectID: projectID, Actions: slices.Compact(slices.Sorted(slices.Values(in.Actions))),
-		ExpiresAt: time.Now().Add(time.Duration(in.TTLDays) * 24 * time.Hour),
+		ExpiresAt: exp,
 	})
 	if err != nil {
 		internal(w, "create token", err)

@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -137,5 +140,40 @@ func TestBootstrapToken(t *testing.T) {
 	next := boot()
 	if _, err := st.AuthToken(next); err != nil || next == first {
 		t.Fatalf("no recovery token after revoke and expiry: %q %v", next, err)
+	}
+}
+
+// env set reads the value from stdin so it never appears in argv.
+func TestEnvSetFromStdin(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Value string }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		got = append(got, r.Method+" "+r.URL.Path+" "+in.Value)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	for _, c := range []struct {
+		args       []string
+		stdin      string
+		want, warn string
+	}{
+		{[]string{"env", "set", "app", "API_KEY"}, "s3cret\n", "PUT /api/projects/app/env/API_KEY s3cret", ""},
+		{[]string{"env", "set", "app", "API_KEY=-"}, "multi\nline\r\n", "PUT /api/projects/app/env/API_KEY multi\nline", ""},
+		{[]string{"env", "set", "app", "API_KEY=inline"}, "", "PUT /api/projects/app/env/API_KEY inline", "exposes"},
+	} {
+		got = nil
+		var out, errOut bytes.Buffer
+		if err := run(c.args, strings.NewReader(c.stdin), &out, &errOut); err != nil {
+			t.Fatalf("%v: %v", c.args, err)
+		}
+		if len(got) != 1 || got[0] != c.want {
+			t.Errorf("%v: sent %q, want %q", c.args, got, c.want)
+		}
+		if (c.warn == "") != (errOut.Len() == 0) || !strings.Contains(errOut.String(), c.warn) {
+			t.Errorf("%v: stderr %q", c.args, errOut.String())
+		}
 	}
 }

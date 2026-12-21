@@ -40,7 +40,7 @@ The client commands live in the same binary. They read `HANREL_URL` (default `ht
 export HANREL_TOKEN=<admin token>
 hanrel project create myapp --repo https://github.com/you/myapp.git [--branch main] [--port 3000]
 hanrel project list
-hanrel env set myapp DATABASE_URL=postgres://...
+printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
 hanrel logs DEPLOY_ID [--build] [-f]
@@ -49,6 +49,8 @@ hanrel token create [--project myapp] --actions deploys:create,deploys:read [--t
 hanrel token revoke TOKEN_ID
 hanrel audit
 ```
+
+`env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
 
 `deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on the project's port, which is also passed in as `PORT`.
 
@@ -70,9 +72,9 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |
 
-- A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90).
+- A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
-- An IP that sends 10 bad tokens within a minute gets 429 until its budget refills.
+- A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
 - Project creation, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
 
 ## Tests
