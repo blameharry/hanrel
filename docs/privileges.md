@@ -70,6 +70,18 @@ them at runtime.
   the `hanrel` user manager (and so `XDG_RUNTIME_DIR` and the rootless Docker
   user service) when `hanrel` logs in. Lingering starts them at boot, so
   deployed apps come back after a reboot.
+- **AppArmor profile for `rootlesskit`** (`install/rootless/apparmor-rootlesskit`,
+  installed to `/etc/apparmor.d/usr.bin.rootlesskit` and loaded with
+  `apparmor_parser -r`). Ubuntu 24.04 sets
+  `kernel.apparmor_restrict_unprivileged_userns=1`, which blocks the user
+  namespace rootlesskit creates. The profile grants `userns` to
+  `/usr/bin/rootlesskit` only, as in Docker's rootless docs; nothing else on
+  the host gains unprivileged user namespaces.
+- **The containerd image store** (`"features": {"containerd-snapshotter":
+  true}` in the `hanrel` user's `~/.config/docker/daemon.json`; the default
+  from Docker 29). Railpack builds use BuildKit MergeOp, which dockerd 28
+  refuses without it. It changes where the daemon stores images, not any
+  privilege.
 
 The rootless daemon runs as a separate systemd user service, not as a child of
 `hanrel serve`, so `NoNewPrivileges=true` on hanrel's unit does not block the

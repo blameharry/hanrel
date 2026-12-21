@@ -69,7 +69,7 @@ printf '{"features": {"containerd-snapshotter": true}, "runtimes": {"crun": {"pa
 as_hanrel systemctl --user restart docker
 
 export_host="DOCKER_HOST=unix:///run/user/$uid/docker.sock"
-as_hanrel env "$export_host" docker info --format '{{json .SecurityOptions}} {{json .Runtimes}}' | tee /dev/stderr | grep -q 'name=rootless'
+as_hanrel env "$export_host" docker info --format '{{json .SecurityOptions}}' | tee /dev/stderr | grep -q 'name=rootless'
 as_hanrel env "$export_host" docker info --format '{{json .Runtimes}}' | grep -q '"crun"'
 as_hanrel env "$export_host" docker info --format '{{json .DriverStatus}}' | tee /dev/stderr | grep -q 'io.containerd.snapshotter'
 echo "rootless docker up as hanrel (uid $uid)"
