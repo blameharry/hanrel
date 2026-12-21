@@ -48,6 +48,12 @@ as_hanrel() {
 	(cd /home/hanrel && sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" \
 		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@")
 }
+# The runner's /etc/environment names the runner's XDG dirs, and PAM hands
+# them to every user manager. Give hanrel's manager its own.
+grep '^XDG' /etc/environment || true
+as_hanrel systemctl --user unset-environment XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+as_hanrel systemctl --user set-environment XDG_RUNTIME_DIR="/run/user/$uid" HOME=/home/hanrel
+
 # On failure, show why: the user journal is readable by root only.
 trap '[ $? -eq 0 ] || journalctl --no-pager -n 80 _UID="$uid"' EXIT
 as_hanrel dockerd-rootless-setuptool.sh install
