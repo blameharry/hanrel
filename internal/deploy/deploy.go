@@ -128,24 +128,59 @@ func redact(s string, vals [][]byte) string {
 // Deploy builds ref and swaps it in. On failure the deploy is marked failed,
 // its container is stopped, and the route and live deploy are untouched.
 func (d *Deployer) Deploy(ctx context.Context, projectID, ref string) (store.Deploy, error) {
+	dep, err := d.Prepare(projectID, ref)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	return d.Execute(ctx, dep)
+}
+
+// Prepare records a building deploy of ref without building it, so a caller
+// can return its ID at once and pass it to Execute in the background.
+func (d *Deployer) Prepare(projectID, ref string) (store.Deploy, error) {
 	p, err := d.Store.ProjectByID(projectID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	if _, err := d.SecretValues(p.ID); err != nil { // fail before recording if the env cannot be decrypted
+		return store.Deploy{}, err
+	}
+	return d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: ref, Status: "building"})
+}
+
+// PrepareRollback records a starting deploy that reuses the image of deployID.
+func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
+	target, err := d.Store.GetDeploy(deployID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	if target.Image == "" {
+		return store.Deploy{}, ErrImagePruned
+	}
+	// ponytail: a prune running between the read above and this insert can
+	// remove the image; Execute then fails the deploy at container start.
+	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting"})
+}
+
+// Execute runs a deploy from Prepare (build, then release) or PrepareRollback
+// (release only), holding the project lock.
+func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy, error) {
+	p, err := d.Store.ProjectByID(dep.ProjectID)
 	if err != nil {
 		return store.Deploy{}, err
 	}
 	defer d.lock(p.ID)()
 	vals, err := d.SecretValues(p.ID)
 	if err != nil {
-		return store.Deploy{}, err
+		return d.fail(dep, "env", err, nil)
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: ref, Status: "building"})
-	if err != nil {
-		return store.Deploy{}, err
+	if dep.Status == "building" {
+		res, err := d.build(ctx, p, dep, vals)
+		if err != nil {
+			return d.fail(dep, "build", err, vals)
+		}
+		dep.Image, dep.Commit = res.Image, res.Commit
 	}
-	res, err := d.build(ctx, p, dep, vals)
-	if err != nil {
-		return d.fail(dep, "build", err, vals)
-	}
-	dep.Image, dep.Commit = res.Image, res.Commit
 	return d.release(ctx, p, dep, vals)
 }
 
@@ -306,30 +341,11 @@ func (d *Deployer) prune(ctx context.Context, p store.Project, live store.Deploy
 
 // Rollback redeploys the image of deployID as a new deploy, without building.
 func (d *Deployer) Rollback(ctx context.Context, deployID string) (store.Deploy, error) {
-	target, err := d.Store.GetDeploy(deployID)
+	dep, err := d.PrepareRollback(deployID)
 	if err != nil {
 		return store.Deploy{}, err
 	}
-	p, err := d.Store.ProjectByID(target.ProjectID)
-	if err != nil {
-		return store.Deploy{}, err
-	}
-	defer d.lock(p.ID)()
-	if target, err = d.Store.GetDeploy(deployID); err != nil { // reread: prune may have run meanwhile
-		return store.Deploy{}, err
-	}
-	if target.Image == "" {
-		return store.Deploy{}, ErrImagePruned
-	}
-	vals, err := d.SecretValues(p.ID)
-	if err != nil {
-		return store.Deploy{}, err
-	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting"})
-	if err != nil {
-		return store.Deploy{}, err
-	}
-	return d.release(ctx, p, dep, vals)
+	return d.Execute(ctx, dep)
 }
 
 // Restore fails deploys interrupted by a restart and brings every live deploy

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -15,8 +16,13 @@ import (
 // ErrInvalid is wrapped by every validation error.
 var ErrInvalid = errors.New("invalid input")
 
-// Resolver looks up a host. Production code passes net.DefaultResolver.LookupNetIP.
+// Resolver looks up a host. Production code passes SystemResolver.
 type Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
+
+// SystemResolver resolves host with net.DefaultResolver.
+func SystemResolver(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
 
 var (
 	projectNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)

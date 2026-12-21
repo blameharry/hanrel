@@ -364,3 +364,44 @@ var (
 	_ Builder = (*deploytest.Builder)(nil)
 	_ Runner  = (*deploytest.Runner)(nil)
 )
+
+// The API returns a deploy record at once and runs it in the background.
+func TestPrepareThenRun(t *testing.T) {
+	e := setup(t)
+	pending, err := e.d.Prepare(e.p.ID, "main")
+	if err != nil || pending.ID == "" || pending.Status != "building" || pending.Ref != "main" {
+		t.Fatalf("prepare = %+v, %v", pending, err)
+	}
+	if n := len(e.b.Requests()); n != 0 {
+		t.Fatalf("prepare built %d times", n)
+	}
+	d1, err := e.d.Execute(context.Background(), pending)
+	if err != nil || d1.ID != pending.ID || d1.Status != "live" {
+		t.Fatalf("run = %+v, %v", d1, err)
+	}
+	deployOK(t, e)
+
+	rb, err := e.d.PrepareRollback(d1.ID)
+	if err != nil || rb.ID == d1.ID || rb.Status != "starting" || rb.Image != d1.Image || rb.ProjectID != e.p.ID {
+		t.Fatalf("prepare rollback = %+v, %v", rb, err)
+	}
+	builds := len(e.b.Requests())
+	if rb, err = e.d.Execute(context.Background(), rb); err != nil || rb.Status != "live" {
+		t.Fatalf("run rollback = %+v, %v", rb, err)
+	}
+	if n := len(e.b.Requests()); n != builds {
+		t.Fatalf("rollback built")
+	}
+	if s := served(t, e.d.Router, e.host); s != containerName(rb) {
+		t.Fatalf("route serves %q", s)
+	}
+
+	e.b.SetErr(errors.New("boom"))
+	bad, err := e.d.Prepare(e.p.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Execute(context.Background(), bad); err == nil || status(t, e, bad.ID).Status != "failed" {
+		t.Fatalf("failed build: %v %+v", err, status(t, e, bad.ID))
+	}
+}

@@ -351,9 +351,18 @@ func (s *Store) AuthToken(plaintext string) (Token, error) {
 	return t, nil
 }
 
-// RevokeToken marks a token revoked. Revoking twice keeps the first time.
-func (s *Store) RevokeToken(id string) error {
-	return mustAffect(s.db.Exec(`UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`, now(), id))
+// RevokeToken marks a token of teamID revoked. A non empty projectID limits
+// it to tokens scoped to that project. Revoking twice keeps the first time.
+func (s *Store) RevokeToken(teamID, projectID, id string) error {
+	return mustAffect(s.db.Exec(`UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? AND team_id = ? AND (? = '' OR project_id = ?)`,
+		now(), id, teamID, projectID, projectID))
+}
+
+// HasTokens reports whether any token was ever created, revoked or not.
+func (s *Store) HasTokens() (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM tokens)`).Scan(&n)
+	return n == 1, err
 }
 
 // Audit appends an entry. Triggers reject any UPDATE or DELETE on the table.
