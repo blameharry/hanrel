@@ -36,7 +36,7 @@ func containersOf(t *testing.T, deployID string) []string {
 	return strings.Fields(mustRun(t, "docker", "ps", "-aq", "--filter", "label=hanrel=1", "--filter", "label=hanrel.deploy="+deployID))
 }
 
-// TestEgressFailClosed: with the Layer 1 table gone, a deploy and a rollback
+// TestEgressFailClosed: with the Layer 1 table flushed, then gone, a deploy and a rollback
 // over the API fail with an egress error and start nothing, while the live
 // app keeps serving. A docker restart through systemd reloads the table,
 // brings the live container back on its published port, and deploys work
@@ -52,8 +52,10 @@ func TestEgressFailClosed(t *testing.T) {
 	h.token = lines[1]
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t), "port": 3000}, &p)
-	t.Cleanup(func() { cleanup(t, dir, p.ID) })
-	t.Cleanup(func() { _ = stopServe() })
+	t.Cleanup(func() {
+		_ = stopServe() // cleanup reads serve's store: stop it first
+		cleanup(t, dir, p.ID)
+	})
 	h.setEnv(t, "VERSION", "1")
 	d1 := h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
 	expectVersion(t, h, "version=1")
@@ -67,15 +69,14 @@ func TestEgressFailClosed(t *testing.T) {
 		t.Fatalf("inspect d1: %+v %v %v", c, running, err)
 	}
 
-	mustNft(t, "delete", "table", "inet", "hanrel_egress")
-	restarted := false
+	restarted := true
 	t.Cleanup(func() {
 		if !restarted {
 			restartDocker(t)
 		}
 	})
-
-	for _, path := range []string{"/api/projects/" + project + "/deploys", "/api/deploys/" + d1.ID + "/rollback"} {
+	refused := func(path string) {
+		t.Helper()
 		var dep store.Deploy
 		if code := h.call(t, "POST", path, map[string]string{}, &dep); code != http.StatusAccepted {
 			t.Fatalf("POST %s: %d", path, code)
@@ -87,12 +88,24 @@ func TestEgressFailClosed(t *testing.T) {
 		if got := containersOf(t, dep.ID); len(got) != 0 {
 			t.Fatalf("POST %s: containers started: %v", path, got)
 		}
-		t.Logf("POST %s refused: %s", path, dep.Error)
+		t.Logf("POST %s refused: %.300s", path, dep.Error)
 	}
+	deploys, rollback := "/api/projects/"+project+"/deploys", "/api/deploys/"+d1.ID+"/rollback"
+
+	// A flush keeps the table, its comment, sets and chains (all policy
+	// accept) but drops every rule.
+	restarted = false
+	mustNft(t, "flush", "table", "inet", "hanrel_egress")
+	refused(deploys)
+	refused(rollback)
+	// Deleted outright.
+	mustNft(t, "delete", "table", "inet", "hanrel_egress")
+	refused(deploys)
+	refused(rollback)
 	expectVersion(t, h, "version=1")
 
-	restarted = true
 	restartDocker(t)
+	restarted = true
 	// unless-stopped brings d1 back on the host port hanrel picked, which
 	// the router still points at (userland-proxy is off: a DNAT flow).
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

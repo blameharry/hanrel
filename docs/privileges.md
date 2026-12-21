@@ -241,9 +241,12 @@ this. To check the table (and, later, manage `@optin`) it execs `nsenter` and
 detaches it) and `$XDG_RUNTIME_DIR/docker.pid`, and stats the
 `/proc/<pid>/ns/net` of the rootlesskit child and of dockerd. On Linux with a
 rootless daemon it requires that dockerd is in the namespace that holds the
-table, and that `table inet hanrel_egress` there has the comment
-`hanrel-egress v1`, the chains `egress_fwd`, `egress_in` and `egress_out`,
-and the set `optin`. It checks this once at startup and refuses to start
+table, and that `table inet hanrel_egress` there equals the ruleset
+`egress.nft` loads (its `nft -j` listing is embedded in the binary,
+`internal/egress/egress-table.json`), ignoring only handles, counter values
+and the members of `@optin`. A flushed table (chains still there, all policy
+accept, no rules), a dropped or changed rule, or a dropped set element fails
+the check like a missing table. It checks this once at startup and refuses to start
 without it, then again before every build and every container start
 (deploys, rollbacks, restoring live deploys after a restart). A missing table
 (a docker restart outside the wrapper, a flush) fails the build or deploy

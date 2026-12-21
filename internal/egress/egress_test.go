@@ -1,6 +1,8 @@
 package egress
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,34 +11,81 @@ import (
 	"testing"
 )
 
+// dropObjects keeps the listing's objects for which keep is true.
+func dropObjects(t *testing.T, j []byte, keep func(obj map[string]json.RawMessage) bool) string {
+	t.Helper()
+	var doc struct {
+		Nftables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if err := json.Unmarshal(j, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var out []map[string]json.RawMessage
+	for _, n := range doc.Nftables {
+		if keep(n) {
+			out = append(out, n)
+		}
+	}
+	doc.Nftables = out
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestParse(t *testing.T) {
-	ok, err := os.ReadFile("testdata/list-ok.json")
+	ok, err := os.ReadFile("egress-table.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	optin, err := parse(ok)
-	if err != nil || len(optin) != 0 {
-		t.Fatalf("list-ok: optin %v, err %v", optin, err)
+	if err != nil || optin == nil || len(optin) != 0 {
+		t.Fatalf("expected listing: optin %v, err %v", optin, err)
 	}
-	// The real listing has no elements in optin; one with members.
-	withOptin := strings.Replace(string(ok), `"type": "ifname",`, `"type": "ifname", "elem": ["br-0123456789ab", "br-ba9876543210"],`, 1)
-	if optin, err := parse([]byte(withOptin)); err != nil || !slices.Equal(optin, []string{"br-0123456789ab", "br-ba9876543210"}) {
-		t.Fatalf("with optin: %v, %v", optin, err)
+	s := string(ok)
+	// Runtime state is ignored: @optin members, counter values, handles.
+	live := strings.Replace(s, `"type": "ifname",`, `"type": "ifname", "elem": ["br-0123456789ab", "br-ba9876543210"],`, 1)
+	live = strings.Replace(live, `"packets": 0`, `"packets": 7`, 1)
+	live = strings.ReplaceAll(live, `"handle": 1`, `"handle": 91`)
+	if optin, err := parse([]byte(live)); err != nil || !slices.Equal(optin, []string{"br-0123456789ab", "br-ba9876543210"}) {
+		t.Fatalf("live state: %v, %v", optin, err)
 	}
+	if !strings.Contains(s, `"packets": 0`) || !strings.Contains(s, `"handle": 1`) {
+		t.Fatal("fixture lost the counters or handles this test rewrites")
+	}
+
 	nocomment, err := os.ReadFile("testdata/list-nocomment.json")
 	if err != nil {
 		t.Fatal(err)
 	}
+	rules := 0
+	oneRuleGone := dropObjects(t, ok, func(n map[string]json.RawMessage) bool {
+		if r, isRule := n["rule"]; isRule && strings.Contains(string(r), `"chain": "egress_fwd"`) && strings.Contains(string(r), `"@never4"`) {
+			rules++
+			return false
+		}
+		return true
+	})
+	if rules != 1 {
+		t.Fatalf("dropped %d egress_fwd never4 rules, want 1", rules)
+	}
 	for name, j := range map[string]string{
-		"nocomment":   string(nocomment),
-		"empty":       `{"nftables":[]}`,
-		"not json":    `nft: No such file or directory`,
-		"old comment": strings.Replace(string(ok), `"hanrel-egress v1"`, `"hanrel-egress v0"`, 1),
-		"no fwd":      strings.Replace(string(ok), `"egress_fwd"`, `"egress_fwx"`, 1),
-		"no in":       strings.Replace(string(ok), `"egress_in"`, `"egress_ix"`, 1),
-		"no out":      strings.Replace(string(ok), `"egress_out"`, `"egress_oux"`, 1),
-		"no optin":    strings.Replace(string(ok), `"name": "optin"`, `"name": "optix"`, 1),
-		"other table": strings.Replace(string(ok), `"name": "hanrel_egress"`, `"name": "other"`, 1),
+		"nocomment": string(nocomment),
+		"empty":     `{"nftables":[]}`,
+		"not json":  `nft: No such file or directory`,
+		// nft flush table inet hanrel_egress: sets and chains stay, rules go.
+		"flushed":         dropObjects(t, ok, func(n map[string]json.RawMessage) bool { _, r := n["rule"]; return !r }),
+		"one rule gone":   oneRuleGone,
+		"never4 elem":     strings.Replace(s, `"168.63.129.16",`, ``, 1),
+		"private4 elem":   strings.Replace(s, `"addr": "192.168.0.0",`, `"addr": "192.168.0.1",`, 1),
+		"old comment":     strings.Replace(s, `"hanrel-egress v1"`, `"hanrel-egress v0"`, 1),
+		"no fwd":          strings.Replace(s, `"egress_fwd"`, `"egress_fwx"`, 1),
+		"no optin":        strings.Replace(s, `"name": "optin"`, `"name": "optix"`, 1),
+		"policy drop":     strings.Replace(s, `"policy": "accept"`, `"policy": "drop"`, 1),
+		"accept not deny": strings.Replace(s, `"target": "deny"`, `"target": "egress_in"`, 1),
+		"other table":     strings.Replace(s, `"name": "hanrel_egress"`, `"name": "other"`, 1),
+		"extra object":    strings.Replace(s, `"nftables": [`, `"nftables": [{"chain": {"family": "inet", "table": "hanrel_egress", "name": "x"}},`, 1),
 	} {
 		if _, err := parse([]byte(j)); !errors.Is(err, ErrMissing) {
 			t.Errorf("%s: err %v, want ErrMissing", name, err)
@@ -116,7 +165,6 @@ func TestSameNetNS(t *testing.T) {
 		{name: "no docker.pid", pids: map[string]string{"100": "a"}, child: "100", wantError: "docker.pid"},
 		{name: "bad docker.pid", pids: map[string]string{"100": "a"}, child: "100", dockerd: "1; x", wantError: "docker.pid"},
 		{name: "dockerd gone", pids: map[string]string{"100": "a"}, child: "100", dockerd: "300", wantError: "dockerd"},
-		{name: "bad child_pid", pids: map[string]string{"100": "a", "200": "a"}, child: "x", dockerd: "200", wantError: "child_pid"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -133,7 +181,7 @@ func TestSameNetNS(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := sameNetNS(proc, state)
+			err := sameNetNS(proc, state, c.child)
 			if c.wantError == "" {
 				if err != nil {
 					t.Fatalf("err %v", err)
@@ -155,5 +203,19 @@ func TestDefault(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "")
 	if got := Default().StateDir; !strings.HasPrefix(got, "/run/user/") || !strings.HasSuffix(got, "/dockerd-rootless") {
 		t.Fatalf("fallback StateDir = %q", got)
+	}
+}
+
+// Check reads child_pid once and refuses anything but digits before it
+// execs anything.
+func TestCheckBadChildPID(t *testing.T) {
+	for _, pid := range []string{"", "x", "1; reboot"} {
+		state := filepath.Join(t.TempDir(), "dockerd-rootless")
+		if pid != "" {
+			write(t, filepath.Join(state, "child_pid"), pid)
+		}
+		if err := (NS{StateDir: state}).Check(context.Background()); !errors.Is(err, ErrMissing) {
+			t.Errorf("child_pid %q: err %v", pid, err)
+		}
 	}
 }

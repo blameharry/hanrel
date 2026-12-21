@@ -234,6 +234,10 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		return d.fail(dep, "env", err, nil)
 	}
 	if dep.Status == "building" {
+		// ponytail: checked once before the build; a table flushed or deleted
+		// during a long build is not noticed by that build (run checks again
+		// before the container starts). Upgrade path: recheck after build and
+		// fail it, or watch the table while BuildKit runs.
 		if err := d.egress(ctx); err != nil {
 			return d.fail(dep, "egress", err, vals)
 		}

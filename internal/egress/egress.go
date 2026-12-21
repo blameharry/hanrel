@@ -8,6 +8,7 @@ package egress
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,12 +46,17 @@ func Default() NS {
 }
 
 // Check returns nil only when dockerd shares the namespace the table is
-// checked in and the table there is hanrel's, else ErrMissing with the reason.
+// checked in and the table there is exactly install/egress/egress.nft (see
+// parse), else ErrMissing with the reason.
 func (n NS) Check(ctx context.Context) error {
-	if err := sameNetNS("/proc", n.StateDir); err != nil {
+	child, err := readPID(filepath.Join(n.StateDir, "child_pid"))
+	if err != nil {
 		return err
 	}
-	j, err := n.list(ctx)
+	if err := sameNetNS("/proc", n.StateDir, child); err != nil {
+		return err
+	}
+	j, err := n.list(ctx, child)
 	if err != nil {
 		return err
 	}
@@ -58,12 +64,9 @@ func (n NS) Check(ctx context.Context) error {
 	return err
 }
 
-// list runs nft -j list table inet hanrel_egress in the rootless namespaces.
-func (n NS) list(ctx context.Context) ([]byte, error) {
-	pid, err := readPID(filepath.Join(n.StateDir, "child_pid"))
-	if err != nil {
-		return nil, err
-	}
+// list runs nft -j list table inet hanrel_egress in the rootless namespaces
+// of the rootlesskit child pid.
+func (n NS) list(ctx context.Context, pid string) ([]byte, error) {
 	args, err := nftArgs(n.StateDir, pid, "-j", "list", "table", "inet", table)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMissing, err)
@@ -149,11 +152,7 @@ func readPID(path string) (string, error) {
 // state dir) to be in the namespace the table is loaded into. With a
 // detached netns (Docker 29's default) dockerd stays outside it, and its own
 // fetches (ADD <url>, git contexts, pulls) would skip egress_out.
-func sameNetNS(proc, stateDir string) error {
-	child, err := readPID(filepath.Join(stateDir, "child_pid"))
-	if err != nil {
-		return err
-	}
+func sameNetNS(proc, stateDir, child string) error {
 	dockerd, err := readPID(filepath.Join(filepath.Dir(stateDir), "docker.pid"))
 	if err != nil {
 		return err
@@ -172,52 +171,94 @@ func sameNetNS(proc, stateDir string) error {
 	return nil
 }
 
-// parse checks an nft -j listing of the table and returns the bridges in @optin.
+// expected is the nft -j listing of install/egress/egress.nft as loaded
+// (captured from the rootless CI job). Regenerate it, with
+// test/e2e/testdata/egress-table.txt, only with a deliberate change to
+// egress.nft; the rootless e2e fails until both match the live table.
+//
+//go:embed egress-table.json
+var expected []byte
+
+// parse requires the listing to equal expected, apart from handles, counter
+// values and the members of @optin (runtime state), so a flushed table, a
+// dropped rule or a dropped set element all fail closed. It returns the
+// bridges in @optin.
 func parse(j []byte) (optin []string, err error) {
+	want, _, err := canonical(expected)
+	if err != nil {
+		return nil, fmt.Errorf("%w: embedded ruleset: %v", ErrMissing, err)
+	}
+	got, optin, err := canonical(j)
+	if err != nil {
+		return nil, err
+	}
+	for i := range max(len(got), len(want)) {
+		switch {
+		case i >= len(got):
+			return nil, fmt.Errorf("%w: table inet %s lacks %s", ErrMissing, table, want[i])
+		case i >= len(want):
+			return nil, fmt.Errorf("%w: table inet %s has an extra %s", ErrMissing, table, got[i])
+		case got[i] != want[i]:
+			return nil, fmt.Errorf("%w: table inet %s differs from %s: has %s, want %s", ErrMissing, table, Version, got[i], want[i])
+		}
+	}
+	return optin, nil
+}
+
+// canonical turns an nft -j listing into one JSON string per object
+// (table, set, chain, rule) without metainfo, handles, counter values and
+// @optin's elements, which it returns.
+func canonical(j []byte) (objs []string, optin []string, err error) {
 	var doc struct {
-		Nftables []struct {
-			Table *struct {
-				Family, Name, Comment string
-			} `json:"table"`
-			Chain *struct {
-				Table, Name string
-			} `json:"chain"`
-			Set *struct {
-				Table, Name string
-				Elem        []json.RawMessage `json:"elem"`
-			} `json:"set"`
-		} `json:"nftables"`
+		Nftables []map[string]map[string]any `json:"nftables"`
 	}
 	if err := json.Unmarshal(j, &doc); err != nil {
-		return nil, fmt.Errorf("%w: nft listing: %v", ErrMissing, err)
+		return nil, nil, fmt.Errorf("%w: nft listing: %v", ErrMissing, err)
 	}
-	var comment, set bool
-	chains := map[string]bool{}
 	optin = []string{}
 	for _, n := range doc.Nftables {
-		switch {
-		case n.Table != nil && n.Table.Family == "inet" && n.Table.Name == table:
-			comment = n.Table.Comment == Version
-		case n.Chain != nil && n.Chain.Table == table:
-			chains[n.Chain.Name] = true
-		case n.Set != nil && n.Set.Table == table && n.Set.Name == "optin":
-			set = true
-			for _, e := range n.Set.Elem {
-				var s string
-				if err := json.Unmarshal(e, &s); err != nil {
-					return nil, fmt.Errorf("%w: optin element %s", ErrMissing, e)
+		if _, ok := n["metainfo"]; ok {
+			continue
+		}
+		if set, ok := n["set"]; ok && set["table"] == table && set["name"] == "optin" {
+			elems, _ := set["elem"].([]any)
+			for _, e := range elems {
+				s, ok := e.(string)
+				if !ok {
+					return nil, nil, fmt.Errorf("%w: optin element %v", ErrMissing, e)
 				}
 				optin = append(optin, s)
 			}
+			delete(set, "elem")
+		}
+		scrub(n)
+		b, err := json.Marshal(n) // map keys marshal sorted: deterministic
+		if err != nil {
+			return nil, nil, err
+		}
+		objs = append(objs, string(b))
+	}
+	return objs, optin, nil
+}
+
+// scrub drops every handle and zeroes every counter in v, in place.
+func scrub(v any) {
+	switch v := v.(type) {
+	case map[string]any:
+		delete(v, "handle")
+		if _, ok := v["counter"]; ok {
+			v["counter"] = nil
+		}
+		for _, x := range v {
+			scrub(x)
+		}
+	case map[string]map[string]any:
+		for _, x := range v {
+			scrub(x)
+		}
+	case []any:
+		for _, x := range v {
+			scrub(x)
 		}
 	}
-	switch {
-	case !comment:
-		return nil, fmt.Errorf("%w: no table inet %s with comment %q", ErrMissing, table, Version)
-	case !chains["egress_fwd"] || !chains["egress_in"] || !chains["egress_out"]:
-		return nil, fmt.Errorf("%w: table inet %s lacks a chain (want egress_fwd, egress_in, egress_out)", ErrMissing, table)
-	case !set:
-		return nil, fmt.Errorf("%w: table inet %s has no set optin", ErrMissing, table)
-	}
-	return optin, nil
 }
