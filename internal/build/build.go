@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -23,8 +24,13 @@ import (
 // ErrNoDockerfile means the repo root has no regular file named Dockerfile.
 var ErrNoDockerfile = errors.New("no Dockerfile at repo root (framework detection arrives in phase 2)")
 
-// imageTagRe is hanrel/<project>:<deployID>: a project name and a docker tag.
-var imageTagRe = regexp.MustCompile(`^hanrel/[a-z0-9][a-z0-9-]{0,62}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+// imageTagRe is hanrel/<project>:<deployID>: a project name (the same DNS
+// label as validate.ProjectName) and a docker tag.
+var imageTagRe = regexp.MustCompile(`^hanrel/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+
+// waitDelay bounds how long Wait waits for output pipes after the process
+// exits or is killed, so a grandchild holding them cannot block a build.
+const waitDelay = 5 * time.Second
 
 // Request names what to build. ImageTag is set by the caller (hanrel/<project>:<deployID>).
 type Request struct {
@@ -90,7 +96,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	git := func(stdout io.Writer, args ...string) error {
 		//nolint:gosec // G204: fixed binary, no shell; args are literals plus a URL and ref that passed validate.GitURL/Ref (or an absolute path only when AllowLocal, which only tests set).
 		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = src, gitEnv, stdout, log
+		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = src, gitEnv, stdout, log, waitDelay
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("git %s: %w", args[firstVerb(args)], err)
 		}
@@ -117,7 +123,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	// Phase 1 never passes build args or secrets.
 	//nolint:gosec // G204: fixed binary, no shell; the only variable arg is ImageTag, checked against imageTagRe above.
 	cmd := exec.CommandContext(ctx, "docker", "buildx", "build", "--load", "-t", r.ImageTag, ".")
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = src, childEnv(false, ""), log, log
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = src, childEnv(false, ""), log, log, waitDelay
 	if err := cmd.Run(); err != nil {
 		return Result{}, fmt.Errorf("docker buildx build: %w", err)
 	}
@@ -181,10 +187,11 @@ func pinArgs(ctx context.Context, raw string, resolve validate.Resolver) ([]stri
 // client variables if set (XDG_RUNTIME_DIR locates the rootless socket), and
 // for git the variables that keep it away from the hanrel user's config and
 // from ever prompting. hanrel's own environment may hold secrets, so nothing
-// else is inherited.
+// else is inherited. DOCKER_CONTEXT is left out on purpose: the runtime's API
+// client ignores contexts, and build and run must reach the same daemon.
 func childEnv(git bool, home string) []string {
 	env := []string{}
-	for _, k := range []string{"PATH", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR"} {
+	for _, k := range []string{"PATH", "DOCKER_HOST", "DOCKER_CONFIG", "XDG_RUNTIME_DIR"} {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}

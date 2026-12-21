@@ -61,7 +61,13 @@ func TestGitEnvIsMinimal(t *testing.T) {
 	t.Setenv("HANREL_SECRET", "x")
 	t.Setenv("DOCKER_HOST", "unix:///d.sock")
 	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	// The runtime's client ignores contexts, so build must too, or build and
+	// run could reach different daemons.
+	t.Setenv("DOCKER_CONTEXT", "other")
 	env := childEnv(true, "/tmp/home")
+	if slices.Contains(childEnv(false, ""), "DOCKER_CONTEXT=other") {
+		t.Error("DOCKER_CONTEXT passed to docker buildx")
+	}
 	for _, kv := range env {
 		if kv == "HANREL_SECRET=x" {
 			t.Fatal("leaked parent env")
@@ -79,7 +85,7 @@ func TestGitEnvIsMinimal(t *testing.T) {
 
 func TestBuildRejectsBadImageTag(t *testing.T) {
 	b := &Builder{AllowLocal: true}
-	for _, tag := range []string{"", "--push", "hanrel/x:-y", "evil/x:y", "hanrel/X:y", "hanrel/x:y z", "hanrel/x"} {
+	for _, tag := range []string{"", "--push", "hanrel/x:-y", "evil/x:y", "hanrel/X:y", "hanrel/x:y z", "hanrel/x", "hanrel/x-:y", "hanrel/-x:y", "hanrel/" + strings.Repeat("a", 64) + ":y"} {
 		if _, err := b.Build(context.Background(), Request{RepoURL: "/nonexistent", Ref: "main", ImageTag: tag}); !errors.Is(err, validate.ErrInvalid) {
 			t.Errorf("%q: got %v, want ErrInvalid", tag, err)
 		}

@@ -25,7 +25,7 @@ func SystemResolver(ctx context.Context, host string) ([]netip.Addr, error) {
 }
 
 var (
-	projectNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	projectNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	envKeyRe      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,255}$`)
 	refRe         = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,255}$`)
 	hostRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
@@ -36,10 +36,14 @@ var (
 
 func invalid(field, why string) error { return fmt.Errorf("%w: %s: %s", ErrInvalid, field, why) }
 
-// ProjectName allows ^[a-z0-9][a-z0-9-]{0,62}$ (it is a DNS label).
+// ProjectName allows a DNS label, ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$, since
+// it becomes <name>.<base domain>. "api" is reserved for the API host.
 func ProjectName(s string) error {
 	if !projectNameRe.MatchString(s) {
-		return invalid("project name", "must match [a-z0-9][a-z0-9-]{0,62}")
+		return invalid("project name", "must be a DNS label: 1 to 63 of [a-z0-9-], not starting or ending with '-'")
+	}
+	if s == "api" {
+		return invalid("project name", "\"api\" is reserved")
 	}
 	return nil
 }

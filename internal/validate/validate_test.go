@@ -54,10 +54,10 @@ func TestValidateRef(t *testing.T) {
 }
 
 func TestValidateNamesAndKeys(t *testing.T) {
-	for _, n := range []string{"web", "a-1"} {
+	for _, n := range []string{"web", "a-1", "a", "a--b", strings.Repeat("a", 63)} {
 		require(t, ProjectName(n) == nil, "%q should be a valid name", n)
 	}
-	for _, n := range []string{"Web", "-a", "a_b"} {
+	for _, n := range []string{"Web", "-a", "a_b", "a-", "web-", "api", strings.Repeat("a", 64), ""} {
 		require(t, errors.Is(ProjectName(n), ErrInvalid), "%q should be invalid", n)
 	}
 	require(t, EnvKey("DATABASE_URL") == nil, "DATABASE_URL should be valid")
