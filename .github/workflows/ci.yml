@@ -51,11 +51,10 @@ jobs:
           go-version-file: go.mod
       - name: Install crun and register it with Docker
         run: |
-          sudo apt-get update
-          sudo apt-get install -y crun
+          sudo .github/scripts/install-crun.sh
           conf=/etc/docker/daemon.json
           if [ -s "$conf" ]; then cur=$(sudo cat "$conf"); else cur='{}'; fi
-          echo "$cur" | jq --arg p "$(command -v crun)" '.runtimes.crun.path = $p' | sudo tee "$conf" >/dev/null
+          echo "$cur" | jq --arg p /usr/local/bin/crun '.runtimes.crun.path = $p' | sudo tee "$conf" >/dev/null
           sudo systemctl restart docker
           docker info --format '{{json .Runtimes}}' | grep -q '"crun"'
       # The runner's Docker is rootful. The e2e test runs the real serve path

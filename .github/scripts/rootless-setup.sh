@@ -9,11 +9,21 @@ export DEBIAN_FRONTEND=noninteractive
 
 ver=$(dpkg-query -W -f '${Version}' docker-ce)
 echo "docker-ce $ver"
+if ! command -v dockerd-rootless-setuptool.sh >/dev/null && ! [ -e /etc/apt/sources.list.d/docker.list ]; then
+	# The runner has docker-ce but not Docker's apt repo. apt checks the
+	# repo signature; the key is checked against Docker's fingerprint.
+	install -d -m 0755 /etc/apt/keyrings
+	curl -fsSL -o /etc/apt/keyrings/docker.asc https://download.docker.com/linux/ubuntu/gpg
+	gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | grep -q '^fpr:::::::::9DC858229FC7DD38854AE2D88D81803C0EBFCD88:$'
+	. /etc/os-release
+	echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" >/etc/apt/sources.list.d/docker.list
+fi
 apt-get update -q
-apt-get install -y -q uidmap slirp4netns nftables crun
+apt-get install -y -q uidmap slirp4netns nftables
 if ! command -v dockerd-rootless-setuptool.sh >/dev/null; then
 	apt-get install -y -q "docker-ce-rootless-extras=$ver"
 fi
+"$repo/.github/scripts/install-crun.sh"
 
 systemctl disable --now docker.service docker.socket
 
@@ -42,7 +52,7 @@ as_hanrel dockerd-rootless-setuptool.sh install
 
 conf=/home/hanrel/.config/docker/daemon.json
 as_hanrel mkdir -p /home/hanrel/.config/docker
-printf '{"runtimes": {"crun": {"path": "%s"}}}\n' "$(command -v crun)" | as_hanrel tee "$conf" >/dev/null
+printf '{"runtimes": {"crun": {"path": "%s"}}}\n' /usr/local/bin/crun | as_hanrel tee "$conf" >/dev/null
 as_hanrel systemctl --user restart docker
 
 export_host="DOCKER_HOST=unix:///run/user/$uid/docker.sock"
