@@ -20,7 +20,7 @@ func upstream(t *testing.T, body string, xff *string) *httptest.Server {
 		if xff != nil {
 			*xff = req.Header.Get("X-Forwarded-For")
 		}
-		io.WriteString(w, body)
+		_, _ = io.WriteString(w, body) // test upstream; the client side asserts the body
 	}))
 	t.Cleanup(s.Close)
 	return s
@@ -99,7 +99,9 @@ func TestUpstreamDown502(t *testing.T) {
 		t.Fatal(err)
 	}
 	dead := l.Addr().String()
-	l.Close()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
 	r := NewRouter()
 	r.Set("a.test", dead)
 	if rec := do(t, r, "a.test", nil); rec.Code != http.StatusBadGateway {
@@ -138,7 +140,9 @@ func TestServeWithoutTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	listen := l.Addr().String()
-	l.Close()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	r := NewRouter()
 	r.Set("a.test", addr(upstream(t, "A", nil)))
@@ -159,7 +163,9 @@ func TestServeWithoutTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if string(b) != "A" {
 		t.Fatalf("got %q", b)
 	}
@@ -171,5 +177,25 @@ func TestServeWithoutTLS(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not stop after cancel")
+	}
+}
+
+func TestHTTPSRedirectOnlyRoutedHosts(t *testing.T) {
+	r := NewRouter()
+	r.Set("a.test", "127.0.0.1:1")
+	h := r.httpsRedirect()
+
+	req := httptest.NewRequest("GET", "http://A.test:80/x?y=1", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPermanentRedirect || rec.Header().Get("Location") != "https://a.test/x?y=1" {
+		t.Fatalf("routed: %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	req = httptest.NewRequest("GET", "http://evil.test/x", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || rec.Header().Get("Location") != "" {
+		t.Fatalf("unrouted: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 }

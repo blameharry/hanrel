@@ -60,22 +60,24 @@ type Store struct{ db *sql.DB }
 // Open opens (creating if needed, mode 0600) the database at path, applies
 // the schema, and ensures the default team exists.
 func Open(path string) (*Store, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // path is the operator configured database file, not user input
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("open db: %w", err)
+	}
 	dsn := (&url.URL{Scheme: "file", Opaque: url.PathEscape(path), RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"}).String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
 	if _, err := db.Exec(schema); err != nil {
-		db.Close()
+		_ = db.Close() // already failing; the original error is returned
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 	if _, err := db.Exec(`INSERT OR IGNORE INTO teams (id, name, created_at) VALUES (?, ?, ?)`, DefaultTeam, DefaultTeam, now()); err != nil {
-		db.Close()
+		_ = db.Close() // already failing; the original error is returned
 		return nil, fmt.Errorf("create default team: %w", err)
 	}
 	return &Store{db: db}, nil
@@ -163,7 +165,7 @@ func (s *Store) ListProjects(teamID string) ([]Project, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
 	var out []Project
 	for rows.Next() {
 		p, err := scanProject(rows)
@@ -205,11 +207,11 @@ func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 }
 
 func (s *Store) deploys(query string, args ...any) ([]Deploy, error) {
-	rows, err := s.db.Query(`SELECT `+deployCols+` FROM deploys `+query, args...)
+	rows, err := s.db.Query(`SELECT `+deployCols+` FROM deploys `+query, args...) //nolint:gosec // deployCols and every query passed here are constants; values are bound as args
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
 	var out []Deploy
 	for rows.Next() {
 		d, err := scanDeploy(rows)
@@ -257,7 +259,7 @@ func (s *Store) Env(projectID string) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
 	out := map[string][]byte{}
 	for rows.Next() {
 		var k string
@@ -338,7 +340,7 @@ func (s *Store) ListAudit(teamID string, limit int) ([]AuditEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
 	var out []AuditEntry
 	for rows.Next() {
 		var e AuditEntry

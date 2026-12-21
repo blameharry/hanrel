@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,7 +38,7 @@ func TestKeyFilePrivate(t *testing.T) {
 	require(t, err == nil && bytes.Equal(k1, k2), "second load differs: %v", err)
 	fi, err := os.Stat(path)
 	require(t, err == nil && fi.Mode().Perm() == 0o600, "mode = %v, %v", fi.Mode(), err)
-	require(t, os.Chmod(path, 0o644) == nil, "chmod")
+	require(t, os.Chmod(path, 0o644) == nil, "chmod") //nolint:gosec // test deliberately loosens the mode to prove LoadOrCreateKey rejects it
 	_, err = LoadOrCreateKey(path)
 	require(t, err != nil, "world readable key must be rejected")
 	require(t, os.Chmod(path, 0o600) == nil && os.WriteFile(path, []byte("short"), 0o600) == nil, "rewrite")
@@ -57,29 +58,35 @@ func TestRedactor(t *testing.T) {
 
 	out.Reset()
 	w = Redactor(&out, [][]byte{[]byte("hunter2")})
-	w.Write([]byte("tail hunter2"))
+	mustWrite(t, w, []byte("tail hunter2"))
 	require(t, out.Len() == 0, "partial line written early: %q", out.String())
-	w.Close()
+	require(t, w.Close() == nil, "close")
 	require(t, out.String() == "tail [redacted]", "close must flush redacted: %q", out.String())
 
 	out.Reset()
 	w = Redactor(&out, [][]byte{[]byte("hunter2")})
 	long := bytes.Repeat([]byte("x"), maxLine)
-	w.Write(append(long, "hun"...))
-	w.Write([]byte("ter2 and more"))
-	w.Close()
+	mustWrite(t, w, append(long, "hun"...))
+	mustWrite(t, w, []byte("ter2 and more"))
+	require(t, w.Close() == nil, "close")
 	require(t, !bytes.Contains(out.Bytes(), []byte("hunter2")) && bytes.HasSuffix(out.Bytes(), []byte("[redacted] and more")), "secret across the line cap leaked")
 
 	out.Reset()
 	w = Redactor(&out, [][]byte{[]byte("line-one-key\nline-two-key")})
-	w.Write([]byte("x line-one-key\n"))
-	w.Write([]byte("line-two-key\n"))
-	w.Close()
+	mustWrite(t, w, []byte("x line-one-key\n"))
+	mustWrite(t, w, []byte("line-two-key\n"))
+	require(t, w.Close() == nil, "close")
 	require(t, !bytes.Contains(out.Bytes(), []byte("line-one")) && !bytes.Contains(out.Bytes(), []byte("line-two")), "multi-line secret leaked: %q", out.String())
 
 	out.Reset()
 	w = Redactor(&out, [][]byte{[]byte("xyzhunter"), []byte("hunter2pass")})
-	w.Write([]byte("xyzhunter2pass"))
-	w.Close()
+	mustWrite(t, w, []byte("xyzhunter2pass"))
+	require(t, w.Close() == nil, "close")
 	require(t, out.String() == "[redacted]", "overlapping secrets leaked: %q", out.String())
+}
+
+func mustWrite(t *testing.T, w io.Writer, b []byte) {
+	t.Helper()
+	_, err := w.Write(b)
+	require(t, err == nil, "write: %v", err)
 }

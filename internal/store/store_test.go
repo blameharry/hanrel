@@ -21,7 +21,7 @@ func open(t *testing.T) (*Store, string) {
 	path := filepath.Join(t.TempDir(), "hanrel.db")
 	s, err := Open(path)
 	require(t, err == nil, "open: %v", err)
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { require(t, s.Close() == nil, "close") })
 	return s, path
 }
 
@@ -106,7 +106,7 @@ func TestTokenHashedAndExpires(t *testing.T) {
 
 	files, _ := filepath.Glob(path + "*")
 	for _, f := range files {
-		raw, err := os.ReadFile(f)
+		raw, err := os.ReadFile(f) //nolint:gosec // f comes from a Glob of the test TempDir
 		require(t, err == nil, "read %s: %v", f, err)
 		require(t, !bytes.Contains(raw, []byte(plain)) && !bytes.Contains(raw, []byte(expired)), "plaintext token found in %s", f)
 	}

@@ -98,7 +98,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprintf(w, "no deployment for %s\n", html.EscapeString(host))
+		_, _ = fmt.Fprintf(w, "no deployment for %s\n", html.EscapeString(host)) // client went away; nothing to do
 		return
 	}
 	r.rp.ServeHTTP(w, req)
@@ -127,7 +127,7 @@ func Serve(ctx context.Context, r *Router, c Config) error {
 	if err := os.MkdirAll(certDir, 0o700); err != nil {
 		return err
 	}
-	if err := os.Chmod(certDir, 0o700); err != nil {
+	if err := os.Chmod(certDir, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
 		return err
 	}
 	var cfg *certmagic.Config
@@ -154,11 +154,7 @@ func Serve(ctx context.Context, r *Router, c Config) error {
 	})
 	cfg.Issuers = []certmagic.Issuer{issuer}
 
-	redirect := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		target := "https://" + normalize(req.Host) + req.URL.RequestURI()
-		http.Redirect(w, req, target, http.StatusPermanentRedirect)
-	})
-	httpSrv := newServer(c.HTTPAddr, issuer.HTTPChallengeHandler(redirect))
+	httpSrv := newServer(c.HTTPAddr, issuer.HTTPChallengeHandler(r.httpsRedirect()))
 	httpsSrv := newServer(c.HTTPSAddr, r)
 	httpsSrv.TLSConfig = cfg.TLSConfig()
 	httpsSrv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, httpsSrv.TLSConfig.NextProtos...)
@@ -188,10 +184,25 @@ func run(ctx context.Context, srvs []*http.Server, tlsLast bool) error {
 	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, s := range srvs {
-		s.Shutdown(sctx)
+		if serr := s.Shutdown(sctx); serr != nil && err == nil {
+			err = serr
+		}
 	}
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
 	return err
+}
+
+// httpsRedirect sends routed hosts to HTTPS. Default deny: unrouted hosts get
+// the router 404 instead of a redirect.
+func (r *Router) httpsRedirect() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !r.Has(req.Host) {
+			r.ServeHTTP(w, req)
+			return
+		}
+		target := "https://" + normalize(req.Host) + req.URL.RequestURI()
+		http.Redirect(w, req, target, http.StatusPermanentRedirect) //nolint:gosec // same host the client asked for, and only hosts we route
+	})
 }

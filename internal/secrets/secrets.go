@@ -20,17 +20,17 @@ const keySize = 32
 // does not exist. An existing key that is the wrong size, not a regular file,
 // or readable by group or others is an error.
 func LoadOrCreateKey(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path is the operator configured key file, not user input
 	if err == nil {
 		key := make([]byte, keySize)
 		rand.Read(key)
 		if _, err := f.Write(key); err != nil {
-			f.Close()
-			os.Remove(path)
+			_ = f.Close()       // already failing; the write error is returned
+			_ = os.Remove(path) // best effort; a leftover short key fails the size check on next load
 			return nil, fmt.Errorf("write key file: %w", err)
 		}
 		if err := f.Close(); err != nil {
-			os.Remove(path)
+			_ = os.Remove(path) // best effort; a leftover short key fails the size check on next load
 			return nil, fmt.Errorf("write key file: %w", err)
 		}
 		return key, nil
@@ -48,7 +48,7 @@ func LoadOrCreateKey(path string) ([]byte, error) {
 	if fi.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("key file %s has mode %v; it must not be group or world accessible (chmod 600)", path, fi.Mode().Perm())
 	}
-	key, err := os.ReadFile(path)
+	key, err := os.ReadFile(path) //nolint:gosec // path is the operator configured key file, not user input
 	if err != nil {
 		return nil, fmt.Errorf("read key file: %w", err)
 	}
@@ -75,7 +75,7 @@ func Seal(key, plaintext []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return aead.Seal(nil, nil, plaintext, nil), nil
+	return aead.Seal(nil, nil, plaintext, nil), nil //nolint:gosec // nil nonce is required by NewGCMWithRandomNonce, which generates a random one
 }
 
 // Open decrypts the output of Seal. Tampered input is an error.

@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # gitleaks scans the full history
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: go vet
+        run: go vet ./...
+      - name: golangci-lint (gosec, errcheck, staticcheck, bodyclose, sqlclosecheck)
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: v2.14.0
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: gitleaks (full history)
+        run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --verbose .
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test -race ./...
+
+  integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install crun and register it with Docker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y crun
+          conf=/etc/docker/daemon.json
+          if [ -s "$conf" ]; then cur=$(sudo cat "$conf"); else cur='{}'; fi
+          echo "$cur" | jq --arg p "$(command -v crun)" '.runtimes.crun.path = $p' | sudo tee "$conf" >/dev/null
+          sudo systemctl restart docker
+          docker info --format '{{json .Runtimes}}' | grep -q '"crun"'
+      # The runner's Docker is rootful, so the e2e test passes --allow-rootful.
+      # This job is the only place that flag is used (see docs/privileges.md).
+      - run: go test -tags integration ./...

@@ -1,0 +1,86 @@
+# Privileges
+
+Every privilege `hanrel serve` needs on a host, and why. If a change needs a
+privilege that is not on this page, it must be added here with its reason
+first (see `SECURITY-RULES.md`).
+
+## The `hanrel` user
+
+hanrel runs as a dedicated, unprivileged `hanrel` system user. It never runs
+as root and has no sudo rights.
+
+## `CAP_NET_BIND_SERVICE`
+
+The only extra capability. It lets the unprivileged process bind ports 80
+(HTTP and ACME HTTP-01 challenges) and 443 (HTTPS). It is granted by the
+systemd unit, not by a setuid bit or file capability:
+
+```ini
+[Service]
+User=hanrel
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+```
+
+The bounding set limits the process to this one capability.
+
+## The rootless Docker socket
+
+hanrel talks to the Docker daemon of the `hanrel` user, which runs in
+rootless mode. The client honors `DOCKER_HOST`, for example
+`unix://$XDG_RUNTIME_DIR/docker.sock`. hanrel needs this socket to build
+images, start and stop user containers, and read their logs.
+
+Why it is acceptable: in rootless mode the daemon and every container run
+inside the `hanrel` user's namespace, so access to the socket is equivalent to
+being the `hanrel` user, not root. A container escape lands as an unprivileged
+user. All Docker calls live in `internal/runtime`, and every user container
+gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
+limits of 1 CPU, 1 GiB memory and 512 PIDs. `crun` is used when the daemon has
+it registered.
+
+On Linux, `hanrel serve` refuses to start against a rootful daemon. The
+`--allow-rootful` flag overrides this and exists for CI only: GitHub's
+`ubuntu-24.04` runners ship a rootful Docker, so the `integration` job in
+`.github/workflows/ci.yml` passes it to the e2e test. That is the only place
+it is used. Never pass it on a real host.
+
+## The data directory (0700)
+
+Owned by `hanrel`, mode 0700, created on first start. It holds:
+
+- the SQLite database (mode 0600): projects, deploys, sealed env values,
+  token hashes, and the append-only audit log
+- the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if
+  it is group or world accessible. It never goes in the database or the repo.
+- `certs/` (0700): ACME account and TLS certificates managed by certmagic
+- `logs/` (0700): build logs (0600), with known secret values redacted
+
+hanrel writes nowhere else on the host besides what Docker itself stores for
+the `hanrel` user.
+
+## Outbound network
+
+- **Git hosts** over `https://` or `ssh`, to clone project repos. Hosts must
+  resolve to public IPs: private, loopback, link-local and metadata addresses
+  (such as `169.254.169.254`) are blocked.
+- **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
+  On-demand issuance is default deny: only hosts with a live deployment get one.
+- **Container registries** (Docker Hub and any registry a project's
+  Dockerfile pulls from), via the rootless Docker daemon.
+
+Inbound, hanrel listens on 80 and 443 for the proxy, and the API binds
+loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
+`--tls`.
+
+## What hanrel never does
+
+- No sudo, no setuid helpers, no root.
+- No host-network containers. User containers never use `--network host`.
+- No Docker socket inside containers. The socket is never mounted into a user
+  container.
+- No privileged containers. User workloads get no capabilities back; managed
+  Postgres and Redis (later phases) add back only what their images need.
+- No shell commands built from strings. Subprocesses use `exec.Command` with
+  separate args, and Docker is driven only through its API.
