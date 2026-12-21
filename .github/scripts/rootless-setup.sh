@@ -62,10 +62,14 @@ as_hanrel dockerd-rootless-setuptool.sh install
 
 conf=/home/hanrel/.config/docker/daemon.json
 as_hanrel mkdir -p /home/hanrel/.config/docker
-printf '{"runtimes": {"crun": {"path": "%s"}}}\n' /usr/local/bin/crun | as_hanrel tee "$conf" >/dev/null
+# containerd-snapshotter: the railpack frontend uses BuildKit MergeOp, which
+# dockerd enables only with the containerd image store (default from Docker
+# 29, opt in on 28).
+printf '{"features": {"containerd-snapshotter": true}, "runtimes": {"crun": {"path": "%s"}}}\n' /usr/local/bin/crun | as_hanrel tee "$conf" >/dev/null
 as_hanrel systemctl --user restart docker
 
 export_host="DOCKER_HOST=unix:///run/user/$uid/docker.sock"
 as_hanrel env "$export_host" docker info --format '{{json .SecurityOptions}} {{json .Runtimes}}' | tee /dev/stderr | grep -q 'name=rootless'
 as_hanrel env "$export_host" docker info --format '{{json .Runtimes}}' | grep -q '"crun"'
+as_hanrel env "$export_host" docker info --format '{{json .DriverStatus}}' | tee /dev/stderr | grep -q 'io.containerd.snapshotter'
 echo "rootless docker up as hanrel (uid $uid)"
