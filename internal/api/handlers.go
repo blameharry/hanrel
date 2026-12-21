@@ -1,0 +1,457 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/secrets"
+	"github.com/blameharry/hanrel/internal/store"
+	"github.com/blameharry/hanrel/internal/validate"
+)
+
+const (
+	maxTTLDays     = 365
+	defaultTTLDays = 90
+)
+
+func (s *Server) audit(r *http.Request, tok store.Token, action, target string) error {
+	return s.st.Audit(store.AuditEntry{TeamID: tok.TeamID, Actor: tok.ID, Action: action, Target: target, IP: remoteIP(r)})
+}
+
+// project resolves the {name} path value inside tok's team and project scope.
+// It writes a 404 (or 500) and returns false otherwise.
+func (s *Server) project(w http.ResponseWriter, r *http.Request, tok store.Token) (store.Project, bool) {
+	return s.projectByRef(w, tok, r.PathValue("name"))
+}
+
+func (s *Server) projectByRef(w http.ResponseWriter, tok store.Token, idOrName string) (store.Project, bool) {
+	p, err := s.st.GetProject(tok.TeamID, idOrName)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && tok.ProjectID != "" && p.ID != tok.ProjectID) {
+		writeErr(w, http.StatusNotFound, "project not found")
+		return store.Project{}, false
+	}
+	if err != nil {
+		internal(w, "get project", err)
+		return store.Project{}, false
+	}
+	return p, true
+}
+
+// deploy resolves the {id} path value, then checks its project is in tok's
+// team and scope. store.ProjectByID is not team scoped, so the check is here.
+func (s *Server) deploy(w http.ResponseWriter, r *http.Request, tok store.Token) (store.Deploy, store.Project, bool) {
+	dep, err := s.st.GetDeploy(r.PathValue("id"))
+	var p store.Project
+	if err == nil {
+		p, err = s.st.ProjectByID(dep.ProjectID)
+	}
+	if errors.Is(err, store.ErrNotFound) || (err == nil && (p.TeamID != tok.TeamID || (tok.ProjectID != "" && p.ID != tok.ProjectID))) {
+		writeErr(w, http.StatusNotFound, "deploy not found")
+		return store.Deploy{}, store.Project{}, false
+	}
+	if err != nil {
+		internal(w, "get deploy", err)
+		return store.Deploy{}, store.Project{}, false
+	}
+	return dep, p, true
+}
+
+func (s *Server) createProject(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	if tok.ProjectID != "" {
+		writeErr(w, http.StatusForbidden, "a project scoped token cannot create projects")
+		return
+	}
+	var in struct {
+		Name    string `json:"name"`
+		RepoURL string `json:"repoUrl"`
+		Branch  string `json:"branch"`
+		Port    int    `json:"port"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if in.Branch == "" {
+		in.Branch = "main"
+	}
+	if in.Port == 0 {
+		in.Port = 3000
+	}
+	bad := func(field, msg string) { writeErr(w, http.StatusBadRequest, field+": "+msg) }
+	if err := validate.ProjectName(in.Name); err != nil {
+		bad("name", err.Error())
+		return
+	}
+	if !s.allowLocal || !filepath.IsAbs(in.RepoURL) {
+		// Phase 1 is https only: ssh would offer the host's keys to any server a tenant names.
+		if !strings.HasPrefix(in.RepoURL, "https://") {
+			bad("repoUrl", "only https repository URLs are supported; ssh arrives in phase 3")
+			return
+		}
+		if err := validate.GitURL(r.Context(), in.RepoURL, s.resolve); err != nil {
+			bad("repoUrl", err.Error())
+			return
+		}
+	}
+	if err := validate.Ref(in.Branch); err != nil {
+		bad("branch", err.Error())
+		return
+	}
+	if in.Port < 1 || in.Port > 65535 {
+		bad("port", "must be 1 to 65535")
+		return
+	}
+	if err := s.audit(r, tok, "projects:create", in.Name); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	p, err := s.st.CreateProject(store.Project{TeamID: tok.TeamID, Name: in.Name, RepoURL: in.RepoURL, Branch: in.Branch, Port: in.Port})
+	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
+		writeErr(w, http.StatusConflict, "name: already taken")
+		return
+	}
+	if err != nil {
+		internal(w, "create project", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, p)
+}
+
+func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request, tok store.Token) {
+	ps, err := s.st.ListProjects(tok.TeamID)
+	if err != nil {
+		internal(w, "list projects", err)
+		return
+	}
+	out := []store.Project{}
+	for _, p := range ps {
+		if tok.ProjectID == "" || p.ID == tok.ProjectID {
+			out = append(out, p)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// background runs a prepared deploy detached from the request, so a client
+// disconnect never cancels a build or a swap.
+func (s *Server) background(r *http.Request, dep store.Deploy) {
+	ctx := context.WithoutCancel(r.Context())
+	s.wg.Go(func() {
+		if _, err := s.d.Execute(ctx, dep); err != nil { // errors from Execute are redacted
+			slog.Warn("deploy failed", "deploy", dep.ID, "err", err)
+		}
+	})
+}
+
+// start audits a prepared deploy and runs it. A failed audit write fails the
+// deploy before it runs (fail closed).
+func (s *Server) start(w http.ResponseWriter, r *http.Request, tok store.Token, action, target string, dep store.Deploy) {
+	if err := s.audit(r, tok, action, target); err != nil {
+		dep.Status, dep.Error = "failed", "audit write failed"
+		if uerr := s.st.UpdateDeploy(dep); uerr != nil {
+			err = errors.Join(err, uerr)
+		}
+		internal(w, "audit", err)
+		return
+	}
+	s.background(r, dep)
+	writeJSON(w, http.StatusAccepted, dep)
+}
+
+func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	var in struct {
+		Ref string `json:"ref"`
+	}
+	if !decode(w, r, &in, true) {
+		return
+	}
+	if in.Ref == "" {
+		in.Ref = p.Branch
+	}
+	if err := validate.Ref(in.Ref); err != nil {
+		writeErr(w, http.StatusBadRequest, "ref: "+err.Error())
+		return
+	}
+	dep, err := s.d.Prepare(p.ID, in.Ref)
+	if err != nil {
+		internal(w, "prepare deploy", err)
+		return
+	}
+	s.start(w, r, tok, "deploys:create", p.Name+"/"+dep.ID, dep)
+}
+
+func (s *Server) listDeploys(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	ds, err := s.st.ListDeploys(p.ID, 50)
+	if err != nil {
+		internal(w, "list deploys", err)
+		return
+	}
+	if ds == nil {
+		ds = []store.Deploy{}
+	}
+	writeJSON(w, http.StatusOK, ds)
+}
+
+func (s *Server) getDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	if dep, _, ok := s.deploy(w, r, tok); ok {
+		writeJSON(w, http.StatusOK, dep)
+	}
+}
+
+func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	target, p, ok := s.deploy(w, r, tok)
+	if !ok {
+		return
+	}
+	dep, err := s.d.PrepareRollback(target.ID)
+	if errors.Is(err, deploy.ErrImagePruned) {
+		writeErr(w, http.StatusConflict, "the image of this deploy was pruned; only the newest 10 are kept")
+		return
+	}
+	if err != nil {
+		internal(w, "prepare rollback", err)
+		return
+	}
+	s.start(w, r, tok, "deploys:rollback", p.Name+"/"+dep.ID+" from "+target.ID, dep)
+}
+
+func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	key := r.PathValue("key")
+	if err := validate.EnvKey(key); err != nil {
+		writeErr(w, http.StatusBadRequest, "key: "+err.Error())
+		return
+	}
+	var in struct {
+		Value *string `json:"value"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if in.Value == nil {
+		writeErr(w, http.StatusBadRequest, "value: required")
+		return
+	}
+	sealed, err := secrets.Seal(s.d.Key, []byte(*in.Value))
+	if err != nil {
+		internal(w, "seal", err)
+		return
+	}
+	// The audit entry names the key only, never the value.
+	if err := s.audit(r, tok, "env:write", p.Name+"/"+key); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	if err := s.st.SetEnv(p.ID, key, sealed); err != nil {
+		internal(w, "set env", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// sse writes each line it receives as one server-sent event and flushes.
+type sse struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+func (e sse) Write(p []byte) (int, error) {
+	s := strings.TrimSuffix(string(p), "\n")
+	for line := range strings.SplitSeq(s, "\n") {
+		if _, err := fmt.Fprintf(e.w, "data: %s\n\n", strings.ReplaceAll(line, "\r", "")); err != nil {
+			return 0, err
+		}
+	}
+	_ = e.rc.Flush() // a writer that cannot flush still gets the data at the end
+	return len(p), nil
+}
+
+func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	dep, p, ok := s.deploy(w, r, tok)
+	if !ok {
+		return
+	}
+	kind := r.URL.Query().Get("type")
+	if kind == "" {
+		kind = "runtime"
+	}
+	follow := r.URL.Query().Get("follow") == "1"
+	var src func(io.Writer) error
+	switch kind {
+	case "runtime":
+		if dep.ContainerID == "" {
+			writeErr(w, http.StatusNotFound, "deploy has no container")
+			return
+		}
+		src = func(out io.Writer) error { return s.logs.Logs(r.Context(), dep.ContainerID, follow, out) }
+	case "build":
+		f, err := os.Open(deploy.BuildLogPath(s.d.DataDir, dep.ID))
+		if errors.Is(err, os.ErrNotExist) {
+			writeErr(w, http.StatusNotFound, "no build log")
+			return
+		}
+		if err != nil {
+			internal(w, "open build log", err)
+			return
+		}
+		defer func() { _ = f.Close() }() // read only
+		src = func(out io.Writer) error { return s.tailBuild(r.Context(), f, dep.ID, follow, out) }
+	default:
+		writeErr(w, http.StatusBadRequest, "type: must be build or runtime")
+		return
+	}
+	vals, err := s.d.SecretValues(p.ID)
+	if err != nil {
+		internal(w, "secret values", err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	red := secrets.Redactor(sse{w: w, rc: http.NewResponseController(w)}, vals)
+	err = errors.Join(src(red), red.Close())
+	if err != nil && r.Context().Err() == nil {
+		slog.Warn("log stream", "deploy", dep.ID, "err", err)
+		_, _ = io.WriteString(w, "event: error\ndata: log stream ended with an error\n\n") // client may be gone
+	}
+}
+
+// tailBuild copies the build log; with follow it keeps reading while the
+// deploy is still building.
+func (s *Server) tailBuild(ctx context.Context, f *os.File, deployID string, follow bool, out io.Writer) error {
+	for {
+		if _, err := io.Copy(out, f); err != nil {
+			return err
+		}
+		if !follow {
+			return nil
+		}
+		d, err := s.st.GetDeploy(deployID)
+		if err != nil {
+			return err
+		}
+		if d.Status != "building" {
+			_, err := io.Copy(out, f) // the tail written just before the status changed
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	var in struct {
+		ProjectID string   `json:"projectId"`
+		Actions   []string `json:"actions"`
+		TTLDays   int      `json:"ttlDays"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if len(in.Actions) == 0 {
+		writeErr(w, http.StatusBadRequest, "actions: at least one is required")
+		return
+	}
+	for _, a := range in.Actions {
+		if !slices.Contains(allActions, a) {
+			writeErr(w, http.StatusBadRequest, "actions: unknown action "+a)
+			return
+		}
+	}
+	for _, a := range in.Actions {
+		if !slices.Contains(tok.Actions, a) {
+			writeErr(w, http.StatusForbidden, "actions: cannot grant "+a+", which this token lacks")
+			return
+		}
+	}
+	if in.TTLDays == 0 {
+		in.TTLDays = defaultTTLDays
+	}
+	if in.TTLDays < 1 || in.TTLDays > maxTTLDays {
+		writeErr(w, http.StatusBadRequest, "ttlDays: must be 1 to 365")
+		return
+	}
+	// A project scoped token can only mint tokens for its own project.
+	if in.ProjectID == "" {
+		in.ProjectID = tok.ProjectID
+	}
+	projectID := ""
+	if in.ProjectID != "" {
+		p, ok := s.projectByRef(w, tok, in.ProjectID)
+		if !ok {
+			return
+		}
+		projectID = p.ID
+	}
+	plain, saved, err := s.st.CreateToken(store.Token{
+		TeamID: tok.TeamID, ProjectID: projectID, Actions: slices.Compact(slices.Sorted(slices.Values(in.Actions))),
+		ExpiresAt: time.Now().Add(time.Duration(in.TTLDays) * 24 * time.Hour),
+	})
+	if err != nil {
+		internal(w, "create token", err)
+		return
+	}
+	if err := s.audit(r, tok, "tokens:create", saved.ID); err != nil {
+		// Fail closed: an unaudited token must not stay usable.
+		err = errors.Join(err, s.st.RevokeToken(tok.TeamID, "", saved.ID))
+		internal(w, "audit", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"token": plain, "id": saved.ID, "expiresAt": saved.ExpiresAt})
+}
+
+func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	id := r.PathValue("id")
+	err := s.st.RevokeToken(tok.TeamID, tok.ProjectID, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "token not found")
+		return
+	}
+	if err != nil {
+		internal(w, "revoke token", err)
+		return
+	}
+	if err := s.audit(r, tok, "tokens:revoke", id); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) listAudit(w http.ResponseWriter, _ *http.Request, tok store.Token) {
+	if tok.ProjectID != "" {
+		writeErr(w, http.StatusForbidden, "the audit log is team wide; a project scoped token cannot read it")
+		return
+	}
+	es, err := s.st.ListAudit(tok.TeamID, 100)
+	if err != nil {
+		internal(w, "list audit", err)
+		return
+	}
+	if es == nil {
+		es = []store.AuditEntry{}
+	}
+	writeJSON(w, http.StatusOK, es)
+}
