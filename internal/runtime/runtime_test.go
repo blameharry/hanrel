@@ -539,3 +539,25 @@ func TestImageExists(t *testing.T) {
 		t.Errorf("ImageExists(nope) = %v, %v", ok, err)
 	}
 }
+
+// BridgeName is the interface Docker gives a user bridge network: br- and
+// the first 12 hex of its ID, which is what the egress @optin set holds.
+func TestBridgeName(t *testing.T) {
+	r, id := setup(t)
+	ctx := context.Background()
+	name := "hanrel-test-" + id
+	if err := r.EnsureNetwork(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.BridgeName(ctx, name)
+	if err != nil || got != "br-"+res.Network.ID[:12] {
+		t.Fatalf("BridgeName = %q, %v; network ID %s", got, err, res.Network.ID)
+	}
+	if _, err := r.BridgeName(ctx, "hanrel-test-missing-"+id); !cerrdefs.IsNotFound(err) {
+		t.Fatalf("missing network: err %v, want not found", err)
+	}
+}

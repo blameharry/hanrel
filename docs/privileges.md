@@ -214,7 +214,7 @@ Every refusal jumps to one `deny` chain: TCP gets a reset, so the caller
 fails at once (an ICMP error is a soft error to a connecting TCP socket, which
 retries the SYN), everything else `icmpx admin-prohibited`. Never `drop`.
 `@optin` is runtime only and is empty after every docker restart, which fails
-closed. (The chains are not named `fwd` and `in`: `fwd` is an nft keyword.)
+closed; hanrel serve fills it again at its next sync (below). (The chains are not named `fwd` and `in`: `fwd` is an nft keyword.)
 
 The table is loaded before dockerd starts, by a wrapper the rootless docker
 service runs in place of dockerd, so a container restarted by
@@ -283,7 +283,7 @@ is the Layer 1 limit above.
   Docker 28 ignores the variable (it never detaches).
 
 **hanrel serve fails closed.** hanrel serve gets **no new capability** for
-this. To check the table (and, later, manage `@optin`) it execs `nsenter` and
+this. To check the table and manage `@optin` it execs `nsenter` and
 `/usr/sbin/nft` (separate args, no shell, environment `PATH` only) as uid
 `hanrel` to enter its own rootless user and network namespaces, where it holds
 `CAP_NET_ADMIN` over that namespace only (`internal/egress`). It reads
@@ -305,6 +305,20 @@ deploy serving. Running containers keep running; `systemctl --user restart
 docker` reloads the table through the wrapper. On a rootful daemon
 (`--allow-rootful`, CI only) and on dev Macs serve does not check it and logs
 `INSECURE EGRESS`.
+
+**Private egress opt-in.** Right after each check (startup, every build,
+every container start) hanrel serve syncs `@optin` to the bridges of the
+projects that opted in (`hanrel project set NAME --private-egress=true`):
+the interface of the project network `hanrel-<name>`, `br-` plus the first
+12 hex of its Docker network ID. It adds and removes only names matching
+`^br-[0-9a-f]{12}$`, one `nft add element` or `nft delete element` per
+name, with the same `nsenter` and `nft` exec as the check; it never touches
+any other set, chain or rule. The check refuses a table whose `@optin`
+holds anything else (`docker0`, a wildcard), so a member hanrel would never
+add fails closed. `docker0` could not open private ranges anyway: build
+steps on it are rejected before the `@optin` rule. A project that opts out
+leaves `@optin` at the next sync; until then (no deploy, rollback or serve
+start since the toggle) its containers keep the previous setting.
 
 ## Outbound network
 

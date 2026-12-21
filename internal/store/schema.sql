@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS projects (
   repo_url   TEXT NOT NULL,
   branch     TEXT NOT NULL,
   port       INTEGER NOT NULL,
+  private_egress INTEGER NOT NULL DEFAULT 0, -- runtime opt-in to private ranges; migrate adds it to older databases
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS projects_team ON projects(team_id);

@@ -141,6 +141,35 @@ func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request, tok store.
 	writeJSON(w, http.StatusOK, out)
 }
 
+// updateProject sets the private egress opt-in. It reaches running
+// containers at the next egress sync (next deploy, rollback or restart).
+func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	var in struct {
+		PrivateEgress *bool `json:"privateEgress"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if in.PrivateEgress == nil {
+		writeErr(w, http.StatusBadRequest, "privateEgress: required")
+		return
+	}
+	if err := s.audit(r, tok, "projects:update", fmt.Sprintf("%s privateEgress=%t", p.Name, *in.PrivateEgress)); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	p, err := s.st.SetPrivateEgress(tok.TeamID, p.ID, *in.PrivateEgress)
+	if err != nil {
+		internal(w, "update project", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
 // background runs a prepared deploy under the server lifetime context, so a
 // client disconnect never cancels a build or a swap, but Shutdown does. It
 // returns false, starting nothing, once Shutdown has begun.

@@ -219,3 +219,40 @@ func TestCheckBadChildPID(t *testing.T) {
 		}
 	}
 }
+
+// Only br-<12 hex> names (hanrel's project bridges) may enter @optin:
+// docker0, where build steps run, never can. Bad names fail before any exec.
+func TestSyncOptInRejectsNames(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "dockerd-rootless")
+	write(t, filepath.Join(state, "child_pid"), "1")
+	for _, name := range []string{"docker0", "br-xyz", "br-0123456789abc", "br-0123456789AB", "br-*", "", "lo"} {
+		err := NS{StateDir: state}.SyncOptIn(context.Background(), []string{"br-0123456789ab", name})
+		if err == nil || errors.Is(err, ErrMissing) || !strings.Contains(err.Error(), "not a project bridge") {
+			t.Errorf("%q: err %v, want a name error before any nft call", name, err)
+		}
+	}
+}
+
+func TestOptInDiff(t *testing.T) {
+	add, del := optInDiff([]string{"br-aaaaaaaaaaaa", "br-bbbbbbbbbbbb"}, []string{"br-bbbbbbbbbbbb", "br-cccccccccccc", "br-cccccccccccc"})
+	if !slices.Equal(add, []string{"br-cccccccccccc"}) || !slices.Equal(del, []string{"br-aaaaaaaaaaaa"}) {
+		t.Fatalf("add %v del %v", add, del)
+	}
+	if add, del := optInDiff([]string{}, nil); len(add)+len(del) != 0 {
+		t.Fatalf("empty: add %v del %v", add, del)
+	}
+}
+
+// Check fails closed on an @optin member hanrel would never add.
+func TestParseRejectsBadOptIn(t *testing.T) {
+	ok, err := os.ReadFile("egress-table.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, elem := range []string{`"docker0"`, `"br-xyz"`, `"br-0123456789abc"`, `"br-*"`, `"br-0123456789ab", "eth0"`} {
+		live := strings.Replace(string(ok), `"type": "ifname",`, `"type": "ifname", "elem": [`+elem+`],`, 1)
+		if _, err := parse([]byte(live)); !errors.Is(err, ErrMissing) {
+			t.Errorf("optin %s: err %v, want ErrMissing", elem, err)
+		}
+	}
+}

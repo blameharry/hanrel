@@ -303,10 +303,16 @@ func netnsListener(t *testing.T, bind, port string) {
 // hardened path) on the test project bridge and returns its output.
 func runtimeProbe(t *testing.T, rt *runtime.Runtime, ts []target) string {
 	t.Helper()
+	return probeOn(t, rt, egressNet, ts)
+}
+
+// probeOn runs the probe like runtimeProbe, on network.
+func probeOn(t *testing.T, rt *runtime.Runtime, network string, ts []target) string {
+	t.Helper()
 	ctx := context.Background()
 	// sleep keeps it from being restarted (unless-stopped) while logs are read.
 	cmd := append([]string{"sh", "-c", probeScript + "exec sleep 600\n", "probe"}, targetArgs(ts)...)
-	c, err := rt.Run(ctx, runtime.RunSpec{Image: probeImage, Network: egressNet, Cmd: cmd, Labels: map[string]string{"hanrel.test": "egress"}})
+	c, err := rt.Run(ctx, runtime.RunSpec{Image: probeImage, Network: network, Cmd: cmd, Labels: map[string]string{"hanrel.test": "egress"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,14 +350,20 @@ func optin(t *testing.T, iface string) {
 	t.Cleanup(func() { _, _ = nft(t, "delete", "element", "inet", "hanrel_egress", "optin", "{ "+iface+" }") })
 }
 
-var counterRe = regexp.MustCompile(`counter packets \d+ bytes \d+`)
+var (
+	counterRe = regexp.MustCompile(`counter packets \d+ bytes \d+`)
+	// optinElemsRe is the elements line of @optin: runtime state that
+	// hanrel serve fills (project opt-ins), not part of the policy.
+	optinElemsRe = regexp.MustCompile(`(\tset optin \{\n\t\ttype ifname\n)\t\telements = \{[^}]*\}\n`)
+)
 
-// TestEgressTableStructure: the live table, counters aside, is exactly the
-// committed listing, so dropping a rule or a set element fails here even
-// where no probe covers it. Regenerate the listing only with a deliberate
-// change to install/egress/egress.nft.
+// TestEgressTableStructure: the live table, counters and @optin members
+// aside, is exactly the committed listing, so dropping a rule or a set
+// element fails here even where no probe covers it. Regenerate the listing
+// only with a deliberate change to install/egress/egress.nft.
 func TestEgressTableStructure(t *testing.T) {
 	got := counterRe.ReplaceAllString(mustNft(t, "list", "table", "inet", "hanrel_egress"), "counter")
+	got = optinElemsRe.ReplaceAllString(got, "$1")
 	want, err := os.ReadFile(filepath.Join("testdata", "egress-table.txt"))
 	if err != nil {
 		t.Fatal(err)

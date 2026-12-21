@@ -86,7 +86,8 @@ func BuildLogPath(dataDir, deployID string) string {
 	return filepath.Join(dataDir, "logs", deployID+".build.log")
 }
 
-func network(p store.Project) string { return "hanrel-" + p.Name }
+// Network is the bridge network a project's containers run on.
+func Network(p store.Project) string { return "hanrel-" + p.Name }
 
 func containerFor(p store.Project, dep store.Deploy) string { return "hanrel-" + p.Name + "-" + dep.ID }
 
@@ -326,7 +327,7 @@ func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (
 		return runtime.Container{}, err
 	}
 	env["PORT"] = strconv.Itoa(p.Port)
-	if err := d.Runner.EnsureNetwork(ctx, network(p)); err != nil {
+	if err := d.Runner.EnsureNetwork(ctx, Network(p)); err != nil {
 		return runtime.Container{}, err
 	}
 	if err := d.egress(ctx); err != nil {
@@ -336,7 +337,7 @@ func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (
 	return d.Runner.Run(ctx, runtime.RunSpec{
 		Name:    containerFor(p, dep),
 		Image:   dep.Image,
-		Network: network(p),
+		Network: Network(p),
 		Env:     env,
 		Port:    p.Port,
 		Labels:  map[string]string{"hanrel.deploy": dep.ID},

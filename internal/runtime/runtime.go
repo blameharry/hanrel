@@ -130,6 +130,20 @@ func (r *Runtime) EnsureNetwork(ctx context.Context, name string) error {
 	return nil
 }
 
+// BridgeName returns the host interface of a bridge network: br- and the
+// first 12 hex of its ID (hanrel never sets a custom bridge name). A missing
+// network returns Docker's not found error.
+func (r *Runtime) BridgeName(ctx context.Context, network string) (string, error) {
+	res, err := r.cli.NetworkInspect(ctx, network, client.NetworkInspectOptions{})
+	if err != nil {
+		return "", err
+	}
+	if len(res.Network.ID) < 12 {
+		return "", fmt.Errorf("network %s has a short ID %q", network, res.Network.ID)
+	}
+	return "br-" + res.Network.ID[:12], nil
+}
+
 // checkBridge returns nil if the network exists and uses the bridge driver.
 func (r *Runtime) checkBridge(ctx context.Context, name string) error {
 	res, err := r.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})

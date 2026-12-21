@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/caddyserver/certmagic"
+	cerrdefs "github.com/containerd/errdefs"
 
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/build"
@@ -79,11 +80,10 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	var egressCheck func(context.Context) error
 	required, warn := egressMode(goruntime.GOOS, rt.Rootless(), o.AllowRootful)
 	if required {
-		ns := egress.Default()
-		if err := ns.Check(ctx); err != nil {
+		egressCheck = egressSync(egress.Default(), st, rt)
+		if err := egressCheck(ctx); err != nil {
 			return fmt.Errorf("%w (see docs/privileges.md, Egress policy)", err)
 		}
-		egressCheck = ns.Check
 	} else {
 		slog.Warn("INSECURE EGRESS: " + warn)
 	}
@@ -202,6 +202,35 @@ func runtimeCheck(goos string, rootless bool, seccomp string, allowRootful bool)
 		return "--allow-rootful: " + what + ". User containers lose the rootless and seccomp isolation layers. Use this in CI only.", nil
 	}
 	return "", errors.New(what + "; hanrel requires rootless Docker with a seccomp profile (see docs/privileges.md), or --allow-rootful for CI")
+}
+
+// egressSync checks the egress table, then makes @optin hold the bridges
+// of every project that opted in to private ranges (a project whose network
+// does not exist yet has no bridge to add). It runs at startup and before
+// every build and container start, so a toggle takes effect at the next
+// deploy, rollback or restart.
+func egressSync(ns egress.NS, st *store.Store, rt *runtime.Runtime) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := ns.Check(ctx); err != nil {
+			return err
+		}
+		ps, err := st.PrivateEgressProjects()
+		if err != nil {
+			return fmt.Errorf("egress opt-in: %w", err)
+		}
+		bridges := []string{}
+		for _, p := range ps {
+			b, err := rt.BridgeName(ctx, deploy.Network(p))
+			if cerrdefs.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("egress opt-in: %w", err)
+			}
+			bridges = append(bridges, b)
+		}
+		return ns.SyncOptIn(ctx, bridges)
+	}
 }
 
 // egressMode decides whether serve requires the egress policy: only on Linux

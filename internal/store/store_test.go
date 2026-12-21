@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -218,4 +219,47 @@ func TestHasSealedData(t *testing.T) {
 	if got, err := s2.HasSealedData(); err != nil || !got {
 		t.Fatalf("env row: HasSealedData = %v, %v", got, err)
 	}
+}
+
+// A Phase 1 database (projects without private_egress) gains the column,
+// off, on Open; the opt-in is team scoped.
+func TestPrivateEgressMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hanrel.db")
+	old, err := sql.Open("sqlite", "file:"+path)
+	require(t, err == nil, "open raw: %v", err)
+	_, err = old.Exec(`CREATE TABLE teams (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE projects (id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id), name TEXT NOT NULL UNIQUE,
+  repo_url TEXT NOT NULL, branch TEXT NOT NULL, port INTEGER NOT NULL, created_at INTEGER NOT NULL);
+INSERT INTO teams VALUES ('default', 'default', 1);
+INSERT INTO projects VALUES ('p_old', 'default', 'old', 'https://github.com/a/b', 'main', 3000, 1);`)
+	require(t, err == nil, "phase 1 schema: %v", err)
+	require(t, old.Close() == nil, "close raw")
+
+	s, err := Open(path)
+	require(t, err == nil, "open: %v", err)
+	t.Cleanup(func() { _ = s.Close() })
+	p, err := s.GetProject(DefaultTeam, "old")
+	require(t, err == nil && !p.PrivateEgress, "migrated project: %+v %v", p, err)
+	ps, err := s.PrivateEgressProjects()
+	require(t, err == nil && len(ps) == 0, "none opted in: %v %v", ps, err)
+
+	p, err = s.SetPrivateEgress(DefaultTeam, "old", true)
+	require(t, err == nil && p.PrivateEgress && p.Name == "old", "set: %+v %v", p, err)
+	teamB, err := s.CreateTeam("b")
+	require(t, err == nil, "team: %v", err)
+	_, err = s.SetPrivateEgress(teamB, "old", false)
+	require(t, errors.Is(err, ErrNotFound), "team B: %v", err)
+	_, err = s.SetPrivateEgress(teamB, "p_old", false)
+	require(t, errors.Is(err, ErrNotFound), "team B by id: %v", err)
+	ps, err = s.PrivateEgressProjects()
+	require(t, err == nil && len(ps) == 1 && ps[0].ID == "p_old", "opted in: %v %v", ps, err)
+
+	// Reopening an already migrated database is a no-op.
+	require(t, s.Close() == nil, "close")
+	s, err = Open(path)
+	require(t, err == nil, "reopen: %v", err)
+	p, err = s.GetProject(DefaultTeam, "p_old")
+	require(t, err == nil && p.PrivateEgress, "after reopen: %+v %v", p, err)
+	p, err = s.SetPrivateEgress(DefaultTeam, "p_old", false)
+	require(t, err == nil && !p.PrivateEgress, "unset: %+v %v", p, err)
 }

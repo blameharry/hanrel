@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -150,4 +151,91 @@ func TestEgressCheckDockerdNetns(t *testing.T) {
 		t.Fatalf("dockerd outside the checked namespace: err %v", err)
 	}
 	t.Logf("refused: %v", err)
+}
+
+// optinMembers lists @optin's elements.
+func optinMembers(t *testing.T) string {
+	t.Helper()
+	out := mustNft(t, "list", "set", "inet", "hanrel_egress", "optin")
+	if m := regexp.MustCompile(`elements = \{([^}]*)\}`).FindStringSubmatch(out); m != nil {
+		return strings.Join(strings.Fields(strings.NewReplacer(",", " ", `"`, "").Replace(m[1])), " ")
+	}
+	return ""
+}
+
+// TestEgressOptIn drives the opt-in through the API: a private project's
+// containers reach a private address that is not the host's (TCP and UDP),
+// while cloud metadata and the host itself stay blocked; another project's
+// network and a build step (docker0) still see private ranges blocked; set
+// back to false, the next deploy takes the bridge out of @optin again.
+func TestEgressOptIn(t *testing.T) {
+	dir := t.TempDir()
+	h, out, stopServe := startServe(t, dir)
+	t.Cleanup(func() { _ = stopServe() })
+	lines := strings.Split(out.String(), "\n")
+	if len(lines) < 2 || !strings.HasPrefix(lines[0], "Admin token") {
+		t.Fatalf("serve printed no bootstrap token: %q", out.String())
+	}
+	h.token = lines[1]
+	var p store.Project
+	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t), "port": 3000}, &p)
+	t.Cleanup(func() {
+		_ = stopServe() // cleanup reads serve's store: stop it first
+		cleanup(t, dir, p.ID)
+		_, _ = nft(t, "flush", "set", "inet", "hanrel_egress", "optin")
+	})
+	h.setEnv(t, "VERSION", "1")
+	rt := newRuntime(t)
+	ip, nonhost := env(t, "EGRESS_PRIVATE_IP"), env(t, "EGRESS_NONHOST_IP")
+	private := []target{
+		{"tcp:" + nonhost + ":18080", true},
+		{"udp:" + nonhost + ":18082", true},
+		{"tcp:169.254.169.254:80", false},
+		{"tcp:" + ip + ":18080", false}, // this host: Layer 2 (host-egress.nft)
+		{"https://github.com/", true},
+	}
+	blocked := []target{
+		{"tcp:" + nonhost + ":18080", false},
+		{"udp:" + nonhost + ":18082", false},
+		{"tcp:169.254.169.254:80", false},
+		{"tcp:" + ip + ":18080", false},
+		{"https://github.com/", true},
+	}
+
+	h.call(t, "PATCH", "/api/projects/"+project, map[string]bool{"privateEgress": true}, &p)
+	if !p.PrivateEgress {
+		t.Fatalf("PATCH returned %+v", p)
+	}
+	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
+	expectVersion(t, h, "version=1")
+	br, err := rt.BridgeName(context.Background(), "hanrel-"+project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := optinMembers(t); got != br {
+		t.Fatalf("@optin = %q, want %s", got, br)
+	}
+	checkProbe(t, probeOn(t, rt, "hanrel-"+project, private), private)
+
+	// Another project's network, and a build step while app is opted in.
+	projectNet(t, rt)
+	checkProbe(t, runtimeProbe(t, rt, blocked), blocked)
+	checkProbe(t, buildProbe(t, "optinapi", blocked), blocked)
+	// The golden table check ignores the member.
+	TestEgressTableStructure(t)
+
+	h.call(t, "PATCH", "/api/projects/"+project, map[string]bool{"privateEgress": false}, &p)
+	if p.PrivateEgress {
+		t.Fatalf("PATCH returned %+v", p)
+	}
+	h.setEnv(t, "VERSION", "2")
+	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
+	expectVersion(t, h, "version=2")
+	if got := optinMembers(t); got != "" {
+		t.Fatalf("@optin after opting out = %q", got)
+	}
+	checkProbe(t, probeOn(t, rt, "hanrel-"+project, blocked), blocked)
+	if err := stopServe(); err != nil {
+		t.Fatalf("stop serve: %v", err)
+	}
 }

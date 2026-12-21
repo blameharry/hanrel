@@ -41,6 +41,7 @@ The client commands live in the same binary. They read `HANREL_URL` (default `ht
 export HANREL_TOKEN=<admin token>
 hanrel project create myapp --repo https://github.com/you/myapp.git [--branch main] [--port 3000]
 hanrel project list
+hanrel project set myapp --private-egress=true|false
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
@@ -57,6 +58,19 @@ hanrel audit
 
 Deploys are immutable: each one keeps a sealed snapshot of the env at deploy time. Env changes apply to the next deploy only, and a rollback restores the old image together with its env.
 
+## Private network egress
+
+By default a project's containers and every build reach the public internet only: private ranges (your VPC, other hosts on your LAN), cloud metadata and the host itself are refused. A project that needs a private database or service can opt in:
+
+```sh
+hanrel project set myapp --private-egress=true
+# warning: myapp's containers can now reach private network ranges (your VPC and other hosts). Cloud metadata and this host stay blocked, and builds stay blocked.
+```
+
+- Only the project's running containers gain private ranges (RFC 1918, CGNAT and the other reserved IPv4 ranges). Cloud metadata (`169.254.0.0/16`, Azure WireServer), the host's own addresses and loopback stay blocked, and so does every build, including this project's: build steps run on `docker0`, which the policy never lets opt in.
+- The change reaches running containers at the next egress sync: the next deploy or rollback of any project, or the next `hanrel serve` start. `--private-egress=false` takes the project back out the same way.
+- The toggle is `PATCH /api/projects/{name}` with `{"privateEgress": true}`, needs `projects:update`, and is audited as `projects:update` with the target `<name> privateEgress=<bool>`.
+
 ## Tokens and scopes
 
 Every API request carries `Authorization: Bearer <token>`. A token belongs to one team, optionally to one project, and holds a list of actions:
@@ -65,6 +79,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 |---|---|
 | `projects:create` | create projects (team wide tokens only) |
 | `projects:read` | list projects |
+| `projects:update` | change project settings (private egress) |
 | `deploys:create` | deploy a project |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
@@ -76,7 +91,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
-- Project creation, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
+- Project creation and updates, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
 
 ## Zero config builds
 

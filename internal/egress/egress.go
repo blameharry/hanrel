@@ -15,6 +15,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -64,10 +66,77 @@ func (n NS) Check(ctx context.Context) error {
 	return err
 }
 
+// bridgeRe is a Docker user bridge interface: br- and 12 hex of the
+// network ID. docker0, where build steps run, never matches.
+var bridgeRe = regexp.MustCompile(`^br-[0-9a-f]{12}$`)
+
+// SyncOptIn makes @optin hold exactly bridges, the interfaces of the
+// projects that opted in to private ranges. Every name must be a project
+// bridge (br-<12 hex>), so docker0 can never enter it. It reads the current
+// members (refusing a table that is not install/egress/egress.nft), then
+// adds and deletes one element per nft call.
+func (n NS) SyncOptIn(ctx context.Context, bridges []string) error {
+	for _, b := range bridges {
+		if !bridgeRe.MatchString(b) {
+			return fmt.Errorf("egress opt-in: %q is not a project bridge (br-<12 hex>)", b)
+		}
+	}
+	child, err := readPID(filepath.Join(n.StateDir, "child_pid"))
+	if err != nil {
+		return err
+	}
+	j, err := n.list(ctx, child)
+	if err != nil {
+		return err
+	}
+	current, err := parse(j)
+	if err != nil {
+		return err
+	}
+	add, del := optInDiff(current, bridges)
+	for _, b := range add {
+		if _, err := n.nft(ctx, child, "add", "element", "inet", table, "optin", "{ "+b+" }"); err != nil {
+			return err
+		}
+	}
+	for _, b := range del {
+		if _, err := n.nft(ctx, child, "delete", "element", "inet", table, "optin", "{ "+b+" }"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// optInDiff returns the names in want but not in current, and the ones in
+// current but not in want, each sorted and without duplicates.
+// ponytail: O(n*m) scans, fine for tens of projects; use maps if a host
+// ever runs thousands.
+func optInDiff(current, want []string) (add, del []string) {
+	for _, b := range want {
+		if !slices.Contains(current, b) && !slices.Contains(add, b) {
+			add = append(add, b)
+		}
+	}
+	for _, b := range current {
+		if !slices.Contains(want, b) && !slices.Contains(del, b) {
+			del = append(del, b)
+		}
+	}
+	slices.Sort(add)
+	slices.Sort(del)
+	return add, del
+}
+
 // list runs nft -j list table inet hanrel_egress in the rootless namespaces
 // of the rootlesskit child pid.
 func (n NS) list(ctx context.Context, pid string) ([]byte, error) {
-	args, err := nftArgs(n.StateDir, pid, "-j", "list", "table", "inet", table)
+	return n.nft(ctx, pid, "-j", "list", "table", "inet", table)
+}
+
+// nft runs /usr/sbin/nft with args in the rootless namespaces of the
+// rootlesskit child pid. Errors wrap ErrMissing.
+func (n NS) nft(ctx context.Context, pid string, nftArgv ...string) ([]byte, error) {
+	args, err := nftArgs(n.StateDir, pid, nftArgv...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrMissing, err)
 	}
@@ -81,7 +150,7 @@ func (n NS) list(ctx context.Context, pid string) ([]byte, error) {
 		if errors.As(err, &ee) {
 			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
 		}
-		return nil, fmt.Errorf("%w: nft list table inet %s: %v", ErrMissing, table, err)
+		return nil, fmt.Errorf("%w: nft %s: %v", ErrMissing, strings.Join(nftArgv, " "), err)
 	}
 	return out, nil
 }
@@ -182,7 +251,8 @@ var expected []byte
 // parse requires the listing to equal expected, apart from handles, counter
 // values and the members of @optin (runtime state), so a flushed table, a
 // dropped rule or a dropped set element all fail closed. It returns the
-// bridges in @optin.
+// bridges in @optin, each of which must be a project bridge (br-<12 hex>):
+// anything else (docker0, a wildcard) was not put there by hanrel.
 func parse(j []byte) (optin []string, err error) {
 	want, _, err := canonical(expected)
 	if err != nil {
@@ -224,7 +294,7 @@ func canonical(j []byte) (objs []string, optin []string, err error) {
 			elems, _ := set["elem"].([]any)
 			for _, e := range elems {
 				s, ok := e.(string)
-				if !ok {
+				if !ok || !bridgeRe.MatchString(s) {
 					return nil, nil, fmt.Errorf("%w: optin element %v", ErrMissing, e)
 				}
 				optin = append(optin, s)
