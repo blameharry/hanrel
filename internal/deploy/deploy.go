@@ -64,6 +64,10 @@ type Deployer struct {
 	BaseDomain, DataDir string
 	DrainDelay          time.Duration // 2s in serve; 0 in unit tests (old container stopped synchronously)
 	BuildTimeout        time.Duration // 0 means 30 minutes
+	// Egress checks the egress policy before every build and every
+	// container start (deploys, rollbacks, Restore); an error refuses them.
+	// nil skips it: dev Macs and --allow-rootful CI.
+	Egress func(ctx context.Context) error
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
@@ -230,6 +234,9 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		return d.fail(dep, "env", err, nil)
 	}
 	if dep.Status == "building" {
+		if err := d.egress(ctx); err != nil {
+			return d.fail(dep, "egress", err, vals)
+		}
 		res, err := d.build(ctx, p, dep, vals)
 		if err != nil {
 			return d.fail(dep, "build", err, vals)
@@ -289,7 +296,15 @@ func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte)
 	return dep, errors.New(msg)
 }
 
-// run decrypts dep's env snapshot, ensures the project network, and starts dep's container.
+func (d *Deployer) egress(ctx context.Context) error {
+	if d.Egress == nil {
+		return nil
+	}
+	return d.Egress(ctx)
+}
+
+// run decrypts dep's env snapshot, ensures the project network, checks the
+// egress policy, and starts dep's container.
 func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (runtime.Container, error) {
 	env, err := d.open(dep.Env)
 	if err != nil {
@@ -298,6 +313,9 @@ func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (
 	env["PORT"] = strconv.Itoa(p.Port)
 	if err := d.Runner.EnsureNetwork(ctx, network(p)); err != nil {
 		return runtime.Container{}, err
+	}
+	if err := d.egress(ctx); err != nil {
+		return runtime.Container{}, fmt.Errorf("egress: %w", err)
 	}
 	// Limits and CapAdd stay unset: the runtime applies DefaultLimits and drops every capability.
 	return d.Runner.Run(ctx, runtime.RunSpec{

@@ -226,11 +226,32 @@ is the Layer 1 limit above.
   BuildKit garbage collection (`defaultKeepStorage` 20GB), the containerd
   image store and the crun runtime.
 
-hanrel serve gets **no new capability** for this. To check the table and
-manage `@optin` it runs `nsenter` and `nft` (separate args, no shell) as uid
+- **`hanrel-egress.conf`** also sets
+  `DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false`. Docker 29 detaches the
+  network namespace by default, which leaves dockerd outside the namespace
+  the table is loaded into, so its own fetches would skip `egress_out`.
+  Docker 28 ignores the variable (it never detaches).
+
+**hanrel serve fails closed.** hanrel serve gets **no new capability** for
+this. To check the table (and, later, manage `@optin`) it execs `nsenter` and
+`/usr/sbin/nft` (separate args, no shell, environment `PATH` only) as uid
 `hanrel` to enter its own rootless user and network namespaces, where it holds
-`CAP_NET_ADMIN` over that namespace only. It reads
-`$XDG_RUNTIME_DIR/dockerd-rootless/{child_pid,netns}`.
+`CAP_NET_ADMIN` over that namespace only (`internal/egress`). It reads
+`$XDG_RUNTIME_DIR/dockerd-rootless/child_pid` (and `netns` when rootlesskit
+detaches it) and `$XDG_RUNTIME_DIR/docker.pid`, and stats the
+`/proc/<pid>/ns/net` of the rootlesskit child and of dockerd. On Linux with a
+rootless daemon it requires that dockerd is in the namespace that holds the
+table, and that `table inet hanrel_egress` there has the comment
+`hanrel-egress v1`, the chains `egress_fwd`, `egress_in` and `egress_out`,
+and the set `optin`. It checks this once at startup and refuses to start
+without it, then again before every build and every container start
+(deploys, rollbacks, restoring live deploys after a restart). A missing table
+(a docker restart outside the wrapper, a flush) fails the build or deploy
+with `egress policy is not loaded`, starts nothing, and leaves the live
+deploy serving. Running containers keep running; `systemctl --user restart
+docker` reloads the table through the wrapper. On a rootful daemon
+(`--allow-rootful`, CI only) and on dev Macs serve does not check it and logs
+`INSECURE EGRESS`.
 
 ## Outbound network
 

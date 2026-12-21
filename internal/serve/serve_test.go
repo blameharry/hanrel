@@ -122,3 +122,25 @@ func TestMissingKeyWithSealedData(t *testing.T) {
 		t.Fatalf("fresh key: %d bytes, %v", len(key), err)
 	}
 }
+
+func TestEgressModes(t *testing.T) {
+	for _, c := range []struct {
+		goos                   string
+		rootless, allowRootful bool
+		required               bool
+	}{
+		{"linux", true, false, true},
+		{"linux", true, true, true}, // the rootless CI job runs serve with AllowRootful
+		{"linux", false, true, false},
+		{"darwin", false, false, false},
+		{"darwin", true, false, false},
+	} {
+		required, warn := egressMode(c.goos, c.rootless, c.allowRootful)
+		if required != c.required || (warn == "") != c.required {
+			t.Errorf("%+v: required %v, warning %q", c, required, warn)
+		}
+		if !required && !strings.Contains(warn, "egress policy is not enforced") {
+			t.Errorf("%+v: warning %q", c, warn)
+		}
+	}
+}

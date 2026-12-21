@@ -101,8 +101,9 @@ jobs:
       - name: Build the e2e test binary (egress proof and end to end)
         run: go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
       # The setup script started the egress fixtures and wrote their
-      # addresses to /etc/hanrel-ci.env. TestEgressHostFloor runs last: it
-      # deletes the Layer 1 table and restarts docker.
+      # addresses to /etc/hanrel-ci.env. TestEgressHostFloor and
+      # TestEgressFailClosed delete the Layer 1 table and restart docker
+      # (also on failure), so the tests after them see it loaded again.
       - name: Egress proof and end to end as hanrel
         run: |
           mkdir -p /tmp/e2e

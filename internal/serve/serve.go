@@ -22,6 +22,7 @@ import (
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/egress"
 	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/secrets"
@@ -75,6 +76,17 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	if warn != "" {
 		slog.Warn("INSECURE RUNTIME: " + warn)
 	}
+	var egressCheck func(context.Context) error
+	required, warn := egressMode(goruntime.GOOS, rt.Rootless(), o.AllowRootful)
+	if required {
+		ns := egress.Default()
+		if err := ns.Check(ctx); err != nil {
+			return fmt.Errorf("%w (see docs/privileges.md, Egress policy)", err)
+		}
+		egressCheck = ns.Check
+	} else {
+		slog.Warn("INSECURE EGRESS: " + warn)
+	}
 	if err := bootstrapToken(st, out); err != nil {
 		return err
 	}
@@ -89,6 +101,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		BaseDomain: o.BaseDomain,
 		DataDir:    o.DataDir,
 		DrainDelay: 2 * time.Second,
+		Egress:     egressCheck,
 	}
 
 	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, TLS: o.TLS, Email: o.Email, DataDir: o.DataDir}
@@ -189,6 +202,21 @@ func runtimeCheck(goos string, rootless bool, seccomp string, allowRootful bool)
 		return "--allow-rootful: " + what + ". User containers lose the rootless and seccomp isolation layers. Use this in CI only.", nil
 	}
 	return "", errors.New(what + "; hanrel requires rootless Docker with a seccomp profile (see docs/privileges.md), or --allow-rootful for CI")
+}
+
+// egressMode decides whether serve requires the egress policy: only on Linux
+// with a rootless daemon, where install/egress loads it. A rootful daemon
+// (--allow-rootful, CI only) and dev Macs run without it, with a warning.
+func egressMode(goos string, rootless, allowRootful bool) (required bool, warning string) {
+	switch {
+	case goos == "linux" && rootless:
+		return true, ""
+	case goos != "linux":
+		return false, "the egress policy is not enforced on " + goos + ": builds and containers can reach cloud metadata and private networks. Development only."
+	case allowRootful:
+		return false, "--allow-rootful: the egress policy is not enforced: builds and containers can reach cloud metadata and private networks. Use this in CI only."
+	}
+	return false, "the egress policy is not enforced: the Docker daemon is not rootless"
 }
 
 // bootstrapToken creates a default team token with every action when no valid

@@ -654,3 +654,78 @@ func TestDeployPassesBuildEnv(t *testing.T) {
 		t.Fatal("secrets hash does not match the env")
 	}
 }
+
+var errNoEgress = errors.New("egress policy is not loaded: test")
+
+// A missing egress table refuses builds and container starts; the live
+// deploy keeps serving.
+func TestEgressRefusesBuildAndRun(t *testing.T) {
+	e := setup(t)
+	var calls int
+	e.d.Egress = func(context.Context) error { calls++; return nil }
+	d1 := deployOK(t, e)
+	if calls != 2 { // before the build and before the container start
+		t.Fatalf("egress checked %d times, want 2", calls)
+	}
+	builds, specs := len(e.b.Requests()), len(e.r.Specs())
+	e.d.Egress = func(context.Context) error { return errNoEgress }
+
+	d2, err := e.d.Deploy(context.Background(), e.p.ID, "main")
+	if err == nil || !strings.Contains(err.Error(), "egress") {
+		t.Fatalf("deploy err = %v", err)
+	}
+	if got := status(t, e, d2.ID); got.Status != "failed" || !strings.HasPrefix(got.Error, "egress: ") {
+		t.Fatalf("stored = %+v", got)
+	}
+	if n := len(e.b.Requests()); n != builds {
+		t.Fatalf("builder saw %d new requests", n-builds)
+	}
+	rb, err := e.d.Rollback(context.Background(), d1.ID)
+	if err == nil || !strings.Contains(err.Error(), "egress") {
+		t.Fatalf("rollback err = %v", err)
+	}
+	if got := status(t, e, rb.ID); got.Status != "failed" || got.ContainerID != "" {
+		t.Fatalf("rollback stored = %+v", got)
+	}
+	if n := len(e.r.Specs()); n != specs {
+		t.Fatalf("runner started %d new containers", n-specs)
+	}
+	if got := status(t, e, d1.ID); got.Status != "live" {
+		t.Fatalf("d1 = %+v", got)
+	}
+	if s := served(t, e.d.Router, e.host); s != containerName(d1) {
+		t.Fatalf("route serves %q", s)
+	}
+	if run := e.r.Running(); len(run) != 1 {
+		t.Fatalf("running = %v", run)
+	}
+}
+
+// orderRunner records EnsureNetwork and Run in one log with the egress checks.
+type orderRunner struct {
+	*deploytest.Runner
+	log *[]string
+}
+
+func (o orderRunner) EnsureNetwork(ctx context.Context, name string) error {
+	*o.log = append(*o.log, "network")
+	return o.Runner.EnsureNetwork(ctx, name)
+}
+
+func (o orderRunner) Run(ctx context.Context, s runtime.RunSpec) (runtime.Container, error) {
+	*o.log = append(*o.log, "run")
+	return o.Runner.Run(ctx, s)
+}
+
+// The start time check runs after EnsureNetwork (a new bridge exists by
+// then) and right before Run.
+func TestEgressCalledAfterNetwork(t *testing.T) {
+	e := setup(t)
+	var log []string
+	e.d.Runner = orderRunner{Runner: e.r, log: &log}
+	e.d.Egress = func(context.Context) error { log = append(log, "egress"); return nil }
+	deployOK(t, e)
+	if want := []string{"egress", "network", "egress", "run"}; !slices.Equal(log, want) {
+		t.Fatalf("order = %v, want %v", log, want)
+	}
+}
