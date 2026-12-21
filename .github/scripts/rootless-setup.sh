@@ -6,6 +6,8 @@ set -eu
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 export DEBIAN_FRONTEND=noninteractive
+# A stalled mirror once hung apt-get update for 14 min; fail fast and retry.
+printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' >/etc/apt/apt.conf.d/80hanrel-ci-timeouts
 
 ver=$(dpkg-query -W -f '${Version}' docker-ce)
 echo "docker-ce $ver"
