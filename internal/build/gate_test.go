@@ -51,13 +51,13 @@ func TestRailpackGate(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	const planner = "hanrel-gate/planner:test"
 	var nodePlan []byte
 	ok := t.Run("planner", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), plannerDockerfile, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		const planner = "hanrel-gate/planner:test"
 		if out, err := dockerCmd(ctx, "buildx", "build", "--builder", "default", "--load", "--provenance=false", "-t", planner, dir); err != nil {
 			t.Fatalf("build planner: %v\n%s", err, out)
 		}
@@ -101,6 +101,36 @@ func TestRailpackGate(t *testing.T) {
 				nodePlan = plan
 				t.Logf("node plan:\n%s", plan)
 			}
+		}
+	})
+	// Fail closed on a mise the image did not check: if railpack ever
+	// expects another mise version than the one baked in (a railpack bump
+	// without a mise bump), it silently downloads an unchecked mise, and
+	// with network the planner still passes. Offline, the baked binary must
+	// be the one that runs (and fails on version lookup); a download
+	// attempt fails with "failed to ensure mise is installed".
+	ok = ok && t.Run("mise-baked", func(t *testing.T) {
+		m := regexp.MustCompile(`(?m)^ARG MISE_VERSION=(\S+)$`).FindSubmatch(plannerDockerfile)
+		if m == nil {
+			t.Fatal("planner Dockerfile has no ARG MISE_VERSION")
+		}
+		out := t.TempDir()
+		if err := os.Chmod(out, 0o777); err != nil { //nolint:gosec // the container's subuid must write here
+			t.Fatal(err)
+		}
+		pctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+		log, err := dockerCmd(pctx, "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+			"-v", filepath.Join(fixtures, "python")+":/src:ro", "-v", out+":/out",
+			planner, "prepare", "/src", "--plan-out", "/out/plan.json", "--info-out", "/out/info.json")
+		if err == nil {
+			t.Fatalf("offline prepare succeeded, expected mise's network error:\n%s", log)
+		}
+		if strings.Contains(log, "failed to ensure mise is installed") {
+			t.Fatalf("railpack tried to download its own mise; the baked mise-%s is not the version it expects:\n%s", m[1], log)
+		}
+		if want := "failed to run mise command '/tmp/railpack/mise/mise-" + string(m[1]) + " "; !strings.Contains(log, want) {
+			t.Fatalf("offline prepare did not run the baked mise (want %q):\n%s", want, log)
 		}
 	})
 	if !ok || nodePlan == nil {
