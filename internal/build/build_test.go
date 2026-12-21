@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -406,9 +407,15 @@ func TestWarmRebuildUsesCache(t *testing.T) {
 // progress prints "#9 [deps 4/4] RUN ... npm ci" and later "#9 CACHED".
 func installCached(t *testing.T, log string) bool {
 	t.Helper()
-	step := regexp.MustCompile(`(?m)^(#\d+) \[deps \d+/\d+\] RUN .*npm ci$`).FindStringSubmatch(log)
+	return stepCached(t, log, "deps", "npm ci")
+}
+
+// stepCached reports whether the RUN step in stage ending in cmd was CACHED.
+func stepCached(t *testing.T, log, stage, cmd string) bool {
+	t.Helper()
+	step := regexp.MustCompile(`(?m)^(#\d+) \[` + stage + ` \d+/\d+\] RUN .*` + regexp.QuoteMeta(cmd) + `$`).FindStringSubmatch(log)
 	if step == nil {
-		t.Fatalf("no npm ci step in the build log:\n%s", log)
+		t.Fatalf("no %q step in the build log:\n%s", cmd, log)
 	}
 	return strings.Contains(log, "\n"+step[1]+" CACHED\n")
 }
@@ -429,6 +436,161 @@ func TestCacheKeyIsolatesInstallLayer(t *testing.T) {
 	}
 	buildWith("t-" + randHex(t))
 	if log := buildWith("t-" + randHex(t)); installCached(t, log) {
+		t.Errorf("a second cache key reused the first key's install layer:\n%s", log)
+	}
+}
+
+const buildSecret = "buildsecretvalue"
+
+// buildStatic builds the fixture repo at dir and returns the build log.
+func buildStatic(t *testing.T, dir, img, key string, env map[string]string) (string, error) {
+	t.Helper()
+	var log bytes.Buffer
+	b := &build.Builder{AllowLocal: true}
+	_, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: key, SecretsHash: randHex(t), Env: env, Log: &log})
+	return log.String(), err
+}
+
+// serveStatic runs img with PORT=3000, as deploy does, and returns a GET helper.
+func serveStatic(t *testing.T, img string) func(path string) (int, string) {
+	t.Helper()
+	rt, err := runtime.New(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctr, err := rt.Run(t.Context(), runtime.RunSpec{Name: "hanrel-buildtest-" + randHex(t), Image: img, Port: 3000, Env: map[string]string{"PORT": "3000"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Stop(context.Background(), ctr.ID) })
+	if err := rt.WaitHealthy(t.Context(), ctr.Addr, time.Minute); err != nil {
+		out, _ := exec.Command("docker", "logs", ctr.ID).CombinedOutput() //nolint:gosec // G204: container ID from the runtime.
+		t.Fatalf("%v\n%s", err, out)
+	}
+	return func(path string) (int, string) {
+		t.Helper()
+		resp, err := http.Get("http://" + ctr.Addr + path) //nolint:gosec // G107: loopback address of the test container.
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		if v := resp.Header.Get("Server"); v != "nginx" {
+			t.Errorf("GET %s: Server %q, want bare nginx (server_tokens off)", path, v)
+		}
+		return resp.StatusCode, string(body)
+	}
+}
+
+func TestDetectBuildViteSPA(t *testing.T) {
+	dir := fixtureRepo(t, "vite-spa")
+	emptyTmp(t)
+	img := tag(t)
+	if log, err := buildStatic(t, dir, img, "t-"+randHex(t), map[string]string{"BUILD_SECRET": buildSecret}); err != nil {
+		t.Fatalf("Build: %v\n%s", err, log)
+	}
+	if u := run(t, "", "docker", "image", "inspect", "-f", "{{.Config.User}}", img); u != "101" {
+		t.Errorf("image user %q, want nginx-unprivileged's 101", u)
+	}
+	get := serveStatic(t, img)
+	code, index := get("/")
+	if code != 200 || !strings.Contains(index, "hello vite") {
+		t.Fatalf("GET /: %d %s", code, index)
+	}
+	if code, body := get("/some/deep/route"); code != 200 || body != index {
+		t.Fatalf("GET /some/deep/route: %d %s, want the index.html body", code, body)
+	}
+	if code, body := get("/secret-ok.txt"); code != 200 || body != "ok\n" {
+		t.Fatalf("GET /secret-ok.txt: %d %q", code, body)
+	}
+}
+
+func TestStaticBuildSecret(t *testing.T) {
+	dir := fixtureRepo(t, "vite-spa")
+	img := tag(t)
+	log, err := buildStatic(t, dir, img, "t-"+randHex(t), map[string]string{"BUILD_SECRET": buildSecret})
+	if err != nil {
+		t.Fatalf("Build: %v\n%s", err, log)
+	}
+	if strings.Contains(log, buildSecret) {
+		t.Error("build log contains the secret")
+	}
+	cmd := exec.Command("docker", "image", "save", img) //nolint:gosec // G204: tag is random hex from tag().
+	var saved bytes.Buffer
+	cmd.Stdout = &saved
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(saved.Bytes(), []byte(buildSecret)) {
+		t.Error("docker image save output contains the secret")
+	}
+	if h := run(t, "", "docker", "history", "--no-trunc", img); strings.Contains(h, buildSecret) {
+		t.Error("image history contains the secret")
+	}
+	// The fixture's build script exits 1 without the secret, so this proves
+	// the secret is what reached the build.
+	if log, err := buildStatic(t, dir, tag(t), "t-"+randHex(t), nil); err == nil {
+		t.Fatalf("build without BUILD_SECRET succeeded:\n%s", log)
+	}
+}
+
+func TestDetectBuildPlainStatic(t *testing.T) {
+	dir := fixtureRepo(t, "plain-static")
+	// A symlink to a dotfile must not serve it under another name.
+	if err := os.Symlink(".env", filepath.Join(dir, "env.txt")); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, dir)
+	if ls := strings.Fields(run(t, dir, "git", "ls-files")); !slices.Contains(ls, ".env") || !slices.Contains(ls, ".hidden") {
+		t.Fatalf("fixture dotfiles not committed (a global gitignore?): %v", ls)
+	}
+	emptyTmp(t)
+	img := tag(t)
+	if log, err := buildStatic(t, dir, img, "t-"+randHex(t), nil); err != nil {
+		t.Fatalf("Build: %v\n%s", err, log)
+	}
+	get := serveStatic(t, img)
+	if code, body := get("/"); code != 200 || !strings.Contains(body, "hello static") {
+		t.Fatalf("GET /: %d %s", code, body)
+	}
+	for _, p := range []string{"/.git/HEAD", "/.env", "/.hidden", "/%2eenv", "/sub/../.env"} {
+		if code, body := get(p); code != 404 {
+			t.Errorf("GET %s: %d %q, want 404", p, code, body)
+		}
+	}
+	// disable_symlinks refuses it, so try_files falls back to index.html.
+	if code, body := get("/env.txt"); strings.Contains(body, "X=1") {
+		t.Errorf("GET /env.txt (symlink to .env) served the dotfile: %d %q", code, body)
+	}
+	ls := strings.Fields(run(t, "", "docker", "run", "--rm", "--entrypoint", "ls", img, "-a", "/usr/share/nginx/html"))
+	if slices.Contains(ls, ".git") || !slices.Contains(ls, ".env") || !slices.Contains(ls, "env.txt") {
+		t.Errorf("image must have .env and env.txt (so the 404s above mean something) and no .git: %v", ls)
+	}
+}
+
+// The static template's install layer is keyed by project too (see
+// TestCacheKeyIsolatesInstallLayer).
+func TestStaticCacheKeyIsolatesInstallLayer(t *testing.T) {
+	dir := fixtureRepo(t, "vite-spa")
+	img := tag(t)
+	env := map[string]string{"BUILD_SECRET": buildSecret}
+	key := "t-" + randHex(t)
+	if log, err := buildStatic(t, dir, img, key, env); err != nil {
+		t.Fatalf("Build: %v\n%s", err, log)
+	}
+	// Same key again: cached, so the check below is not vacuous.
+	log, err := buildStatic(t, dir, img, key, env)
+	if err != nil {
+		t.Fatalf("Build: %v\n%s", err, log)
+	}
+	if !stepCached(t, log, "build", "yarn install --frozen-lockfile") {
+		t.Errorf("same key did not reuse its install layer:\n%s", log)
+	}
+	log, err = buildStatic(t, dir, img, "t-"+randHex(t), env)
+	if err != nil {
+		t.Fatalf("Build: %v\n%s", err, log)
+	}
+	if stepCached(t, log, "build", "yarn install --frozen-lockfile") {
 		t.Errorf("a second cache key reused the first key's install layer:\n%s", log)
 	}
 }

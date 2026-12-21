@@ -62,16 +62,23 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 			return nil, err
 		}
 	}
+	var name string
+	switch {
+	case d.Kind == KindNext:
+		name = "next.Dockerfile.tmpl"
+	case d.Kind == KindStatic && !d.Build:
+		// Plain static: no package manager, no node stage.
+		var buf bytes.Buffer
+		err := dockerfiles.ExecuteTemplate(&buf, "static.Dockerfile.tmpl", map[string]any{"Nginx": nginxImage})
+		return buf.Bytes(), err
+	case d.Kind == KindStatic:
+		name = "static.Dockerfile.tmpl"
+	default:
+		return nil, fmt.Errorf("no hanrel template for %s", d.Kind)
+	}
 	p, ok := pmPlans[d.PM]
 	if !ok {
 		return nil, fmt.Errorf("%w: package manager %q", validate.ErrInvalid, d.PM)
-	}
-	var name string
-	switch d.Kind {
-	case KindNext:
-		name = "next.Dockerfile.tmpl"
-	default:
-		return nil, fmt.Errorf("no hanrel template for %s", d.Kind)
 	}
 	install := p.install[0]
 	if !d.Lockfile {
@@ -82,13 +89,14 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 		buildCmd = "yarn run build"
 	}
 	if !d.HasBuildScript {
+		// Only Next (standalone or output: "export") gets here without a build script.
 		buildCmd = "node node_modules/next/dist/bin/next build"
 	}
 	var buf bytes.Buffer
 	err := dockerfiles.ExecuteTemplate(&buf, name, map[string]any{
 		"Image": nodeImage, "CacheKey": cacheKey, "PM": d.PM, "CacheTarget": p.cacheTarget,
 		"Corepack": p.corepack, "PMEnv": p.env, "Install": install, "Setup": p.setup,
-		"BuildCmd": buildCmd, "Secrets": secretKeys,
+		"BuildCmd": buildCmd, "Secrets": secretKeys, "Build": d.Build, "Nginx": nginxImage,
 	})
 	return buf.Bytes(), err
 }

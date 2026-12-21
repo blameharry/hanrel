@@ -98,6 +98,13 @@ Next.js notes:
 - Dependencies, the install layer and `.next/cache` are cached per project (never shared between projects), so a redeploy that only changes source skips the install.
 - Only apps at the repo root are supported for now; monorepos need a Dockerfile.
 
+Static site and SPA notes:
+
+- A repo is a static site when it is one of: Vite or Create React App (`vite` or `react-scripts` in `package.json`) with a `build` script; Next.js with `output: "export"` in `next.config.*`; or no `package.json` but an `index.html` at the root (and no marker of another language, such as `go.mod` or `requirements.txt`).
+- With a build, hanrel installs and runs `build` like the Next.js template (same per project caches, env only as BuildKit secrets, never seen by the install), then serves the first of `out`, `dist` or `build` that exists. If none exists the build fails. A plain `index.html` repo is served as is, with no build.
+- The image is `nginx-unprivileged` running as a non-root user, listening on `$PORT`. A path that is not a file falls back to `/index.html`, so client side routes work.
+- Dotfiles and dot directories (`.env`, `.git`, anything starting with `.`) are never served (404), symlinks are never followed, and `.git` is never copied into the image.
+
 ## Tests
 
 ```sh

@@ -148,7 +148,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	dockerfile, extra := filepath.Join(src, "Dockerfile"), []string(nil)
 	switch d.Kind {
 	case KindDockerfile:
-	case KindNext:
+	case KindNext, KindStatic:
 		// gen sits outside src: the generated files are never in the build context.
 		gen := filepath.Join(tmp, "gen")
 		if err := os.Mkdir(gen, 0o700); err != nil {
@@ -158,7 +158,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 			return Result{}, err
 		}
 	default:
-		// ponytail: until the static and Railpack paths land (Tasks 5, 7).
+		// ponytail: until the Railpack path lands (Task 7).
 		return Result{}, ErrNoBuildPlan
 	}
 	files, err := writeSecrets(secretDir, r.Env)

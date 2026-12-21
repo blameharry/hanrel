@@ -203,3 +203,97 @@ func TestWriteGeneratedOversizedDockerignore(t *testing.T) {
 		t.Errorf("no log line for the dropped .dockerignore: %q", log.String())
 	}
 }
+
+func TestStaticTemplateRender(t *testing.T) {
+	const key = "p_abc"
+	finalFrom := func(t *testing.T, df string) string {
+		t.Helper()
+		st := stages(df)
+		last := st[len(st)-1]
+		if first, _, _ := strings.Cut(last, "\n"); first != "FROM "+nginxImage {
+			t.Errorf("final stage starts %q, want FROM %s", first, nginxImage)
+		}
+		if strings.Contains(last, "HANREL_CACHE_KEY") || strings.Contains(last, "ARG ") || strings.Contains(last, "secret") || len(runs(last)) != 0 {
+			t.Errorf("final stage must have no RUN, ARG, secret or cache key:\n%s", last)
+		}
+		if !strings.Contains(last, "COPY --from=hanrel --chmod=0755 nginx.conf.template /etc/nginx/templates/default.conf.template\n") || !strings.Contains(last, "COPY --from=build /hanrel-out /usr/share/nginx/html\n") {
+			t.Errorf("final stage lacks the nginx template or the site:\n%s", last)
+		}
+		return last
+	}
+
+	// Plain: no node stage, no secrets, no cache mount.
+	b, err := renderDockerfile(Detected{Kind: KindStatic}, key, []string{"A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	df := string(b)
+	if strings.Contains(df, nodeImage) || strings.Contains(df, "type=") || strings.Contains(df, "ARG ") || len(stages(df)) != 3 {
+		t.Errorf("plain static render has a node stage, mount or ARG:\n%s", df)
+	}
+	if !strings.Contains(df, "COPY . /hanrel-out\n") {
+		t.Errorf("plain static does not copy the repo:\n%s", df)
+	}
+	finalFrom(t, df)
+
+	cacheID := regexp.MustCompile(`type=cache,id=([^,\s]+)`)
+	for _, pm := range []PM{PMNpm, PMPnpm, PMYarn, PMYarnBerry, PMBun} {
+		t.Run(string(pm), func(t *testing.T) {
+			b, err := renderDockerfile(Detected{Kind: KindStatic, PM: pm, Lockfile: true, Build: true, HasBuildScript: true}, key, []string{"A", "B"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			df := string(b)
+			st := stages(df)
+			if len(st) != 3 || !strings.HasPrefix(st[1], "FROM "+nodeImage+" AS build\n") {
+				t.Fatalf("want a node build stage then nginx:\n%s", df)
+			}
+			if !strings.Contains(st[1], "ENV HANREL_CACHE_KEY="+key+" ") {
+				t.Errorf("build stage lacks ENV HANREL_CACHE_KEY=%s", key)
+			}
+			if strings.Index(st[1], "HANREL_CACHE_KEY") > strings.Index(st[1], "RUN ") {
+				t.Error("HANREL_CACHE_KEY is set after a RUN")
+			}
+			ids := cacheID.FindAllStringSubmatch(df, -1)
+			if len(ids) == 0 || strings.Count(df, "type=cache") != len(ids) {
+				t.Fatal("no cache mounts, or one without an id")
+			}
+			for _, m := range ids {
+				if !strings.HasPrefix(m[1], key+"-") {
+					t.Errorf("cache id %q lacks the %q prefix", m[1], key+"-")
+				}
+			}
+			var build, install string
+			for _, r := range runs(df) {
+				switch {
+				case strings.Contains(r, "type=secret"):
+					if build != "" {
+						t.Errorf("secrets on more than one RUN:\n%s\n%s", build, r)
+					}
+					build = r
+				case strings.Contains(r, "id="+key+"-"+string(pm)+","):
+					install = r
+				}
+			}
+			if !strings.Contains(build, "id=A,env=A") || !strings.Contains(build, "id=B,env=B") || !strings.Contains(build, "run build") {
+				t.Errorf("secret mounts not on the build RUN: %q", build)
+			}
+			if install == "" || strings.Contains(install, "type=secret") {
+				t.Errorf("install RUN missing or has a secret mount: %q", install)
+			}
+			if !strings.Contains(df, "hanrel: no out, dist or build directory after the build") {
+				t.Error("no output dir check")
+			}
+			finalFrom(t, df)
+		})
+	}
+
+	// Next output: "export" without a build script runs next build directly.
+	b, err = renderDockerfile(Detected{Kind: KindStatic, PM: PMNpm, Build: true}, "p_other", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if df := string(b); !strings.Contains(df, "node node_modules/next/dist/bin/next build") || !strings.Contains(df, "npm install") || !strings.Contains(df, "ENV HANREL_CACHE_KEY=p_other ") {
+		t.Errorf("lockless static render without a build script:\n%s", df)
+	}
+}

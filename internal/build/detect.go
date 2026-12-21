@@ -43,7 +43,7 @@ type Detected struct {
 	PM             PM   // set whenever package.json is used
 	Lockfile       bool // the chosen PM's lockfile exists; false means npm install, not npm ci
 	Build          bool // static only: run the build script
-	HasBuildScript bool // next: scripts.build exists
+	HasBuildScript bool // next and static Build: scripts.build exists
 }
 
 // ErrNoBuildPlan means no supported way to build the repo was found.
@@ -122,7 +122,7 @@ func Detect(dir string) (Detected, error) {
 				return Detected{}, err
 			}
 			if ok && nextExportRe.Match(cfg) {
-				d.Kind, d.Build = KindStatic, true
+				d.Kind, d.Build, d.HasBuildScript = KindStatic, true, buildScript
 				return d, nil
 			}
 		}
@@ -130,7 +130,7 @@ func Detect(dir string) (Detected, error) {
 	case anyOf(has, railpackDeps):
 		// KindRailpack already.
 	case (has("vite") || has("react-scripts")) && buildScript:
-		d.Kind, d.Build = KindStatic, true
+		d.Kind, d.Build, d.HasBuildScript = KindStatic, true, true
 	}
 	return d, nil
 }
