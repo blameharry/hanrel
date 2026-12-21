@@ -18,8 +18,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: go vet (including integration tagged files)
-        run: go vet -tags integration ./...
+      - name: go vet (including integration, rootless and bench tagged files)
+        run: go vet -tags integration,rootless,bench ./...
       - name: golangci-lint (gosec, errcheck, staticcheck, bodyclose, sqlclosecheck)
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
@@ -62,3 +62,32 @@ jobs:
       # in process (serve.Run) with AllowRootful, what --allow-rootful sets;
       # nothing else sets it (see docs/privileges.md).
       - run: go test -tags integration ./...
+
+  # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box.
+  # Gates everything Railpack: the planner image, the frontend by digest, and
+  # the warm cache all have to work here, not just on Docker Desktop.
+  rootless:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Rootless Docker as hanrel
+        run: sudo .github/scripts/rootless-setup.sh
+      - name: Build the test binary
+        run: go test -c -tags rootless -o /tmp/build.test ./internal/build/
+      # hanrel cannot read the runner's checkout, so the binary runs from a
+      # world readable copy of the package's testdata.
+      - name: Railpack gate as hanrel
+        run: |
+          mkdir -p /tmp/gate
+          cp -R internal/build/testdata /tmp/gate/
+          chmod -R a+rX /tmp/gate /tmp/build.test
+          cd /tmp/gate
+          uid=$(id -u hanrel)
+          sudo -u hanrel env HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH \
+            /tmp/build.test -test.v -test.timeout 30m -test.run TestRailpackGate

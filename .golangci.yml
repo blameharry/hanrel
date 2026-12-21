@@ -16,3 +16,5 @@ issues:
 run:
   build-tags:
     - integration
+    - rootless
+    - bench

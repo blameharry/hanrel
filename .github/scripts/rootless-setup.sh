@@ -1,0 +1,51 @@
+#!/bin/sh
+# CI only (job rootless): turn the ubuntu-24.04 runner into the reference
+# box: rootful Docker off, rootless Docker running as system user hanrel.
+# Run with sudo. Tests then run as hanrel, never as the runner uid.
+set -eu
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+export DEBIAN_FRONTEND=noninteractive
+
+ver=$(dpkg-query -W -f '${Version}' docker-ce)
+echo "docker-ce $ver"
+apt-get update -q
+apt-get install -y -q uidmap slirp4netns nftables crun
+if ! command -v dockerd-rootless-setuptool.sh >/dev/null; then
+	apt-get install -y -q "docker-ce-rootless-extras=$ver"
+fi
+
+systemctl disable --now docker.service docker.socket
+
+install -m 0644 "$repo/install/rootless/apparmor-rootlesskit" /etc/apparmor.d/usr.bin.rootlesskit
+apparmor_parser -r /etc/apparmor.d/usr.bin.rootlesskit
+
+if ! id hanrel >/dev/null 2>&1; then
+	useradd --system --create-home --home-dir /home/hanrel --shell /usr/sbin/nologin hanrel
+fi
+grep -q '^hanrel:' /etc/subuid || usermod --add-subuids 231072-296607 hanrel
+grep -q '^hanrel:' /etc/subgid || usermod --add-subgids 231072-296607 hanrel
+uid=$(id -u hanrel)
+loginctl enable-linger hanrel
+i=0
+until [ -S "/run/user/$uid/bus" ]; do
+	i=$((i + 1))
+	[ "$i" -le 30 ] || { echo "user session for hanrel did not start" >&2; exit 1; }
+	sleep 1
+done
+
+as_hanrel() {
+	(cd /home/hanrel && sudo -u hanrel env HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@")
+}
+as_hanrel dockerd-rootless-setuptool.sh install
+
+conf=/home/hanrel/.config/docker/daemon.json
+as_hanrel mkdir -p /home/hanrel/.config/docker
+printf '{"runtimes": {"crun": {"path": "%s"}}}\n' "$(command -v crun)" | as_hanrel tee "$conf" >/dev/null
+as_hanrel systemctl --user restart docker
+
+export_host="DOCKER_HOST=unix:///run/user/$uid/docker.sock"
+as_hanrel env "$export_host" docker info --format '{{json .SecurityOptions}} {{json .Runtimes}}' | tee /dev/stderr | grep -q 'name=rootless'
+as_hanrel env "$export_host" docker info --format '{{json .Runtimes}}' | grep -q '"crun"'
+echo "rootless docker up as hanrel (uid $uid)"

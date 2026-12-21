@@ -1,0 +1,12 @@
+# Ubuntu 24.04 restricts unprivileged user namespaces
+# (kernel.apparmor_restrict_unprivileged_userns=1). rootlesskit needs one, so
+# it gets this profile, as in Docker's rootless docs. Installed by root to
+# /etc/apparmor.d/usr.bin.rootlesskit and loaded with apparmor_parser -r.
+abi <abi/4.0>,
+include <tunables/global>
+
+"/usr/bin/rootlesskit" flags=(unconfined) {
+  userns,
+
+  include if exists <local/usr.bin.rootlesskit>
+}
