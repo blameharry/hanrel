@@ -49,10 +49,12 @@ as_hanrel() {
 		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@")
 }
 # The runner's /etc/environment names the runner's XDG dirs, and PAM hands
-# them to every user manager. Give hanrel's manager its own.
+# them to every user manager. hanrel's docker.service gets its own.
 grep '^XDG' /etc/environment || true
-as_hanrel systemctl --user unset-environment XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
-as_hanrel systemctl --user set-environment XDG_RUNTIME_DIR="/run/user/$uid" HOME=/home/hanrel
+dropin=/home/hanrel/.config/systemd/user/docker.service.d
+as_hanrel mkdir -p "$dropin"
+printf '[Service]\nEnvironment=XDG_RUNTIME_DIR=/run/user/%s XDG_CONFIG_HOME=/home/hanrel/.config XDG_DATA_HOME=/home/hanrel/.local/share\n' "$uid" |
+	as_hanrel tee "$dropin/10-xdg.conf"
 
 # On failure, show why: the user journal is readable by root only.
 trap '[ $? -eq 0 ] || journalctl --no-pager -n 80 _UID="$uid"' EXIT
