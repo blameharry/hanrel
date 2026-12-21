@@ -65,3 +65,13 @@ func TestValidateNamesAndKeys(t *testing.T) {
 		require(t, errors.Is(EnvKey(k), ErrInvalid), "%q should be invalid", k)
 	}
 }
+
+func TestPublicAddr(t *testing.T) {
+	for _, ip := range []string{"140.82.112.3", "2606:50c0:8000::153"} {
+		require(t, PublicAddr(netip.MustParseAddr(ip)) == nil, "%s should pass", ip)
+	}
+	for _, ip := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "::ffff:10.0.0.1", "fd00::1"} {
+		require(t, errors.Is(PublicAddr(netip.MustParseAddr(ip)), ErrInvalid), "%s should be blocked", ip)
+	}
+	require(t, errors.Is(PublicAddr(netip.Addr{}), ErrInvalid), "zero addr should be blocked")
+}

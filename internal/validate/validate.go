@@ -119,6 +119,15 @@ func GitURL(ctx context.Context, raw string, resolve Resolver) error {
 	return nil
 }
 
+// PublicAddr rejects any address GitURL would block (loopback, private,
+// link-local, metadata and the other non-public ranges below).
+func PublicAddr(a netip.Addr) error {
+	if blocked(a) {
+		return invalid("address", "non-public address")
+	}
+	return nil
+}
+
 var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),     // "this network", routes to localhost on Linux
 	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT
