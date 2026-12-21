@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -606,5 +608,49 @@ func TestRestoreHealthConcurrent(t *testing.T) {
 		if !e.d.Router.Has(fmt.Sprintf("app%d.example.test", i)) {
 			t.Fatalf("app%d not routed", i)
 		}
+	}
+}
+
+func TestSecretsHash(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	env := map[string]string{"A": "1", "B": "2", "C": "3"}
+	h := secretsHash(key, "p_1", env)
+	for range 20 { // map iteration order varies run to run
+		if got := secretsHash(key, "p_1", map[string]string{"C": "3", "A": "1", "B": "2"}); got != h {
+			t.Fatalf("unstable: %s != %s", got, h)
+		}
+	}
+	if b, err := hex.DecodeString(h); err != nil || len(b) != 32 {
+		t.Fatalf("not 64 hex: %q", h)
+	}
+	if secretsHash(key, "p_1", map[string]string{"A": "1", "B": "x", "C": "3"}) == h {
+		t.Error("hash did not change with a value")
+	}
+	if secretsHash(key, "p_2", env) == h {
+		t.Error("same hash for two projects")
+	}
+	if secretsHash([]byte("another key, another key, another"), "p_1", env) == h {
+		t.Error("same hash under two keys")
+	}
+	plain := sha256.Sum256([]byte("hanrel-secrets-hash\x00p_1A\x001\x00B\x002\x00C\x003\x00"))
+	if h == hex.EncodeToString(plain[:]) {
+		t.Error("hash is a plain sha256, want an HMAC")
+	}
+}
+
+func TestDeployPassesBuildEnv(t *testing.T) {
+	e := setup(t)
+	e.setEnv(t, "K", "v")
+	deployOK(t, e)
+	reqs := e.b.Requests()
+	r := reqs[len(reqs)-1]
+	if len(r.Env) != 1 || r.Env["K"] != "v" || r.CacheKey != e.p.ID {
+		t.Fatalf("request env %v, cache key %q (project %q)", r.Env, r.CacheKey, e.p.ID)
+	}
+	if b, err := hex.DecodeString(r.SecretsHash); err != nil || len(b) != 32 {
+		t.Fatalf("secrets hash %q is not 64 hex", r.SecretsHash)
+	}
+	if r.SecretsHash != secretsHash(e.d.Key, e.p.ID, map[string]string{"K": "v"}) {
+		t.Fatal("secrets hash does not match the env")
 	}
 }

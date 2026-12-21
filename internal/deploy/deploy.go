@@ -4,12 +4,17 @@ package deploy
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -245,14 +250,33 @@ func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy,
 	if timeout <= 0 {
 		timeout = defaultBuildTimeout
 	}
+	env, err := d.open(dep.Env)
+	if err != nil {
+		return build.Result{}, errors.Join(err, f.Close())
+	}
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	w := secrets.Redactor(f, vals)
-	res, err := d.Builder.Build(bctx, build.Request{RepoURL: p.RepoURL, Ref: dep.Ref, ImageTag: "hanrel/" + p.Name + ":" + dep.ID, Log: w})
+	res, err := d.Builder.Build(bctx, build.Request{
+		RepoURL: p.RepoURL, Ref: dep.Ref, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
+		Env: env, CacheKey: p.ID, SecretsHash: secretsHash(d.Key, p.ID, env), Log: w,
+	})
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
 	}
 	return res, errors.Join(err, w.Close(), f.Close())
+}
+
+// secretsHash is the layer invalidation value for a build's env: hex
+// HMAC-SHA256 under key, never a plain hash, so it says nothing about the
+// values to anyone without the master key.
+func secretsHash(key []byte, projectID string, env map[string]string) string {
+	m := hmac.New(sha256.New, key)
+	_, _ = io.WriteString(m, "hanrel-secrets-hash\x00"+projectID) // hash writes never fail
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		_, _ = io.WriteString(m, k+"\x00"+env[k]+"\x00")
+	}
+	return hex.EncodeToString(m.Sum(nil))
 }
 
 // fail marks dep failed with a redacted error and returns that error.
