@@ -10,7 +10,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -18,21 +17,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	goruntime "runtime"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/caddyserver/certmagic"
-
-	"github.com/blameharry/hanrel/internal/api"
-	"github.com/blameharry/hanrel/internal/build"
-	"github.com/blameharry/hanrel/internal/deploy"
-	"github.com/blameharry/hanrel/internal/proxy"
-	"github.com/blameharry/hanrel/internal/runtime"
-	"github.com/blameharry/hanrel/internal/secrets"
+	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
-	"github.com/blameharry/hanrel/internal/validate"
 )
 
 const usage = `usage:
@@ -72,7 +62,7 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 		return fmt.Errorf("%w\n%s", errUsage, usage)
 	}
 	if args[0] == "serve" {
-		return serve(args[1:], out)
+		return serveCmd(args[1:], out)
 	}
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)
@@ -109,30 +99,6 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 
 // ---- serve ----
 
-// runtimeCheck decides whether serve may use a Docker daemon. On Linux it
-// requires rootless mode and a seccomp profile unless allowRootful (CI only).
-// Elsewhere (dev Macs, where Docker runs in a VM) it only warns.
-func runtimeCheck(goos string, rootless bool, seccomp string, allowRootful bool) (warning string, err error) {
-	var weak []string
-	if !rootless {
-		weak = append(weak, "not rootless")
-	}
-	if seccomp == "" || seccomp == "unconfined" {
-		weak = append(weak, "without a seccomp profile")
-	}
-	if len(weak) == 0 {
-		return "", nil
-	}
-	what := "the Docker daemon runs " + strings.Join(weak, " and ")
-	switch {
-	case goos != "linux":
-		return what + "; allowed on " + goos + " for development only", nil
-	case allowRootful:
-		return "--allow-rootful: " + what + ". User containers lose the rootless and seccomp isolation layers. Use this in CI only.", nil
-	}
-	return "", errors.New(what + "; hanrel requires rootless Docker with a seccomp profile (see docs/privileges.md), or --allow-rootful for CI")
-}
-
 // checkAPIAddr allows a non loopback API address only with TLS.
 func checkAPIAddr(addr string, tls bool) error {
 	host, _, err := net.SplitHostPort(addr)
@@ -155,7 +121,7 @@ func checkDataDir(dir string) error {
 	return nil
 }
 
-func serve(args []string, out io.Writer) error {
+func serveCmd(args []string, out io.Writer) error {
 	fs := newFlagSet("serve")
 	data := fs.String("data", "", "data directory (absolute)")
 	baseDomain := fs.String("base-domain", "", "apps are served at <project>.<base-domain>")
@@ -182,140 +148,13 @@ func serve(args []string, out io.Writer) error {
 	if *useTLS && *email == "" {
 		return fmt.Errorf("%w: --tls requires --email", errUsage)
 	}
-	if err := os.MkdirAll(*data, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(*data, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
-		return err
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	st, err := store.Open(filepath.Join(*data, "hanrel.db"))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }() // process exit follows
-	key, err := secrets.LoadOrCreateKey(filepath.Join(*data, "master.key"))
-	if err != nil {
-		return err
-	}
-	rt, err := runtime.New(ctx)
-	if err != nil {
-		return err
-	}
-	warn, err := runtimeCheck(goruntime.GOOS, rt.Rootless(), rt.SeccompProfile(), *allowRootful)
-	if err != nil {
-		return err
-	}
-	if warn != "" {
-		slog.Warn("INSECURE RUNTIME: " + warn)
-	}
-	if err := bootstrapToken(st, out); err != nil {
-		return err
-	}
-
-	router := proxy.NewRouter()
-	d := &deploy.Deployer{
-		Store:      st,
-		Builder:    &build.Builder{Resolve: validate.SystemResolver},
-		Runner:     rt,
-		Router:     router,
-		Key:        key,
-		BaseDomain: *baseDomain,
-		DataDir:    *data,
-		DrainDelay: 2 * time.Second,
-	}
-	if err := d.Restore(ctx); err != nil {
-		slog.Warn("restore", "err", err)
-	}
-
-	apiSrv := api.New(d, rt)
-	errc := make(chan error, 2)
-	go func() {
-		errc <- proxy.Serve(ctx, router, proxy.Config{HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, TLS: *useTLS, Email: *email, DataDir: *data})
-	}()
-	go func() {
-		errc <- serveAPI(ctx, apiSrv, *apiAddr, *useTLS, *email, *data, *baseDomain)
-	}()
-	slog.Info("hanrel serving", "api", *apiAddr, "http", *httpAddr, "https", *httpsAddr, "tls", *useTLS)
-	var errs []error
-	for range 2 {
-		err := <-errc
-		// The proxy drain may outlive its deadline when streams stay open.
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
-			err = nil
-		}
-		if err != nil {
-			errs = append(errs, err)
-		}
-		stop() // one server ending stops the other
-	}
-	// Both servers are down: cancel in flight deploys and wait for them before
-	// the deferred store close. Restore fails any that did not finish.
-	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := apiSrv.Shutdown(sctx); err != nil {
-		slog.Warn("shutdown", "err", err)
-	}
-	return errors.Join(errs...)
-}
-
-// bootstrapToken creates a default team token with every action when no valid
-// (unexpired, unrevoked) token exists, such as on the first start or after
-// every token expired, and prints it once. It is never written to disk.
-func bootstrapToken(st *store.Store, out io.Writer) error {
-	has, err := st.HasValidToken()
-	if err != nil || has {
-		return err
-	}
-	plain, saved, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: api.AllActions()})
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(out, "Admin token (shown once, expires %s):\n%s\nexport HANREL_TOKEN=<token> to use the CLI.\n", saved.ExpiresAt.Format(time.DateOnly), plain)
-	return err
-}
-
-// serveAPI serves h until ctx ends. With TLS (needed for a non loopback
-// address) it uses an on demand ACME certificate for api.<baseDomain>, sharing
-// the proxy's certificate storage so the proxy's port 80 answers challenges.
-func serveAPI(ctx context.Context, h http.Handler, addr string, useTLS bool, email, dataDir, baseDomain string) error {
-	// No WriteTimeout: it would cut off log streams.
-	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
-	errc := make(chan error, 1)
-	if useTLS {
-		var cfg *certmagic.Config
-		cache := certmagic.NewCache(certmagic.CacheOptions{
-			GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) { return cfg, nil },
-		})
-		defer cache.Stop()
-		cfg = certmagic.New(cache, certmagic.Config{Storage: &certmagic.FileStorage{Path: filepath.Join(dataDir, "certs")}})
-		cfg.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{CA: certmagic.LetsEncryptProductionCA, Email: email, Agreed: true})}
-		if err := cfg.ManageAsync(ctx, []string{"api." + baseDomain}); err != nil {
-			return err
-		}
-		srv.TLSConfig = cfg.TLSConfig()
-		srv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, srv.TLSConfig.NextProtos...)
-		go func() { errc <- srv.ListenAndServeTLS("", "") }()
-	} else {
-		go func() { errc <- srv.ListenAndServe() }()
-	}
-	var err error
-	select {
-	case <-ctx.Done():
-	case err = <-errc:
-	}
-	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if serr := srv.Shutdown(sctx); serr != nil && err == nil && !errors.Is(serr, context.DeadlineExceeded) {
-		err = serr
-	}
-	if errors.Is(err, http.ErrServerClosed) {
-		err = nil
-	}
-	return err
+	return serve.Run(ctx, serve.Options{
+		DataDir: *data, BaseDomain: *baseDomain,
+		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
+		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful,
+	}, out)
 }
 
 // ---- client ----

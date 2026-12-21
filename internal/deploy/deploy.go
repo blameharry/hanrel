@@ -60,9 +60,14 @@ type Deployer struct {
 	DrainDelay          time.Duration // 2s in serve; 0 in unit tests (old container stopped synchronously)
 	BuildTimeout        time.Duration // 0 means 30 minutes
 
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	mu     sync.Mutex
+	locks  map[string]*sync.Mutex
+	drains sync.WaitGroup
 }
+
+// WaitDrains waits for delayed stops of superseded containers. Call it after
+// every deploy has finished, before the process (or an in process test) moves on.
+func (d *Deployer) WaitDrains() { d.drains.Wait() }
 
 // Host is the hostname a project is served on.
 func Host(p store.Project, baseDomain string) string { return p.Name + "." + baseDomain }
@@ -344,10 +349,10 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 		}
 		if d.DrainDelay > 0 {
 			// ponytail: fixed drain; track open connections per upstream if long requests matter.
-			go func() {
+			d.drains.Go(func() {
 				time.Sleep(d.DrainDelay)
 				stopOld()
-			}()
+			})
 		} else {
 			stopOld()
 		}

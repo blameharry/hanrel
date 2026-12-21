@@ -1,34 +1,30 @@
 //go:build integration
 
-// Package e2e runs hanrel's API, deployer, proxy and a real Docker daemon
-// together in process: create a project, deploy, redeploy with no failed
-// requests, read redacted logs, and roll back.
+// Package e2e runs the real hanrel serve path (serve.Run, in process, on
+// pre-opened loopback listeners) against a real Docker daemon: create a
+// project, deploy, redeploy with no failed requests, read redacted logs, roll
+// back, then restart serve on the same data dir and check the app is routed
+// again at the rolled back version.
 package e2e
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/blameharry/hanrel/internal/api"
-	"github.com/blameharry/hanrel/internal/build"
-	"github.com/blameharry/hanrel/internal/deploy"
-	"github.com/blameharry/hanrel/internal/proxy"
-	"github.com/blameharry/hanrel/internal/runtime"
-	"github.com/blameharry/hanrel/internal/secrets"
+	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
-	"github.com/blameharry/hanrel/internal/validate"
 )
 
 const (
@@ -161,9 +157,16 @@ func expectVersion(t *testing.T, h harness, want string) {
 
 // cleanup removes every container, image and network this test created.
 // They carry the label hanrel=1; only the ones of this test's deploys go.
+// It runs after serve has stopped and reads the deploys from its store.
 //
 //nolint:gosec // G204: fixed docker binary, no shell; args are store generated deploy IDs and IDs docker printed
-func cleanup(t *testing.T, st *store.Store, projectID string) {
+func cleanup(t *testing.T, dir, projectID string) {
+	st, err := store.Open(filepath.Join(dir, "hanrel.db"))
+	if err != nil {
+		t.Errorf("cleanup: %v", err)
+		return
+	}
+	defer func() { _ = st.Close() }()
 	ds, err := st.ListDeploys(projectID, -1)
 	if err != nil {
 		t.Errorf("cleanup: %v", err)
@@ -181,52 +184,102 @@ func cleanup(t *testing.T, st *store.Store, projectID string) {
 	}
 }
 
-func TestEndToEnd(t *testing.T) {
-	ctx := context.Background()
-	rt, err := runtime.New(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// This is hanrel serve's --allow-rootful path: CI and dev Docker are rootful.
-	if !rt.Rootless() || rt.SeccompProfile() == "" || rt.SeccompProfile() == "unconfined" {
-		t.Logf("allow-rootful: %s daemon, rootless=%v seccomp=%q", goruntime.GOOS, rt.Rootless(), rt.SeccompProfile())
-	}
+// syncBuffer is serve's stdout: written by Run, read by the test.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
 
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+// startServe runs serve.Run on dir with fresh loopback listeners, with the
+// --allow-rootful semantics (CI and Docker Desktop are rootful) and local
+// repo builds, and waits until the API answers. stop shuts it down and
+// returns Run's error.
+func startServe(t *testing.T, dir string) (h harness, out *syncBuffer, stop func() error) {
+	t.Helper()
+	listen := func() net.Listener {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ln
+	}
+	httpLn, apiLn := listen(), listen()
+	out = &syncBuffer{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- serve.Run(ctx, serve.Options{
+			DataDir: dir, BaseDomain: "localtest",
+			AllowRootful: true, // what `hanrel serve --allow-rootful` sets
+			AllowLocal:   true, // test only: build from a local repo path
+			HTTPListener: httpLn, APIListener: apiLn,
+		}, out)
+	}()
+	stopped := false
+	stop = func() error {
+		if stopped {
+			return nil
+		}
+		stopped = true
+		cancel()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(60 * time.Second):
+			return errors.New("serve did not stop")
+		}
+	}
+	h = harness{api: "http://" + apiLn.Addr().String(), proxy: "http://" + httpLn.Addr().String()}
+	deadline := time.Now().Add(3 * time.Minute) // Restore waits for health checks
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("serve exited: %v", err)
+		default:
+		}
+		if resp, err := http.Get(h.api + "/api/projects"); err == nil {
+			_ = resp.Body.Close()
+			return h, out, stop
+		}
+		if time.Now().After(deadline) {
+			_ = stop()
+			t.Fatal("API not up")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func TestEndToEnd(t *testing.T) {
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "hanrel.db"))
-	if err != nil {
-		t.Fatal(err)
+	h, out, stopServe := startServe(t, dir)
+	t.Cleanup(func() {
+		if err := stopServe(); err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	lines := strings.Split(out.String(), "\n")
+	if len(lines) < 2 || !strings.HasPrefix(lines[0], "Admin token") {
+		t.Fatalf("serve printed no bootstrap token: %q", out.String())
 	}
-	t.Cleanup(func() { _ = st.Close() })
-	key, err := secrets.LoadOrCreateKey(filepath.Join(dir, "master.key"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	router := proxy.NewRouter()
-	d := &deploy.Deployer{
-		Store:      st,
-		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: true}, // only tests set AllowLocal
-		Runner:     rt,
-		Router:     router,
-		Key:        key,
-		BaseDomain: "localtest",
-		DataDir:    dir,
-		DrainDelay: 2 * time.Second,
-	}
-	srv := api.New(d, rt)
-	apiSrv, proxySrv := httptest.NewServer(srv), httptest.NewServer(router)
-	t.Cleanup(proxySrv.Close)
-	t.Cleanup(apiSrv.Close)
-	t.Cleanup(srv.Wait)
-	plain, _, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: api.AllActions()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := harness{api: apiSrv.URL, proxy: proxySrv.URL, token: plain}
+	h.token = lines[1]
 
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t), "port": 3000}, &p)
-	t.Cleanup(func() { cleanup(t, st, p.ID) })
+	// Cleanups run last in, first out: serve stops before this one runs.
+	t.Cleanup(func() { cleanup(t, dir, p.ID) })
+	t.Cleanup(func() { _ = stopServe() })
 	h.setEnv(t, "VERSION", "1")
 	h.setEnv(t, "ECHO_SECRET", secret)
 
@@ -292,5 +345,25 @@ func TestEndToEnd(t *testing.T) {
 	h.call(t, "GET", "/api/projects/"+project+"/deploys", nil, &ds)
 	if len(ds) != 3 || ds[0].ID != rb.ID || ds[0].Status != "live" || ds[1].Status != "superseded" {
 		t.Fatalf("deploys = %+v", ds)
+	}
+
+	// Restart serve on the same data dir: Restore routes the rolled back
+	// deploy again, on a new proxy listener, and no new token is printed.
+	if err := stopServe(); err != nil {
+		t.Fatalf("stop serve: %v", err)
+	}
+	h2, out2, stop2 := startServe(t, dir)
+	t.Cleanup(func() { _ = stop2() })
+	if s := out2.String(); strings.Contains(s, "Admin token") {
+		t.Fatalf("restart printed a new token: %q", s)
+	}
+	h2.token = h.token
+	expectVersion(t, h2, "version=1")
+	h2.call(t, "GET", "/api/projects/"+project+"/deploys", nil, &ds)
+	if len(ds) != 3 || ds[0].ID != rb.ID || ds[0].Status != "live" {
+		t.Fatalf("deploys after restart = %+v", ds)
+	}
+	if err := stop2(); err != nil {
+		t.Fatalf("stop serve after restart: %v", err)
 	}
 }

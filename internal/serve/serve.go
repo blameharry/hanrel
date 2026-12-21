@@ -1,0 +1,249 @@
+// Package serve runs the hanrel daemon: the proxy, the deployer and the API
+// over one data directory. cmd/hanrel parses flags into Options; the e2e test
+// calls Run in process with pre-opened listeners.
+package serve
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+	"strings"
+	"time"
+
+	"github.com/caddyserver/certmagic"
+
+	"github.com/blameharry/hanrel/internal/api"
+	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/proxy"
+	"github.com/blameharry/hanrel/internal/runtime"
+	"github.com/blameharry/hanrel/internal/secrets"
+	"github.com/blameharry/hanrel/internal/store"
+	"github.com/blameharry/hanrel/internal/validate"
+)
+
+// Options are hanrel serve's flags, already validated by the caller.
+type Options struct {
+	DataDir, BaseDomain          string
+	HTTPAddr, HTTPSAddr, APIAddr string
+	TLS                          bool
+	Email                        string
+	AllowRootful                 bool
+
+	// Test only; cmd/hanrel never sets these. AllowLocal lets builds use
+	// absolute local repo paths. A non nil listener replaces its address.
+	AllowLocal                bool
+	HTTPListener, APIListener net.Listener
+}
+
+// Run serves until ctx ends or a server fails. The proxy listens before
+// Restore, so restored apps are routed one by one as they come back; the API
+// starts after Restore, so no deploy can race it.
+func Run(ctx context.Context, o Options, out io.Writer) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	if err := os.MkdirAll(o.DataDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(o.DataDir, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
+		return err
+	}
+	st, err := store.Open(filepath.Join(o.DataDir, "hanrel.db"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }() // runs after every server and deploy has stopped
+	key, err := loadKey(st, filepath.Join(o.DataDir, "master.key"))
+	if err != nil {
+		return err
+	}
+	rt, err := runtime.New(ctx)
+	if err != nil {
+		return err
+	}
+	warn, err := runtimeCheck(goruntime.GOOS, rt.Rootless(), rt.SeccompProfile(), o.AllowRootful)
+	if err != nil {
+		return err
+	}
+	if warn != "" {
+		slog.Warn("INSECURE RUNTIME: " + warn)
+	}
+	if err := bootstrapToken(st, out); err != nil {
+		return err
+	}
+
+	router := proxy.NewRouter()
+	d := &deploy.Deployer{
+		Store:      st,
+		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: o.AllowLocal},
+		Runner:     rt,
+		Router:     router,
+		Key:        key,
+		BaseDomain: o.BaseDomain,
+		DataDir:    o.DataDir,
+		DrainDelay: 2 * time.Second,
+	}
+
+	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, TLS: o.TLS, Email: o.Email, DataDir: o.DataDir}
+	if pc.HTTPListener == nil {
+		if pc.HTTPListener, err = net.Listen("tcp", o.HTTPAddr); err != nil {
+			return err
+		}
+	}
+	if o.TLS {
+		if pc.HTTPSListener, err = net.Listen("tcp", o.HTTPSAddr); err != nil {
+			_ = pc.HTTPListener.Close()
+			return err
+		}
+	}
+	errc := make(chan error, 2)
+	go func() { errc <- proxy.Serve(ctx, router, pc) }()
+
+	if err := d.Restore(ctx); err != nil {
+		slog.Warn("restore", "err", err)
+	}
+
+	apiSrv := api.New(d, rt)
+	apiLn := o.APIListener
+	if apiLn == nil {
+		if apiLn, err = net.Listen("tcp", o.APIAddr); err != nil {
+			errc <- err
+		}
+	}
+	if apiLn != nil {
+		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, o.TLS, o.Email, o.DataDir, o.BaseDomain) }()
+	}
+	slog.Info("hanrel serving", "api", apiAddrOf(apiLn, o.APIAddr), "http", pc.HTTPListener.Addr().String(), "https", o.HTTPSAddr, "tls", o.TLS)
+	var errs []error
+	for range 2 {
+		err := <-errc
+		// The proxy drain may outlive its deadline when streams stay open.
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
+			err = nil
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+		stop() // one server ending stops the other
+	}
+	// Both servers are down: cancel in flight deploys and wait for them before
+	// the deferred store close. Restore fails any that did not finish.
+	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := apiSrv.Shutdown(sctx); err != nil {
+		slog.Warn("shutdown", "err", err)
+	}
+	d.WaitDrains() // at most DrainDelay: no deploy can start a new drain now
+	return errors.Join(errs...)
+}
+
+func apiAddrOf(ln net.Listener, addr string) string {
+	if ln != nil {
+		return ln.Addr().String()
+	}
+	return addr
+}
+
+// loadKey loads the master key, creating it only while the store holds no
+// sealed data: a fresh key could never decrypt existing values, and silently
+// replacing a lost key would break every deploy that uses them.
+func loadKey(st *store.Store, path string) ([]byte, error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		sealed, err := st.HasSealedData()
+		if err != nil {
+			return nil, err
+		}
+		if sealed {
+			return nil, fmt.Errorf("master.key missing at %s but the database holds sealed env values; restore it from backup (it is backed up together with hanrel.db)", path)
+		}
+	}
+	return secrets.LoadOrCreateKey(path)
+}
+
+// runtimeCheck decides whether serve may use a Docker daemon. On Linux it
+// requires rootless mode and a seccomp profile unless allowRootful (CI only).
+// Elsewhere (dev Macs, where Docker runs in a VM) it only warns.
+func runtimeCheck(goos string, rootless bool, seccomp string, allowRootful bool) (warning string, err error) {
+	var weak []string
+	if !rootless {
+		weak = append(weak, "not rootless")
+	}
+	if seccomp == "" || seccomp == "unconfined" {
+		weak = append(weak, "without a seccomp profile")
+	}
+	if len(weak) == 0 {
+		return "", nil
+	}
+	what := "the Docker daemon runs " + strings.Join(weak, " and ")
+	switch {
+	case goos != "linux":
+		return what + "; allowed on " + goos + " for development only", nil
+	case allowRootful:
+		return "--allow-rootful: " + what + ". User containers lose the rootless and seccomp isolation layers. Use this in CI only.", nil
+	}
+	return "", errors.New(what + "; hanrel requires rootless Docker with a seccomp profile (see docs/privileges.md), or --allow-rootful for CI")
+}
+
+// bootstrapToken creates a default team token with every action when no valid
+// (unexpired, unrevoked) token exists, such as on the first start or after
+// every token expired, and prints it once. It is never written to disk.
+func bootstrapToken(st *store.Store, out io.Writer) error {
+	has, err := st.HasValidToken()
+	if err != nil || has {
+		return err
+	}
+	plain, saved, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: api.AllActions()})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Admin token (shown once, expires %s):\n%s\nexport HANREL_TOKEN=<token> to use the CLI.\n", saved.ExpiresAt.Format(time.DateOnly), plain)
+	return err
+}
+
+// serveAPI serves h until ctx ends. With TLS (needed for a non loopback
+// address) it uses an on demand ACME certificate for api.<baseDomain>, sharing
+// the proxy's certificate storage so the proxy's port 80 answers challenges.
+func serveAPI(ctx context.Context, h http.Handler, ln net.Listener, useTLS bool, email, dataDir, baseDomain string) error {
+	// No WriteTimeout: it would cut off log streams.
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	errc := make(chan error, 1)
+	if useTLS {
+		var cfg *certmagic.Config
+		cache := certmagic.NewCache(certmagic.CacheOptions{
+			GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) { return cfg, nil },
+		})
+		defer cache.Stop()
+		cfg = certmagic.New(cache, certmagic.Config{Storage: &certmagic.FileStorage{Path: filepath.Join(dataDir, "certs")}})
+		cfg.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{CA: certmagic.LetsEncryptProductionCA, Email: email, Agreed: true})}
+		if err := cfg.ManageAsync(ctx, []string{"api." + baseDomain}); err != nil {
+			_ = ln.Close()
+			return err
+		}
+		srv.TLSConfig = cfg.TLSConfig()
+		srv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, srv.TLSConfig.NextProtos...)
+		go func() { errc <- srv.ServeTLS(ln, "", "") }()
+	} else {
+		go func() { errc <- srv.Serve(ln) }()
+	}
+	var err error
+	select {
+	case <-ctx.Done():
+	case err = <-errc:
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if serr := srv.Shutdown(sctx); serr != nil && err == nil && !errors.Is(serr, context.DeadlineExceeded) {
+		err = serr
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil
+	}
+	return err
+}
