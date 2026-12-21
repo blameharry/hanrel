@@ -22,24 +22,34 @@ import (
 const Commit = "0123456789abcdef0123456789abcdef01234567"
 
 // Builder records build requests. Output is written to the request's Log;
-// a non nil Err fails the build after that.
+// a non nil Err fails the build after that. A non nil Block makes Build wait,
+// after writing Output, until Block is closed or ctx ends (then it returns
+// ctx.Err(), like a killed build).
 type Builder struct {
 	mu       sync.Mutex
 	requests []build.Request
 	Output   string
 	Err      error
+	Block    chan struct{}
 }
 
-func (b *Builder) Build(_ context.Context, r build.Request) (build.Result, error) {
+func (b *Builder) Build(ctx context.Context, r build.Request) (build.Result, error) {
 	b.mu.Lock()
 	b.requests = append(b.requests, r)
-	out, err := b.Output, b.Err
+	out, err, block := b.Output, b.Err, b.Block
 	b.mu.Unlock()
 	if out == "" {
 		out = "building " + r.ImageTag + "\n"
 	}
 	if r.Log != nil {
 		_, _ = io.WriteString(r.Log, out)
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return build.Result{}, ctx.Err()
+		}
 	}
 	if err != nil {
 		return build.Result{}, err
@@ -78,6 +88,9 @@ type Runner struct {
 	removed    []string
 	healthErr  error
 	runErr     error
+
+	healthDelay           time.Duration
+	inHealth, maxInHealth int
 }
 
 func (r *Runner) EnsureNetwork(_ context.Context, name string) error {
@@ -128,7 +141,14 @@ func (r *Runner) Inspect(_ context.Context, id string) (runtime.Container, bool,
 // container serves addr.
 func (r *Runner) WaitHealthy(_ context.Context, addr string, _ time.Duration) error {
 	r.mu.Lock()
+	r.inHealth++
+	r.maxInHealth = max(r.maxInHealth, r.inHealth)
+	delay := r.healthDelay
+	r.mu.Unlock()
+	time.Sleep(delay)
+	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.inHealth--
 	if r.healthErr != nil {
 		return r.healthErr
 	}
@@ -140,9 +160,15 @@ func (r *Runner) WaitHealthy(_ context.Context, addr string, _ time.Duration) er
 	return errors.New("no running container at " + addr)
 }
 
-// Stop removes the container. A missing container is not an error.
+// Stop removes the container, found by ID or, like Docker, by name. A
+// missing container is not an error.
 func (r *Runner) Stop(_ context.Context, id string) error {
 	r.mu.Lock()
+	for cid, c := range r.containers {
+		if c.spec.Name == id {
+			id = cid
+		}
+	}
 	c, ok := r.containers[id]
 	delete(r.containers, id)
 	r.mu.Unlock()
@@ -178,6 +204,20 @@ func (r *Runner) SetHealthErr(err error) {
 	r.mu.Lock()
 	r.healthErr = err
 	r.mu.Unlock()
+}
+
+// SetHealthDelay makes every WaitHealthy call take d.
+func (r *Runner) SetHealthDelay(d time.Duration) {
+	r.mu.Lock()
+	r.healthDelay = d
+	r.mu.Unlock()
+}
+
+// MaxConcurrentHealth returns the most WaitHealthy calls seen in flight at once.
+func (r *Runner) MaxConcurrentHealth() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.maxInHealth
 }
 
 // SetRunErr makes Run fail with err (nil restores it).

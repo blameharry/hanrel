@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
@@ -451,5 +453,158 @@ func TestEnvSnapshotPerDeploy(t *testing.T) {
 	specs = e.r.Specs()
 	if got := specs[len(specs)-1].Env["VERSION"]; got != "one1" {
 		t.Fatalf("restored VERSION = %q", got)
+	}
+}
+
+func TestBuildTimeout(t *testing.T) {
+	e := setup(t)
+	e.d.BuildTimeout = 50 * time.Millisecond
+	e.b.Block = make(chan struct{}) // never closed: the build hangs
+	d, err := e.d.Deploy(context.Background(), e.p.ID, "main")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("deploy err = %v, want a build timeout", err)
+	}
+	if got := status(t, e, d.ID); got.Status != "failed" || !strings.Contains(got.Error, "timed out") {
+		t.Fatalf("deploy = %+v", got)
+	}
+	// The project lock was released: the next deploy runs.
+	e.b.Block = nil
+	done := make(chan error, 1)
+	go func() { _, err := e.d.Deploy(context.Background(), e.p.ID, "main"); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("next deploy: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("project lock still held after the build timed out")
+	}
+}
+
+func TestPrepareCreatesBuildLog(t *testing.T) {
+	e := setup(t)
+	d, err := e.d.Prepare(e.p.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(BuildLogPath(e.dataDir, d.ID))
+	if err != nil || fi.Mode().Perm() != 0o600 || fi.Size() != 0 {
+		t.Fatalf("build log after Prepare: %v %v", fi, err)
+	}
+	if _, err := e.d.Execute(context.Background(), d); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if b, err := os.ReadFile(BuildLogPath(e.dataDir, d.ID)); err != nil || !strings.Contains(string(b), "building") {
+		t.Fatalf("build log = %q %v", b, err)
+	}
+}
+
+// Failed deploys and rollback rows that reuse an image take no slot: the
+// newest ten distinct images that went live are kept.
+func TestPruneCountsDistinctLiveImages(t *testing.T) {
+	e := setup(t)
+	good := []store.Deploy{deployOK(t, e)}
+	e.r.SetHealthErr(errors.New("not healthy"))
+	var failed []store.Deploy
+	for range 5 {
+		d, err := e.d.Deploy(context.Background(), e.p.ID, "main")
+		if err == nil {
+			t.Fatal("want failure")
+		}
+		failed = append(failed, d)
+	}
+	e.r.SetHealthErr(nil)
+	for range 9 {
+		good = append(good, deployOK(t, e))
+	}
+	if _, err := e.d.Rollback(context.Background(), good[4].ID); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	removed := e.r.RemovedImages()
+	if slices.Contains(removed, good[0].Image) {
+		t.Fatalf("oldest of ten good images pruned: removed = %v", removed)
+	}
+	for _, f := range failed {
+		if f.Image == "" || !slices.Contains(removed, f.Image) {
+			t.Fatalf("failed deploy image %q not pruned: removed = %v", f.Image, removed)
+		}
+	}
+	if _, err := e.d.Rollback(context.Background(), good[0].ID); err != nil {
+		t.Fatalf("rollback to the oldest kept image: %v", err)
+	}
+	// An eleventh distinct live image pushes out the oldest one not live.
+	deployOK(t, e)
+	if got := e.r.RemovedImages(); !slices.Contains(got, good[1].Image) || slices.Contains(got, good[0].Image) {
+		t.Fatalf("removed after 11 images = %v", got)
+	}
+}
+
+func TestRestoreStopsOrphans(t *testing.T) {
+	e := setup(t)
+	d1 := deployOK(t, e)
+	e.r.SetHealthErr(errors.New("not healthy"))
+	if _, err := e.d.Deploy(context.Background(), e.p.ID, "main"); err == nil {
+		t.Fatal("want failure")
+	}
+	e.r.SetHealthErr(nil)
+	d3 := deployOK(t, e)
+	// A crash between Run and recording the container: the deploy has no
+	// ContainerID, but its container runs under its name.
+	stuck, err := e.d.Store.CreateDeploy(store.Deploy{ProjectID: e.p.ID, Ref: "main", Status: "starting", Image: "hanrel/app:x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.r.Run(context.Background(), runtime.RunSpec{Name: containerName(stuck)}); err != nil {
+		t.Fatal(err)
+	}
+	// Containers of superseded and failed deploys that survived a crash
+	// (the drain stop never ran, or the failed container's stop failed).
+	old, err := e.r.Run(context.Background(), runtime.RunSpec{Name: "old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1.Status, d1.ContainerID = "superseded", old.ID
+	if err := e.d.Store.UpdateDeploy(d1); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	live := status(t, e, d3.ID)
+	if run := e.r.Running(); len(run) != 1 || run[0] != live.ContainerID {
+		t.Fatalf("running = %v, want only the live %s", run, live.ContainerID)
+	}
+	if s := served(t, e.d.Router, e.host); s != containerName(d3) {
+		t.Fatalf("route serves %q", s)
+	}
+}
+
+func TestRestoreHealthConcurrent(t *testing.T) {
+	e := setup(t)
+	for i := range 12 {
+		p, err := e.d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: fmt.Sprintf("app%d", i), RepoURL: "https://example.com/app.git"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.d.Deploy(context.Background(), p.ID, "main"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.d.Router = proxy.NewRouter()
+	e.r.SetHealthDelay(200 * time.Millisecond)
+	start := time.Now()
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if n := e.r.MaxConcurrentHealth(); n < 2 || n > 8 {
+		t.Fatalf("max concurrent health checks = %d, want 2 to 8", n)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("restore took %v, health checks look serial", el)
+	}
+	for i := range 12 {
+		if !e.d.Router.Has(fmt.Sprintf("app%d.example.test", i)) {
+			t.Fatalf("app%d not routed", i)
+		}
 	}
 }

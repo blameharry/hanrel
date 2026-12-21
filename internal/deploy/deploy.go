@@ -27,8 +27,10 @@ import (
 var ErrImagePruned = errors.New("image pruned")
 
 const (
-	keepImages    = 10
-	healthTimeout = 60 * time.Second
+	keepImages          = 10
+	healthTimeout       = 60 * time.Second
+	defaultBuildTimeout = 30 * time.Minute
+	restoreParallel     = 8
 )
 
 // Builder is satisfied by *build.Builder.
@@ -56,6 +58,7 @@ type Deployer struct {
 	Key                 []byte
 	BaseDomain, DataDir string
 	DrainDelay          time.Duration // 2s in serve; 0 in unit tests (old container stopped synchronously)
+	BuildTimeout        time.Duration // 0 means 30 minutes
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
@@ -70,6 +73,8 @@ func BuildLogPath(dataDir, deployID string) string {
 }
 
 func network(p store.Project) string { return "hanrel-" + p.Name }
+
+func containerFor(p store.Project, dep store.Deploy) string { return "hanrel-" + p.Name + "-" + dep.ID }
 
 // lock takes the project's mutex and returns its unlock.
 func (d *Deployer) lock(projectID string) func() {
@@ -158,7 +163,33 @@ func (d *Deployer) Prepare(projectID, ref string) (store.Deploy, error) {
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	return d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: ref, Status: "building", Env: snap})
+	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: ref, Status: "building", Env: snap})
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	// The (empty) log exists before the caller returns the ID, so following
+	// it right away never finds it missing.
+	if err := createBuildLog(d.DataDir, dep.ID); err != nil {
+		return d.fail(dep, "build log", err, nil)
+	}
+	return dep, nil
+}
+
+// createBuildLog creates the empty 0600 build log of deployID in a 0700 dir.
+func createBuildLog(dataDir, deployID string) error {
+	path := BuildLogPath(dataDir, deployID)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: a directory needs the x bit; 0700 is owner only. Tightens a dir that already existed.
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path is DataDir plus a store generated deploy ID
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // PrepareRollback records a starting deploy that reuses the image of deployID.
@@ -198,22 +229,24 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	return d.release(ctx, p, dep, vals)
 }
 
-// build runs the builder with its output redacted into a 0600 log file.
+// build runs the builder, bounded by BuildTimeout, with its output redacted
+// into the 0600 log file Prepare created.
 func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy, vals [][]byte) (build.Result, error) {
-	path := BuildLogPath(d.DataDir, dep.ID)
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return build.Result{}, err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: a directory needs the x bit; 0700 is owner only. Tightens a dir that already existed.
-		return build.Result{}, err
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path is DataDir plus a store generated deploy ID
+	f, err := os.OpenFile(BuildLogPath(d.DataDir, dep.ID), os.O_WRONLY|os.O_APPEND, 0) //nolint:gosec // path is DataDir plus a store generated deploy ID
 	if err != nil {
 		return build.Result{}, err
 	}
+	timeout := d.BuildTimeout
+	if timeout <= 0 {
+		timeout = defaultBuildTimeout
+	}
+	bctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	w := secrets.Redactor(f, vals)
-	res, err := d.Builder.Build(ctx, build.Request{RepoURL: p.RepoURL, Ref: dep.Ref, ImageTag: "hanrel/" + p.Name + ":" + dep.ID, Log: w})
+	res, err := d.Builder.Build(bctx, build.Request{RepoURL: p.RepoURL, Ref: dep.Ref, ImageTag: "hanrel/" + p.Name + ":" + dep.ID, Log: w})
+	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		err = fmt.Errorf("timed out after %v: %w", timeout, err)
+	}
 	return res, errors.Join(err, w.Close(), f.Close())
 }
 
@@ -239,7 +272,7 @@ func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (
 	}
 	// Limits and CapAdd stay unset: the runtime applies DefaultLimits and drops every capability.
 	return d.Runner.Run(ctx, runtime.RunSpec{
-		Name:    "hanrel-" + p.Name + "-" + dep.ID,
+		Name:    containerFor(p, dep),
 		Image:   dep.Image,
 		Network: network(p),
 		Env:     env,
@@ -323,19 +356,29 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 	return dep, nil
 }
 
-// prune removes images not used by the newest keepImages deploys or the live
-// one, and clears Image on their deploys so Rollback reports ErrImagePruned.
+// prune keeps the images of the newest keepImages distinct images that went
+// live (live or superseded deploys) plus the live one, removes every other
+// image (failed deploys' included), and clears Image on their deploys so
+// Rollback reports ErrImagePruned. Failed deploys and rollback rows that
+// reuse an image take no slot. The caller holds the project lock, so no other
+// deploy of the project is building or starting.
 func (d *Deployer) prune(ctx context.Context, p store.Project, live store.Deploy) {
 	all, err := d.Store.ListDeploys(p.ID, -1) // SQLite: negative LIMIT means no limit
-	if err != nil || len(all) <= keepImages {
+	if err != nil {
 		return
 	}
-	keep := map[string]bool{live.Image: true}
-	for _, x := range all[:keepImages] {
-		keep[x.Image] = true
+	keep := map[string]bool{}
+	for _, x := range all {
+		if len(keep) == keepImages {
+			break
+		}
+		if x.Image != "" && (x.Status == "live" || x.Status == "superseded") {
+			keep[x.Image] = true
+		}
 	}
+	keep[live.Image] = true
 	removed := map[string]bool{}
-	for _, x := range all[keepImages:] {
+	for _, x := range all {
 		if x.Image == "" || keep[x.Image] {
 			continue
 		}
@@ -362,8 +405,11 @@ func (d *Deployer) Rollback(ctx context.Context, deployID string) (store.Deploy,
 	return d.Execute(ctx, dep)
 }
 
-// Restore fails deploys interrupted by a restart and brings every live deploy
-// back: its container is rerun if not running, then routed once healthy.
+// Restore fails deploys interrupted by a restart, stops containers left
+// behind by retired or interrupted deploys, and brings every live deploy
+// back: its container is rerun if not running, then routed once healthy (or
+// once the health check gives up). Live deploys restore concurrently, at most
+// restoreParallel at a time, and each is routed as soon as it is done.
 // Call it once at startup, before any Deploy.
 func (d *Deployer) Restore(ctx context.Context) error {
 	var errs []error
@@ -372,8 +418,17 @@ func (d *Deployer) Restore(ctx context.Context) error {
 		return err
 	}
 	for _, x := range stuck {
-		if x.ContainerID != "" {
-			if err := d.Runner.Stop(ctx, x.ContainerID); err != nil {
+		// A crash between Run and recording the ID leaves ContainerID empty,
+		// but the container carries the deploy's name.
+		ids := []string{x.ContainerID}
+		if p, err := d.Store.ProjectByID(x.ProjectID); err == nil {
+			ids = append(ids, containerFor(p, x))
+		}
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if err := d.Runner.Stop(ctx, id); err != nil {
 				errs = append(errs, fmt.Errorf("stop interrupted deploy %s: %w", x.ID, err))
 			}
 		}
@@ -382,15 +437,41 @@ func (d *Deployer) Restore(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	// Superseded and failed deploys whose stop never ran (a crash during the
+	// drain delay, a failed stop). Stop tolerates containers already gone.
+	retired, err := d.Store.RetiredWithContainer()
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, x := range retired {
+		if err := d.Runner.Stop(ctx, x.ContainerID); err != nil {
+			errs = append(errs, fmt.Errorf("stop retired deploy %s: %w", x.ID, err))
+			continue
+		}
+		x.ContainerID, x.Addr = "", ""
+		if err := d.Store.UpdateDeploy(x); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	live, err := d.Store.ListLiveDeploys()
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, restoreParallel)
 	for _, x := range live {
-		if err := d.restore(ctx, x); err != nil {
-			errs = append(errs, fmt.Errorf("restore deploy %s: %w", x.ID, err))
-		}
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			if err := d.restore(ctx, x); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("restore deploy %s: %w", x.ID, err))
+				mu.Unlock()
+			}
+		})
 	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 

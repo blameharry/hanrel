@@ -185,3 +185,37 @@ func TestDeployEnvSnapshot(t *testing.T) {
 	got, err = s.GetDeploy(empty.ID)
 	require(t, err == nil && len(got.Env) == 0, "empty snapshot = %v %v", got.Env, err)
 }
+
+func TestHasSealedData(t *testing.T) {
+	s, _ := open(t)
+	p, err := s.CreateProject(Project{TeamID: DefaultTeam, Name: "app", RepoURL: "https://x/y.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		if got, err := s.HasSealedData(); err != nil || got != want {
+			t.Fatalf("HasSealedData = %v, %v; want %v", got, err, want)
+		}
+	}
+	check(false)
+	// Only a deploy snapshot holds a sealed value (its env row was replaced or the project env emptied).
+	if _, err := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main", Env: map[string][]byte{"K": []byte("sealed")}}); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	s2, _ := open(t)
+	p2, err := s2.CreateProject(Project{TeamID: DefaultTeam, Name: "app", RepoURL: "https://x/y.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.SetEnv(p2.ID, "K", []byte("sealed")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s2.HasSealedData(); err != nil || !got {
+		t.Fatalf("env row: HasSealedData = %v, %v", got, err)
+	}
+}

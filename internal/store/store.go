@@ -312,6 +312,20 @@ func (s *Store) InterruptedDeploys() ([]Deploy, error) {
 	return s.deploys(`WHERE status IN ('building', 'starting') ORDER BY created_at, rowid`)
 }
 
+// RetiredWithContainer returns superseded and failed deploys that still
+// record a container, across all teams, for Restore to stop.
+func (s *Store) RetiredWithContainer() ([]Deploy, error) {
+	return s.deploys(`WHERE status IN ('superseded', 'failed') AND container_id != '' ORDER BY created_at, rowid`)
+}
+
+// HasSealedData reports whether any env value or any deploy env snapshot is
+// stored, so a missing master key would lose data.
+func (s *Store) HasSealedData() (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null'))`).Scan(&n)
+	return n == 1, err
+}
+
 // SetEnv stores a sealed value under a validated key, replacing any previous value.
 func (s *Store) SetEnv(projectID, key string, sealed []byte) error {
 	if err := validate.EnvKey(key); err != nil {
