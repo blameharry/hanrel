@@ -1,0 +1,62 @@
+package validate
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"strings"
+	"testing"
+)
+
+func require(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
+	}
+}
+
+func fixed(ip string) Resolver {
+	return func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr(ip)}, nil
+	}
+}
+
+func TestValidateGitURL(t *testing.T) {
+	ctx := context.Background()
+	public := fixed("140.82.112.3")
+	for _, u := range []string{"https://github.com/a/b.git", "git@github.com:a/b.git", "ssh://git@github.com/a/b"} {
+		require(t, GitURL(ctx, u, public) == nil, "%q should pass: %v", u, GitURL(ctx, u, public))
+	}
+	for _, u := range []string{"ext::sh -c id", "file:///etc", "http://github.com/a/b", "https://user:pw@github.com/a/b", "--upload-pack=x"} {
+		err := GitURL(ctx, u, public)
+		require(t, errors.Is(err, ErrInvalid), "%q should fail with ErrInvalid, got %v", u, err)
+	}
+	for _, ip := range []string{"127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fd00:ec2::254"} {
+		err := GitURL(ctx, "https://evil.test/x", fixed(ip))
+		require(t, errors.Is(err, ErrInvalid), "host resolving to %s should fail, got %v", ip, err)
+	}
+	err := GitURL(ctx, "https://user:pw@github.com/a/b", public)
+	require(t, err != nil && !strings.Contains(err.Error(), "pw"), "error must not echo secrets: %v", err)
+}
+
+func TestValidateRef(t *testing.T) {
+	for _, r := range []string{"main", "feature/x", "v1.2.3", "0123456789abcdef0123456789abcdef01234567"} {
+		require(t, Ref(r) == nil, "%q should pass: %v", r, Ref(r))
+	}
+	for _, r := range []string{"-x", "--upload-pack=y", "a..b", "a@{1}", "x.lock", "a/", ""} {
+		require(t, errors.Is(Ref(r), ErrInvalid), "%q should fail", r)
+	}
+}
+
+func TestValidateNamesAndKeys(t *testing.T) {
+	for _, n := range []string{"web", "a-1"} {
+		require(t, ProjectName(n) == nil, "%q should be a valid name", n)
+	}
+	for _, n := range []string{"Web", "-a", "a_b"} {
+		require(t, errors.Is(ProjectName(n), ErrInvalid), "%q should be invalid", n)
+	}
+	require(t, EnvKey("DATABASE_URL") == nil, "DATABASE_URL should be valid")
+	for _, k := range []string{"1X", "A-B"} {
+		require(t, errors.Is(EnvKey(k), ErrInvalid), "%q should be invalid", k)
+	}
+}

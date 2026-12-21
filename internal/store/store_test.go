@@ -1,0 +1,128 @@
+package store
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func require(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
+	}
+}
+
+func open(t *testing.T) (*Store, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "hanrel.db")
+	s, err := Open(path)
+	require(t, err == nil, "open: %v", err)
+	t.Cleanup(func() { s.Close() })
+	return s, path
+}
+
+func TestProjectTeamScoped(t *testing.T) {
+	s, _ := open(t)
+	teamB, err := s.CreateTeam("b")
+	require(t, err == nil, "create team: %v", err)
+	p, err := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
+	require(t, err == nil && p.ID != "", "create project: %v", err)
+
+	got, err := s.GetProject(DefaultTeam, "web")
+	require(t, err == nil && got.ID == p.ID, "get by name: %v", err)
+	got, err = s.GetProject(DefaultTeam, p.ID)
+	require(t, err == nil && got.Name == "web", "get by id: %v", err)
+
+	_, err = s.GetProject(teamB, "web")
+	require(t, errors.Is(err, ErrNotFound), "other team by name: %v", err)
+	_, err = s.GetProject(teamB, p.ID)
+	require(t, errors.Is(err, ErrNotFound), "other team by id: %v", err)
+	list, err := s.ListProjects(teamB)
+	require(t, err == nil && len(list) == 0, "other team list: %v %v", list, err)
+
+	_, err = s.CreateProject(Project{TeamID: teamB, Name: "web", RepoURL: "https://github.com/c/d"})
+	require(t, err != nil, "duplicate name in another team must fail")
+	_, err = s.CreateProject(Project{TeamID: DefaultTeam, Name: "Bad_Name"})
+	require(t, err != nil, "invalid name must fail")
+}
+
+func TestLiveDeploy(t *testing.T) {
+	s, _ := open(t)
+	p, err := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
+	require(t, err == nil, "project: %v", err)
+	d1, err := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main", Status: "building"})
+	require(t, err == nil, "d1: %v", err)
+	d2, err := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main", Status: "building"})
+	require(t, err == nil, "d2: %v", err)
+	d1.Status, d1.Addr = "live", "127.0.0.1:4000"
+	d2.Status, d2.Error = "failed", "health check failed"
+	require(t, s.UpdateDeploy(d1) == nil && s.UpdateDeploy(d2) == nil, "update")
+
+	live, err := s.LiveDeploy(p.ID)
+	require(t, err == nil && live.ID == d1.ID && live.Addr == "127.0.0.1:4000", "live: %+v %v", live, err)
+	list, err := s.ListDeploys(p.ID, 10)
+	require(t, err == nil && len(list) == 2 && list[0].ID == d2.ID && list[1].ID == d1.ID, "order: %+v %v", list, err)
+	all, err := s.ListLiveDeploys()
+	require(t, err == nil && len(all) == 1 && all[0].ID == d1.ID, "all live: %v", err)
+	got, err := s.GetDeploy(d2.ID)
+	require(t, err == nil && got.Error == "health check failed", "get: %v", err)
+	_, err = s.GetDeploy("nope")
+	require(t, errors.Is(err, ErrNotFound), "missing deploy: %v", err)
+	require(t, s.UpdateDeploy(Deploy{ID: d1.ID, Status: "bogus"}) != nil, "bad status must fail")
+}
+
+func TestEnv(t *testing.T) {
+	s, _ := open(t)
+	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
+	require(t, s.SetEnv(p.ID, "A", []byte{1}) == nil && s.SetEnv(p.ID, "A", []byte{2}) == nil, "set")
+	require(t, s.SetEnv(p.ID, "1X", []byte{3}) != nil, "invalid key must fail")
+	env, err := s.Env(p.ID)
+	require(t, err == nil && len(env) == 1 && bytes.Equal(env["A"], []byte{2}), "env: %v %v", env, err)
+}
+
+func TestTokenHashedAndExpires(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hanrel.db")
+	s, err := Open(path)
+	require(t, err == nil, "open: %v", err)
+	plain, saved, err := s.CreateToken(Token{TeamID: DefaultTeam, Actions: []string{"projects:read"}, ExpiresAt: time.Now().Add(time.Hour)})
+	require(t, err == nil && plain != "" && saved.ID != "", "create: %v", err)
+	expired, _, err := s.CreateToken(Token{TeamID: DefaultTeam, Actions: []string{"projects:read"}, ExpiresAt: time.Now().Add(-time.Second)})
+	require(t, err == nil, "create expired: %v", err)
+
+	tok, err := s.AuthToken(plain)
+	require(t, err == nil && tok.ID == saved.ID && tok.TeamID == DefaultTeam && len(tok.Actions) == 1 && tok.Actions[0] == "projects:read", "auth: %+v %v", tok, err)
+	_, err = s.AuthToken(expired)
+	require(t, errors.Is(err, ErrNotFound), "expired: %v", err)
+	_, err = s.AuthToken("not-a-token")
+	require(t, errors.Is(err, ErrNotFound), "unknown: %v", err)
+	require(t, s.RevokeToken(saved.ID) == nil, "revoke")
+	_, err = s.AuthToken(plain)
+	require(t, errors.Is(err, ErrNotFound), "revoked: %v", err)
+	require(t, s.Close() == nil, "close")
+
+	files, _ := filepath.Glob(path + "*")
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		require(t, err == nil, "read %s: %v", f, err)
+		require(t, !bytes.Contains(raw, []byte(plain)) && !bytes.Contains(raw, []byte(expired)), "plaintext token found in %s", f)
+	}
+	fi, err := os.Stat(path)
+	require(t, err == nil && fi.Mode().Perm() == 0o600, "db mode = %v", fi.Mode())
+}
+
+func TestAuditAppendOnly(t *testing.T) {
+	s, _ := open(t)
+	require(t, s.Audit(AuditEntry{TeamID: DefaultTeam, Actor: "t_1", Action: "deploy", Target: "web", IP: "203.0.113.9"}) == nil, "audit")
+	_, err := s.db.Exec(`UPDATE audit SET action = 'x'`)
+	require(t, err != nil, "update must fail")
+	_, err = s.db.Exec(`DELETE FROM audit`)
+	require(t, err != nil, "delete must fail")
+	list, err := s.ListAudit(DefaultTeam, 10)
+	require(t, err == nil && len(list) == 1 && list[0].Action == "deploy" && list[0].IP == "203.0.113.9" && !list[0].At.IsZero(), "list: %+v %v", list, err)
+	other, err := s.ListAudit("other", 10)
+	require(t, err == nil && len(other) == 0, "other team sees audit: %v", other)
+}
