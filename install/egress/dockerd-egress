@@ -1,0 +1,10 @@
+#!/bin/sh
+# Root owned 0755 at /usr/local/libexec/hanrel/dockerd-egress. hanrel's
+# rootless docker.service runs it as DOCKERD (hanrel-egress.conf), inside the
+# rootlesskit child: load the egress policy into the containers' network
+# namespace, then become dockerd. set -e: dockerd never starts without it.
+set -eu
+ns="${ROOTLESSKIT_STATE_DIR:-}/netns"
+[ -e "$ns" ] || ns=/proc/self/ns/net
+/usr/bin/nsenter -n"$ns" /usr/sbin/nft -f /etc/hanrel/egress.nft
+exec dockerd "$@"

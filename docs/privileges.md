@@ -41,7 +41,11 @@ being the `hanrel` user, not root. A container escape lands as an unprivileged
 user. All Docker calls live in `internal/runtime`, and every user container
 gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
 limits of 1 CPU, 1 GiB memory and 512 PIDs. `crun` is used when the daemon has
-it registered.
+it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
+(release binary checked against its sha256, as
+`.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
+because Ubuntu 24.04's crun 1.14 rejects the OCI spec version Docker 28
+writes.
 
 On Linux, `hanrel serve` refuses to start against a rootful daemon. The
 `--allow-rootful` flag overrides this and exists for CI only: GitHub's
@@ -109,8 +113,101 @@ host's shared `/tmp`. The checkout is removed after each build.
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 
+## Egress policy
+
+Builds and user containers reach the public internet and nothing else: no
+cloud metadata (`169.254.169.254`, all of `169.254.0.0/16`, Azure WireServer
+`168.63.129.16`, `fd00:ec2::254`), no host loopback, no address of the host
+itself, no private or reserved range. Two layers enforce it.
+
+**Layer 1: a table in the rootlesskit network namespace.** Every runtime
+container (on its project bridge `br-<id>`) and every BuildKit `RUN` step (on
+the default bridge `docker0`) egresses through that namespace before
+slirp4netns turns its packets into host sockets. The table `inet
+hanrel_egress` (comment `hanrel-egress v1`) has a `forward` chain
+(`egress_fwd`, priority -10, runs before Docker's own chains) that allows
+established traffic and DNS to `10.0.2.3:53`, rejects `@never4` (link-local,
+metadata, WireServer, loopback, `0.0.0.0/8`, the slirp4netns subnet
+`10.0.2.0/24`), lets bridges in the `@optin` set reach `@private4`, rejects
+`@private4` (RFC 1918, CGNAT, reserved, documentation, multicast, class E)
+for everyone else, and allows IPv6 only to global unicast `2000::/3` minus
+Teredo, 6to4 and documentation. An `input` chain (`egress_in`) rejects new
+connections from the bridges to listeners in the namespace itself. Every
+verdict is `reject with icmpx admin-prohibited`, never `drop`, so a blocked
+call fails at once instead of hanging a build. `@optin` is runtime only:
+build steps all share `docker0` and are always denied private ranges. It is
+empty after every docker restart, which fails closed. (The chains are not
+named `fwd` and `in`: `fwd` is an nft keyword.)
+
+The table is loaded before dockerd starts, by a wrapper the rootless docker
+service runs in place of dockerd, so a container restarted by
+`unless-stopped` never runs without it. The wrapper uses `set -e`: if the
+ruleset does not load, dockerd does not start and nothing deploys.
+
+**Layer 2: a static floor on the host.** Table `inet hanrel_host_egress`
+rejects, for sockets owned by uid `hanrel` (slirp4netns carrying all container
+and build traffic, dockerd, hanrel serve): `169.254.0.0/16`, `168.63.129.16`,
+`fd00:ec2::254`, `fe80::/10`, and new connections to the host's own
+addresses except loopback (`fib daddr type local`). Replies from hanrel's
+listeners to a client on a host address still pass. Private ranges and
+loopback stay open here (hanrel serve proxies to `127.0.0.1`, and runtime
+opt-in must pass). TCP is refused with a reset (slirp4netns passes it on to the
+container as a refused connection, which fails at once; an ICMP error reaches
+the container as a soft "host unreachable" and hangs until its timeout),
+everything else with `icmpx admin-prohibited`.
+
+**The limit.** Layer 1 is enforced by the uid it constrains: it stops tenant
+code (containers and build steps have their own netns, no `CAP_NET_ADMIN`,
+and no handle on this one), not a compromised hanrel process, which owns the
+namespace and its own systemd drop-ins and could flush the table. Layer 2 is
+root owned and holds even then, but only for the destinations that are never
+opt-in.
+
+**Files** (shipped in `install/egress/`, installed by the installer as root,
+once):
+
+| File | Installed at | Owner, mode |
+|---|---|---|
+| `egress.nft` | `/etc/hanrel/egress.nft` | root:root 0644 |
+| `dockerd-egress` | `/usr/local/libexec/hanrel/dockerd-egress` | root:root 0755 |
+| `hanrel-egress.conf` | `~hanrel/.config/systemd/user/docker.service.d/hanrel-egress.conf` | hanrel 0644 |
+| `daemon.json` | `~hanrel/.config/docker/daemon.json` | hanrel 0644 |
+| `host-egress.nft` | `/etc/hanrel/host-egress.nft`, included from `/etc/nftables.conf` | root:root 0644 |
+
+What the installer does as root, once: installs the `nftables`,
+`slirp4netns` and `util-linux` (`nsenter`) packages; writes the files above;
+loads the host table and enables `nftables.service` so it loads at boot.
+hanrel's own home files (drop-in, `daemon.json`) are hanrel's to edit, which
+is the Layer 1 limit above.
+
+- **`hanrel-egress.conf`** sets `DOCKERD` to the wrapper, pins the rootlesskit
+  network driver to `slirp4netns` (a missing package must not silently switch
+  drivers) and keeps host loopback disabled.
+- **`dockerd-egress`** runs in the rootlesskit child: it enters the
+  containers' network namespace (`$ROOTLESSKIT_STATE_DIR/netns` when
+  rootlesskit detaches it, else its own, which is the case with Docker 28),
+  loads `egress.nft`, then `exec`s dockerd.
+- **`daemon.json`** sets `"dns": ["10.0.2.3"]`: on clouds the host's real
+  resolver is the metadata address (GCP), WireServer (Azure) or a VPC private
+  address (AWS), all blocked; `10.0.2.3` is slirp4netns's own DNS forwarder,
+  which resolves through the host, and is the one hole in `10.0.0.0/8` (port
+  53 only). It sets the builder entitlements `network-host: false` and
+  `security-insecure: false`: hanrel never passes `--allow`, and the daemon
+  refuses `RUN --network=host` even if something did (with the entitlement a
+  build step would share dockerd's namespace, past Layer 1). It also sets
+  BuildKit garbage collection (`defaultKeepStorage` 20GB), the containerd
+  image store and the crun runtime.
+
+hanrel serve gets **no new capability** for this. To check the table and
+manage `@optin` it runs `nsenter` and `nft` (separate args, no shell) as uid
+`hanrel` to enter its own rootless user and network namespaces, where it holds
+`CAP_NET_ADMIN` over that namespace only. It reads
+`$XDG_RUNTIME_DIR/dockerd-rootless/{child_pid,netns}`.
+
 ## Outbound network
 
+- **Builds and user containers** reach only the public internet, plus DNS
+  through slirp4netns (see Egress policy above).
 - **Git hosts** over `https://` only in Phase 1 (`ssh` arrives with per-project
   deploy keys in Phase 3), to clone project repos. Hosts must resolve to
   public IPs: private, loopback, link-local and metadata addresses (such as

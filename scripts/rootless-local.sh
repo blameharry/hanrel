@@ -44,7 +44,11 @@ EOF
 		# privileged: systemd, newuidmap and rootlesskit's namespaces.
 		# /home is a volume so hanrel's dockerd stores images on ext4, not
 		# overlay on overlay.
-		docker run -d --name "$name" --hostname "$name" --privileged --cgroupns=private \
+		# A 10.x network like the runner's: on Docker Desktop's default
+		# 172.17.0.0/16 the box's address would sit inside the rootless
+		# daemon's own docker0 subnet and the egress fixture would prove nothing.
+		docker network inspect "$name" >/dev/null 2>&1 || docker network create --subnet 10.213.0.0/24 "$name" >/dev/null
+		docker run -d --name "$name" --hostname "$name" --network "$name" --privileged --cgroupns=private \
 			--tmpfs /run --tmpfs /run/lock -v "$name-home:/home" -v "$repo:/repo:ro" "$name:local" >/dev/null
 		i=0
 		until docker exec "$name" systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'; do
@@ -67,15 +71,16 @@ run)
 	shift 3
 	up
 	# Like the CI job: a world readable copy of the package dir (testdata)
-	# as cwd, the binary run by hanrel with a clean env.
+	# as cwd, the binary run by hanrel with a clean env plus the egress
+	# fixture variables the setup script wrote.
 	docker exec "$name" rm -rf /tmp/run
 	docker exec "$name" mkdir -p /tmp/run
 	docker cp "$pkg/." "$name:/tmp/run/pkg"
 	docker cp "$bin" "$name:/tmp/run/test"
 	docker exec "$name" chmod -R a+rX /tmp/run
-	docker exec -w /tmp/run/pkg "$name" sh -c 'uid=$(id -u hanrel); exec sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /tmp/run/test "$@"' sh "$@"
+	docker exec -w /tmp/run/pkg "$name" sh -c 'uid=$(id -u hanrel); exec sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $(cat /etc/hanrel-ci.env) /tmp/run/test "$@"' sh "$@"
 	;;
 shell) up && docker exec -it "$name" bash ;;
-down) docker rm -f "$name" >/dev/null 2>&1; docker volume rm "$name-home" >/dev/null 2>&1; echo removed ;;
+down) docker rm -f "$name" >/dev/null 2>&1 || true; docker volume rm "$name-home" >/dev/null 2>&1 || true; docker network rm "$name" >/dev/null 2>&1 || true; echo removed ;;
 *) sed -n '2,12p' "$0" >&2; exit 2 ;;
 esac

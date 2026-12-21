@@ -1,0 +1,58 @@
+#!/usr/sbin/nft -f
+# hanrel Layer 1 egress policy. Loaded by /usr/local/libexec/hanrel/dockerd-egress
+# into the rootlesskit network namespace before dockerd starts, so every
+# runtime container and every BuildKit RUN step (both on docker0 or br-*)
+# passes it. Root owned 0644 at /etc/hanrel/egress.nft. See docs/privileges.md.
+#
+# The first two lines make a reload idempotent: create the table if missing,
+# then delete it, then define it whole.
+table inet hanrel_egress
+delete table inet hanrel_egress
+table inet hanrel_egress {
+	comment "hanrel-egress v1"
+
+	# Bridges of runtime projects that opted in to private ranges. hanrel
+	# fills it; it starts empty after every docker restart (fails closed).
+	set optin {
+		type ifname
+	}
+
+	# Never reachable, opt-in or not: link-local and cloud metadata, Azure
+	# WireServer, loopback, "this network", and the slirp4netns subnet
+	# (gateway 10.0.2.2 is the host; 10.0.2.3:53 is allowed above it).
+	set never4 {
+		type ipv4_addr
+		flags interval
+		elements = { 0.0.0.0/8, 10.0.2.0/24, 127.0.0.0/8, 168.63.129.16, 169.254.0.0/16 }
+	}
+
+	# Private, shared, reserved, documentation, multicast and class E.
+	set private4 {
+		type ipv4_addr
+		flags interval
+		auto-merge
+		elements = { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24,
+			192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 }
+	}
+
+	chain egress_fwd {
+		type filter hook forward priority -10; policy accept;
+		# Container to container: Docker's own isolation decides.
+		oifname "docker0" return
+		oifname "br-*" return
+		ct state established,related accept
+		iifname { "docker0", "br-*" } ip daddr 10.0.2.3 meta l4proto { tcp, udp } th dport 53 accept
+		iifname { "docker0", "br-*" } ip daddr @never4 counter reject with icmpx admin-prohibited
+		iifname @optin ip daddr @private4 accept
+		iifname { "docker0", "br-*" } ip daddr @private4 counter reject with icmpx admin-prohibited
+		# IPv6 is an allowlist: global unicast only, minus Teredo, 6to4 and documentation.
+		iifname { "docker0", "br-*" } ip6 daddr != 2000::/3 counter reject with icmpx admin-prohibited
+		iifname { "docker0", "br-*" } ip6 daddr { 2001::/32, 2001:db8::/32, 2002::/16 } counter reject with icmpx admin-prohibited
+	}
+
+	# Listeners in the namespace itself (dockerd, the bridge gateways).
+	chain egress_in {
+		type filter hook input priority -10; policy accept;
+		iifname { "docker0", "br-*" } ct state new meta l4proto { tcp, udp } counter reject with icmpx admin-prohibited
+	}
+}

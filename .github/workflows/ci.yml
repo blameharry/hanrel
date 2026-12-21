@@ -67,9 +67,11 @@ jobs:
       # nothing else sets it (see docs/privileges.md).
       - run: go test -tags integration ./...
 
-  # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box.
-  # Gates everything Railpack: the planner image, the frontend by digest, and
-  # the warm cache all have to work here, not just on Docker Desktop.
+  # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
+  # with the egress policy installed as the installer ships it. Gates
+  # everything Railpack (the planner image, the frontend by digest, the warm
+  # cache) and proves egress: containers and build steps reach only the
+  # public internet. scripts/rootless-local.sh runs the same locally.
   rootless:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -95,3 +97,17 @@ jobs:
           uid=$(id -u hanrel)
           sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH \
             /tmp/build.test -test.v -test.timeout 30m -test.run TestRailpackGate
+      - name: Build the e2e test binary (egress proof and end to end)
+        run: go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
+      # The setup script started the egress fixtures and wrote their
+      # addresses to /etc/hanrel-ci.env. TestEgressHostFloor runs last: it
+      # deletes the Layer 1 table and restarts docker.
+      - name: Egress proof and end to end as hanrel
+        run: |
+          mkdir -p /tmp/e2e
+          cp -R test/e2e/testdata /tmp/e2e/
+          chmod -R a+rX /tmp/e2e /tmp/e2e.test
+          cd /tmp/e2e
+          uid=$(id -u hanrel)
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH $(cat /etc/hanrel-ci.env) \
+            /tmp/e2e.test -test.v -test.timeout 20m

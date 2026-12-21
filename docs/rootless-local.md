@@ -34,3 +34,10 @@ volume so hanrel's dockerd stores images on ext4, not overlay on overlay.
 - The runner's `/etc/environment` XDG leak does not exist here; the setup
   script's workaround is harmless.
 - Arch is the Mac's (arm64), CI is amd64.
+- No cloud metadata endpoint: the setup script's metadata positive control
+  is skipped (it logs why); the egress tests still require 169.254.169.254
+  to be rejected fast from containers and builds. The egress fixtures
+  (`EGRESS_PRIVATE_IP` and friends, in `/etc/hanrel-ci.env`) are passed to
+  every `run`.
+- Docker 28's `dockerd-rootless.sh` does not detach the network namespace,
+  so dockerd itself runs in the rootlesskit netns, here and in CI.
