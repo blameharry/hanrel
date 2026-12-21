@@ -88,5 +88,5 @@ jobs:
           chmod -R a+rX /tmp/gate /tmp/build.test
           cd /tmp/gate
           uid=$(id -u hanrel)
-          sudo -u hanrel env HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH \
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH \
             /tmp/build.test -test.v -test.timeout 30m -test.run TestRailpackGate

@@ -45,7 +45,7 @@ until [ -S "/run/user/$uid/bus" ]; do
 done
 
 as_hanrel() {
-	(cd /home/hanrel && sudo -u hanrel env HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" \
+	(cd /home/hanrel && sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" \
 		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@")
 }
 as_hanrel dockerd-rootless-setuptool.sh install
