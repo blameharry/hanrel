@@ -1,0 +1,111 @@
+package build
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/blameharry/hanrel/internal/validate"
+)
+
+func writeFiles(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestDetect(t *testing.T) {
+	const next = `{"dependencies":{"next":"15.0.0","react":"19.0.0"},"scripts":{"build":"next build"}}`
+	for _, c := range []struct {
+		name    string
+		files   map[string]string
+		want    Detected
+		wantErr error
+	}{
+		{"dockerfile wins over next", map[string]string{"Dockerfile": "FROM scratch\n", "package.json": next}, Detected{Kind: KindDockerfile}, nil},
+		{"next npm", map[string]string{"package.json": next, "package-lock.json": "{}"}, Detected{Kind: KindNext, PM: PMNpm, Lockfile: true, HasBuildScript: true}, nil},
+		{"next pnpm", map[string]string{"package.json": next, "pnpm-lock.yaml": ""}, Detected{Kind: KindNext, PM: PMPnpm, Lockfile: true, HasBuildScript: true}, nil},
+		{"next export", map[string]string{"package.json": next, "package-lock.json": "{}", "next.config.mjs": "export default {\n  output: 'export',\n}\n"}, Detected{Kind: KindStatic, PM: PMNpm, Lockfile: true, Build: true}, nil},
+		{"next standalone config", map[string]string{"package.json": next, "package-lock.json": "{}", "next.config.ts": "export default { output: \"standalone\" }\n"}, Detected{Kind: KindNext, PM: PMNpm, Lockfile: true, HasBuildScript: true}, nil},
+		{"vite yarn berry", map[string]string{"package.json": `{"devDependencies":{"vite":"6"},"scripts":{"build":"vite build"}}`, "yarn.lock": "", ".yarnrc.yml": ""}, Detected{Kind: KindStatic, PM: PMYarnBerry, Lockfile: true, Build: true}, nil},
+		{"vite yarn classic", map[string]string{"package.json": `{"devDependencies":{"vite":"6"},"scripts":{"build":"vite build"}}`, "yarn.lock": ""}, Detected{Kind: KindStatic, PM: PMYarn, Lockfile: true, Build: true}, nil},
+		{"vite without build script", map[string]string{"package.json": `{"devDependencies":{"vite":"6"}}`}, Detected{Kind: KindRailpack, PM: PMNpm}, nil},
+		{"sveltekit", map[string]string{"package.json": `{"devDependencies":{"@sveltejs/kit":"2"},"scripts":{"build":"vite build"}}`, "bun.lockb": ""}, Detected{Kind: KindRailpack, PM: PMBun, Lockfile: true}, nil},
+		{"express", map[string]string{"package.json": `{"dependencies":{"express":"5"}}`, "package-lock.json": "{}"}, Detected{Kind: KindRailpack, PM: PMNpm, Lockfile: true}, nil},
+		{"index.html only", map[string]string{"index.html": "<h1>hi</h1>"}, Detected{Kind: KindStatic}, nil},
+		{"index.html with go.mod", map[string]string{"index.html": "<h1>hi</h1>", "go.mod": "module x\n"}, Detected{Kind: KindRailpack}, nil},
+		{"packageManager beats lockfile", map[string]string{"package.json": `{"dependencies":{"next":"15"},"packageManager":"pnpm@9.15.0"}`, "package-lock.json": "{}"}, Detected{Kind: KindNext, PM: PMPnpm}, nil},
+		{"packageManager with hash", map[string]string{"package.json": `{"dependencies":{"next":"15"},"packageManager":"pnpm@9.15.0+sha512.76e2379760a4328ec4415815bcd6628dee727af3779aaa4c914e3944156c4299921a89f976381ee107d41f12cfa4b66681ca9c718f0668fa0831ed4c6d8ba56c"}`, "pnpm-lock.yaml": ""}, Detected{Kind: KindNext, PM: PMPnpm, Lockfile: true}, nil},
+		{"packageManager injection", map[string]string{"package.json": `{"dependencies":{"next":"15"},"packageManager":"evil; rm"}`}, Detected{}, validate.ErrInvalid},
+		{"packageManager unknown name", map[string]string{"package.json": `{"dependencies":{"next":"15"},"packageManager":"deno@2.0.0"}`}, Detected{}, validate.ErrInvalid},
+		{"packageManager not a string", map[string]string{"package.json": `{"packageManager":42}`}, Detected{}, validate.ErrInvalid},
+		{"yarn berry by packageManager", map[string]string{"package.json": `{"dependencies":{"next":"15"},"packageManager":"yarn@4.5.0"}`, "yarn.lock": ""}, Detected{Kind: KindNext, PM: PMYarnBerry, Lockfile: true}, nil},
+		{"yarn classic by packageManager", map[string]string{"package.json": `{"dependencies":{"next":"15"},"packageManager":"yarn@1.22.22"}`}, Detected{Kind: KindNext, PM: PMYarn}, nil},
+		{"no lockfile", map[string]string{"package.json": next}, Detected{Kind: KindNext, PM: PMNpm, HasBuildScript: true}, nil},
+		{"invalid json", map[string]string{"package.json": `{"dependencies":`}, Detected{}, validate.ErrInvalid},
+		{"empty dir", map[string]string{}, Detected{Kind: KindRailpack}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := Detect(writeFiles(t, c.files))
+			if c.wantErr != nil {
+				if !errors.Is(err, c.wantErr) {
+					t.Fatalf("got %+v, %v; want %v", got, err, c.wantErr)
+				}
+				return
+			}
+			if err != nil || got != c.want {
+				t.Fatalf("got %+v, %v; want %+v", got, err, c.want)
+			}
+		})
+	}
+}
+
+func TestDetectSymlinks(t *testing.T) {
+	for _, name := range []string{"Dockerfile", ".dockerignore"} {
+		dir := writeFiles(t, map[string]string{"index.html": "hi"})
+		if err := os.Symlink("/etc/passwd", filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Detect(dir); !errors.Is(err, validate.ErrInvalid) {
+			t.Fatalf("symlinked %s: got %v, want ErrInvalid", name, err)
+		}
+	}
+
+	// A package.json symlink is absent, so index.html alone makes it static.
+	outside := writeFiles(t, map[string]string{"package.json": `{"dependencies":{"next":"15"}}`})
+	dir := writeFiles(t, map[string]string{"index.html": "hi"})
+	if err := os.Symlink(filepath.Join(outside, "package.json"), filepath.Join(dir, "package.json")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Detect(dir); err != nil || got != (Detected{Kind: KindStatic}) {
+		t.Fatalf("symlinked package.json: got %+v, %v; want static", got, err)
+	}
+
+	// Symlinked lockfile and next.config are absent too.
+	dir = writeFiles(t, map[string]string{"package.json": `{"dependencies":{"next":"15"}}`})
+	cfg := writeFiles(t, map[string]string{"c": "module.exports = { output: 'export' }"})
+	for _, l := range [][2]string{{"/etc/passwd", "pnpm-lock.yaml"}, {filepath.Join(cfg, "c"), "next.config.js"}} {
+		if err := os.Symlink(l[0], filepath.Join(dir, l[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := Detect(dir); err != nil || got != (Detected{Kind: KindNext, PM: PMNpm}) {
+		t.Fatalf("symlinked lockfile/config: got %+v, %v; want plain next npm", got, err)
+	}
+
+	big := `{"name":"x","description":"` + strings.Repeat("a", 2<<20) + `"}`
+	if _, err := Detect(writeFiles(t, map[string]string{"package.json": big})); !errors.Is(err, validate.ErrInvalid) {
+		t.Fatalf("2 MiB package.json: got %v, want ErrInvalid", err)
+	}
+	bigCfg := "module.exports = {}\n//" + strings.Repeat("a", 300<<10)
+	if _, err := Detect(writeFiles(t, map[string]string{"package.json": `{"dependencies":{"next":"15"}}`, "next.config.js": bigCfg})); !errors.Is(err, validate.ErrInvalid) {
+		t.Fatalf("300 KiB next.config.js: got %v, want ErrInvalid", err)
+	}
+}

@@ -1,5 +1,5 @@
 // Package build fetches a validated git ref into a throwaway directory and
-// builds its Dockerfile with docker buildx.
+// builds it with docker buildx.
 package build
 
 import (
@@ -22,9 +22,6 @@ import (
 
 	"github.com/blameharry/hanrel/internal/validate"
 )
-
-// ErrNoDockerfile means the repo root has no regular file named Dockerfile.
-var ErrNoDockerfile = errors.New("no Dockerfile at repo root (framework detection arrives in phase 2)")
 
 var (
 	// dockerTagRe is the tag part of hanrel/<project>:<tag>.
@@ -139,8 +136,18 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		}
 	}
 
-	if fi, err := os.Lstat(filepath.Join(src, "Dockerfile")); err != nil || !fi.Mode().IsRegular() {
-		return Result{}, ErrNoDockerfile
+	d, err := Detect(src)
+	if err != nil {
+		return Result{}, err
+	}
+	if d.PM != "" {
+		_, _ = fmt.Fprintf(log, "hanrel: detected %s (%s)\n", d.Kind, d.PM)
+	} else {
+		_, _ = fmt.Fprintf(log, "hanrel: detected %s\n", d.Kind)
+	}
+	if d.Kind != KindDockerfile {
+		// ponytail: until the Next, static and Railpack paths land (Tasks 4, 5, 7).
+		return Result{}, ErrNoBuildPlan
 	}
 	files, err := writeSecrets(secretDir, r.Env)
 	if err != nil {

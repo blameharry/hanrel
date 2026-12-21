@@ -103,8 +103,11 @@ func TestBuildNoDockerfile(t *testing.T) {
 	var log bytes.Buffer
 	b := &build.Builder{AllowLocal: true}
 	_, err := b.Build(context.Background(), build.Request{RepoURL: dir, Ref: "main", ImageTag: tag(t), CacheKey: "p_test", Log: &log})
-	if !errors.Is(err, build.ErrNoDockerfile) {
-		t.Fatalf("got %v, want ErrNoDockerfile", err)
+	if !errors.Is(err, build.ErrNoBuildPlan) {
+		t.Fatalf("got %v, want ErrNoBuildPlan", err)
+	}
+	if !strings.Contains(log.String(), "hanrel: detected railpack") {
+		t.Fatalf("log lacks detection line: %q", log.String())
 	}
 }
 
