@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -22,6 +23,9 @@ import (
 
 const hsts = "max-age=31536000"
 
+// clientIPHeaders are stripped from every request (canonical header keys).
+var clientIPHeaders = map[string]bool{"Forwarded": true, "X-Real-Ip": true, "True-Client-Ip": true, "Cf-Connecting-Ip": true}
+
 // Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>").
 type Router struct {
 	mu     sync.RWMutex
@@ -33,9 +37,9 @@ func NewRouter() *Router {
 	r := &Router{routes: map[string]string{}}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			// Never trust client supplied forwarding headers.
+			// Never trust client supplied forwarding or client IP headers.
 			for k := range pr.Out.Header {
-				if strings.HasPrefix(k, "X-Forwarded-") || k == "Forwarded" {
+				if strings.HasPrefix(k, "X-Forwarded-") || clientIPHeaders[k] {
 					pr.Out.Header.Del(k)
 				}
 			}
@@ -55,7 +59,9 @@ func NewRouter() *Router {
 			}
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			// Host and error only: never the request body or headers.
+			slog.Warn("proxy upstream", "host", normalize(req.Host), "err", err)
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
@@ -104,10 +110,12 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.rp.ServeHTTP(w, req)
 }
 
+// Config configures Serve. A non nil listener is used instead of its address.
 type Config struct {
-	HTTPAddr, HTTPSAddr string
-	TLS                 bool
-	Email, DataDir      string
+	HTTPAddr, HTTPSAddr         string
+	HTTPListener, HTTPSListener net.Listener
+	TLS                         bool
+	Email, DataDir              string
 }
 
 func newServer(addr string, h http.Handler) *http.Server {
@@ -120,7 +128,7 @@ func newServer(addr string, h http.Handler) *http.Server {
 // redirects to HTTPS, and HTTPSAddr serves with on-demand certificates.
 func Serve(ctx context.Context, r *Router, c Config) error {
 	if !c.TLS {
-		return run(ctx, []*http.Server{newServer(c.HTTPAddr, r)}, false)
+		return run(ctx, []*http.Server{newServer(c.HTTPAddr, r)}, []net.Listener{c.HTTPListener}, false)
 	}
 
 	certDir := filepath.Join(c.DataDir, "certs")
@@ -158,22 +166,29 @@ func Serve(ctx context.Context, r *Router, c Config) error {
 	httpsSrv := newServer(c.HTTPSAddr, r)
 	httpsSrv.TLSConfig = cfg.TLSConfig()
 	httpsSrv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, httpsSrv.TLSConfig.NextProtos...)
-	return run(ctx, []*http.Server{httpSrv, httpsSrv}, true)
+	return run(ctx, []*http.Server{httpSrv, httpsSrv}, []net.Listener{c.HTTPListener, c.HTTPSListener}, true)
 }
 
-// run starts srvs (the last one with TLS if tlsLast) and shuts all of them
-// down when ctx ends or any of them fails.
-func run(ctx context.Context, srvs []*http.Server, tlsLast bool) error {
+// run starts srvs (the last one with TLS if tlsLast), each on its listener
+// in lns or, when that is nil, on its Addr, and shuts all of them down when
+// ctx ends or any of them fails.
+func run(ctx context.Context, srvs []*http.Server, lns []net.Listener, tlsLast bool) error {
 	errc := make(chan error, len(srvs))
 	for i, s := range srvs {
 		go func() {
-			var err error
-			if tlsLast && i == len(srvs)-1 {
-				err = s.ListenAndServeTLS("", "")
-			} else {
-				err = s.ListenAndServe()
+			ln := lns[i]
+			if ln == nil {
+				var err error
+				if ln, err = net.Listen("tcp", s.Addr); err != nil {
+					errc <- err
+					return
+				}
 			}
-			errc <- err
+			if tlsLast && i == len(srvs)-1 {
+				errc <- s.ServeTLS(ln, "", "")
+			} else {
+				errc <- s.Serve(ln)
+			}
 		}()
 	}
 	var err error

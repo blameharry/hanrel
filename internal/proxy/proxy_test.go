@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -197,5 +199,44 @@ func TestHTTPSRedirectOnlyRoutedHosts(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound || rec.Header().Get("Location") != "" {
 		t.Fatalf("unrouted: %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+func TestClientIPHeadersStripped(t *testing.T) {
+	got := make(chan http.Header, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) { got <- req.Header.Clone() }))
+	t.Cleanup(up.Close)
+	r := NewRouter()
+	r.Set("a.test", addr(up))
+	spoofed := []string{"X-Real-IP", "True-Client-IP", "CF-Connecting-IP", "Forwarded", "X-Forwarded-Host"}
+	do(t, r, "a.test", func(req *http.Request) {
+		for _, k := range spoofed {
+			req.Header.Set(k, "1.2.3.4")
+		}
+	})
+	h := <-got
+	for _, k := range spoofed {
+		if v := h.Get(k); v == "1.2.3.4" {
+			t.Errorf("upstream saw %s %q", k, v)
+		}
+	}
+}
+
+func TestUpstreamErrorLogged(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := l.Addr().String()
+	_ = l.Close()
+	r := NewRouter()
+	r.Set("a.test", dead)
+	do(t, r, "a.test", nil)
+	if s := buf.String(); !strings.Contains(s, "host=a.test") || !strings.Contains(s, "refused") {
+		t.Fatalf("log = %q, want the host and the upstream error", s)
 	}
 }
