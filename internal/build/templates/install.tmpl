@@ -1,0 +1,8 @@
+{{- define "install" -}}
+{{- /* Shared by every node template. The install sees no secrets: dependency
+postinstall scripts never get the app's env. Only package manager files are
+copied, so a source edit keeps this layer cached. */ -}}
+COPY package.json package-lock.json* npm-shrinkwrap.json* pnpm-lock.yaml* pnpm-workspace.yaml* yarn.lock* bun.lock* bun.lockb* .npmrc* .yarnrc* ./
+RUN --mount=type=cache,id={{.CacheKey}}-{{.PM}},target={{.CacheTarget}},sharing=shared{{if .Corepack}} --mount=type=cache,id={{.CacheKey}}-corepack,target=/root/.cache/node/corepack,sharing=shared{{end}} \
+    {{.Install}}
+{{- end -}}

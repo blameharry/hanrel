@@ -145,15 +145,27 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	} else {
 		_, _ = fmt.Fprintf(log, "hanrel: detected %s\n", d.Kind)
 	}
-	if d.Kind != KindDockerfile {
-		// ponytail: until the Next, static and Railpack paths land (Tasks 4, 5, 7).
+	dockerfile, extra := filepath.Join(src, "Dockerfile"), []string(nil)
+	switch d.Kind {
+	case KindDockerfile:
+	case KindNext:
+		// gen sits outside src: the generated files are never in the build context.
+		gen := filepath.Join(tmp, "gen")
+		if err := os.Mkdir(gen, 0o700); err != nil {
+			return Result{}, err
+		}
+		if dockerfile, extra, err = writeGenerated(gen, src, d, r); err != nil {
+			return Result{}, err
+		}
+	default:
+		// ponytail: until the static and Railpack paths land (Tasks 5, 7).
 		return Result{}, ErrNoBuildPlan
 	}
 	files, err := writeSecrets(secretDir, r.Env)
 	if err != nil {
 		return Result{}, err
 	}
-	if err := buildx(ctx, log, buildxArgs(r.ImageTag, filepath.Join(src, "Dockerfile"), src, files)); err != nil {
+	if err := buildx(ctx, log, buildxArgs(r.ImageTag, dockerfile, src, files, extra...)); err != nil {
 		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: strings.TrimSpace(head.String())}, nil

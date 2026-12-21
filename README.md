@@ -78,11 +78,32 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
 - Project creation, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
 
+## Zero config builds
+
+A repo without a Dockerfile still deploys. hanrel picks the first path that fits, in this order:
+
+1. A `Dockerfile` at the repo root: built as is.
+2. Next.js (`next` in `package.json`): hanrel's cached Next.js template.
+3. A static site or SPA: hanrel's static template.
+4. Railpack, for everything else it can plan.
+5. Otherwise the build fails with a message saying to add a Dockerfile.
+
+The package manager comes from `packageManager` in `package.json`, else the lockfile (pnpm, yarn, bun, npm), else npm. With the lockfile present the install is frozen (`npm ci`, `--frozen-lockfile`, `--immutable`); without it, a plain install.
+
+Next.js notes:
+
+- The app is built with `output: "standalone"`. hanrel keeps your `next.config.*` (object, function or async function, ESM, CJS or TypeScript) and wraps it to set `output`; anything else you set still applies. `output: "export"` is built by the static template instead.
+- The image runs `node server.js` as the non-root `node` user, with only the standalone server, `.next/static` and `public`.
+- Project env vars are available to `next build` as BuildKit secrets, never as build args or image layers. The dependency install never sees them. Values in `NEXT_PUBLIC_*` variables end up in the client bundle by design, so never put a secret in one.
+- Dependencies and `.next/cache` are cached per project, so a redeploy that only changes source skips the install.
+- Only apps at the repo root are supported for now; monorepos need a Dockerfile.
+
 ## Tests
 
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end test in test/e2e
+node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper (Node 24)
 ```
 
 The end-to-end test starts the real serve path in process (`serve.Run`, what `hanrel serve` calls, with the `--allow-rootful` semantics and test only local repo builds) on loopback listeners against the local Docker daemon. It deploys `test/e2e/testdata/app`, redeploys under load with no failed requests, checks log redaction, rolls back, restarts serve on the same data dir and checks the app is routed again at the rolled back version, and removes every container, image and network it created.

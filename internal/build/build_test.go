@@ -8,17 +8,23 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
+	"io/fs"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
@@ -249,4 +255,151 @@ func (w *watchLog) String() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.String()
+}
+
+// fixtureRepo copies testdata/fixtures/<name> (minus local node_modules and
+// .next) into a git repo on branch main and returns its path.
+func fixtureRepo(t *testing.T, name string) string {
+	t.Helper()
+	root := filepath.Join("testdata", "fixtures", name)
+	files := map[string][]byte{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && (d.Name() == "node_modules" || d.Name() == ".next") {
+			return filepath.SkipDir
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		data, err := os.ReadFile(p) //nolint:gosec // G304: walking a fixed repo fixture dir.
+		files[rel] = data
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for rel := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for rel, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, rel), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(t, dir, "git", "init", "-q", "-b", "main")
+	commit(t, dir)
+	return dir
+}
+
+func commit(t *testing.T, dir string) {
+	t.Helper()
+	run(t, dir, "git", "add", ".")
+	run(t, dir, "git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "c")
+}
+
+// buildNext builds the fixture, checks the image config, runs it and checks
+// GET / serves the page without an X-Powered-By header.
+func buildNext(t *testing.T, fixture string) {
+	t.Helper()
+	dir := fixtureRepo(t, fixture)
+	emptyTmp(t)
+	img := tag(t)
+	var log bytes.Buffer
+	b := &build.Builder{AllowLocal: true}
+	_, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: "t-" + randHex(t), Env: map[string]string{"GREETING": "hi"}, Log: &log})
+	if err != nil {
+		t.Fatalf("Build: %v\n%s", err, log.String())
+	}
+	var cfg []struct {
+		Config struct {
+			User string
+			Cmd  []string
+		}
+	}
+	if err := json.Unmarshal([]byte(run(t, "", "docker", "image", "inspect", img)), &cfg); err != nil || len(cfg) != 1 {
+		t.Fatalf("inspect: %v", err)
+	}
+	if c := cfg[0].Config; c.User != "node" || strings.Join(c.Cmd, " ") != "node server.js" {
+		t.Fatalf("image config user %q cmd %q", c.User, c.Cmd)
+	}
+	rt, err := runtime.New(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctr, err := rt.Run(t.Context(), runtime.RunSpec{Name: "hanrel-buildtest-" + randHex(t), Image: img, Port: 3000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Stop(context.Background(), ctr.ID) })
+	if err := rt.WaitHealthy(t.Context(), ctr.Addr, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get("http://" + ctr.Addr + "/") //nolint:gosec // G107: loopback address of the test container.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "hello next") {
+		t.Fatalf("GET /: %d %s", resp.StatusCode, body)
+	}
+	if h := resp.Header.Get("X-Powered-By"); h != "" {
+		t.Fatalf("X-Powered-By %q: the user's next.config was not applied", h)
+	}
+}
+
+func TestDetectBuildNext(t *testing.T)   { buildNext(t, "next-npm") }
+func TestDetectBuildNextTS(t *testing.T) { buildNext(t, "next-pnpm-ts") }
+
+func TestWarmRebuildUsesCache(t *testing.T) {
+	dir := fixtureRepo(t, "next-npm")
+	b := &build.Builder{AllowLocal: true}
+	key := "t-" + randHex(t)
+	img := tag(t)
+	timed := func() (string, time.Duration) {
+		var log bytes.Buffer
+		start := time.Now()
+		if _, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: key, Log: &log}); err != nil {
+			t.Fatalf("Build: %v\n%s", err, log.String())
+		}
+		return log.String(), time.Since(start)
+	}
+	// A nonce in package.json makes the first build's install layer cold (it
+	// runs npm ci into a fresh cache mount), so an earlier run cannot make it
+	// look warm. Only app/page.tsx changes between the two builds.
+	pkg := filepath.Join(dir, "package.json")
+	data, err := os.ReadFile(pkg) //nolint:gosec // G304: the test's own temp repo.
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.Replace(data, []byte(`"fixture-next-npm"`), []byte(`"fixture-next-npm-`+randHex(t)+`"`), 1)
+	if err := os.WriteFile(pkg, data, 0o600); err != nil { //nolint:gosec // G703: the test's own temp repo.
+		t.Fatal(err)
+	}
+	page := filepath.Join(dir, "app", "page.tsx")
+	edit := func(s string) {
+		if err := os.WriteFile(page, []byte("export default function Page() {\n  return <h1>hello next "+s+"</h1>;\n}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		commit(t, dir)
+	}
+	edit(randHex(t))
+	_, cold := timed()
+	edit(randHex(t))
+	log, warm := timed()
+	t.Logf("cold %v, warm %v", cold, warm)
+	// buildx plain progress: "#9 [deps 4/4] RUN ... npm ci", later "#9 CACHED".
+	step := regexp.MustCompile(`(?m)^(#\d+) \[deps \d+/\d+\] RUN .*npm ci$`).FindStringSubmatch(log)
+	if step == nil || !strings.Contains(log, "\n"+step[1]+" CACHED\n") {
+		t.Errorf("install step not CACHED on the warm build:\n%s", log)
+	}
+	if warm >= cold {
+		t.Errorf("warm build %v not faster than cold %v", warm, cold)
+	}
 }
