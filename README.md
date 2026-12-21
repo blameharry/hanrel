@@ -68,7 +68,7 @@ hanrel project set myapp --private-egress=true
 ```
 
 - Only the project's running containers gain private ranges (RFC 1918, CGNAT and the other reserved IPv4 ranges). Cloud metadata (`169.254.0.0/16`, Azure WireServer), the host's own addresses and loopback stay blocked, and so does every build, including this project's: build steps run on `docker0`, which the policy never lets opt in.
-- The change reaches running containers at the next egress sync: the next deploy or rollback of any project, or the next `hanrel serve` start. `--private-egress=false` takes the project back out the same way.
+- The change applies to the project's running containers before the command returns, both ways. If hanrel cannot apply it (the egress sync fails), the request fails with `privateEgress saved but not yet applied`: the setting is stored and applies at the next successful sync (any deploy, rollback or `hanrel serve` start), and the reason is in the serve log.
 - The toggle is `PATCH /api/projects/{name}` with `{"privateEgress": true}`, needs `projects:update`, and is audited as `projects:update` with the target `<name> privateEgress=<bool>`.
 
 ## Tokens and scopes
@@ -88,6 +88,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |
 
+- Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), revoke every token (`hanrel token revoke ID`) and restart `hanrel serve`: with no valid token left it prints a new admin token holding every action. A general way to extend existing admin tokens comes with the Phase 9 auth work.
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.

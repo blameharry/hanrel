@@ -28,6 +28,9 @@ const Version = "hanrel-egress v1"
 // ErrMissing means builds and containers would run without the policy.
 var ErrMissing = errors.New("egress policy is not loaded: user containers and builds could reach cloud metadata and private networks")
 
+// ErrOptIn means the policy is loaded but @optin could not be updated.
+var ErrOptIn = errors.New("egress opt-in not applied")
+
 const (
 	table     = "hanrel_egress"
 	timeout   = 10 * time.Second
@@ -74,7 +77,11 @@ var bridgeRe = regexp.MustCompile(`^br-[0-9a-f]{12}$`)
 // projects that opted in to private ranges. Every name must be a project
 // bridge (br-<12 hex>), so docker0 can never enter it. It reads the current
 // members (refusing a table that is not install/egress/egress.nft), then
-// adds and deletes one element per nft call.
+// adds and destroys one element per nft call. Both are idempotent (destroy
+// needs nft 1.0.8 and Linux 6.3; Ubuntu 24.04 has 1.0.9 and 6.8), so an
+// element changed under it never fails the sync. Callers serialize syncs.
+// A failed add or destroy returns ErrOptIn, not ErrMissing: the policy
+// itself is loaded.
 func (n NS) SyncOptIn(ctx context.Context, bridges []string) error {
 	for _, b := range bridges {
 		if !bridgeRe.MatchString(b) {
@@ -96,12 +103,12 @@ func (n NS) SyncOptIn(ctx context.Context, bridges []string) error {
 	add, del := optInDiff(current, bridges)
 	for _, b := range add {
 		if _, err := n.nft(ctx, child, "add", "element", "inet", table, "optin", "{ "+b+" }"); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrOptIn, err)
 		}
 	}
 	for _, b := range del {
-		if _, err := n.nft(ctx, child, "delete", "element", "inet", table, "optin", "{ "+b+" }"); err != nil {
-			return err
+		if _, err := n.nft(ctx, child, "destroy", "element", "inet", table, "optin", "{ "+b+" }"); err != nil {
+			return fmt.Errorf("%w: %v", ErrOptIn, err)
 		}
 	}
 	return nil
@@ -130,15 +137,19 @@ func optInDiff(current, want []string) (add, del []string) {
 // list runs nft -j list table inet hanrel_egress in the rootless namespaces
 // of the rootlesskit child pid.
 func (n NS) list(ctx context.Context, pid string) ([]byte, error) {
-	return n.nft(ctx, pid, "-j", "list", "table", "inet", table)
+	out, err := n.nft(ctx, pid, "-j", "list", "table", "inet", table)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMissing, err)
+	}
+	return out, nil
 }
 
 // nft runs /usr/sbin/nft with args in the rootless namespaces of the
-// rootlesskit child pid. Errors wrap ErrMissing.
+// rootlesskit child pid.
 func (n NS) nft(ctx context.Context, pid string, nftArgv ...string) ([]byte, error) {
 	args, err := nftArgs(n.StateDir, pid, nftArgv...)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrMissing, err)
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -150,7 +161,7 @@ func (n NS) nft(ctx context.Context, pid string, nftArgv ...string) ([]byte, err
 		if errors.As(err, &ee) {
 			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
 		}
-		return nil, fmt.Errorf("%w: nft %s: %v", ErrMissing, strings.Join(nftArgv, " "), err)
+		return nil, fmt.Errorf("nft %s: %v", strings.Join(nftArgv, " "), err)
 	}
 	return out, nil
 }

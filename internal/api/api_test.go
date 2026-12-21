@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http/httptest"
@@ -657,5 +658,29 @@ func TestPrivateEgressToggle(t *testing.T) {
 	}
 	if p, err := f.st.GetProject(store.DefaultTeam, "alpha"); err != nil || p.PrivateEgress {
 		t.Fatalf("rejected requests changed the project: %+v %v", p, err)
+	}
+}
+
+// A toggle is applied (an egress sync) before PATCH returns; a failed sync
+// answers 500 saying the setting is saved but not applied.
+func TestPrivateEgressSyncsNow(t *testing.T) {
+	f := setup(t)
+	var calls int
+	var fail error
+	f.d.Egress = func(context.Context) error { calls++; return fail }
+	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":true}`); w.Code != 200 || calls != 1 {
+		t.Fatalf("patch: %d %s, %d syncs", w.Code, w.Body, calls)
+	}
+	fail = errors.New("nft: boom")
+	w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":false}`)
+	if w.Code != 500 || calls != 2 || !strings.Contains(w.Body.String(), "saved but not yet applied") || strings.Contains(w.Body.String(), "boom") {
+		t.Fatalf("failed sync: %d %s, %d syncs", w.Code, w.Body, calls)
+	}
+	if p, err := f.st.GetProject(store.DefaultTeam, "alpha"); err != nil || p.PrivateEgress {
+		t.Fatalf("setting not saved: %+v %v", p, err)
+	}
+	// Refused requests never sync.
+	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokB, `{"privateEgress":true}`); w.Code != 404 || calls != 2 {
+		t.Fatalf("cross team: %d, %d syncs", w.Code, calls)
 	}
 }

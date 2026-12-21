@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caddyserver/certmagic"
@@ -209,8 +210,14 @@ func runtimeCheck(goos string, rootless bool, seccomp string, allowRootful bool)
 // does not exist yet has no bridge to add). It runs at startup and before
 // every build and container start, so a toggle takes effect at the next
 // deploy, rollback or restart.
+// Syncs are serialized: concurrent deploys, rollbacks and toggles would
+// otherwise race on @optin, and a sync that read the store before a
+// revocation could add the bridge back after a later sync removed it.
 func egressSync(ns egress.NS, st *store.Store, rt *runtime.Runtime) func(context.Context) error {
+	var mu sync.Mutex
 	return func(ctx context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
 		if err := ns.Check(ctx); err != nil {
 			return err
 		}

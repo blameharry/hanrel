@@ -153,11 +153,13 @@ func TestEgressCheckDockerdNetns(t *testing.T) {
 	t.Logf("refused: %v", err)
 }
 
+var elementsRe = regexp.MustCompile(`elements = \{([^}]*)\}`)
+
 // optinMembers lists @optin's elements.
 func optinMembers(t *testing.T) string {
 	t.Helper()
 	out := mustNft(t, "list", "set", "inet", "hanrel_egress", "optin")
-	if m := regexp.MustCompile(`elements = \{([^}]*)\}`).FindStringSubmatch(out); m != nil {
+	if m := elementsRe.FindStringSubmatch(out); m != nil {
 		return strings.Join(strings.Fields(strings.NewReplacer(",", " ", `"`, "").Replace(m[1])), " ")
 	}
 	return ""
@@ -167,7 +169,8 @@ func optinMembers(t *testing.T) string {
 // containers reach a private address that is not the host's (TCP and UDP),
 // while cloud metadata and the host itself stay blocked; another project's
 // network and a build step (docker0) still see private ranges blocked; set
-// back to false, the next deploy takes the bridge out of @optin again.
+// back to false, the PATCH itself takes the bridge out of @optin, with no
+// deploy, and the running app is blocked again.
 func TestEgressOptIn(t *testing.T) {
 	dir := t.TempDir()
 	h, out, stopServe := startServe(t, dir)
@@ -228,9 +231,6 @@ func TestEgressOptIn(t *testing.T) {
 	if p.PrivateEgress {
 		t.Fatalf("PATCH returned %+v", p)
 	}
-	h.setEnv(t, "VERSION", "2")
-	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
-	expectVersion(t, h, "version=2")
 	if got := optinMembers(t); got != "" {
 		t.Fatalf("@optin after opting out = %q", got)
 	}

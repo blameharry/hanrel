@@ -307,18 +307,21 @@ docker` reloads the table through the wrapper. On a rootful daemon
 `INSECURE EGRESS`.
 
 **Private egress opt-in.** Right after each check (startup, every build,
-every container start) hanrel serve syncs `@optin` to the bridges of the
+every container start, every opt-in toggle) hanrel serve syncs `@optin` to the bridges of the
 projects that opted in (`hanrel project set NAME --private-egress=true`):
 the interface of the project network `hanrel-<name>`, `br-` plus the first
 12 hex of its Docker network ID. It adds and removes only names matching
-`^br-[0-9a-f]{12}$`, one `nft add element` or `nft delete element` per
-name, with the same `nsenter` and `nft` exec as the check; it never touches
+`^br-[0-9a-f]{12}$`, one `nft add element` or `nft destroy element` per
+name (both idempotent; `destroy` needs nft 1.0.8 and Linux 6.3, which
+Ubuntu 24.04 has), with the same `nsenter` and `nft` exec as the check, and
+one sync at a time; it never touches
 any other set, chain or rule. The check refuses a table whose `@optin`
 holds anything else (`docker0`, a wildcard), so a member hanrel would never
 add fails closed. `docker0` could not open private ranges anyway: build
-steps on it are rejected before the `@optin` rule. A project that opts out
-leaves `@optin` at the next sync; until then (no deploy, rollback or serve
-start since the toggle) its containers keep the previous setting.
+steps on it are rejected before the `@optin` rule. A toggle syncs before
+the API answers, so an opt-out cuts the project's running containers off at
+once; if that sync fails the API says the setting is saved but not applied,
+and it applies at the next successful sync.
 
 ## Outbound network
 
