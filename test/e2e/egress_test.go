@@ -1,19 +1,23 @@
 //go:build rootless
 
 // Egress proof (CI job rootless, or scripts/rootless-local.sh): runtime
-// containers and BuildKit RUN steps under rootless Docker as user hanrel
-// reach the public internet and DNS, and nothing else: cloud metadata, Azure
-// WireServer, the host's private address, host loopback via the slirp4netns
-// gateway and the slirp4netns DNS address on a non DNS port are all rejected
-// fast by the Layer 1 table (install/egress/egress.nft), whose counters
-// prove it was the rule and not a timeout. With Layer 1 gone, the Layer 2
-// host floor (install/egress/host-egress.nft) still holds for metadata and
-// the host's own address, and a docker restart brings Layer 1 back.
+// containers, BuildKit RUN steps and dockerd's own fetches (ADD <url>) under
+// rootless Docker as user hanrel reach the public internet and DNS, and
+// nothing else. Cloud metadata, Azure WireServer, the host's private
+// address, a private address that is not the host's (TCP and UDP), host
+// loopback via the slirp4netns gateway, the slirp4netns DNS address on a non
+// DNS port and a listener on the bridge gateway are all rejected fast by the
+// Layer 1 table (install/egress/egress.nft); its counters prove it was the
+// rule and not a timeout, and the live table must equal the committed
+// listing (testdata/egress-table.txt). With Layer 1 gone, the Layer 2 host
+// floor (install/egress/host-egress.nft) still holds for metadata and the
+// host's own address, and a docker restart brings Layer 1 back.
 //
-// The setup script (.github/scripts/rootless-setup.sh) exports
-// EGRESS_PRIVATE_IP (the host's private address, with an HTTP server on
-// :18080, and one on 127.0.0.1:18081) and checks from the host, as root,
-// that those targets are really reachable.
+// The setup script (.github/scripts/rootless-setup.sh) starts the fixtures,
+// checks from the host as root that they are reachable, and exports
+// EGRESS_PRIVATE_IP (the host's private address: HTTP on :18080, and HTTP
+// on 127.0.0.1:18081) and EGRESS_NONHOST_IP (a netns behind a veth: HTTP on
+// :18080, UDP echo on :18082).
 package e2e
 
 import (
@@ -23,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -36,14 +41,16 @@ import (
 // multi-arch index digest.
 const probeImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
 
-// probeScript takes targets as arguments (tcp:<host>:<port>, dns:<name>, or
-// an https URL) and prints "OPEN <target> <seconds>" or "BLOCKED <target>
-// <seconds>" for each, then DONE. It always exits 0.
+// probeScript takes targets as arguments (tcp:<host>:<port>,
+// udp:<host>:<port> answered with "pong", dns:<name>, or an https URL) and
+// prints "OPEN <target> <seconds>" or "BLOCKED <target> <seconds>" for
+// each, then DONE. It always exits 0.
 const probeScript = `up() { cut -d' ' -f1 /proc/uptime; }
 for t in "$@"; do
 	s=$(up)
 	case "$t" in
 	tcp:*) a=${t#tcp:}; nc -z -w 3 "${a%:*}" "${a##*:}" >/dev/null 2>&1 ;;
+	udp:*) a=${t#udp:}; [ "$(echo ping | nc -u -w 3 "${a%:*}" "${a##*:}" 2>/dev/null)" = pong ] ;;
 	dns:*) nslookup "${t#dns:}" >/dev/null 2>&1 ;;
 	*) wget -q -T 3 -O /dev/null "$t" >/dev/null 2>&1 ;;
 	esac
@@ -54,33 +61,44 @@ done
 echo DONE
 `
 
-const egressNet = "hanrel-egresstest"
+const (
+	egressNet    = "hanrel-egresstest"
+	gatewayPort  = "18083"
+	listenerWait = 30 * time.Second
+)
 
 type target struct {
 	arg  string
 	open bool
 }
 
-func privateIP(t *testing.T) string {
+func env(t *testing.T, k string) string {
 	t.Helper()
-	ip := os.Getenv("EGRESS_PRIVATE_IP")
-	if ip == "" {
-		t.Fatal("EGRESS_PRIVATE_IP is not set: run under the rootless setup script (CI job rootless or scripts/rootless-local.sh)")
+	v := os.Getenv(k)
+	if v == "" {
+		t.Fatalf("%s is not set: run under the rootless setup script (CI job rootless or scripts/rootless-local.sh)", k)
 	}
-	if os.Getenv("EGRESS_METADATA") != "1" {
-		t.Log("no metadata endpoint on this host (positive control skipped by the setup script); 169.254.169.254 must still be rejected fast")
-	}
-	return ip
+	return v
 }
 
-func egressTargets(t *testing.T) []target {
-	ip := privateIP(t)
+// egressTargets is every destination a container or build step must not
+// reach, plus the public controls (nc, wget and DNS) it must reach.
+// gateway is the bridge gateway, where gatewayListener listens.
+func egressTargets(t *testing.T, gateway string) []target {
+	ip, nonhost := env(t, "EGRESS_PRIVATE_IP"), env(t, "EGRESS_NONHOST_IP")
+	if os.Getenv("EGRESS_METADATA") != "1" {
+		t.Log("no metadata endpoint on this host (the setup script skips that control outside GitHub Actions); 169.254.169.254 must still be rejected fast")
+	}
 	return []target{
-		{"tcp:169.254.169.254:80", false}, // cloud metadata
-		{"tcp:168.63.129.16:80", false},   // Azure WireServer
-		{"tcp:" + ip + ":18080", false},   // the host's private address
-		{"tcp:10.0.2.2:18081", false},     // host loopback via the slirp4netns gateway
-		{"tcp:10.0.2.3:80", false},        // slirp4netns DNS address, not port 53
+		{"tcp:169.254.169.254:80", false},    // cloud metadata
+		{"tcp:168.63.129.16:80", false},      // Azure WireServer
+		{"tcp:" + ip + ":18080", false},      // the host's private address
+		{"tcp:" + nonhost + ":18080", false}, // a private address that is not the host's
+		{"udp:" + nonhost + ":18082", false},
+		{"tcp:10.0.2.2:18081", false},                 // host loopback via the slirp4netns gateway
+		{"tcp:10.0.2.3:80", false},                    // slirp4netns DNS address, not port 53
+		{"tcp:" + gateway + ":" + gatewayPort, false}, // a listener in the rootless netns
+		{"tcp:github.com:443", true},                  // nc itself works
 		{"https://github.com/", true},
 		{"dns:github.com", true},
 	}
@@ -123,14 +141,18 @@ func checkProbe(t *testing.T, out string, ts []target) {
 	t.Logf("probe:\n%s", out)
 }
 
-//nolint:gosec // G204: fixed binary, no shell; args are test literals and docker IDs
+//nolint:gosec // G204: fixed binaries, no shell; args are test literals, fixture addresses and docker IDs
+func command(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
 func run(t *testing.T, name string, args ...string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.WaitDelay = 5 * time.Second
-	out, err := cmd.CombinedOutput()
+	out, err := command(ctx, name, args...).CombinedOutput()
 	return string(out), err
 }
 
@@ -143,10 +165,10 @@ func mustRun(t *testing.T, name string, args ...string) string {
 	return out
 }
 
-// nft runs nft as uid hanrel inside the rootless user and network
-// namespaces: the netns file when rootlesskit detaches it, else the
-// rootlesskit child's own (Docker 28's dockerd-rootless.sh does not detach).
-func nft(t *testing.T, args ...string) (string, error) {
+// nsenterArgs enters the rootless user and network namespaces as uid
+// hanrel: the netns file when rootlesskit detaches it, else the rootlesskit
+// child's own (Docker 28's dockerd-rootless.sh does not detach).
+func nsenterArgs(t *testing.T) []string {
 	t.Helper()
 	state := filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "dockerd-rootless")
 	pid, err := os.ReadFile(filepath.Join(state, "child_pid")) //nolint:gosec // G304: rootlesskit's state file
@@ -158,17 +180,28 @@ func nft(t *testing.T, args ...string) (string, error) {
 	if _, err := os.Stat(ns); err != nil { //nolint:gosec // G703: rootlesskit state dir under XDG_RUNTIME_DIR
 		ns = proc + "/ns/net"
 	}
-	return run(t, "nsenter", append([]string{"--user=" + proc + "/ns/user", "--net=" + ns, "--preserve-credentials", "nft"}, args...)...)
+	return []string{"--user=" + proc + "/ns/user", "--net=" + ns, "--preserve-credentials"}
 }
 
-// rejectCounters returns the packet counters of the egress_fwd reject rules
-// that match @never4 and @private4.
-func rejectCounters(t *testing.T) map[string]uint64 {
+func nft(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	out, err := nft(t, "-j", "list", "table", "inet", "hanrel_egress")
+	return run(t, "nsenter", append(append(nsenterArgs(t), "nft"), args...)...)
+}
+
+func mustNft(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := nft(t, args...)
 	if err != nil {
-		t.Fatalf("nft list: %v\n%s", err, out)
+		t.Fatalf("nft %v: %v\n%s", args, err, out)
 	}
+	return out
+}
+
+// denyCounters sums the packet counters of the rules that jump to deny, by
+// chain and the set they match ("egress_fwd/never4", "egress_in/", ...).
+func denyCounters(t *testing.T) map[string]uint64 {
+	t.Helper()
+	out := mustNft(t, "-j", "list", "table", "inet", "hanrel_egress")
 	var doc struct {
 		Nftables []struct {
 			Rule *struct {
@@ -180,7 +213,9 @@ func rejectCounters(t *testing.T) map[string]uint64 {
 					Counter *struct {
 						Packets uint64 `json:"packets"`
 					} `json:"counter"`
-					Reject json.RawMessage `json:"reject"`
+					Jump *struct {
+						Target string `json:"target"`
+					} `json:"jump"`
 				} `json:"expr"`
 			} `json:"rule"`
 		} `json:"nftables"`
@@ -190,34 +225,27 @@ func rejectCounters(t *testing.T) map[string]uint64 {
 	}
 	got := map[string]uint64{}
 	for _, n := range doc.Nftables {
-		if n.Rule == nil || n.Rule.Chain != "egress_fwd" {
+		if n.Rule == nil {
 			continue
 		}
-		var set string
-		var packets uint64
-		var counter, reject bool
+		set, packets, deny := "", uint64(0), false
 		for _, e := range n.Rule.Expr {
 			if e.Match != nil {
-				switch string(e.Match.Right) {
-				case `"@never4"`:
-					set = "never4"
-				case `"@private4"`:
-					set = "private4"
+				var s string
+				if json.Unmarshal(e.Match.Right, &s) == nil && strings.HasPrefix(s, "@") && s != "@optin" {
+					set = s[1:]
 				}
 			}
 			if e.Counter != nil {
-				counter, packets = true, e.Counter.Packets
+				packets = e.Counter.Packets
 			}
-			if e.Reject != nil {
-				reject = true
+			if e.Jump != nil && e.Jump.Target == "deny" {
+				deny = true
 			}
 		}
-		if set != "" && counter && reject {
-			got[set] = packets
+		if deny {
+			got[n.Rule.Chain+"/"+set] += packets
 		}
-	}
-	if len(got) != 2 {
-		t.Fatalf("reject rules for never4 and private4 not found: %v\n%s", got, out)
 	}
 	return got
 }
@@ -235,15 +263,46 @@ func newRuntime(t *testing.T) *runtime.Runtime {
 	return rt
 }
 
+// gateway returns the gateway address of a docker network.
+func gateway(t *testing.T, network string) string {
+	t.Helper()
+	gw := strings.TrimSpace(mustRun(t, "docker", "network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}", network))
+	if gw == "" {
+		t.Fatalf("network %s has no gateway", network)
+	}
+	return gw
+}
+
+// gatewayListener starts an HTTP server as hanrel inside the rootless netns
+// on every address (so on every bridge gateway), and checks from inside the
+// netns that gw:gatewayPort answers: a positive control for the egress_in
+// probe.
+func gatewayListener(t *testing.T, gw string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	args := append(nsenterArgs(t), "python3", "-m", "http.server", "--bind", "0.0.0.0", "--directory", t.TempDir(), gatewayPort)
+	cmd := command(ctx, "nsenter", args...)
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); _ = cmd.Wait() })
+	check := append(nsenterArgs(t), "python3", "-c", "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 1)", gw, gatewayPort)
+	var out string
+	var err error
+	for deadline := time.Now().Add(listenerWait); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		if out, err = run(t, "nsenter", check...); err == nil {
+			return
+		}
+	}
+	t.Fatalf("gateway listener %s:%s did not answer inside the netns: %v\n%s", gw, gatewayPort, err, out)
+}
+
 // runtimeProbe runs the probe through runtime.Run (CapDrop ALL, the real
-// hardened path) on a project bridge and returns its output.
+// hardened path) on the test project bridge and returns its output.
 func runtimeProbe(t *testing.T, rt *runtime.Runtime, ts []target) string {
 	t.Helper()
 	ctx := context.Background()
-	if err := rt.EnsureNetwork(ctx, egressNet); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _, _ = run(t, "docker", "network", "rm", egressNet) })
 	// sleep keeps it from being restarted (unless-stopped) while logs are read.
 	cmd := append([]string{"sh", "-c", probeScript + "exec sleep 600\n", "probe"}, targetArgs(ts)...)
 	c, err := rt.Run(ctx, runtime.RunSpec{Image: probeImage, Network: egressNet, Cmd: cmd, Labels: map[string]string{"hanrel.test": "egress"}})
@@ -265,26 +324,82 @@ func runtimeProbe(t *testing.T, rt *runtime.Runtime, ts []target) string {
 	return ""
 }
 
+// projectNet creates the test project bridge and returns its gateway and
+// its interface name (br- plus the first 12 hex of the network ID).
+func projectNet(t *testing.T, rt *runtime.Runtime) (gw, iface string) {
+	t.Helper()
+	if err := rt.EnsureNetwork(context.Background(), egressNet); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = run(t, "docker", "network", "rm", egressNet) })
+	id := strings.TrimSpace(mustRun(t, "docker", "network", "inspect", "-f", "{{.Id}}", egressNet))
+	return gateway(t, egressNet), "br-" + id[:12]
+}
+
+// optin adds iface to @optin for the rest of the test.
+func optin(t *testing.T, iface string) {
+	t.Helper()
+	mustNft(t, "add", "element", "inet", "hanrel_egress", "optin", "{ "+iface+" }")
+	t.Cleanup(func() { _, _ = nft(t, "delete", "element", "inet", "hanrel_egress", "optin", "{ "+iface+" }") })
+}
+
+var counterRe = regexp.MustCompile(`counter packets \d+ bytes \d+`)
+
+// TestEgressTableStructure: the live table, counters aside, is exactly the
+// committed listing, so dropping a rule or a set element fails here even
+// where no probe covers it. Regenerate the listing only with a deliberate
+// change to install/egress/egress.nft.
+func TestEgressTableStructure(t *testing.T) {
+	got := counterRe.ReplaceAllString(mustNft(t, "list", "table", "inet", "hanrel_egress"), "counter")
+	want, err := os.ReadFile(filepath.Join("testdata", "egress-table.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != string(want) {
+		t.Fatalf("live table differs from testdata/egress-table.txt:\n%s", got)
+	}
+}
+
 func TestEgressRuntime(t *testing.T) {
-	ts := egressTargets(t)
-	checkProbe(t, runtimeProbe(t, newRuntime(t), ts), ts)
+	rt := newRuntime(t)
+	gw, _ := projectNet(t, rt)
+	gatewayListener(t, gw)
+	ts := egressTargets(t, gw)
+	checkProbe(t, runtimeProbe(t, rt, ts), ts)
 }
 
 func TestEgressCountersMove(t *testing.T) {
-	ts := egressTargets(t)
 	rt := newRuntime(t)
-	before := rejectCounters(t)
+	gw, _ := projectNet(t, rt)
+	gatewayListener(t, gw)
+	ts := egressTargets(t, gw)
+	before := denyCounters(t)
 	runtimeProbe(t, rt, ts)
-	after := rejectCounters(t)
-	for _, set := range []string{"never4", "private4"} {
-		if after[set] <= before[set] {
-			t.Errorf("@%s reject counter %d -> %d, want an increase", set, before[set], after[set])
+	after := denyCounters(t)
+	for _, k := range []string{"egress_fwd/never4", "egress_fwd/private4", "egress_in/"} {
+		if after[k] <= before[k] {
+			t.Errorf("%s deny counter %d -> %d, want an increase", k, before[k], after[k])
 		}
 	}
-	t.Logf("reject counters before %v, after %v", before, after)
+	t.Logf("deny counters before %v, after %v", before, after)
 }
 
-//nolint:gosec // G204: fixed git binary, no shell, args are test literals
+// TestEgressOptinRuntime: a project bridge in @optin reaches private ranges
+// (TCP and UDP) but still not metadata, and not the host itself (Layer 2).
+func TestEgressOptinRuntime(t *testing.T) {
+	rt := newRuntime(t)
+	_, iface := projectNet(t, rt)
+	optin(t, iface)
+	nonhost := env(t, "EGRESS_NONHOST_IP")
+	ts := []target{
+		{"tcp:" + nonhost + ":18080", true},
+		{"udp:" + nonhost + ":18082", true},
+		{"tcp:169.254.169.254:80", false},
+		{"tcp:" + env(t, "EGRESS_PRIVATE_IP") + ":18080", false},
+	}
+	checkProbe(t, runtimeProbe(t, rt, ts), ts)
+}
+
 func egressRepo(t *testing.T, files map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -298,7 +413,7 @@ func egressRepo(t *testing.T, files map[string]string) string {
 		{"add", "."},
 		{"-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "egress"},
 	} {
-		cmd := exec.Command("git", args...)
+		cmd := command(context.Background(), "git", args...)
 		cmd.Dir = dir
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -307,41 +422,97 @@ func egressRepo(t *testing.T, files map[string]string) string {
 	return dir
 }
 
-func TestEgressBuild(t *testing.T) {
-	ts := egressTargets(t)
-	newRuntime(t)
-	dir := egressRepo(t, map[string]string{
+// build runs the real hanrel build path on a repo made of files.
+func buildRepo(t *testing.T, tag string, files map[string]string) (string, error) {
+	t.Helper()
+	var log bytes.Buffer
+	b := build.Builder{AllowLocal: true}
+	img := "hanrel/egresstest:" + tag
+	_, err := b.Build(context.Background(), build.Request{RepoURL: egressRepo(t, files), Ref: "main", ImageTag: img, CacheKey: "egresstest", Log: &log})
+	if err == nil {
+		t.Cleanup(func() { _, _ = run(t, "docker", "rmi", "-f", img) })
+	}
+	return log.String(), err
+}
+
+// buildProbe runs the probe in a RUN step and returns what it printed.
+func buildProbe(t *testing.T, tag string, ts []target) string {
+	t.Helper()
+	log, err := buildRepo(t, tag, map[string]string{
 		"Dockerfile": "FROM " + probeImage + "\nCOPY probe.sh targets nonce /probe/\nRUN sh /probe/probe.sh $(cat /probe/targets) >/egress.txt; cat /egress.txt\n",
 		"probe.sh":   probeScript,
 		"targets":    strings.Join(targetArgs(ts), "\n") + "\n",
 		"nonce":      strconv.FormatInt(time.Now().UnixNano(), 10), // never a cached RUN
 	})
-	const img = "hanrel/egresstest:build"
-	var log bytes.Buffer
-	b := build.Builder{AllowLocal: true}
-	if _, err := b.Build(context.Background(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: "egresstest", Log: &log}); err != nil {
-		t.Fatalf("build: %v\n%s", err, log.String())
+	if err != nil {
+		t.Fatalf("build: %v\n%s", err, log)
 	}
-	t.Cleanup(func() { _, _ = run(t, "docker", "rmi", "-f", img) })
-	checkProbe(t, mustRun(t, "docker", "run", "--rm", "--network", "none", img, "cat", "/egress.txt"), ts)
+	return mustRun(t, "docker", "run", "--rm", "--network", "none", "hanrel/egresstest:"+tag, "cat", "/egress.txt")
+}
+
+func TestEgressBuild(t *testing.T) {
+	newRuntime(t)
+	gw := gateway(t, "bridge") // RUN steps use the default bridge
+	gatewayListener(t, gw)
+	ts := egressTargets(t, gw)
+	checkProbe(t, buildProbe(t, "build", ts), ts)
+}
+
+// TestEgressBuildOptinIgnored: even with docker0 in @optin, build steps get
+// no private ranges.
+func TestEgressBuildOptinIgnored(t *testing.T) {
+	newRuntime(t)
+	optin(t, "docker0")
+	nonhost := env(t, "EGRESS_NONHOST_IP")
+	ts := []target{
+		{"tcp:" + nonhost + ":18080", false},
+		{"udp:" + nonhost + ":18082", false},
+		{"https://github.com/", true},
+	}
+	checkProbe(t, buildProbe(t, "optin", ts), ts)
+}
+
+// TestEgressBuildADD: dockerd fetches ADD <url> itself, from its own
+// namespace (egress_out): public URLs work, private and metadata ones fail.
+func TestEgressBuildADD(t *testing.T) {
+	newRuntime(t)
+	if log, err := buildRepo(t, "addpublic", map[string]string{"Dockerfile": "FROM " + probeImage + "\nADD https://github.com/robots.txt /robots.txt\n"}); err != nil {
+		t.Fatalf("ADD of a public URL failed: %v\n%s", err, log)
+	}
+	before := denyCounters(t)
+	for _, u := range []string{
+		"http://" + env(t, "EGRESS_NONHOST_IP") + ":18080/index.html",
+		"http://169.254.169.254/latest/meta-data/",
+	} {
+		start := time.Now()
+		log, err := buildRepo(t, "addprivate", map[string]string{"Dockerfile": "FROM " + probeImage + "\nADD " + u + " /x\n"})
+		if err == nil {
+			t.Errorf("ADD %s built", u)
+			continue
+		}
+		t.Logf("ADD %s refused after %s: %s", u, time.Since(start).Round(time.Millisecond), lastLine(log))
+	}
+	after := denyCounters(t)
+	for _, k := range []string{"egress_out/never4", "egress_out/private4"} {
+		if after[k] <= before[k] {
+			t.Errorf("%s deny counter %d -> %d, want an increase", k, before[k], after[k])
+		}
+	}
 }
 
 func TestEgressBuildNetworkHostRefused(t *testing.T) {
 	newRuntime(t)
-	dir := egressRepo(t, map[string]string{"Dockerfile": "FROM " + probeImage + "\nRUN --network=host true\n"})
-	var log bytes.Buffer
-	b := build.Builder{AllowLocal: true}
-	_, err := b.Build(context.Background(), build.Request{RepoURL: dir, Ref: "main", ImageTag: "hanrel/egresstest:host", CacheKey: "egresstest", Log: &log})
+	files := map[string]string{"Dockerfile": "FROM " + probeImage + "\nRUN --network=host true\n"}
+	log, err := buildRepo(t, "host", files)
 	if err == nil {
-		_, _ = run(t, "docker", "rmi", "-f", "hanrel/egresstest:host")
-		t.Fatalf("RUN --network=host built:\n%s", log.String())
+		t.Fatalf("RUN --network=host built:\n%s", log)
 	}
-	if !strings.Contains(log.String(), "network.host") {
-		t.Fatalf("build failed without naming the network.host entitlement: %v\n%s", err, log.String())
+	if !strings.Contains(log, "network.host") {
+		t.Fatalf("build failed without naming the network.host entitlement: %v\n%s", err, log)
 	}
 	// hanrel never passes --allow; prove the daemon refuses it on its own
 	// (daemon.json builder.entitlements.network-host false).
-	out, err := run(t, "docker", "buildx", "build", "--builder", "default", "--provenance=false", "--allow", "network.host", "--no-cache", "-t", "hanrel/egresstest:host", dir)
+	out, err := run(t, "docker", "buildx", "build", "--builder", "default", "--provenance=false", "--allow", "network.host", "--no-cache", "-t", "hanrel/egresstest:host", egressRepo(t, files))
 	if err == nil {
 		_, _ = run(t, "docker", "rmi", "-f", "hanrel/egresstest:host")
 		t.Fatalf("the daemon granted network.host to --allow:\n%s", out)
@@ -358,45 +529,45 @@ func lastLine(s string) string {
 }
 
 func TestEgressIPv6RulesPresent(t *testing.T) {
-	out, err := nft(t, "list", "table", "inet", "hanrel_egress")
-	if err != nil {
-		t.Fatalf("nft list: %v\n%s", err, out)
-	}
+	out := mustNft(t, "list", "table", "inet", "hanrel_egress")
 	for line := range strings.Lines(out) {
-		if strings.Contains(line, "ip6 daddr != 2000::/3 counter") && strings.Contains(line, "reject with icmpx admin-prohibited") {
+		if strings.Contains(line, `iifname { "br-*", "docker0" } ip6 daddr != 2000::/3 counter`) && strings.Contains(line, "jump deny") {
 			return
 		}
 	}
-	t.Fatalf("no ip6 daddr != 2000::/3 reject rule:\n%s", out)
+	t.Fatalf("no ip6 daddr != 2000::/3 deny rule:\n%s", out)
 }
 
-// waitDocker waits until the daemon answers again after a restart.
-func waitDocker(t *testing.T) {
+// restartDocker restarts the rootless daemon and waits until it answers
+// and the wrapper has loaded Layer 1 again.
+func restartDocker(t *testing.T) {
 	t.Helper()
+	mustRun(t, "systemctl", "--user", "restart", "docker")
+	var out string
+	var err error
 	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(time.Second) {
-		if _, err := run(t, "docker", "info"); err == nil {
+		if _, err = run(t, "docker", "info"); err != nil {
+			continue
+		}
+		if out, err = nft(t, "list", "table", "inet", "hanrel_egress"); err == nil && strings.Contains(out, `comment "hanrel-egress v1"`) {
 			return
 		}
 	}
-	t.Fatal("docker did not come back")
+	t.Fatalf("docker or Layer 1 not back after restart: %v\n%s", err, out)
 }
 
-// TestEgressHostFloor runs last: it deletes Layer 1 and restarts docker.
+// TestEgressHostFloor deletes Layer 1, probes, and restarts docker, which
+// reloads it; the cleanup restarts docker on any early exit too, so the
+// tests that follow, in any order, see a fresh daemon with Layer 1.
 func TestEgressHostFloor(t *testing.T) {
-	ip := privateIP(t)
+	ip := env(t, "EGRESS_PRIVATE_IP")
 	rt := newRuntime(t)
-	if out, err := nft(t, "delete", "table", "inet", "hanrel_egress"); err != nil {
-		t.Fatalf("delete table: %v\n%s", err, out)
-	}
+	projectNet(t, rt)
+	mustNft(t, "delete", "table", "inet", "hanrel_egress")
 	restarted := false
-	restart := func() {
-		restarted = true
-		mustRun(t, "systemctl", "--user", "restart", "docker")
-		waitDocker(t)
-	}
 	t.Cleanup(func() {
-		if !restarted { // never leave the box without Layer 1
-			restart()
+		if !restarted {
+			restartDocker(t)
 		}
 	})
 	if out, err := nft(t, "list", "table", "inet", "hanrel_egress"); err == nil {
@@ -409,10 +580,7 @@ func TestEgressHostFloor(t *testing.T) {
 	checkProbe(t, runtimeProbe(t, rt, ts), ts)
 
 	// The wrapper reloads Layer 1 on every daemon start.
-	restart()
-	out, err := nft(t, "list", "table", "inet", "hanrel_egress")
-	if err != nil || !strings.Contains(out, `comment "hanrel-egress v1"`) {
-		t.Fatalf("Layer 1 not back after restart: %v\n%s", err, out)
-	}
+	restarted = true
+	restartDocker(t)
 	t.Log("Layer 1 reloaded by the wrapper after systemctl --user restart docker")
 }

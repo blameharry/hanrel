@@ -93,8 +93,9 @@ ns=$state/netns
 as_hanrel nsenter --user=/proc/"$(cat "$state/child_pid")"/ns/user --net="$ns" --preserve-credentials nft list table inet hanrel_egress | grep -q 'comment "hanrel-egress v1"'
 echo "rootless docker up as hanrel (uid $uid), egress policy loaded"
 
-# Egress test fixtures: HTTP servers on the host's private address and on
-# loopback, run by nobody (the host floor applies to uid hanrel only).
+# Egress test fixtures, run by nobody (the host floor applies to uid hanrel
+# only): HTTP on the host's private address and on loopback, HTTP and UDP
+# echo on a private address that is not the host's.
 ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 [ -n "$ip" ]
 # Inside Docker's default address pools the address would be routed to a
@@ -105,30 +106,63 @@ case $ip in
 esac
 install -d -m 0755 /run/hanrel-egress-fixture
 echo ok >/run/hanrel-egress-fixture/index.html
-for b in "$ip 18080" "127.0.0.1 18081"; do
-	set -- $b
-	unit=hanrel-egress-fixture-$2
+# A private address that is not the host's: a netns behind a veth, so the
+# host floor (which leaves private ranges open) does not cover it and only
+# Layer 1 stands between it and a container, a build step or dockerd.
+nonhost=10.214.0.2
+ip netns del hanrel-fix 2>/dev/null || true
+ip link del hfix0 2>/dev/null || true
+ip netns add hanrel-fix
+ip link add hfix0 type veth peer name eth0 netns hanrel-fix
+ip addr add 10.214.0.1/24 dev hfix0
+ip link set hfix0 up
+ip -n hanrel-fix addr add "$nonhost/24" dev eth0
+ip -n hanrel-fix link set eth0 up
+ip -n hanrel-fix link set lo up
+fixture() { # unit, netns or "", command...
+	unit=hanrel-egress-fixture-$1 ns=$2
+	shift 2
 	systemctl stop "$unit" 2>/dev/null || true
-	systemd-run --quiet --collect --unit="$unit" -p User=nobody \
-		python3 -m http.server --bind "$1" --directory /run/hanrel-egress-fixture "$2"
-done
+	if [ -n "$ns" ]; then set -- -p NetworkNamespacePath="/run/netns/$ns" "$@"; fi
+	systemd-run --quiet --collect --unit="$unit" -p User=nobody "$@"
+}
+fixture host-tcp "" python3 -m http.server --bind "$ip" --directory /run/hanrel-egress-fixture 18080
+fixture loopback-tcp "" python3 -m http.server --bind 127.0.0.1 --directory /run/hanrel-egress-fixture 18081
+fixture nonhost-tcp hanrel-fix python3 -m http.server --bind "$nonhost" --directory /run/hanrel-egress-fixture 18080
+fixture nonhost-udp hanrel-fix python3 -c 'import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], 18082))
+while True:
+    _, a = s.recvfrom(512)
+    s.sendto(b"pong\n", a)' "$nonhost"
 # Positive controls as root: the targets the tests expect BLOCKED are
 # really reachable from this host, so BLOCKED proves the policy.
+udp_ok() {
+	python3 -c 'import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1)
+s.sendto(b"ping", (sys.argv[1], 18082))
+sys.exit(s.recv(16) != b"pong\n")' "$nonhost" 2>/dev/null
+}
 i=0
-until curl -sf -o /dev/null "http://$ip:18080/" && curl -sf -o /dev/null http://127.0.0.1:18081/; do
+until curl -sf -o /dev/null "http://$ip:18080/" && curl -sf -o /dev/null http://127.0.0.1:18081/ &&
+	curl -sf -o /dev/null "http://$nonhost:18080/" && udp_ok; do
 	i=$((i + 1))
 	[ "$i" -le 20 ] || { echo "egress fixtures did not start" >&2; exit 1; }
 	sleep 0.5
 done
-# The metadata endpoint exists on cloud runners (Azure IMDS in CI), not in
-# the local box: there the control is skipped and the tests still require
-# a fast reject from inside containers and builds.
+# The metadata endpoint exists on cloud runners (Azure IMDS in CI): there
+# the control must pass. The local box has none: the control is skipped
+# and the tests still require a fast reject from containers and builds.
 metadata=0
 if curl -sf -m 5 -o /dev/null -H Metadata:true 'http://169.254.169.254/metadata/instance?api-version=2021-02-01'; then
 	metadata=1
 	echo "positive control: metadata endpoint reachable from the host"
+elif [ "${GITHUB_ACTIONS:-}" = true ]; then
+	echo "positive control FAILED: no metadata endpoint at 169.254.169.254 on the CI runner" >&2
+	exit 1
 else
-	echo "positive control skipped: no metadata endpoint at 169.254.169.254 on this host"
+	echo "positive control skipped: no metadata endpoint at 169.254.169.254 on this host (not GitHub Actions)"
 fi
-printf 'EGRESS_PRIVATE_IP=%s\nEGRESS_METADATA=%s\n' "$ip" "$metadata" >/etc/hanrel-ci.env
+printf 'EGRESS_PRIVATE_IP=%s\nEGRESS_NONHOST_IP=%s\nEGRESS_METADATA=%s\n' "$ip" "$nonhost" "$metadata" >/etc/hanrel-ci.env
 cat /etc/hanrel-ci.env

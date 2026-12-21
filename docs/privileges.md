@@ -123,21 +123,34 @@ itself, no private or reserved range. Two layers enforce it.
 **Layer 1: a table in the rootlesskit network namespace.** Every runtime
 container (on its project bridge `br-<id>`) and every BuildKit `RUN` step (on
 the default bridge `docker0`) egresses through that namespace before
-slirp4netns turns its packets into host sockets. The table `inet
-hanrel_egress` (comment `hanrel-egress v1`) has a `forward` chain
-(`egress_fwd`, priority -10, runs before Docker's own chains) that allows
-established traffic and DNS to `10.0.2.3:53`, rejects `@never4` (link-local,
-metadata, WireServer, loopback, `0.0.0.0/8`, the slirp4netns subnet
-`10.0.2.0/24`), lets bridges in the `@optin` set reach `@private4`, rejects
-`@private4` (RFC 1918, CGNAT, reserved, documentation, multicast, class E)
-for everyone else, and allows IPv6 only to global unicast `2000::/3` minus
-Teredo, 6to4 and documentation. An `input` chain (`egress_in`) rejects new
-connections from the bridges to listeners in the namespace itself. Every
-verdict is `reject with icmpx admin-prohibited`, never `drop`, so a blocked
-call fails at once instead of hanging a build. `@optin` is runtime only:
-build steps all share `docker0` and are always denied private ranges. It is
-empty after every docker restart, which fails closed. (The chains are not
-named `fwd` and `in`: `fwd` is an nft keyword.)
+slirp4netns turns its packets into host sockets. So does dockerd itself:
+with Docker 28 it runs inside that namespace, and it makes the fetches a
+Dockerfile asks for (`ADD <url>`, git build contexts, `FROM` pulls). The
+table `inet hanrel_egress` (comment `hanrel-egress v1`) has three base
+chains at priority -10, ahead of Docker's own:
+
+- `egress_fwd` (forward: containers and build steps) allows established
+  traffic and DNS to `10.0.2.3:53`, rejects `@never4` (link-local, metadata,
+  WireServer, loopback, `0.0.0.0/8`, the slirp4netns subnet `10.0.2.0/24`),
+  rejects `@private4` from `docker0` unconditionally (build steps never opt
+  in, even if `docker0` were put in `@optin`), lets bridges in `@optin`
+  reach `@private4`, rejects `@private4` (RFC 1918, CGNAT, reserved, 6to4
+  relay, documentation, multicast, class E) for every other bridge, and
+  allows IPv6 only to global unicast `2000::/3` minus `@never6` (Teredo,
+  6to4, documentation `2001:db8::/32` and `3fff::/20`).
+- `egress_in` (input) rejects new connections from the bridges to
+  listeners in the namespace itself (dockerd, the bridge gateways).
+- `egress_out` (output: dockerd's own connections) allows loopback, the
+  bridges, established traffic and DNS to `10.0.2.3:53`, and rejects
+  `@never4`, `@private4` and IPv6 outside `2000::/3` or in `@never6`. There is
+  no opt-in here: a private registry or private `ADD` source for dockerd is a
+  later phase's opt-in.
+
+Every refusal jumps to one `deny` chain: TCP gets a reset, so the caller
+fails at once (an ICMP error is a soft error to a connecting TCP socket, which
+retries the SYN), everything else `icmpx admin-prohibited`. Never `drop`.
+`@optin` is runtime only and is empty after every docker restart, which fails
+closed. (The chains are not named `fwd` and `in`: `fwd` is an nft keyword.)
 
 The table is loaded before dockerd starts, by a wrapper the rootless docker
 service runs in place of dockerd, so a container restarted by
@@ -207,7 +220,8 @@ manage `@optin` it runs `nsenter` and `nft` (separate args, no shell) as uid
 ## Outbound network
 
 - **Builds and user containers** reach only the public internet, plus DNS
-  through slirp4netns (see Egress policy above).
+  through slirp4netns, and so do the daemon's own fetches for a build (`ADD
+  <url>`, image pulls). See Egress policy above.
 - **Git hosts** over `https://` only in Phase 1 (`ssh` arrives with per-project
   deploy keys in Phase 3), to clone project repos. Hosts must resolve to
   public IPs: private, loopback, link-local and metadata addresses (such as
@@ -215,7 +229,7 @@ manage `@optin` it runs `nsenter` and `nft` (separate args, no shell) as uid
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
   On-demand issuance is default deny: only hosts with a live deployment get one.
 - **Container registries** (Docker Hub and any registry a project's
-  Dockerfile pulls from), via the rootless Docker daemon.
+  Dockerfile pulls from) on public addresses, via the rootless Docker daemon.
 
 Inbound, hanrel listens on 80 and 443 for the proxy, and the API binds
 loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
