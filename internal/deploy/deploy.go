@@ -87,12 +87,8 @@ func (d *Deployer) lock(projectID string) func() {
 	return l.Unlock
 }
 
-// env returns the project's decrypted env. Errors never include values.
-func (d *Deployer) env(projectID string) (map[string]string, error) {
-	sealed, err := d.Store.Env(projectID)
-	if err != nil {
-		return nil, fmt.Errorf("read env: %w", err)
-	}
+// open decrypts a sealed env. Errors never include values.
+func (d *Deployer) open(sealed map[string][]byte) (map[string]string, error) {
 	out := make(map[string]string, len(sealed))
 	for k, v := range sealed {
 		plain, err := secrets.Open(d.Key, v)
@@ -104,15 +100,26 @@ func (d *Deployer) env(projectID string) (map[string]string, error) {
 	return out, nil
 }
 
-// SecretValues returns the project's decrypted env values, for log redaction.
-func (d *Deployer) SecretValues(projectID string) ([][]byte, error) {
-	env, err := d.env(projectID)
+// SecretValues returns the decrypted values of the project's current env and
+// of snapshot (a deploy's sealed env), for log redaction.
+func (d *Deployer) SecretValues(projectID string, snapshot map[string][]byte) ([][]byte, error) {
+	current, err := d.Store.Env(projectID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read env: %w", err)
 	}
-	vals := make([][]byte, 0, len(env))
-	for _, v := range env {
-		vals = append(vals, []byte(v))
+	var vals [][]byte
+	seen := map[string]bool{}
+	for _, sealed := range []map[string][]byte{current, snapshot} {
+		env, err := d.open(sealed)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range env {
+			if !seen[v] {
+				seen[v] = true
+				vals = append(vals, []byte(v))
+			}
+		}
 	}
 	return vals, nil
 }
@@ -142,10 +149,16 @@ func (d *Deployer) Prepare(projectID, ref string) (store.Deploy, error) {
 	if err != nil {
 		return store.Deploy{}, err
 	}
-	if _, err := d.SecretValues(p.ID); err != nil { // fail before recording if the env cannot be decrypted
+	// The sealed env is snapshotted (ciphertext only): a deploy is immutable,
+	// so later env changes only affect later deploys.
+	snap, err := d.Store.Env(p.ID)
+	if err != nil {
+		return store.Deploy{}, fmt.Errorf("read env: %w", err)
+	}
+	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	return d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: ref, Status: "building"})
+	return d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: ref, Status: "building", Env: snap})
 }
 
 // PrepareRollback records a starting deploy that reuses the image of deployID.
@@ -159,7 +172,8 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	}
 	// ponytail: a prune running between the read above and this insert can
 	// remove the image; Execute then fails the deploy at container start.
-	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting"})
+	// The target's env snapshot comes along: a rollback restores the whole deploy.
+	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
 }
 
 // Execute runs a deploy from Prepare (build, then release) or PrepareRollback
@@ -170,7 +184,7 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		return store.Deploy{}, err
 	}
 	defer d.lock(p.ID)()
-	vals, err := d.SecretValues(p.ID)
+	vals, err := d.SecretValues(p.ID, dep.Env)
 	if err != nil {
 		return d.fail(dep, "env", err, nil)
 	}
@@ -213,9 +227,9 @@ func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte)
 	return dep, errors.New(msg)
 }
 
-// run decrypts the env, ensures the project network, and starts dep's container.
+// run decrypts dep's env snapshot, ensures the project network, and starts dep's container.
 func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (runtime.Container, error) {
-	env, err := d.env(p.ID)
+	env, err := d.open(dep.Env)
 	if err != nil {
 		return runtime.Container{}, err
 	}
@@ -386,7 +400,7 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 		return err
 	}
 	defer d.lock(p.ID)()
-	vals, err := d.SecretValues(p.ID)
+	vals, err := d.SecretValues(p.ID, x.Env)
 	if err != nil {
 		return err
 	}

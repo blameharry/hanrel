@@ -31,28 +31,50 @@ const DefaultTeam = "default"
 const defaultTokenTTL = 90 * 24 * time.Hour
 
 type Project struct {
-	ID, TeamID, Name, RepoURL, Branch string
-	Port                              int
-	CreatedAt                         time.Time
+	ID        string    `json:"id"`
+	TeamID    string    `json:"teamId"`
+	Name      string    `json:"name"`
+	RepoURL   string    `json:"repoUrl"`
+	Branch    string    `json:"branch"`
+	Port      int       `json:"port"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 // Deploy.Status is one of "building", "starting", "live", "failed", "superseded".
+// ContainerID, Addr and Env are internal and never serialized.
 type Deploy struct {
-	ID, ProjectID, Ref, Commit, Image, ContainerID, Addr, Status, Error string
-	CreatedAt                                                           time.Time
+	ID          string `json:"id"`
+	ProjectID   string `json:"projectId"`
+	Ref         string `json:"ref"`
+	Commit      string `json:"commit"`
+	Image       string `json:"image"`
+	ContainerID string `json:"-"`
+	Addr        string `json:"-"`
+	Status      string `json:"status"`
+	Error       string `json:"error"`
+	// Env is the project's sealed env (key to ciphertext) when the deploy was
+	// made. It is set by CreateDeploy only: a deploy is immutable.
+	Env       map[string][]byte `json:"-"`
+	CreatedAt time.Time         `json:"createdAt"`
 }
 
 // Token.ProjectID "" means the token covers the whole team.
 type Token struct {
-	ID, TeamID, ProjectID string
-	Actions               []string
-	ExpiresAt             time.Time
+	ID        string    `json:"id"`
+	TeamID    string    `json:"teamId"`
+	ProjectID string    `json:"projectId"`
+	Actions   []string  `json:"actions"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 type AuditEntry struct {
-	ID                                int64
-	TeamID, Actor, Action, Target, IP string
-	At                                time.Time
+	ID     int64     `json:"id"`
+	TeamID string    `json:"teamId"`
+	Actor  string    `json:"actor"`
+	Action string    `json:"action"`
+	Target string    `json:"target"`
+	IP     string    `json:"ip"`
+	At     time.Time `json:"at"`
 }
 
 type Store struct{ db *sql.DB }
@@ -188,9 +210,16 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 	if d.Status == "" {
 		d.Status = "building"
 	}
+	if d.Env == nil {
+		d.Env = map[string][]byte{}
+	}
+	env, err := json.Marshal(d.Env)
+	if err != nil {
+		return Deploy{}, err
+	}
 	d.ID, d.CreatedAt = newID("d_"), time.Now()
-	_, err := s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.CreatedAt.UnixNano())
+	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano())
 	if err != nil {
 		return Deploy{}, fmt.Errorf("create deploy: %w", err)
 	}
@@ -217,19 +246,26 @@ func (s *Store) PromoteDeploy(newID, prevID string) error {
 }
 
 // UpdateDeploy overwrites every mutable field of the deploy with ID d.ID.
+// Env is not mutable.
 func (s *Store) UpdateDeploy(d Deploy) error {
 	return mustAffect(s.db.Exec(`UPDATE deploys SET commit_sha = ?, image = ?, container_id = ?, addr = ?, status = ?, error = ? WHERE id = ?`,
 		d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, created_at`
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
 	var at int64
-	err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &at)
+	var env string
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at); err != nil {
+		return d, err
+	}
 	d.CreatedAt = time.Unix(0, at)
-	return d, err
+	if err := json.Unmarshal([]byte(env), &d.Env); err != nil {
+		return d, fmt.Errorf("deploy env snapshot: %w", err)
+	}
+	return d, nil
 }
 
 func (s *Store) deploys(query string, args ...any) ([]Deploy, error) {
@@ -358,10 +394,10 @@ func (s *Store) RevokeToken(teamID, projectID, id string) error {
 		now(), id, teamID, projectID, projectID))
 }
 
-// HasTokens reports whether any token was ever created, revoked or not.
-func (s *Store) HasTokens() (bool, error) {
+// HasValidToken reports whether any token is unrevoked and unexpired.
+func (s *Store) HasValidToken() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM tokens)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM tokens WHERE revoked_at IS NULL AND expires_at > ?)`, now()).Scan(&n)
 	return n == 1, err
 }
 

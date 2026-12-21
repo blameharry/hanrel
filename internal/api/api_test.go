@@ -444,3 +444,38 @@ func TestAuditWritten(t *testing.T) {
 		t.Fatalf("env entry = %+v", e)
 	}
 }
+
+func TestJSONCamelCase(t *testing.T) {
+	f := setup(t)
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/K", f.tokA, `{"value":"v"}`); w.Code != 204 { // one audit entry
+		t.Fatalf("set env: %d", w.Code)
+	}
+	check := func(path string, want, banned []string) {
+		t.Helper()
+		w := f.req(t, "GET", path, f.tokA, "")
+		var objs []map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &objs); err != nil || len(objs) == 0 {
+			var one map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &one); err != nil {
+				t.Fatalf("%s: %v %s", path, err, w.Body)
+			}
+			objs = []map[string]any{one}
+		}
+		for _, k := range want {
+			if _, ok := objs[0][k]; !ok {
+				t.Errorf("%s: no %q in %v", path, k, objs[0])
+			}
+		}
+		for _, k := range banned {
+			if _, ok := objs[0][k]; ok {
+				t.Errorf("%s: exposes %q", path, k)
+			}
+		}
+	}
+	check("/api/projects", []string{"id", "teamId", "name", "repoUrl", "branch", "port", "createdAt"}, []string{"ID", "Name"})
+	dep := []string{"id", "projectId", "ref", "commit", "image", "status", "error", "createdAt"}
+	hidden := []string{"containerId", "addr", "ContainerID", "Addr", "env", "Env"}
+	check("/api/deploys/"+f.depA.ID, dep, hidden)
+	check("/api/projects/alpha/deploys", dep, hidden)
+	check("/api/audit", []string{"id", "teamId", "actor", "action", "target", "ip", "at"}, nil)
+}

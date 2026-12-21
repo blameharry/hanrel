@@ -254,10 +254,11 @@ func serve(args []string, out io.Writer) error {
 	return errors.Join(errs...)
 }
 
-// bootstrapToken creates a default team token with every action on the very
-// first start and prints it once. It is never written to disk.
+// bootstrapToken creates a default team token with every action when no valid
+// (unexpired, unrevoked) token exists, such as on the first start or after
+// every token expired, and prints it once. It is never written to disk.
 func bootstrapToken(st *store.Store, out io.Writer) error {
-	has, err := st.HasTokens()
+	has, err := st.HasValidToken()
 	if err != nil || has {
 		return err
 	}

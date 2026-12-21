@@ -320,7 +320,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 		writeErr(w, http.StatusBadRequest, "type: must be build or runtime")
 		return
 	}
-	vals, err := s.d.SecretValues(p.ID)
+	vals, err := s.d.SecretValues(p.ID, dep.Env)
 	if err != nil {
 		internal(w, "secret values", err)
 		return

@@ -281,10 +281,8 @@ func TestEndToEnd(t *testing.T) {
 	t.Logf("%d requests during redeploy, all 200", n)
 	expectVersion(t, h, "version=2")
 
-	// Env is read when a container starts, not captured per deploy, so a
-	// rollback reruns d1's image with the env current at rollback time. Both
-	// builds come from one commit, so VERSION is set back before rolling back.
-	h.setEnv(t, "VERSION", "1")
+	// A rollback restores d1 whole, including its sealed env snapshot
+	// (VERSION=1), although the project env now says VERSION=2.
 	rb := h.deploy(t, "/api/deploys/"+d1.ID+"/rollback", nil)
 	if rb.ID == d1.ID || rb.Image != d1.Image || rb.Commit != d1.Commit {
 		t.Fatalf("rollback deploy = %+v, from %+v", rb, d1)

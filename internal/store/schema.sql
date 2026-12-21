@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS deploys (
   addr         TEXT NOT NULL DEFAULT '',
   status       TEXT NOT NULL CHECK (status IN ('building', 'starting', 'live', 'failed', 'superseded')),
   error        TEXT NOT NULL DEFAULT '',
+  env          TEXT NOT NULL DEFAULT '{}', -- JSON of key to sealed value; never plaintext
   created_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);

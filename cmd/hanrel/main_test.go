@@ -1,9 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/api"
+	"github.com/blameharry/hanrel/internal/store"
 )
 
 func TestRuntimeCheck(t *testing.T) {
@@ -89,5 +95,47 @@ func TestInterleavedArgs(t *testing.T) {
 	pos, err := parseArgs(fs, []string{"app", "--ref", "v1", "--wait"})
 	if err != nil || !slices.Equal(pos, []string{"app"}) || *ref != "v1" || !*wait {
 		t.Fatalf("pos %v ref %q wait %v err %v", pos, *ref, *wait, err)
+	}
+}
+
+// A new admin token is printed whenever no valid token is left.
+func TestBootstrapToken(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "hanrel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	boot := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := bootstrapToken(st, &out); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(out.String(), "\n")
+		if len(lines) < 2 {
+			return ""
+		}
+		return lines[1]
+	}
+	first := boot()
+	tok, err := st.AuthToken(first)
+	if err != nil || tok.TeamID != store.DefaultTeam || len(tok.Actions) != len(api.AllActions()) {
+		t.Fatalf("first token = %+v, %v", tok, err)
+	}
+	if days := time.Until(tok.ExpiresAt).Hours() / 24; days < 89 || days > 90 {
+		t.Fatalf("expires in %.1f days", days)
+	}
+	if again := boot(); again != "" {
+		t.Fatalf("printed a second token while one is valid: %q", again)
+	}
+	if err := st.RevokeToken(store.DefaultTeam, "", tok.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: api.AllActions(), ExpiresAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	next := boot()
+	if _, err := st.AuthToken(next); err != nil || next == first {
+		t.Fatalf("no recovery token after revoke and expiry: %q %v", next, err)
 	}
 }

@@ -343,7 +343,7 @@ func TestEnvInjectedNotLeaked(t *testing.T) {
 		t.Fatalf("stored error leaks: %+v", got)
 	}
 
-	vals, err := e.d.SecretValues(e.p.ID)
+	vals, err := e.d.SecretValues(e.p.ID, nil)
 	if err != nil || len(vals) != 2 {
 		t.Fatalf("secret values: %d %v", len(vals), err)
 	}
@@ -403,5 +403,53 @@ func TestPrepareThenRun(t *testing.T) {
 	}
 	if _, err := e.d.Execute(context.Background(), bad); err == nil || status(t, e, bad.ID).Status != "failed" {
 		t.Fatalf("failed build: %v %+v", err, status(t, e, bad.ID))
+	}
+}
+
+// Deploys are immutable: each one runs with the env sealed when it was made.
+func TestEnvSnapshotPerDeploy(t *testing.T) {
+	e := setup(t)
+	e.setEnv(t, "VERSION", "one1")
+	d1 := deployOK(t, e)
+	e.setEnv(t, "VERSION", "two2")
+	d2 := deployOK(t, e)
+	rb, err := e.d.Rollback(context.Background(), d1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := e.r.Specs()
+	if len(specs) != 3 || specs[0].Env["VERSION"] != "one1" || specs[1].Env["VERSION"] != "two2" || specs[2].Env["VERSION"] != "one1" {
+		t.Fatalf("env per run = %v / %v / %v", specs[0].Env, specs[1].Env, specs[2].Env)
+	}
+	for _, d := range []store.Deploy{d1, d2, rb} {
+		if len(status(t, e, d.ID).Env["VERSION"]) == 0 {
+			t.Fatalf("deploy %s has no sealed snapshot", d.ID)
+		}
+	}
+	if string(status(t, e, rb.ID).Env["VERSION"]) != string(status(t, e, d1.ID).Env["VERSION"]) {
+		t.Fatal("rollback did not copy the target's sealed snapshot")
+	}
+
+	vals, err := e.d.SecretValues(e.p.ID, status(t, e, d1.ID).Env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, v := range vals {
+		got[string(v)] = true
+	}
+	if !got["one1"] || !got["two2"] {
+		t.Fatalf("secret values miss the snapshot or current env: %v", got)
+	}
+
+	// Restore reruns the live deploy with its own snapshot, not the current env.
+	e.setEnv(t, "VERSION", "three")
+	e.r.Kill(status(t, e, rb.ID).ContainerID)
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	specs = e.r.Specs()
+	if got := specs[len(specs)-1].Env["VERSION"]; got != "one1" {
+		t.Fatalf("restored VERSION = %q", got)
 	}
 }

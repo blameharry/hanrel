@@ -28,7 +28,7 @@ go build ./cmd/hanrel
 - `--data` must be an absolute path. It is created with mode 0700 and holds the SQLite database, the master key, certificates and build logs.
 - The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`).
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
-- On the very first start, `serve` prints an admin token for the default team, with every action and a 90 day expiry. It is shown once and never written to disk.
+- When no valid token exists (the first start, or after every token expired or was revoked), `serve` prints a new admin token for the default team, with every action and a 90 day expiry. It is shown once and never written to disk.
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
 
@@ -52,7 +52,7 @@ hanrel audit
 
 `deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on the project's port, which is also passed in as `PORT`.
 
-Env changes apply on the next deploy or rollback. A rollback reruns an old image with the env as it is now; env is not snapshotted per deploy.
+Deploys are immutable: each one keeps a sealed snapshot of the env at deploy time. Env changes apply to the next deploy only, and a rollback restores the old image together with its env.
 
 ## Tokens and scopes
 

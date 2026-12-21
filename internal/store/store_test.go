@@ -120,7 +120,7 @@ func TestTokenHashedAndExpires(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hanrel.db")
 	s, err := Open(path)
 	require(t, err == nil, "open: %v", err)
-	has, err := s.HasTokens()
+	has, err := s.HasValidToken()
 	require(t, err == nil && !has, "fresh db has tokens: %v %v", has, err)
 	plain, saved, err := s.CreateToken(Token{TeamID: DefaultTeam, Actions: []string{"projects:read"}, ExpiresAt: time.Now().Add(time.Hour)})
 	require(t, err == nil && plain != "" && saved.ID != "", "create: %v", err)
@@ -133,13 +133,15 @@ func TestTokenHashedAndExpires(t *testing.T) {
 	require(t, errors.Is(err, ErrNotFound), "expired: %v", err)
 	_, err = s.AuthToken("not-a-token")
 	require(t, errors.Is(err, ErrNotFound), "unknown: %v", err)
-	has, err = s.HasTokens()
+	has, err = s.HasValidToken()
 	require(t, err == nil && has, "has tokens: %v %v", has, err)
 	require(t, errors.Is(s.RevokeToken("tm_other", "", saved.ID), ErrNotFound), "revoke from another team must not find the token")
 	require(t, errors.Is(s.RevokeToken(DefaultTeam, "p_other", saved.ID), ErrNotFound), "a project scoped revoke must not reach a team token")
 	require(t, s.RevokeToken(DefaultTeam, "", saved.ID) == nil, "revoke")
 	_, err = s.AuthToken(plain)
 	require(t, errors.Is(err, ErrNotFound), "revoked: %v", err)
+	has, err = s.HasValidToken()
+	require(t, err == nil && !has, "only revoked and expired tokens left, yet valid: %v %v", has, err)
 	require(t, s.Close() == nil, "close")
 
 	files, _ := filepath.Glob(path + "*")
@@ -163,4 +165,23 @@ func TestAuditAppendOnly(t *testing.T) {
 	require(t, err == nil && len(list) == 1 && list[0].Action == "deploy" && list[0].IP == "203.0.113.9" && !list[0].At.IsZero(), "list: %+v %v", list, err)
 	other, err := s.ListAudit("other", 10)
 	require(t, err == nil && len(other) == 0, "other team sees audit: %v", other)
+}
+
+func TestDeployEnvSnapshot(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "hanrel.db"))
+	require(t, err == nil, "open: %v", err)
+	defer func() { _ = s.Close() }()
+	p, err := s.CreateProject(Project{TeamID: DefaultTeam, Name: "app", RepoURL: "https://example.com/a.git"})
+	require(t, err == nil, "project: %v", err)
+	snap := map[string][]byte{"K": {1, 2, 3}}
+	d, err := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main", Env: snap})
+	require(t, err == nil, "create: %v", err)
+	d.Status, d.Env = "live", map[string][]byte{"K": {9}}
+	require(t, s.UpdateDeploy(d) == nil, "update")
+	got, err := s.GetDeploy(d.ID)
+	require(t, err == nil && string(got.Env["K"]) == string(snap["K"]) && len(got.Env) == 1, "snapshot = %v %v (UpdateDeploy must not change it)", got.Env, err)
+	empty, err := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main"})
+	require(t, err == nil, "create empty: %v", err)
+	got, err = s.GetDeploy(empty.ID)
+	require(t, err == nil && len(got.Env) == 0, "empty snapshot = %v %v", got.Env, err)
 }
