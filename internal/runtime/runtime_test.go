@@ -561,3 +561,25 @@ func TestBridgeName(t *testing.T) {
 		t.Fatalf("missing network: err %v, want not found", err)
 	}
 }
+
+// Stop only removes containers hanrel created (label hanrel=1), even when
+// asked by name.
+func TestStopRefusesForeignContainer(t *testing.T) {
+	r, id := setup(t, alpineImage)
+	ctx := context.Background()
+	name := "hanrel-test-" + id + "-foreign"
+	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Name:   name,
+		Config: &container.Config{Image: alpineImage, Cmd: []string{"sleep", "300"}, Labels: map[string]string{testLabel: id}},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	err = r.Stop(ctx, name)
+	if err == nil || !strings.Contains(err.Error(), "hanrel=1") {
+		t.Fatalf("Stop foreign = %v, want an error naming the hanrel=1 label", err)
+	}
+	if _, err := r.cli.ContainerInspect(ctx, res.ID, client.ContainerInspectOptions{}); err != nil {
+		t.Fatalf("foreign container removed: %v", err)
+	}
+}

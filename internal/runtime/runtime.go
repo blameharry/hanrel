@@ -368,8 +368,20 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr string, timeout time.Dur
 }
 
 // Stop sends SIGTERM, waits up to 10s, then removes the container and its
-// anonymous volumes. A missing container is not an error.
+// anonymous volumes. A missing container is not an error; a container without
+// the label hanrel=1 is refused and left alone.
 func (r *Runtime) Stop(ctx context.Context, id string) error {
+	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("inspect container: %w", err)
+	}
+	if err == nil {
+		// A name can be taken by a container hanrel did not create; never remove it.
+		if res.Container.Config == nil || res.Container.Config.Labels["hanrel"] != "1" {
+			return fmt.Errorf("refusing to stop container %s: it lacks the label hanrel=1", id)
+		}
+		id = res.Container.ID
+	}
 	r.mu.Lock()
 	for a, cid := range r.addrs {
 		if cid == id || strings.HasPrefix(cid, id) {
@@ -377,8 +389,11 @@ func (r *Runtime) Stop(ctx context.Context, id string) error {
 		}
 	}
 	r.mu.Unlock()
+	if err != nil { // not found: nothing to stop
+		return nil
+	}
 	grace := 10
-	_, err := r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &grace})
+	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &grace})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
 	}

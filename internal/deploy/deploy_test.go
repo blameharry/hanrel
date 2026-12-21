@@ -756,3 +756,41 @@ func TestEgressCalledAfterNetwork(t *testing.T) {
 		t.Fatalf("order = %v, want %v", log, want)
 	}
 }
+
+// A rollback accepted (PrepareRollback) but still queued behind another
+// deploy keeps its image: that deploy's prune must not remove it.
+func TestPruneKeepsQueuedRollbackImage(t *testing.T) {
+	e := setup(t)
+	var ds []store.Deploy
+	for range 10 {
+		ds = append(ds, deployOK(t, e))
+	}
+	rb, err := e.d.PrepareRollback(ds[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployOK(t, e) // an eleventh live image: ds[0] falls out of the newest ten
+	if removed := e.r.RemovedImages(); slices.Contains(removed, ds[0].Image) {
+		t.Fatalf("queued rollback image pruned: removed = %v", removed)
+	}
+	if got := status(t, e, rb.ID).Image; got != ds[0].Image {
+		t.Fatalf("queued rollback image cleared: %q", got)
+	}
+	got, err := e.d.Execute(context.Background(), rb)
+	if err != nil || got.Status != "live" {
+		t.Fatalf("execute queued rollback: %+v %v", got, err)
+	}
+}
+
+// A deploy that finishes after WaitDrains (a slow shutdown) stops the old
+// container itself instead of scheduling a drain nobody waits for.
+func TestDrainAfterWaitDrains(t *testing.T) {
+	e := setup(t)
+	e.d.DrainDelay = 50 * time.Millisecond
+	deployOK(t, e)
+	e.d.WaitDrains()
+	d2 := deployOK(t, e)
+	if run := e.r.Running(); len(run) != 1 || run[0] != d2.ContainerID {
+		t.Fatalf("running = %v, want only %s", run, d2.ContainerID)
+	}
+}

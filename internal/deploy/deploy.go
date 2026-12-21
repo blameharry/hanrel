@@ -72,11 +72,19 @@ type Deployer struct {
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
 	drains sync.WaitGroup
+	closed bool // set by WaitDrains; later releases stop old containers at once
 }
 
 // WaitDrains waits for delayed stops of superseded containers. Call it after
-// every deploy has finished, before the process (or an in process test) moves on.
-func (d *Deployer) WaitDrains() { d.drains.Wait() }
+// every deploy has finished, before the process (or an in process test) moves
+// on. A deploy that still finishes later (a shutdown that timed out) stops its
+// superseded container synchronously instead of scheduling a drain.
+func (d *Deployer) WaitDrains() {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+	d.drains.Wait()
+}
 
 // Host is the hostname a project is served on.
 func Host(p store.Project, baseDomain string) string { return p.Name + "." + baseDomain }
@@ -218,6 +226,7 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	}
 	// ponytail: a prune running between the read above and this insert can
 	// remove the image; Execute then fails the deploy at container start.
+	// Once inserted, the starting row keeps its image safe from prune.
 	// The target's env snapshot comes along: a rollback restores the whole deploy.
 	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
 }
@@ -405,13 +414,19 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 				slog.Warn("stop superseded container", "deploy", prev.ID, "err", err)
 			}
 		}
-		if d.DrainDelay > 0 {
+		// drains.Go runs under mu, so it either happens before WaitDrains
+		// sets closed (and Wait sees it) or not at all.
+		d.mu.Lock()
+		drain := d.DrainDelay > 0 && !d.closed
+		if drain {
 			// ponytail: fixed drain; track open connections per upstream if long requests matter.
 			d.drains.Go(func() {
 				time.Sleep(d.DrainDelay)
 				stopOld()
 			})
-		} else {
+		}
+		d.mu.Unlock()
+		if !drain {
 			stopOld()
 		}
 	}
@@ -423,8 +438,9 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 // live (live or superseded deploys) plus the live one, removes every other
 // image (failed deploys' included), and clears Image on their deploys so
 // Rollback reports ErrImagePruned. Failed deploys and rollback rows that
-// reuse an image take no slot. The caller holds the project lock, so no other
-// deploy of the project is building or starting.
+// reuse an image take no slot. The caller holds the project lock, so other
+// building or starting deploys are queued (a rollback from PrepareRollback
+// carries its image already): their images are kept too.
 func (d *Deployer) prune(ctx context.Context, p store.Project, live store.Deploy) {
 	all, err := d.Store.ListDeploys(p.ID, -1) // SQLite: negative LIMIT means no limit
 	if err != nil {
@@ -440,6 +456,11 @@ func (d *Deployer) prune(ctx context.Context, p store.Project, live store.Deploy
 		}
 	}
 	keep[live.Image] = true
+	for _, x := range all {
+		if x.Image != "" && (x.Status == "building" || x.Status == "starting") {
+			keep[x.Image] = true
+		}
+	}
 	removed := map[string]bool{}
 	for _, x := range all {
 		if x.Image == "" || keep[x.Image] {

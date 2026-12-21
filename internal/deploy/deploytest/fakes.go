@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"time"
 
@@ -101,13 +102,17 @@ func (r *Runner) EnsureNetwork(_ context.Context, name string) error {
 }
 
 // Run starts a loopback server that answers with s.Name. Like Docker, a name
-// already in use (running or stopped) is an error.
+// already in use (running or stopped) or an image passed to RemoveImage is
+// an error.
 func (r *Runner) Run(_ context.Context, s runtime.RunSpec) (runtime.Container, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.specs = append(r.specs, s)
 	if r.runErr != nil {
 		return runtime.Container{}, r.runErr
+	}
+	if slices.Contains(r.removed, s.Image) {
+		return runtime.Container{}, fmt.Errorf("no such image: %s", s.Image)
 	}
 	for _, c := range r.containers {
 		if c.spec.Name == s.Name {
