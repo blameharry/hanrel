@@ -573,3 +573,47 @@ func TestChildTokenCappedAtParentExpiry(t *testing.T) {
 		t.Fatalf("child expires %v, after parent %v", child.ExpiresAt, parentExp)
 	}
 }
+
+// The build log can be followed as soon as the deploy is accepted, even while
+// the deploy waits behind another one of the same project.
+func TestBuildLogRightAfterDeploy(t *testing.T) {
+	f := setup(t)
+	block := make(chan struct{})
+	f.d.Builder = &deploytest.Builder{Block: block}
+	t.Cleanup(func() { close(block) })
+	var ids []string
+	for range 2 {
+		w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`)
+		var dep store.Deploy
+		if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &dep) != nil {
+			t.Fatalf("deploy: %d %s", w.Code, w.Body)
+		}
+		ids = append(ids, dep.ID)
+	}
+	if w := f.req(t, "GET", "/api/deploys/"+ids[1]+"/logs?type=build", f.tokA, ""); w.Code != 200 {
+		t.Fatalf("build log of a queued deploy: %d %s", w.Code, w.Body)
+	}
+}
+
+// Once Shutdown begins no background deploy starts (it would race wg.Wait).
+func TestNoDeployAfterShutdown(t *testing.T) {
+	f := setup(t)
+	if err := f.s.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/projects/alpha/deploys", "/api/deploys/" + f.depA.ID + "/rollback"} {
+		w := f.req(t, "POST", path, f.tokA, `{}`)
+		if w.Code != 503 {
+			t.Fatalf("POST %s after shutdown: %d %s", path, w.Code, w.Body)
+		}
+	}
+	ds, err := f.st.ListDeploys(f.a.ID, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range ds {
+		if d.Status == "building" || d.Status == "starting" {
+			t.Fatalf("deploy left %s: %+v", d.Status, d)
+		}
+	}
+}

@@ -57,6 +57,8 @@ type Server struct {
 	mux        *http.ServeMux
 	limits     ipLimiter
 	wg         sync.WaitGroup
+	mu         sync.Mutex // guards closed and every wg.Add, so none races wg.Wait
+	closed     bool
 }
 
 // New returns the API. The git URL resolver, and whether absolute local repo
@@ -95,6 +97,9 @@ func (s *Server) Wait() { s.wg.Wait() }
 // failed) and waits for them until ctx ends. Call it after the HTTP server has
 // stopped and before the store closes.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 	s.cancel()
 	done := make(chan struct{})
 	go func() {

@@ -142,27 +142,40 @@ func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request, tok store.
 }
 
 // background runs a prepared deploy under the server lifetime context, so a
-// client disconnect never cancels a build or a swap, but Shutdown does.
-func (s *Server) background(dep store.Deploy) {
+// client disconnect never cancels a build or a swap, but Shutdown does. It
+// returns false, starting nothing, once Shutdown has begun.
+func (s *Server) background(dep store.Deploy) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
 	s.wg.Go(func() {
 		if _, err := s.d.Execute(s.ctx, dep); err != nil { // errors from Execute are redacted
 			slog.Warn("deploy failed", "deploy", dep.ID, "err", err)
 		}
 	})
+	return true
 }
 
 // start audits a prepared deploy and runs it. A failed audit write fails the
-// deploy before it runs (fail closed).
+// deploy before it runs (fail closed), and so does a server shutting down.
 func (s *Server) start(w http.ResponseWriter, r *http.Request, tok store.Token, action, target string, dep store.Deploy) {
+	fail := func(why string) error {
+		dep.Status, dep.Error = "failed", why
+		return s.st.UpdateDeploy(dep)
+	}
 	if err := s.audit(r, tok, action, target); err != nil {
-		dep.Status, dep.Error = "failed", "audit write failed"
-		if uerr := s.st.UpdateDeploy(dep); uerr != nil {
-			err = errors.Join(err, uerr)
-		}
-		internal(w, "audit", err)
+		internal(w, "audit", errors.Join(err, fail("audit write failed")))
 		return
 	}
-	s.background(dep)
+	if !s.background(dep) {
+		if err := fail("server shutting down"); err != nil {
+			slog.Warn("record deploy refused at shutdown", "deploy", dep.ID, "err", err)
+		}
+		writeErr(w, http.StatusServiceUnavailable, "server shutting down")
+		return
+	}
 	writeJSON(w, http.StatusAccepted, dep)
 }
 
