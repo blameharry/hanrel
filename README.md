@@ -138,6 +138,19 @@ node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper (
 
 The end-to-end test starts the real serve path in process (`serve.Run`, what `hanrel serve` calls, with the `--allow-rootful` semantics and test only local repo builds) on loopback listeners against the local Docker daemon. It deploys `test/e2e/testdata/app`, redeploys under load with no failed requests, checks log redaction, rolls back, restarts serve on the same data dir and checks the app is routed again at the rolled back version, and removes every container, image and network it created.
 
+## Speed
+
+The target: a warm push of a typical Next.js app with unchanged dependencies is live in under 20 seconds, `next build` included (the first build of a project is excluded). `TestWarmNextDeploy` measures it on `test/e2e/testdata/next-bench` (Next 16 app router, 12 pages, a shared layout, a client component, a local font, 16 dependencies, `package-lock.json`): one cold deploy, then a one line change to `app/page.tsx`, timed from the deploy POST until `GET /` through the proxy returns the new text. It logs `cold=<d> warm=<d>` and a breakdown (clone and detect, build with per step BuildKit times, container start, health check, route switch), and fails if warm exceeds `HANREL_BENCH_BUDGET` (default `20s`).
+
+On the reference box (8 vCPU, 32 GB, NVMe, Ubuntu 24.04, rootless Docker as user `hanrel`):
+
+```sh
+go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
+cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run TestWarmNextDeploy
+```
+
+Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run TestWarmNextDeploy -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run TestWarmNextDeploy` with a `GOOS=linux` binary. The CI `bench` job runs it on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+
 ## Known limitations (Phase 1)
 
 - Repos must be public `https://` URLs. No credentials are supported, and URLs with userinfo are rejected.

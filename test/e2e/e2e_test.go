@@ -42,18 +42,12 @@ func git(t *testing.T, dir string, args ...string) {
 	}
 }
 
-// repo commits testdata/app to a fresh local git repo on branch main.
-func repo(t *testing.T) string {
+// repo commits testdata/<name> to a fresh local git repo on branch main.
+func repo(t *testing.T, name string) string {
 	t.Helper()
 	dir := t.TempDir()
-	for _, f := range []string{"Dockerfile", "server.js"} {
-		b, err := os.ReadFile(filepath.Join("testdata", "app", f)) //nolint:gosec // G304: constant testdata file names
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, f), b, 0o600); err != nil { //nolint:gosec // G703: constant file names in a test TempDir
-			t.Fatal(err)
-		}
+	if err := os.CopyFS(dir, os.DirFS(filepath.Join("testdata", name))); err != nil {
+		t.Fatal(err)
 	}
 	git(t, dir, "init", "-q", "-b", "main")
 	git(t, dir, "add", ".")
@@ -276,7 +270,7 @@ func TestEndToEnd(t *testing.T) {
 	h.token = lines[1]
 
 	var p store.Project
-	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t), "port": 3000}, &p)
+	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "app"), "port": 3000}, &p)
 	// Cleanups run last in, first out: serve stops before this one runs.
 	t.Cleanup(func() { cleanup(t, dir, p.ID) })
 	t.Cleanup(func() { _ = stopServe() })

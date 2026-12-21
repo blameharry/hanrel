@@ -52,7 +52,7 @@ func TestEgressFailClosed(t *testing.T) {
 	}
 	h.token = lines[1]
 	var p store.Project
-	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t), "port": 3000}, &p)
+	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "app"), "port": 3000}, &p)
 	t.Cleanup(func() {
 		_ = stopServe() // cleanup reads serve's store: stop it first
 		cleanup(t, dir, p.ID)
@@ -181,7 +181,7 @@ func TestEgressOptIn(t *testing.T) {
 	}
 	h.token = lines[1]
 	var p store.Project
-	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t), "port": 3000}, &p)
+	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "app"), "port": 3000}, &p)
 	t.Cleanup(func() {
 		_ = stopServe() // cleanup reads serve's store: stop it first
 		cleanup(t, dir, p.ID)

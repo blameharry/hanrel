@@ -3,6 +3,7 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -113,3 +114,32 @@ jobs:
           uid=$(id -u hanrel)
           sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH $(cat /etc/hanrel-ci.env) \
             /tmp/e2e.test -test.v -test.timeout 20m
+
+  # Warm Next.js deploy benchmark (test/e2e/bench_test.go) on the same
+  # rootless setup: cold deploy, then a one line change with unchanged
+  # dependencies must be live within HANREL_BENCH_BUDGET. Runners are slower
+  # than the reference box (8 vCPU, 32 GB, NVMe); see README "Speed".
+  bench:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Rootless Docker as hanrel
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
+      - name: Build the bench binary
+        run: go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
+      - name: Warm Next.js deploy as hanrel
+        run: |
+          mkdir -p /tmp/bench
+          cp -R test/e2e/testdata /tmp/bench/
+          chmod -R a+rX /tmp/bench /tmp/bench.test
+          cd /tmp/bench
+          uid=$(id -u hanrel)
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH HANREL_BENCH_BUDGET=20s \
+            /tmp/bench.test -test.v -test.timeout 30m -test.run TestWarmNextDeploy
