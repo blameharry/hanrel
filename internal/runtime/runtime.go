@@ -1,0 +1,352 @@
+// Package runtime is the only package that talks to Docker. Every user
+// container it starts is hardened: all capabilities dropped (with a small
+// allowlist that can be added back), no-new-privileges, the daemon's default
+// seccomp profile, CPU, memory and PID limits, a bridge network, no mounts,
+// and a port published on loopback only.
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/api/types/system"
+	"github.com/moby/moby/client"
+)
+
+// Limits are per container resource limits. Every field must be positive.
+type Limits struct{ NanoCPUs, MemoryBytes, PIDs int64 }
+
+// DefaultLimits apply when RunSpec.Limits is nil: 1 CPU, 1 GiB, 512 PIDs.
+var DefaultLimits = Limits{NanoCPUs: 1e9, MemoryBytes: 1 << 30, PIDs: 512}
+
+// RunSpec describes a container to start.
+type RunSpec struct {
+	Name, Image, Network string
+	Cmd                  []string
+	Env                  map[string]string
+	Port                 int
+	Labels               map[string]string
+	Limits               *Limits
+	CapAdd               []string
+}
+
+// Container is a started container. Addr is "127.0.0.1:<host port>", or ""
+// when the spec published no port.
+type Container struct{ ID, Addr string }
+
+// allowedCaps is the only set of capabilities RunSpec.CapAdd may contain.
+var allowedCaps = []string{"CHOWN", "SETUID", "SETGID", "FOWNER", "DAC_OVERRIDE"}
+
+// Runtime wraps a Docker client.
+type Runtime struct {
+	cli  *client.Client
+	info system.Info
+
+	mu    sync.Mutex
+	addrs map[string]string // published addr to container ID, for WaitHealthy
+}
+
+// New connects to the daemon named by DOCKER_HOST (or the default socket)
+// and reads its info once.
+func New(ctx context.Context) (*Runtime, error) {
+	cli, err := client.New(client.FromEnv)
+	if err != nil {
+		return nil, fmt.Errorf("docker client: %w", err)
+	}
+	res, err := cli.Info(ctx, client.InfoOptions{})
+	if err != nil {
+		_ = cli.Close()
+		return nil, fmt.Errorf("docker info: %w", err)
+	}
+	return &Runtime{cli: cli, info: res.Info, addrs: map[string]string{}}, nil
+}
+
+// OCIRuntime returns "crun" when the daemon has it registered, else "" (the
+// daemon default).
+func (r *Runtime) OCIRuntime() string {
+	if _, ok := r.info.Runtimes["crun"]; ok {
+		return "crun"
+	}
+	return ""
+}
+
+// Rootless reports whether the daemon runs in rootless mode.
+func (r *Runtime) Rootless() bool {
+	return slices.ContainsFunc(r.info.SecurityOptions, func(o string) bool {
+		return strings.Contains(o, "name=rootless")
+	})
+}
+
+// SeccompProfile returns the daemon's default seccomp profile ("builtin",
+// "unconfined", or a path), or "" if the daemon has no seccomp support.
+func (r *Runtime) SeccompProfile() string {
+	for _, o := range r.info.SecurityOptions {
+		fields := strings.Split(o, ",")
+		if !slices.Contains(fields, "name=seccomp") {
+			continue
+		}
+		for _, f := range fields {
+			if p, ok := strings.CutPrefix(f, "profile="); ok {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// EnsureNetwork creates a bridge network with this name if it does not exist.
+// An existing network with another driver is an error.
+func (r *Runtime) EnsureNetwork(ctx context.Context, name string) error {
+	err := r.checkBridge(ctx, name)
+	if !cerrdefs.IsNotFound(err) {
+		return err
+	}
+	_, err = r.cli.NetworkCreate(ctx, name, client.NetworkCreateOptions{
+		Driver: "bridge",
+		Labels: map[string]string{"hanrel": "1"},
+	})
+	if cerrdefs.IsConflict(err) {
+		return r.checkBridge(ctx, name)
+	}
+	if err != nil {
+		return fmt.Errorf("create network %s: %w", name, err)
+	}
+	return nil
+}
+
+// checkBridge returns nil if the network exists and uses the bridge driver.
+func (r *Runtime) checkBridge(ctx context.Context, name string) error {
+	res, err := r.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	if err != nil {
+		return err
+	}
+	if res.Network.Driver != "bridge" {
+		return fmt.Errorf("network %s uses driver %q, want bridge", name, res.Network.Driver)
+	}
+	return nil
+}
+
+// Run creates and starts a hardened container. If the container dies before
+// its port can be read, Run returns its ID along with the error so the caller
+// can read logs and Stop it.
+func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
+	for _, c := range s.CapAdd {
+		if !slices.Contains(allowedCaps, c) {
+			return Container{}, fmt.Errorf("capability %q is not allowed", c)
+		}
+	}
+	lim := DefaultLimits
+	if s.Limits != nil {
+		lim = *s.Limits
+	}
+	if lim.NanoCPUs <= 0 || lim.MemoryBytes <= 0 || lim.PIDs <= 0 {
+		return Container{}, errors.New("limits must all be positive")
+	}
+	if s.Port < 0 || s.Port > 65535 {
+		return Container{}, fmt.Errorf("port %d out of range", s.Port)
+	}
+	netName := s.Network
+	if netName == "" {
+		netName = "bridge"
+	}
+	// Refuses host, none and container:<id> modes: only bridge networks pass.
+	if err := r.checkBridge(ctx, netName); err != nil {
+		return Container{}, fmt.Errorf("network: %w", err)
+	}
+
+	labels := map[string]string{}
+	for k, v := range s.Labels {
+		labels[k] = v
+	}
+	labels["hanrel"] = "1"
+	env := make([]string, 0, len(s.Env))
+	for k, v := range s.Env {
+		env = append(env, k+"="+v)
+	}
+	slices.Sort(env)
+
+	cfg := &container.Config{Image: s.Image, Cmd: s.Cmd, Env: env, Labels: labels}
+	pids := lim.PIDs
+	hc := &container.HostConfig{
+		NetworkMode:    container.NetworkMode(netName),
+		RestartPolicy:  container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
+		CapDrop:        []string{"ALL"},
+		CapAdd:         s.CapAdd,
+		SecurityOpt:    []string{"no-new-privileges:true"}, // no seccomp entry: the daemon default profile applies
+		Privileged:     false,
+		ReadonlyRootfs: false,
+		Runtime:        r.OCIRuntime(),
+		Resources:      container.Resources{NanoCPUs: lim.NanoCPUs, Memory: lim.MemoryBytes, PidsLimit: &pids},
+	}
+	var port network.Port
+	if s.Port > 0 {
+		var err error
+		if port, err = network.ParsePort(strconv.Itoa(s.Port) + "/tcp"); err != nil {
+			return Container{}, err
+		}
+		cfg.ExposedPorts = network.PortSet{port: {}}
+		// ponytail: loopback publish works rootless and on Docker Desktop; on
+		// Linux, bridge IPs would save the NAT hop if proxy benchmarks say it matters.
+		hc.PortBindings = network.PortMap{port: {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: "0"}}}
+	}
+
+	created, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc})
+	if err != nil {
+		return Container{}, fmt.Errorf("create container: %w", err)
+	}
+	if _, err := r.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+		_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), created.ID, client.ContainerRemoveOptions{Force: true})
+		return Container{}, fmt.Errorf("start container: %w", err)
+	}
+	c := Container{ID: created.ID}
+	if s.Port == 0 {
+		return c, nil
+	}
+	got, _, err := r.Inspect(ctx, created.ID)
+	if err != nil {
+		return c, err
+	}
+	if got.Addr == "" {
+		return c, errors.New("container exited before its port was published")
+	}
+	r.mu.Lock()
+	r.addrs[got.Addr] = created.ID
+	r.mu.Unlock()
+	return got, nil
+}
+
+// Inspect returns the container and whether it is running. A missing
+// container is (Container{}, false, nil).
+func (r *Runtime) Inspect(ctx context.Context, id string) (Container, bool, error) {
+	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return Container{}, false, nil
+	}
+	if err != nil {
+		return Container{}, false, fmt.Errorf("inspect container: %w", err)
+	}
+	ci := res.Container
+	c := Container{ID: ci.ID}
+	if ci.NetworkSettings != nil {
+		for _, bs := range ci.NetworkSettings.Ports {
+			for _, b := range bs {
+				if b.HostIP.String() == "127.0.0.1" && b.HostPort != "" {
+					c.Addr = "127.0.0.1:" + b.HostPort
+				}
+			}
+		}
+	}
+	running := ci.State != nil && ci.State.Running && !ci.State.Restarting
+	return c, running, nil
+}
+
+// exited reports whether the container behind addr (as returned by Run) has
+// died, restarted, or disappeared. Unknown addrs are never reported exited.
+func (r *Runtime) exited(ctx context.Context, addr string) bool {
+	r.mu.Lock()
+	id, ok := r.addrs[addr]
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	st := res.Container.State
+	return st == nil || !st.Running || st.Restarting || res.Container.RestartCount > 0
+}
+
+// WaitHealthy polls GET http://addr/ every 100 ms until a response under 500
+// arrives. It fails when the timeout passes or the container has exited.
+func (r *Runtime) WaitHealthy(ctx context.Context, addr string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	hc := &http.Client{
+		Timeout: time.Second,
+		// A redirect is already a healthy answer; never follow it off host.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := hc.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode < 500 {
+				return nil
+			}
+		}
+		if r.exited(ctx, addr) {
+			return fmt.Errorf("container at %s exited before becoming healthy", addr)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("container at %s not healthy after %v", addr, timeout)
+		case <-tick.C:
+		}
+	}
+}
+
+// Stop sends SIGTERM, waits up to 10s, then removes the container. A missing
+// container is not an error.
+func (r *Runtime) Stop(ctx context.Context, id string) error {
+	r.mu.Lock()
+	for a, cid := range r.addrs {
+		if cid == id || strings.HasPrefix(cid, id) {
+			delete(r.addrs, a)
+		}
+	}
+	r.mu.Unlock()
+	grace := 10
+	_, err := r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &grace})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("stop container: %w", err)
+	}
+	_, err = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("remove container: %w", err)
+	}
+	return nil
+}
+
+// Logs copies the container's stdout and stderr to w. With follow it blocks
+// until the container stops or ctx is canceled.
+func (r *Runtime) Logs(ctx context.Context, id string, follow bool, w io.Writer) error {
+	rc, err := r.cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Follow: follow})
+	if err != nil {
+		return fmt.Errorf("container logs: %w", err)
+	}
+	defer func() { _ = rc.Close() }()
+	_, err = stdcopy.StdCopy(w, w, rc)
+	return err
+}
+
+// RemoveImage deletes an image reference. A missing image is not an error.
+func (r *Runtime) RemoveImage(ctx context.Context, ref string) error {
+	_, err := r.cli.ImageRemove(ctx, ref, client.ImageRemoveOptions{PruneChildren: true})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("remove image: %w", err)
+	}
+	return nil
+}
