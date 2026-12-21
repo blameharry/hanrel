@@ -21,9 +21,12 @@ User=hanrel
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
+PrivateTmp=true
 ```
 
-The bounding set limits the process to this one capability.
+The bounding set limits the process to this one capability. `PrivateTmp=true`
+gives hanrel its own `/tmp`, invisible to other host processes (see build
+checkouts below).
 
 ## The rootless Docker socket
 
@@ -46,6 +49,30 @@ On Linux, `hanrel serve` refuses to start against a rootful daemon. The
 `.github/workflows/ci.yml` passes it to the e2e test. That is the only place
 it is used. Never pass it on a real host.
 
+## Rootless Docker host prerequisites
+
+Rootless Docker for the `hanrel` user needs a few things set up once on the
+host by the installer (as root). hanrel itself does not perform or need any of
+them at runtime.
+
+- **`newuidmap` and `newgidmap`** (the `uidmap` package). These are setuid
+  root helpers from shadow-utils. The rootless daemon calls them to map the
+  `hanrel` user's subordinate ID ranges into its user namespace, so containers
+  can have more than one UID. They only grant mappings listed in
+  `/etc/subuid` and `/etc/subgid`.
+- **`/etc/subuid` and `/etc/subgid` entries for `hanrel`** (for example
+  `hanrel:100000:65536`). These are the subordinate UID and GID ranges that
+  container users map onto. They are unprivileged IDs on the host, so a
+  process escaping a container lands as one of them, not as root.
+- **`loginctl enable-linger hanrel`**. Without lingering, systemd only starts
+  the `hanrel` user manager (and so `XDG_RUNTIME_DIR` and the rootless Docker
+  user service) when `hanrel` logs in. Lingering starts them at boot, so
+  deployed apps come back after a reboot.
+
+The rootless daemon runs as a separate systemd user service, not as a child of
+`hanrel serve`, so `NoNewPrivileges=true` on hanrel's unit does not block the
+setuid helpers the daemon needs.
+
 ## The data directory (0700)
 
 Owned by `hanrel`, mode 0700, created on first start. It holds:
@@ -57,8 +84,14 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
 - `logs/` (0700): build logs (0600), with known secret values redacted
 
-hanrel writes nowhere else on the host besides what Docker itself stores for
-the `hanrel` user.
+## Build checkouts
+
+Each build clones the project repo into a fresh temporary directory. Under the
+systemd unit above that is hanrel's private `/tmp` (`PrivateTmp=true`), not the
+host's shared `/tmp`. The checkout is removed after each build.
+
+Besides the data directory and these build checkouts, hanrel writes nowhere
+else on the host except what Docker itself stores for the `hanrel` user.
 
 ## Outbound network
 
@@ -76,7 +109,8 @@ loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
 
 ## What hanrel never does
 
-- No sudo, no setuid helpers, no root.
+- No sudo, no root. hanrel itself ships and uses no setuid helpers (the
+  rootless Docker prerequisites above are the host's, not hanrel's).
 - No host-network containers. User containers never use `--network host`.
 - No Docker socket inside containers. The socket is never mounted into a user
   container.
