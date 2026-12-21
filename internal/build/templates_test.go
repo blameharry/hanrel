@@ -106,6 +106,24 @@ func TestNextTemplateRender(t *testing.T) {
 	if !strings.Contains(string(b), "node node_modules/next/dist/bin/next build") {
 		t.Error("no build script should run next build directly")
 	}
+	// BuildKit's layer cache key ignores cache mount ids, so the project must
+	// be in every node stage's ENV: otherwise two projects with identical
+	// package files share (and can poison) one node_modules layer.
+	other, err := renderDockerfile(Detected{Kind: KindNext, PM: PMNpm}, "p_other", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, st := range [][]string{stages(string(b)), stages(string(other))} {
+		k := []string{key, "p_other"}[i]
+		for _, s := range st[1:3] { // deps and build
+			if !strings.Contains(s, "ENV HANREL_CACHE_KEY="+k+" ") {
+				t.Errorf("stage lacks ENV HANREL_CACHE_KEY=%s:\n%s", k, s)
+			}
+		}
+		if strings.Contains(st[3], "HANREL_CACHE_KEY") {
+			t.Errorf("run stage carries HANREL_CACHE_KEY:\n%s", st[3])
+		}
+	}
 }
 
 func TestRenderRejectsBadInput(t *testing.T) {
@@ -148,20 +166,40 @@ func TestWriteGenerated(t *testing.T) {
 	if strings.Join(extra, " ") != strings.Join(want, " ") {
 		t.Errorf("extra %q, want %q", extra, want)
 	}
-	if _, _, err := writeGenerated(t.TempDir(), src, Detected{Kind: KindNext, PM: PMNpm}, Request{CacheKey: "p_abc", SecretsHash: "not hex"}); err == nil {
-		t.Error("non-hex secrets hash accepted")
+	for _, h := range []string{"not hex", ""} {
+		if _, _, err := writeGenerated(t.TempDir(), src, Detected{Kind: KindNext, PM: PMNpm}, Request{CacheKey: "p_abc", SecretsHash: h}); err == nil {
+			t.Errorf("secrets hash %q accepted", h)
+		}
 	}
-	// A symlinked or oversized .dockerignore is skipped, not followed.
+	// A symlinked .dockerignore is skipped, not followed.
 	src2 := t.TempDir()
 	if err := os.Symlink("/etc/passwd", filepath.Join(src2, ".dockerignore")); err != nil {
 		t.Fatal(err)
 	}
 	work2 := t.TempDir()
-	if _, _, err := writeGenerated(work2, src2, Detected{Kind: KindNext, PM: PMNpm}, Request{CacheKey: "p_abc"}); err != nil {
+	if _, _, err := writeGenerated(work2, src2, Detected{Kind: KindNext, PM: PMNpm}, Request{CacheKey: "p_abc", SecretsHash: "ab"}); err != nil {
 		t.Fatal(err)
 	}
 	ign2, _ := os.ReadFile(filepath.Join(work2, "Dockerfile.dockerignore")) //nolint:gosec // G304: t.TempDir path.
 	if string(ign2) != ".git\nnode_modules\n.next\n" {
 		t.Errorf("symlinked dockerignore was read: %q", ign2)
+	}
+}
+
+func TestWriteGeneratedOversizedDockerignore(t *testing.T) {
+	src, work := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, ".dockerignore"), []byte(strings.Repeat("x\n", maxDockerignore)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	if _, _, err := writeGenerated(work, src, Detected{Kind: KindNext, PM: PMNpm}, Request{CacheKey: "p_abc", SecretsHash: "ab", Log: &log}); err != nil {
+		t.Fatal(err)
+	}
+	ign, _ := os.ReadFile(filepath.Join(work, "Dockerfile.dockerignore")) //nolint:gosec // G304: t.TempDir path.
+	if string(ign) != ".git\nnode_modules\n.next\n" {
+		t.Errorf("oversized dockerignore was used: %d bytes", len(ign))
+	}
+	if !strings.Contains(log.String(), "hanrel: ignoring .dockerignore") {
+		t.Errorf("no log line for the dropped .dockerignore: %q", log.String())
 	}
 }

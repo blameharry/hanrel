@@ -312,7 +312,7 @@ func buildNext(t *testing.T, fixture string) {
 	img := tag(t)
 	var log bytes.Buffer
 	b := &build.Builder{AllowLocal: true}
-	_, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: "t-" + randHex(t), Env: map[string]string{"GREETING": "hi"}, Log: &log})
+	_, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: "t-" + randHex(t), SecretsHash: randHex(t), Env: map[string]string{"GREETING": "hi"}, Log: &log})
 	if err != nil {
 		t.Fatalf("Build: %v\n%s", err, log.String())
 	}
@@ -365,7 +365,7 @@ func TestWarmRebuildUsesCache(t *testing.T) {
 	timed := func() (string, time.Duration) {
 		var log bytes.Buffer
 		start := time.Now()
-		if _, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: key, Log: &log}); err != nil {
+		if _, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: key, SecretsHash: "ab", Log: &log}); err != nil {
 			t.Fatalf("Build: %v\n%s", err, log.String())
 		}
 		return log.String(), time.Since(start)
@@ -394,12 +394,41 @@ func TestWarmRebuildUsesCache(t *testing.T) {
 	edit(randHex(t))
 	log, warm := timed()
 	t.Logf("cold %v, warm %v", cold, warm)
-	// buildx plain progress: "#9 [deps 4/4] RUN ... npm ci", later "#9 CACHED".
-	step := regexp.MustCompile(`(?m)^(#\d+) \[deps \d+/\d+\] RUN .*npm ci$`).FindStringSubmatch(log)
-	if step == nil || !strings.Contains(log, "\n"+step[1]+" CACHED\n") {
+	if !installCached(t, log) {
 		t.Errorf("install step not CACHED on the warm build:\n%s", log)
 	}
 	if warm >= cold {
 		t.Errorf("warm build %v not faster than cold %v", warm, cold)
+	}
+}
+
+// installCached reports whether the npm ci step was CACHED. buildx plain
+// progress prints "#9 [deps 4/4] RUN ... npm ci" and later "#9 CACHED".
+func installCached(t *testing.T, log string) bool {
+	t.Helper()
+	step := regexp.MustCompile(`(?m)^(#\d+) \[deps \d+/\d+\] RUN .*npm ci$`).FindStringSubmatch(log)
+	if step == nil {
+		t.Fatalf("no npm ci step in the build log:\n%s", log)
+	}
+	return strings.Contains(log, "\n"+step[1]+" CACHED\n")
+}
+
+// Two projects building identical package files must not share the install
+// layer: BuildKit ignores cache mount ids in its layer cache key, so a shared
+// layer would let one tenant's poisoned node_modules ship in another's image.
+func TestCacheKeyIsolatesInstallLayer(t *testing.T) {
+	dir := fixtureRepo(t, "next-npm")
+	b := &build.Builder{AllowLocal: true}
+	img := tag(t)
+	buildWith := func(key string) string {
+		var log bytes.Buffer
+		if _, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: key, SecretsHash: "ab", Log: &log}); err != nil {
+			t.Fatalf("Build: %v\n%s", err, log.String())
+		}
+		return log.String()
+	}
+	buildWith("t-" + randHex(t))
+	if log := buildWith("t-" + randHex(t)); installCached(t, log) {
+		t.Errorf("a second cache key reused the first key's install layer:\n%s", log)
 	}
 }

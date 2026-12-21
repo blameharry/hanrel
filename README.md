@@ -94,8 +94,8 @@ Next.js notes:
 
 - The app is built with `output: "standalone"`. hanrel keeps your `next.config.*` (object, function or async function, ESM, CJS or TypeScript) and wraps it to set `output`; anything else you set still applies. `output: "export"` is built by the static template instead.
 - The image runs `node server.js` as the non-root `node` user, with only the standalone server, `.next/static` and `public`.
-- Project env vars are available to `next build` as BuildKit secrets, never as build args or image layers. The dependency install never sees them. Values in `NEXT_PUBLIC_*` variables end up in the client bundle by design, so never put a secret in one.
-- Dependencies and `.next/cache` are cached per project, so a redeploy that only changes source skips the install.
+- Project env vars are available to `next build` as BuildKit secrets, never as build args or image layers. The dependency install never sees them. Secrets stay out of the image only if the build does not copy them in: `NEXT_PUBLIC_*` values are inlined into the client bundle by design, and any env value a page reads while it is prerendered, or that `next.config` copies into `env`, ends up in the built output and so in the image. Read secrets at request time, never at build time.
+- Dependencies, the install layer and `.next/cache` are cached per project (never shared between projects), so a redeploy that only changes source skips the install.
 - Only apps at the repo root are supported for now; monorepos need a Dockerfile.
 
 ## Tests

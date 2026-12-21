@@ -25,7 +25,7 @@ var templateFS embed.FS
 
 var (
 	dockerfiles = template.Must(template.ParseFS(templateFS, "templates/*.tmpl"))
-	hexRe       = regexp.MustCompile(`^[0-9a-f]{0,128}$`)
+	hexRe       = regexp.MustCompile(`^[0-9a-f]{1,128}$`)
 )
 
 // maxDockerignore caps the repo .dockerignore hanrel appends to its own.
@@ -103,10 +103,17 @@ func writeGenerated(work, src string, d Detected, r Request) (dockerfile string,
 		return "", nil, err
 	}
 	// buildx reads <Dockerfile>.dockerignore in place of the repo's, so the
-	// repo's own rules are appended to hanrel's, never replacing them. An
-	// oversized or non-regular .dockerignore is skipped (readCapped: no symlinks).
+	// repo's own rules are appended to hanrel's, never replacing them. A
+	// non-regular .dockerignore is skipped (readCapped: no symlinks); an
+	// oversized one is skipped with a log line.
 	ignore := []byte(".git\nnode_modules\n.next\n")
-	if own, ok, err := readCapped(src, ".dockerignore", maxDockerignore); err == nil && ok {
+	own, ok, err := readCapped(src, ".dockerignore", maxDockerignore)
+	switch {
+	case err != nil:
+		if r.Log != nil {
+			_, _ = fmt.Fprintf(r.Log, "hanrel: ignoring .dockerignore: %v\n", err)
+		}
+	case ok:
 		ignore = append(ignore, own...)
 		if len(own) > 0 && own[len(own)-1] != '\n' {
 			ignore = append(ignore, '\n')
