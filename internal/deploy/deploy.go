@@ -1,0 +1,410 @@
+// Package deploy orchestrates builds, zero downtime container swaps,
+// rollbacks, and restoring routes after a restart.
+package deploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/proxy"
+	"github.com/blameharry/hanrel/internal/runtime"
+	"github.com/blameharry/hanrel/internal/secrets"
+	"github.com/blameharry/hanrel/internal/store"
+)
+
+// ErrImagePruned means a rollback target's image was removed to keep only
+// the newest images.
+var ErrImagePruned = errors.New("image pruned")
+
+const (
+	keepImages    = 10
+	healthTimeout = 60 * time.Second
+)
+
+// Builder is satisfied by *build.Builder.
+type Builder interface {
+	Build(ctx context.Context, r build.Request) (build.Result, error)
+}
+
+// Runner is satisfied by *runtime.Runtime.
+type Runner interface {
+	EnsureNetwork(ctx context.Context, name string) error
+	Run(ctx context.Context, s runtime.RunSpec) (runtime.Container, error)
+	Inspect(ctx context.Context, id string) (runtime.Container, bool, error)
+	WaitHealthy(ctx context.Context, addr string, timeout time.Duration) error
+	Stop(ctx context.Context, id string) error
+	RemoveImage(ctx context.Context, ref string) error
+}
+
+// Deployer runs deploys. Deploys of one project are serialized; different
+// projects deploy in parallel. A Deployer must not be copied after first use.
+type Deployer struct {
+	Store               *store.Store
+	Builder             Builder
+	Runner              Runner
+	Router              *proxy.Router
+	Key                 []byte
+	BaseDomain, DataDir string
+	DrainDelay          time.Duration // 2s in serve; 0 in unit tests (old container stopped synchronously)
+
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+// Host is the hostname a project is served on.
+func Host(p store.Project, baseDomain string) string { return p.Name + "." + baseDomain }
+
+// BuildLogPath is <dataDir>/logs/<deployID>.build.log.
+func BuildLogPath(dataDir, deployID string) string {
+	return filepath.Join(dataDir, "logs", deployID+".build.log")
+}
+
+func network(p store.Project) string { return "hanrel-" + p.Name }
+
+// lock takes the project's mutex and returns its unlock.
+func (d *Deployer) lock(projectID string) func() {
+	d.mu.Lock()
+	if d.locks == nil {
+		d.locks = map[string]*sync.Mutex{}
+	}
+	l, ok := d.locks[projectID]
+	if !ok {
+		l = &sync.Mutex{}
+		d.locks[projectID] = l
+	}
+	d.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// env returns the project's decrypted env. Errors never include values.
+func (d *Deployer) env(projectID string) (map[string]string, error) {
+	sealed, err := d.Store.Env(projectID)
+	if err != nil {
+		return nil, fmt.Errorf("read env: %w", err)
+	}
+	out := make(map[string]string, len(sealed))
+	for k, v := range sealed {
+		plain, err := secrets.Open(d.Key, v)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt env %s: %w", k, err)
+		}
+		out[k] = string(plain)
+	}
+	return out, nil
+}
+
+// SecretValues returns the project's decrypted env values, for log redaction.
+func (d *Deployer) SecretValues(projectID string) ([][]byte, error) {
+	env, err := d.env(projectID)
+	if err != nil {
+		return nil, err
+	}
+	vals := make([][]byte, 0, len(env))
+	for _, v := range env {
+		vals = append(vals, []byte(v))
+	}
+	return vals, nil
+}
+
+func redact(s string, vals [][]byte) string {
+	var b strings.Builder
+	w := secrets.Redactor(&b, vals)
+	_, _ = io.WriteString(w, s) // writes to a strings.Builder never fail
+	_ = w.Close()
+	return b.String()
+}
+
+// Deploy builds ref and swaps it in. On failure the deploy is marked failed,
+// its container is stopped, and the route and live deploy are untouched.
+func (d *Deployer) Deploy(ctx context.Context, projectID, ref string) (store.Deploy, error) {
+	p, err := d.Store.ProjectByID(projectID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	defer d.lock(p.ID)()
+	vals, err := d.SecretValues(p.ID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: ref, Status: "building"})
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	res, err := d.build(ctx, p, dep, vals)
+	if err != nil {
+		return d.fail(dep, "build", err, vals)
+	}
+	dep.Image, dep.Commit = res.Image, res.Commit
+	return d.release(ctx, p, dep, vals)
+}
+
+// build runs the builder with its output redacted into a 0600 log file.
+func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy, vals [][]byte) (build.Result, error) {
+	path := BuildLogPath(d.DataDir, dep.ID)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return build.Result{}, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: a directory needs the x bit; 0700 is owner only. Tightens a dir that already existed.
+		return build.Result{}, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path is DataDir plus a store generated deploy ID
+	if err != nil {
+		return build.Result{}, err
+	}
+	w := secrets.Redactor(f, vals)
+	res, err := d.Builder.Build(ctx, build.Request{RepoURL: p.RepoURL, Ref: dep.Ref, ImageTag: "hanrel/" + p.Name + ":" + dep.ID, Log: w})
+	return res, errors.Join(err, w.Close(), f.Close())
+}
+
+// fail marks dep failed with a redacted error and returns that error.
+func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte) (store.Deploy, error) {
+	msg := redact(step+": "+err.Error(), vals)
+	dep.Status, dep.Error = "failed", msg
+	if uerr := d.Store.UpdateDeploy(dep); uerr != nil {
+		msg += "; record failure: " + uerr.Error()
+	}
+	return dep, errors.New(msg)
+}
+
+// run decrypts the env, ensures the project network, and starts dep's container.
+func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (runtime.Container, error) {
+	env, err := d.env(p.ID)
+	if err != nil {
+		return runtime.Container{}, err
+	}
+	env["PORT"] = strconv.Itoa(p.Port)
+	if err := d.Runner.EnsureNetwork(ctx, network(p)); err != nil {
+		return runtime.Container{}, err
+	}
+	// Limits and CapAdd stay unset: the runtime applies DefaultLimits and drops every capability.
+	return d.Runner.Run(ctx, runtime.RunSpec{
+		Name:    "hanrel-" + p.Name + "-" + dep.ID,
+		Image:   dep.Image,
+		Network: network(p),
+		Env:     env,
+		Port:    p.Port,
+		Labels:  map[string]string{"hanrel.deploy": dep.ID},
+	})
+}
+
+// release starts dep's image, waits for health, routes to it, and retires the
+// previous live deploy. The caller holds the project lock.
+func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deploy, vals [][]byte) (store.Deploy, error) {
+	dep.Status = "starting"
+	if err := d.Store.UpdateDeploy(dep); err != nil {
+		return d.fail(dep, "record", err, vals)
+	}
+	c, err := d.run(ctx, p, dep) // Run removes its own container on error
+	if err != nil {
+		return d.fail(dep, "start", err, vals)
+	}
+	stopNew := func() {
+		if err := d.Runner.Stop(context.WithoutCancel(ctx), c.ID); err != nil {
+			slog.Warn("stop failed deploy container", "deploy", dep.ID, "err", err)
+		}
+	}
+	dep.ContainerID, dep.Addr = c.ID, c.Addr
+	if err := d.Store.UpdateDeploy(dep); err != nil {
+		stopNew()
+		return d.fail(dep, "record", err, vals)
+	}
+	if err := d.Runner.WaitHealthy(ctx, c.Addr, healthTimeout); err != nil {
+		stopNew()
+		return d.fail(dep, "health check", err, vals)
+	}
+	prev, err := d.Store.LiveDeploy(p.ID)
+	hasPrev := err == nil
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		stopNew()
+		return d.fail(dep, "record", err, vals)
+	}
+
+	host := Host(p, d.BaseDomain)
+	d.Router.Set(host, c.Addr)
+	unroute := func() {
+		if hasPrev {
+			d.Router.Set(host, prev.Addr)
+		} else {
+			d.Router.Delete(host)
+		}
+	}
+	if hasPrev {
+		prev.Status = "superseded"
+		if err := d.Store.UpdateDeploy(prev); err != nil {
+			unroute()
+			stopNew()
+			return d.fail(dep, "record", err, vals)
+		}
+	}
+	dep.Status = "live"
+	if err := d.Store.UpdateDeploy(dep); err != nil {
+		unroute()
+		stopNew()
+		if hasPrev {
+			prev.Status = "live"
+			_ = d.Store.UpdateDeploy(prev) // best effort; the store is already failing
+		}
+		return d.fail(dep, "record", err, vals)
+	}
+
+	// The old container is stopped only once the store agrees the new one is
+	// live, so a failure above never leaves the project with nothing running.
+	if hasPrev && prev.ContainerID != "" && prev.ContainerID != c.ID {
+		stopOld := func() {
+			if err := d.Runner.Stop(context.WithoutCancel(ctx), prev.ContainerID); err != nil {
+				slog.Warn("stop superseded container", "deploy", prev.ID, "err", err)
+			}
+		}
+		if d.DrainDelay > 0 {
+			// ponytail: fixed drain; track open connections per upstream if long requests matter.
+			go func() {
+				time.Sleep(d.DrainDelay)
+				stopOld()
+			}()
+		} else {
+			stopOld()
+		}
+	}
+	d.prune(ctx, p, dep)
+	return dep, nil
+}
+
+// prune removes images not used by the newest keepImages deploys or the live
+// one, and clears Image on their deploys so Rollback reports ErrImagePruned.
+func (d *Deployer) prune(ctx context.Context, p store.Project, live store.Deploy) {
+	all, err := d.Store.ListDeploys(p.ID, -1) // SQLite: negative LIMIT means no limit
+	if err != nil || len(all) <= keepImages {
+		return
+	}
+	keep := map[string]bool{live.Image: true}
+	for _, x := range all[:keepImages] {
+		keep[x.Image] = true
+	}
+	removed := map[string]bool{}
+	for _, x := range all[keepImages:] {
+		if x.Image == "" || keep[x.Image] {
+			continue
+		}
+		if !removed[x.Image] {
+			if err := d.Runner.RemoveImage(ctx, x.Image); err != nil {
+				slog.Warn("prune image", "image", x.Image, "err", err)
+				continue
+			}
+			removed[x.Image] = true
+		}
+		x.Image = ""
+		if err := d.Store.UpdateDeploy(x); err != nil {
+			slog.Warn("record pruned image", "deploy", x.ID, "err", err)
+		}
+	}
+}
+
+// Rollback redeploys the image of deployID as a new deploy, without building.
+func (d *Deployer) Rollback(ctx context.Context, deployID string) (store.Deploy, error) {
+	target, err := d.Store.GetDeploy(deployID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	p, err := d.Store.ProjectByID(target.ProjectID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	defer d.lock(p.ID)()
+	if target, err = d.Store.GetDeploy(deployID); err != nil { // reread: prune may have run meanwhile
+		return store.Deploy{}, err
+	}
+	if target.Image == "" {
+		return store.Deploy{}, ErrImagePruned
+	}
+	vals, err := d.SecretValues(p.ID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting"})
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	return d.release(ctx, p, dep, vals)
+}
+
+// Restore fails deploys interrupted by a restart and brings every live deploy
+// back: its container is rerun if not running, then routed once healthy.
+// Call it once at startup, before any Deploy.
+func (d *Deployer) Restore(ctx context.Context) error {
+	var errs []error
+	stuck, err := d.Store.InterruptedDeploys()
+	if err != nil {
+		return err
+	}
+	for _, x := range stuck {
+		if x.ContainerID != "" {
+			if err := d.Runner.Stop(ctx, x.ContainerID); err != nil {
+				errs = append(errs, fmt.Errorf("stop interrupted deploy %s: %w", x.ID, err))
+			}
+		}
+		x.Status, x.Error = "failed", "interrupted by restart"
+		if err := d.Store.UpdateDeploy(x); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	live, err := d.Store.ListLiveDeploys()
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, x := range live {
+		if err := d.restore(ctx, x); err != nil {
+			errs = append(errs, fmt.Errorf("restore deploy %s: %w", x.ID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
+	p, err := d.Store.ProjectByID(x.ProjectID)
+	if err != nil {
+		return err
+	}
+	defer d.lock(p.ID)()
+	vals, err := d.SecretValues(p.ID)
+	if err != nil {
+		return err
+	}
+	var c runtime.Container
+	running := false
+	if x.ContainerID != "" {
+		if c, running, err = d.Runner.Inspect(ctx, x.ContainerID); err != nil {
+			return err
+		}
+	}
+	if !running || c.Addr == "" {
+		if x.ContainerID != "" {
+			if err := d.Runner.Stop(ctx, x.ContainerID); err != nil { // frees the container name
+				return err
+			}
+		}
+		if c, err = d.run(ctx, p, x); err != nil {
+			return errors.New(redact(err.Error(), vals))
+		}
+	}
+	if err := d.Runner.WaitHealthy(ctx, c.Addr, healthTimeout); err != nil {
+		return errors.New(redact(err.Error(), vals))
+	}
+	d.Router.Set(Host(p, d.BaseDomain), c.Addr)
+	if c.ID != x.ContainerID || c.Addr != x.Addr {
+		x.ContainerID, x.Addr = c.ID, c.Addr
+		return d.Store.UpdateDeploy(x)
+	}
+	return nil
+}

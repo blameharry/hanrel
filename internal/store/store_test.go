@@ -73,6 +73,15 @@ func TestLiveDeploy(t *testing.T) {
 	_, err = s.GetDeploy("nope")
 	require(t, errors.Is(err, ErrNotFound), "missing deploy: %v", err)
 	require(t, s.UpdateDeploy(Deploy{ID: d1.ID, Status: "bogus"}) != nil, "bad status must fail")
+
+	d3, err := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main", Status: "starting"})
+	require(t, err == nil, "d3: %v", err)
+	stuck, err := s.InterruptedDeploys()
+	require(t, err == nil && len(stuck) == 1 && stuck[0].ID == d3.ID, "interrupted: %+v %v", stuck, err)
+	byID, err := s.ProjectByID(p.ID)
+	require(t, err == nil && byID.Name == "web", "project by id: %v", err)
+	_, err = s.ProjectByID("web")
+	require(t, errors.Is(err, ErrNotFound), "project by name must not match: %v", err)
 }
 
 func TestEnv(t *testing.T) {

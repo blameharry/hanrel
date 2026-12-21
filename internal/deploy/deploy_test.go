@@ -1,0 +1,345 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/deploy/deploytest"
+	"github.com/blameharry/hanrel/internal/proxy"
+	"github.com/blameharry/hanrel/internal/runtime"
+	"github.com/blameharry/hanrel/internal/secrets"
+	"github.com/blameharry/hanrel/internal/store"
+)
+
+type env struct {
+	d       *Deployer
+	b       *deploytest.Builder
+	r       *deploytest.Runner
+	p       store.Project
+	host    string
+	dataDir string
+}
+
+func setup(t *testing.T) env {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "hanrel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	p, err := st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "app", RepoURL: "https://example.com/app.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, r := &deploytest.Builder{}, &deploytest.Runner{}
+	t.Cleanup(r.Close)
+	d := &Deployer{Store: st, Builder: b, Runner: r, Router: proxy.NewRouter(), Key: make([]byte, 32), BaseDomain: "example.test", DataDir: dir}
+	return env{d: d, b: b, r: r, p: p, host: Host(p, "example.test"), dataDir: dir}
+}
+
+func (e env) setEnv(t *testing.T, k, v string) {
+	t.Helper()
+	sealed, err := secrets.Seal(e.d.Key, []byte(v))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Store.SetEnv(e.p.ID, k, sealed); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// served returns the container name answering for host, or "" on 404/502.
+func served(t *testing.T, r *proxy.Router, host string) string {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		return ""
+	}
+	return w.Body.String()
+}
+
+func containerName(d store.Deploy) string { return "hanrel-app-" + d.ID }
+
+func deployOK(t *testing.T, e env) store.Deploy {
+	t.Helper()
+	d, err := e.d.Deploy(context.Background(), e.p.ID, "main")
+	if err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+	return d
+}
+
+func status(t *testing.T, e env, id string) store.Deploy {
+	t.Helper()
+	d, err := e.d.Store.GetDeploy(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestDeploySetsRouteAndLive(t *testing.T) {
+	e := setup(t)
+	d := deployOK(t, e)
+	if d.Status != "live" || d.Image != "hanrel/app:"+d.ID || d.Commit != deploytest.Commit || d.Addr == "" || d.ContainerID == "" {
+		t.Fatalf("deploy = %+v", d)
+	}
+	if got := status(t, e, d.ID); got.Status != "live" || got.Addr != d.Addr {
+		t.Fatalf("stored = %+v", got)
+	}
+	if got := served(t, e.d.Router, e.host); got != containerName(d) {
+		t.Fatalf("route serves %q", got)
+	}
+	if n := e.r.Networks(); len(n) != 1 || n[0] != "hanrel-app" {
+		t.Fatalf("networks = %v", n)
+	}
+	s := e.r.Specs()[0]
+	if s.Name != containerName(d) || s.Image != d.Image || s.Network != "hanrel-app" || s.Port != 3000 || s.Labels["hanrel.deploy"] != d.ID {
+		t.Fatalf("spec = %+v", s)
+	}
+	if req := e.b.Requests()[0]; req.RepoURL != e.p.RepoURL || req.Ref != "main" || req.ImageTag != d.Image {
+		t.Fatalf("build request = %+v", req)
+	}
+}
+
+func TestRedeploySupersedes(t *testing.T) {
+	e := setup(t)
+	d1 := deployOK(t, e)
+	d2 := deployOK(t, e)
+	if got := status(t, e, d1.ID).Status; got != "superseded" {
+		t.Fatalf("d1 status = %s", got)
+	}
+	if got := status(t, e, d2.ID).Status; got != "live" {
+		t.Fatalf("d2 status = %s", got)
+	}
+	if run := e.r.Running(); len(run) != 1 || run[0] != d2.ContainerID {
+		t.Fatalf("running = %v, want [%s]", run, d2.ContainerID)
+	}
+	if got := served(t, e.d.Router, e.host); got != containerName(d2) {
+		t.Fatalf("route serves %q", got)
+	}
+}
+
+func TestDeployFailureKeepsOldLive(t *testing.T) {
+	e := setup(t)
+	d1 := deployOK(t, e)
+	e.r.SetHealthErr(errors.New("not healthy"))
+	d2, err := e.d.Deploy(context.Background(), e.p.ID, "main")
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if got := status(t, e, d1.ID).Status; got != "live" {
+		t.Fatalf("d1 status = %s", got)
+	}
+	got := status(t, e, d2.ID)
+	if got.Status != "failed" || got.Error == "" || d2.Status != "failed" {
+		t.Fatalf("d2 = %+v", got)
+	}
+	if run := e.r.Running(); len(run) != 1 || run[0] != d1.ContainerID {
+		t.Fatalf("running = %v, want only d1", run)
+	}
+	if s := served(t, e.d.Router, e.host); s != containerName(d1) {
+		t.Fatalf("route serves %q", s)
+	}
+	fi, err := os.Stat(BuildLogPath(e.dataDir, d2.ID))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("build log: %v %v", fi, err)
+	}
+	if di, err := os.Stat(filepath.Dir(BuildLogPath(e.dataDir, d2.ID))); err != nil || di.Mode().Perm() != 0o700 {
+		t.Fatalf("logs dir: %v %v", di, err)
+	}
+
+	// A build failure also fails cleanly without touching the live deploy.
+	e.r.SetHealthErr(nil)
+	e.b.SetErr(errors.New("no Dockerfile"))
+	d3, err := e.d.Deploy(context.Background(), e.p.ID, "main")
+	if err == nil || status(t, e, d3.ID).Status != "failed" || status(t, e, d1.ID).Status != "live" {
+		t.Fatalf("build failure: %v %+v", err, d3)
+	}
+}
+
+func TestConcurrentDeploysSerialize(t *testing.T) {
+	e := setup(t)
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			if _, err := e.d.Deploy(context.Background(), e.p.ID, "main"); err != nil {
+				t.Errorf("deploy: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	all, err := e.d.Store.ListDeploys(e.p.ID, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := map[string]int{}
+	var live store.Deploy
+	for _, d := range all {
+		count[d.Status]++
+		if d.Status == "live" {
+			live = d
+		}
+	}
+	if count["live"] != 1 || count["superseded"] != 4 || len(all) != 5 {
+		t.Fatalf("statuses = %v", count)
+	}
+	if run := e.r.Running(); len(run) != 1 || run[0] != live.ContainerID {
+		t.Fatalf("running = %v, want [%s]", run, live.ContainerID)
+	}
+	if s := served(t, e.d.Router, e.host); s != containerName(live) {
+		t.Fatalf("route serves %q", s)
+	}
+}
+
+func TestRollback(t *testing.T) {
+	e := setup(t)
+	d1 := deployOK(t, e)
+	deployOK(t, e)
+	builds := len(e.b.Requests())
+	rb, err := e.d.Rollback(context.Background(), d1.ID)
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if rb.ID == d1.ID || rb.Status != "live" || rb.Image != d1.Image || rb.Commit != d1.Commit || rb.Ref != d1.Ref {
+		t.Fatalf("rollback deploy = %+v", rb)
+	}
+	if n := len(e.b.Requests()); n != builds {
+		t.Fatalf("builds = %d, want %d", n, builds)
+	}
+	if s := served(t, e.d.Router, e.host); s != containerName(rb) {
+		t.Fatalf("route serves %q", s)
+	}
+	if run := e.r.Running(); len(run) != 1 {
+		t.Fatalf("running = %v", run)
+	}
+
+	gone := status(t, e, d1.ID)
+	gone.Image = ""
+	if err := e.d.Store.UpdateDeploy(gone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Rollback(context.Background(), d1.ID); !errors.Is(err, ErrImagePruned) || err.Error() != "image pruned" {
+		t.Fatalf("pruned rollback err = %v", err)
+	}
+}
+
+func TestPruneKeepsNewestTen(t *testing.T) {
+	e := setup(t)
+	var ds []store.Deploy
+	for range 12 {
+		ds = append(ds, deployOK(t, e))
+	}
+	removed := e.r.RemovedImages()
+	if fmt.Sprint(removed) != fmt.Sprint([]string{ds[0].Image, ds[1].Image}) {
+		t.Fatalf("removed = %v", removed)
+	}
+	if got := status(t, e, ds[0].ID).Image; got != "" {
+		t.Fatalf("pruned deploy image = %q", got)
+	}
+	if _, err := e.d.Rollback(context.Background(), ds[0].ID); !errors.Is(err, ErrImagePruned) {
+		t.Fatalf("rollback pruned: %v", err)
+	}
+	if _, err := e.d.Rollback(context.Background(), ds[2].ID); err != nil {
+		t.Fatalf("rollback kept: %v", err)
+	}
+}
+
+func TestRestore(t *testing.T) {
+	e := setup(t)
+	d := deployOK(t, e)
+	// A deploy interrupted mid build, as after a crash.
+	stuck, err := e.d.Store.CreateDeploy(store.Deploy{ProjectID: e.p.ID, Ref: "main", Status: "starting", ContainerID: "gone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The daemon restarts: the container is down and routes are empty.
+	e.r.Kill(d.ContainerID)
+	e.d.Router = proxy.NewRouter()
+
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if s := served(t, e.d.Router, e.host); s != containerName(d) {
+		t.Fatalf("route serves %q", s)
+	}
+	got := status(t, e, d.ID)
+	if got.Status != "live" || got.ContainerID == d.ContainerID || got.Addr == d.Addr {
+		t.Fatalf("restored deploy = %+v (was %+v)", got, d)
+	}
+	if run := e.r.Running(); len(run) != 1 || run[0] != got.ContainerID {
+		t.Fatalf("running = %v", run)
+	}
+	if s := status(t, e, stuck.ID); s.Status != "failed" || s.Error != "interrupted by restart" {
+		t.Fatalf("stuck = %+v", s)
+	}
+
+	// A running container is only re-routed, not restarted.
+	e.d.Router = proxy.NewRouter()
+	specs := len(e.r.Specs())
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatalf("restore 2: %v", err)
+	}
+	if len(e.r.Specs()) != specs || served(t, e.d.Router, e.host) != containerName(d) {
+		t.Fatal("running container was not reused")
+	}
+}
+
+func TestEnvInjectedNotLeaked(t *testing.T) {
+	e := setup(t)
+	e.setEnv(t, "VERSION", "2")
+	e.setEnv(t, "TOKEN", "s3cret")
+	e.b.Output = "echo TOKEN=s3cret\n"
+	d1 := deployOK(t, e)
+	s := e.r.Specs()[0]
+	if s.Env["VERSION"] != "2" || s.Env["TOKEN"] != "s3cret" || s.Env["PORT"] != "3000" {
+		t.Fatalf("env = %v", s.Env)
+	}
+	log, err := os.ReadFile(BuildLogPath(e.dataDir, d1.ID))
+	if err != nil || strings.Contains(string(log), "s3cret") || !strings.Contains(string(log), "[redacted]") {
+		t.Fatalf("build log %q: %v", log, err)
+	}
+
+	e.r.SetHealthErr(errors.New("health failed with TOKEN=s3cret"))
+	d2, err := e.d.Deploy(context.Background(), e.p.ID, "main")
+	if err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("returned error leaks: %v", err)
+	}
+	got := status(t, e, d2.ID)
+	if got.Status != "failed" || got.Error == "" || strings.Contains(got.Error, "s3cret") || strings.Contains(d2.Error, "s3cret") {
+		t.Fatalf("stored error leaks: %+v", got)
+	}
+
+	vals, err := e.d.SecretValues(e.p.ID)
+	if err != nil || len(vals) != 2 {
+		t.Fatalf("secret values: %d %v", len(vals), err)
+	}
+}
+
+func TestRunSpecHardened(t *testing.T) {
+	e := setup(t)
+	deployOK(t, e)
+	s := e.r.Specs()[0]
+	if s.Limits != nil || len(s.CapAdd) != 0 {
+		t.Fatalf("spec = %+v", s)
+	}
+}
+
+var (
+	_ Builder = (*build.Builder)(nil)
+	_ Runner  = (*runtime.Runtime)(nil)
+	_ Builder = (*deploytest.Builder)(nil)
+	_ Runner  = (*deploytest.Runner)(nil)
+)

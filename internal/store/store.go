@@ -160,6 +160,13 @@ func (s *Store) GetProject(teamID, idOrName string) (Project, error) {
 	return p, notFound(err)
 }
 
+// ProjectByID finds a project by ID in any team. It is not team scoped:
+// callers must have authorized the request already (deploy, restore).
+func (s *Store) ProjectByID(id string) (Project, error) {
+	p, err := scanProject(s.db.QueryRow(`SELECT `+projectCols+` FROM projects WHERE id = ?`, id))
+	return p, notFound(err)
+}
+
 func (s *Store) ListProjects(teamID string) ([]Project, error) {
 	rows, err := s.db.Query(`SELECT `+projectCols+` FROM projects WHERE team_id = ? ORDER BY name`, teamID)
 	if err != nil {
@@ -242,6 +249,12 @@ func (s *Store) LiveDeploy(projectID string) (Deploy, error) {
 // ListLiveDeploys returns live deploys across all teams, for Restore.
 func (s *Store) ListLiveDeploys() ([]Deploy, error) {
 	return s.deploys(`WHERE status = 'live' ORDER BY created_at, rowid`)
+}
+
+// InterruptedDeploys returns deploys left in building or starting across all
+// teams, for Restore.
+func (s *Store) InterruptedDeploys() ([]Deploy, error) {
+	return s.deploys(`WHERE status IN ('building', 'starting') ORDER BY created_at, rowid`)
 }
 
 // SetEnv stores a sealed value under a validated key, replacing any previous value.
