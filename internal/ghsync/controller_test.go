@@ -25,6 +25,7 @@ type fixture struct {
 	repo github.Repo
 	p    store.Project
 	b    *deploytest.Builder
+	dir  string // holds hanrel.db
 }
 
 func setup(t *testing.T) fixture {
@@ -56,7 +57,7 @@ func setupURL(t *testing.T, repoURL func(*githubtest.Server) string) fixture {
 	c := &Controller{Store: st, Deployer: d, GitHub: gh.Client(), PreviewDomain: "preview.test", MaxBuilds: 2}
 	d.Tokens = c.Token
 	t.Cleanup(c.wg.Wait)
-	return fixture{c: c, gh: gh, repo: r, p: p, b: b}
+	return fixture{c: c, gh: gh, repo: r, p: p, b: b, dir: dir}
 }
 
 func sha(ch string) string { return strings.Repeat(ch, 40) }

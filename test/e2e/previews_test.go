@@ -326,3 +326,79 @@ func TestTeardownFlow(t *testing.T) {
 		t.Fatalf("state %q", got.State)
 	}
 }
+
+// In poll mode (no webhooks), a branch pushed after the first listing gets a
+// preview, and moving the branch on the fake GitHub makes the branch host
+// serve the new commit within 25 s (a 10 s interval plus the rebuild).
+func TestPollingFlow(t *testing.T) {
+	gh := githubtest.New(t)
+	gh.SetPollInterval(0) // GitHub's 60 s hint would stretch the 10 s interval
+	r := gh.AddRepo("acme", project, 42, 7)
+	src := repo(t, "app")
+	head := featBranch(t, src)
+	bare := filepath.Join(t.TempDir(), project+".git")
+	git(t, "", "clone", "-q", "--bare", src, bare)
+	gh.ServeGit(r, bare)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gh.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	var d *deploy.Deployer
+	h, out, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
+		o.GitHubAPI, o.GitCAFile = gh.Client(), ca
+		o.GitHubPoll, o.GitHubPollInterval = true, 10*time.Second
+	}, func(x *deploy.Deployer) { d = x })
+	h.token = strings.Split(out.String(), "\n")[1]
+	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
+	p, err := d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: project, RepoURL: gh.URL + "/acme/" + project + ".git", Branch: "main", Port: 3000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanup(t, dir, p.ID) })
+	t.Cleanup(func() { _ = stopServe() }) // runs first: serve stops before cleanup
+	if _, err := d.Store.LinkRepo(store.DefaultTeam, p.ID, r, true); err != nil {
+		t.Fatal(err)
+	}
+	// The first listing of the repo only records it.
+	deadline := time.Now().Add(30 * time.Second)
+	for _, err := d.Store.GitHubPoll(42); err != nil; _, err = d.Store.GitHubPoll(42) {
+		if time.Now().After(deadline) {
+			t.Fatalf("repo never listed: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	gh.SetBranch(r, "feat", head)
+	branchHost := deploy.PreviewHost(mustLabel(t, "feat"), "localtest")
+	serves := func(want string, within time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(within)
+		for code, got := h.getHost(t, branchHost); code != 200 || got != want; code, got = h.getHost(t, branchHost) {
+			if time.Now().After(deadline) {
+				t.Fatalf("branch host = %d %q, want %q; check runs %+v", code, got, want, gh.CheckRuns(r))
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	serves("feat version=undefined", 5*time.Minute)
+
+	git(t, src, "checkout", "-q", "feat")
+	js, err := os.ReadFile(filepath.Join(src, "server.js")) //nolint:gosec // G304: the test's own temp repo
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "server.js"), []byte(strings.Replace(string(js), "`feat version=", "`moved version=", 1)), 0o600); err != nil { //nolint:gosec // G703: the test's own temp repo
+		t.Fatal(err)
+	}
+	git(t, src, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-am", "moved")
+	git(t, src, "push", "-q", bare, "feat")
+	moved, err := exec.Command("git", "-C", src, "rev-parse", "HEAD").Output() //nolint:gosec // G204: fixed binary, test temp dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	gh.SetBranch(r, "feat", strings.TrimSpace(string(moved)))
+	serves("moved version=undefined", 25*time.Second)
+	t.Logf("moved branch served after %s", time.Since(start).Round(time.Second))
+}

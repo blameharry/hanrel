@@ -50,6 +50,7 @@ type Call struct {
 	Method, Path string
 	Body         []byte
 	Token        string
+	IfNoneMatch  string
 }
 
 // Server is a fake GitHub. Use New.
@@ -63,6 +64,8 @@ type Server struct {
 	home     string
 	mu       sync.Mutex
 	ttl      time.Duration
+	poll     int
+	suspend  map[int64]bool
 	nextID   int64
 	repos    map[int64]*repo
 	tokens   map[string]grant
@@ -107,7 +110,7 @@ func New(t *testing.T) *Server {
 	_, _ = rand.Read(secret)
 	s := &Server{
 		Key: testKey(), AppID: 1001, WebhookSecret: hex.EncodeToString(secret),
-		t: t, home: t.TempDir(), ttl: time.Hour, nextID: 5000,
+		t: t, home: t.TempDir(), ttl: time.Hour, poll: 60, suspend: map[int64]bool{}, nextID: 5000,
 		repos: map[int64]*repo{}, tokens: map[string]grant{},
 	}
 	mux := http.NewServeMux()
@@ -192,6 +195,20 @@ func (s *Server) ClosePR(r github.Repo, n int) {
 	delete(s.get(r).pulls, n)
 }
 
+// SetPollInterval sets the X-Poll-Interval (seconds) of list answers; 60 by default.
+func (s *Server) SetPollInterval(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.poll = n
+}
+
+// Suspend marks installation inst suspended (or not) in the installations list.
+func (s *Server) Suspend(inst int64, on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.suspend[inst] = on
+}
+
 // SetPermission sets user's role: admin, maintain, write, triage or read.
 func (s *Server) SetPermission(r github.Repo, user, perm string) {
 	s.mu.Lock()
@@ -266,7 +283,7 @@ func (s *Server) record(next http.Handler) http.Handler {
 			tok = pw
 		}
 		s.mu.Lock()
-		s.calls = append(s.calls, Call{r.Method, r.URL.Path, body, tok})
+		s.calls = append(s.calls, Call{r.Method, r.URL.Path, body, tok, r.Header.Get("If-None-Match")})
 		for i, f := range s.failures {
 			if f.method == r.Method && strings.HasPrefix(r.URL.Path, f.prefix) {
 				s.failures = slices.Delete(s.failures, i, i+1)
@@ -393,14 +410,18 @@ func (s *Server) conversion(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) installations(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	seen := map[int64]string{}
 	for _, x := range s.repos {
 		seen[x.Installation] = x.Owner
 	}
-	s.mu.Unlock()
 	var out []map[string]any
 	for _, id := range slices.Sorted(maps.Keys(seen)) {
-		out = append(out, map[string]any{"id": id, "account": map[string]string{"login": seen[id]}, "suspended_at": nil})
+		var at any
+		if s.suspend[id] {
+			at = "2026-12-01T00:00:00Z"
+		}
+		out = append(out, map[string]any{"id": id, "account": map[string]string{"login": seen[id]}, "suspended_at": at})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -473,7 +494,9 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request, items []any) {
 	sum := sha256.Sum256(body)
 	etag := `W/"` + hex.EncodeToString(sum[:]) + `"`
 	w.Header().Set("ETag", etag)
-	w.Header().Set("X-Poll-Interval", "60")
+	s.mu.Lock()
+	w.Header().Set("X-Poll-Interval", strconv.Itoa(s.poll))
+	s.mu.Unlock()
 	if hi < len(items) {
 		q := r.URL.Query()
 		q.Set("page", strconv.Itoa(n+1))

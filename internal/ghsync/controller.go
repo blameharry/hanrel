@@ -27,7 +27,8 @@ const (
 var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // Controller acts on GitHub events. Set the exported fields, then call Run
-// once; Enqueue and Handle may be called before or during Run.
+// once; Enqueue and Handle may be called before or during Run, Poll (which
+// feeds Run's queue) only during Run.
 type Controller struct {
 	Store    *store.Store
 	Deployer *deploy.Deployer
@@ -55,6 +56,7 @@ type Controller struct {
 	forkMu    sync.Mutex      // fork preview approval state, see Approve
 	runCtx    context.Context // Run's context, under mu
 	wg        sync.WaitGroup
+	after     func(time.Duration) <-chan time.Time // Poll's waits; time.After when nil (tests set a fake clock)
 }
 
 // job is one prepared deploy waiting for its slot (and a build slot, for

@@ -115,7 +115,7 @@ hanrel github assign INSTALLATION_ID TEAM   # box owner: let another team link r
 3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link. One repo links to one project.
 4. Installations belong to teams, and only the box owner decides which: a team can link only repos of an installation assigned to it. When the box owner (an unscoped default team token) links a repo whose installation has no team yet, it is assigned to the default team. For any other team, the box owner runs `hanrel github assign INSTALLATION_ID TEAM` first (the id is in the installation's GitHub settings URL). Reassigning an installation unlinks the previous team's projects from its repos. A team linking a repo it has no installation for gets the same 404 as a repo the App is not installed on, so it cannot probe which repos the App covers.
 
-Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub. Start `hanrel serve --github-poll` before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead. App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
+Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub. Start `hanrel serve --github-poll` before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead (see [Polling and reconcile](#polling-and-reconcile)). App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
 
 ## Zero config builds
 
@@ -206,6 +206,16 @@ Preview hosts live under `--preview-domain` (default: the base domain). `hanrel 
 - Uninstalling the GitHub App, or removing a repo from the installation, tears down every preview of the affected projects and unlinks them (production keeps running). Suspending the installation stops builds and token use for its projects until it is unsuspended.
 - At most 10 previews per project are live. When a preview goes live and the project has more, the one with the oldest push is stopped (state `stopped`: containers and routes gone, images and the row kept). An hourly pass also stops previews with no push for 7 days. A push to a stopped preview rebuilds it; a rollback does not revive it.
 - A branch or PR host stays claimed by its preview after teardown, so no other branch can take it over.
+
+### Polling and reconcile
+
+With `hanrel serve --github-poll` (for a box GitHub cannot reach), hanrel lists each linked repo's branches and open pull requests every 30 s (`--github-poll-interval`, at least `10s`), or less often when GitHub's `X-Poll-Interval` asks for it. Lists are revalidated with ETags, so an unchanged repo costs only `304` answers; every 10 minutes (and at startup) it lists without them. Each change becomes the event the webhook would have delivered and goes through the same checks: a new or moved branch is a push (still checked against the branch head), a branch gone from the list is a delete, a new or changed PR head is an opened PR, a PR gone from the open list is a closed PR. Installations are listed each cycle too: a suspended, unsuspended or uninstalled installation is handled like its webhook, and repos of a suspended installation are not listed. Rate limit answers (403, 429) back off, doubling up to 15 minutes.
+
+- Latency: a push shows up within one interval (30 s by default) plus the build, instead of seconds.
+- The first listing of a newly linked repo only records it; like webhooks, which see only what happens after the link, the branches and PRs it finds build nothing until they move.
+- Fork PRs found by polling get the same approval gate. Without webhooks, the check run's "Approve and build" button never reaches hanrel: approve with `hanrel previews approve NAME PR` only.
+
+In webhook mode hanrel also reconciles at startup and every 10 minutes, so a webhook missed while the box was down is caught up. Recorded webhook delivery ids are pruned once a day after 30 days.
 
 ## Fork pull requests
 

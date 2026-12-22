@@ -206,3 +206,31 @@ func TestInstallationProjects(t *testing.T) {
 	ps, err = s.InstallationProjects(9)
 	require(t, err == nil && len(ps) == 0, "unbound: %+v %v", ps, err)
 }
+
+func TestGitHubPollSnapshot(t *testing.T) {
+	s, _ := open(t)
+	if _, err := s.GitHubPoll(42); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("no snapshot yet: %v", err)
+	}
+	g := GitHubPoll{RepoID: 42, BranchesETag: `W/"a"`, Branches: `{"main":"x"}`, Pulls: `{}`}
+	for range 2 { // insert, then update in place
+		if err := s.SaveGitHubPoll(g); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GitHubPoll(42)
+		if err != nil || got != g {
+			t.Fatalf("snapshot = %+v %v, want %+v", got, err, g)
+		}
+		g.PullsETag, g.Pulls = `W/"b"`, `{"5":{"sha":"y"}}`
+	}
+	if _, _, err := s.AssignInstallation(7, DefaultTeam, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetInstallationSuspended(7, true); err != nil {
+		t.Fatal(err)
+	}
+	is, err := s.BoundInstallations()
+	if err != nil || len(is) != 1 || is[0].ID != 7 || is[0].Account != "acme" || !is[0].Suspended {
+		t.Fatalf("installations = %+v %v", is, err)
+	}
+}

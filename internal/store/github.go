@@ -241,3 +241,45 @@ func (s *Store) GitHubWebhook(key []byte) (appID int64, secret []byte, err error
 	}
 	return appID, secret, nil
 }
+
+// GitHubPoll is the last listing of a linked repo (see the github_poll table).
+type GitHubPoll struct {
+	RepoID                  int64
+	BranchesETag, PullsETag string
+	Branches, Pulls         string // JSON
+}
+
+// GitHubPoll returns repo repoID's last listing; none yet is ErrNotFound.
+func (s *Store) GitHubPoll(repoID int64) (GitHubPoll, error) {
+	g := GitHubPoll{RepoID: repoID}
+	err := s.db.QueryRow(`SELECT branches_etag, pulls_etag, branches, pulls FROM github_poll WHERE repo_id = ?`, repoID).
+		Scan(&g.BranchesETag, &g.PullsETag, &g.Branches, &g.Pulls)
+	return g, notFound(err)
+}
+
+// SaveGitHubPoll stores g as its repo's last listing.
+func (s *Store) SaveGitHubPoll(g GitHubPoll) error {
+	_, err := s.db.Exec(`INSERT INTO github_poll (repo_id, branches_etag, pulls_etag, branches, pulls) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (repo_id) DO UPDATE SET branches_etag = excluded.branches_etag, pulls_etag = excluded.pulls_etag, branches = excluded.branches, pulls = excluded.pulls`,
+		g.RepoID, g.BranchesETag, g.PullsETag, g.Branches, g.Pulls)
+	return err
+}
+
+// BoundInstallations lists the installations bound to a team (Account is
+// the stored account login).
+func (s *Store) BoundInstallations() ([]github.Installation, error) {
+	rows, err := s.db.Query(`SELECT id, account, suspended FROM github_installations ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []github.Installation
+	for rows.Next() {
+		var i github.Installation
+		if err := rows.Scan(&i.ID, &i.Account, &i.Suspended); err != nil {
+			return nil, err
+		}
+		out = append(out, i)
+	}
+	return out, rows.Err()
+}

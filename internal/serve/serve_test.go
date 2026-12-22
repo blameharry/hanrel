@@ -185,3 +185,34 @@ func TestEgressResync(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestPollFlagMinimum(t *testing.T) {
+	for _, c := range []struct {
+		poll     bool
+		interval time.Duration
+		want     time.Duration
+		wantErr  bool
+	}{
+		{false, 0, 0, false},
+		{false, 30 * time.Second, 0, true},
+		{true, 0, 30 * time.Second, false},
+		{true, 10 * time.Second, 10 * time.Second, false},
+		{true, 90 * time.Second, 90 * time.Second, false},
+		{true, time.Second, 0, true},
+		{true, 9 * time.Second, 0, true},
+	} {
+		got, err := pollInterval(c.poll, c.interval)
+		if got != c.want || (err != nil) != c.wantErr {
+			t.Errorf("pollInterval(%v, %s) = %s %v", c.poll, c.interval, got, err)
+		}
+	}
+	// serve refuses --github-poll-interval 1s before touching the data dir.
+	dir := filepath.Join(t.TempDir(), "data")
+	err := Run(context.Background(), Options{DataDir: dir, GitHubPoll: true, GitHubPollInterval: time.Second}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "minimum") {
+		t.Fatalf("Run with a 1s poll interval = %v", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("data dir created: %v", err)
+	}
+}

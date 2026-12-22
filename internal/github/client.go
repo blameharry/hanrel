@@ -662,8 +662,19 @@ func (e *statusError) Error() string {
 // ErrNotFound matches (errors.Is) any 404 answer.
 var ErrNotFound = errors.New("github: not found")
 
+// ErrRateLimited matches (errors.Is) a 403 or 429 answer: GitHub's primary
+// and secondary rate limits. A 403 for a missing permission matches too, so
+// a caller backing off on it waits a little longer than it needs to.
+var ErrRateLimited = errors.New("github: rate limited")
+
 func (e *statusError) Is(target error) bool {
-	return target == ErrNotFound && e.status == http.StatusNotFound
+	switch target {
+	case ErrNotFound:
+		return e.status == http.StatusNotFound
+	case ErrRateLimited:
+		return e.status == http.StatusForbidden || e.status == http.StatusTooManyRequests
+	}
+	return false
 }
 
 // send makes one request. auth (JWT or token) goes only in the Authorization

@@ -41,8 +41,10 @@ type Options struct {
 	TLS                          bool
 	Email                        string
 	AllowRootful                 bool
-	// GitHubPoll polls GitHub instead of receiving webhooks.
-	GitHubPoll bool
+	// GitHubPoll polls GitHub instead of receiving webhooks, every
+	// GitHubPollInterval (0 means 30 s, under 10 s is refused).
+	GitHubPoll         bool
+	GitHubPollInterval time.Duration
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
 	PreviewDomain string
 
@@ -64,6 +66,10 @@ type Options struct {
 // Restore, so restored apps are routed one by one as they come back; the API
 // starts after Restore, so no deploy can race it.
 func Run(ctx context.Context, o Options, out io.Writer) error {
+	poll, err := pollInterval(o.GitHubPoll, o.GitHubPollInterval)
+	if err != nil {
+		return err
+	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	if err := os.MkdirAll(o.DataDir, 0o700); err != nil {
@@ -177,6 +183,13 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		ctrl.Run(ctx)
 		close(ctrlDone)
 	}()
+	// Poll mode lists linked repos every poll; webhook mode (poll 0)
+	// reconciles at startup and every 10 minutes. Both feed ctrl.Run.
+	pollDone := make(chan struct{})
+	go func() {
+		ctrl.Poll(ctx, poll)
+		close(pollDone)
+	}()
 	apiSrv := api.New(d, rt)
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull
 	apiLn := o.APIListener
@@ -213,8 +226,28 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	case <-sctx.Done():
 		slog.Warn("shutdown: GitHub builds still running")
 	}
+	select { // the poll loop, before the store closes
+	case <-pollDone:
+	case <-sctx.Done():
+	}
 	d.WaitDrains() // at most DrainDelay: no deploy can start a new drain now
 	return errors.Join(errs...)
+}
+
+// pollInterval is Poll's interval: 0 (webhook mode) unless poll, then
+// interval, 30 s by default and at least ghsync.MinPollInterval.
+func pollInterval(poll bool, interval time.Duration) (time.Duration, error) {
+	switch {
+	case !poll && interval != 0:
+		return 0, errors.New("--github-poll-interval requires --github-poll")
+	case !poll:
+		return 0, nil
+	case interval == 0:
+		return 30 * time.Second, nil
+	case interval < ghsync.MinPollInterval:
+		return 0, fmt.Errorf("--github-poll-interval %s is under the %s minimum", interval, ghsync.MinPollInterval)
+	}
+	return interval, nil
 }
 
 func apiAddrOf(ln net.Listener, addr string) string {

@@ -140,3 +140,14 @@ CREATE TABLE IF NOT EXISTS github_deliveries (
   id          TEXT PRIMARY KEY,
   received_at INTEGER NOT NULL
 );
+
+-- The last GitHub listing of a linked repo, for polling and reconcile:
+-- branches is JSON of name to head SHA, pulls of PR number to head SHA, head
+-- ref and fork flag. The ETags are the space separated per page ETags.
+CREATE TABLE IF NOT EXISTS github_poll (
+  repo_id       INTEGER PRIMARY KEY,
+  branches_etag TEXT NOT NULL DEFAULT '',
+  pulls_etag    TEXT NOT NULL DEFAULT '',
+  branches      TEXT NOT NULL DEFAULT '{}',
+  pulls         TEXT NOT NULL DEFAULT '{}'
+);
