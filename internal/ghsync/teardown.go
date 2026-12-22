@@ -39,7 +39,7 @@ func (c *Controller) branchDeleted(ctx context.Context, p store.Project, ev gith
 	return c.Store.UpdatePreview(pv)
 }
 
-// prClosed marks a PR closed on its preview, so builds stop editing its
+// prClosed, once GitHub confirms the PR is closed, marks it closed on its preview, so builds stop editing its
 // comment, and tears the preview down: a fork PR's always, a branch
 // preview only once no other PR from the branch is open. The next push to
 // the branch rebuilds it.
@@ -52,6 +52,22 @@ func (c *Controller) prClosed(ctx context.Context, p store.Project, ev github.Ev
 		// an approval that read it open.
 		c.forkMu.Lock()
 		defer c.forkMu.Unlock()
+	}
+	// A stale close (a replayed delivery, or a listing taken before the PR
+	// was reopened) must not tear down an open PR's preview. A fork PR whose
+	// head repo is gone counts as closed, as in ParseEvent.
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	pull, err := gh.Pull(ctx, repoOf(p), ev.PR)
+	switch {
+	case errors.Is(err, github.ErrNotFound):
+	case err != nil:
+		return err
+	case pull.State == "open" && pull.HeadRepoID != 0:
+		slog.Info("github PR close skipped: the pull request is open", "project", p.Name, "pr", ev.PR)
+		return nil
 	}
 	pv, err := c.Store.PreviewByBranch(p.ID, ev.HeadRef)
 	if ev.Fork {

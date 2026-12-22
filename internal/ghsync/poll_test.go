@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -299,13 +300,45 @@ func TestPollBacksOffOnRateLimit(t *testing.T) {
 	if d := k.cycle(t); d != 10*time.Second {
 		t.Fatalf("good cycle waited %s", d)
 	}
+	// GitHub's secondary limit (403, Retry-After: 60) waits at least 60 s.
 	f.gh.FailNext("GET", "/repos/acme/web/branches", http.StatusForbidden)
-	if d := k.cycle(t); d != 10*time.Second {
-		t.Fatalf("first 403 after recovery waited %s", d)
+	if d := k.cycle(t); d != time.Minute {
+		t.Fatalf("Retry-After 60 waited %s", d)
 	}
-	f.gh.FailNext("GET", "/repos/acme/web/pulls", http.StatusForbidden)
-	if d := k.cycle(t); d != 20*time.Second {
-		t.Fatalf("second 403 waited %s", d)
+	// The primary limit waits until its reset, capped at 15 minutes.
+	reset := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+	f.gh.FailNextHeader("GET", "/repos/acme/web/pulls", http.StatusForbidden, http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {reset}})
+	if d := k.cycle(t); d != 15*time.Minute {
+		t.Fatalf("rate limit reset in an hour waited %s", d)
+	}
+}
+
+// A permission 403 (no rate limit headers) on one repo is that repo's
+// problem: later repos are still listed, there is no backoff, and the
+// cycle still counts as the full listing, so the next one uses ETags.
+func TestPollPermissionDeniedRepoDoesNotStopOthers(t *testing.T) {
+	f := setup(t)
+	api := f.gh.AddRepo("acme", "blog", 43, 7)
+	pa, err := f.c.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "blog", RepoURL: "https://github.com/acme/blog", Branch: "main", Port: 3000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.c.Store.LinkRepo(store.DefaultTeam, pa.ID, api, false); err != nil {
+		t.Fatal(err)
+	}
+	f.gh.SetPollInterval(0)
+	k := startPoll(t, f, 10*time.Second)
+	<-k.waits
+	for i := range 2 { // the first cycle is the full one (web seeds)
+		f.gh.FailNextHeader("GET", "/repos/acme/blog/branches", http.StatusForbidden, http.Header{}) // "blog" sorts first
+		before := len(f.gh.Calls("GET", "/repos/acme/web/branches"))
+		if d := k.cycle(t); d != 10*time.Second {
+			t.Fatalf("a permission 403 backed off: %s", d)
+		}
+		calls := f.gh.Calls("GET", "/repos/acme/web/branches")
+		if len(calls) != before+1 || (i == 1) != (calls[len(calls)-1].IfNoneMatch != "") {
+			t.Fatalf("cycle %d, web after the denied repo: %d calls (want %d), last %+v", i, len(calls), before+1, calls[len(calls)-1])
+		}
 	}
 }
 
@@ -403,5 +436,54 @@ func TestPollPrunesDeliveries(t *testing.T) {
 		if fresh, err := f.c.Store.RecordDelivery(id); err != nil || fresh != want {
 			t.Fatalf("delivery %s fresh = %v %v, want %v", id, fresh, err, want)
 		}
+	}
+}
+
+// A reconcile in webhook mode replays a push webhooks already delivered; it
+// must not undo the rollback made since. A new production commit found by
+// a listing still deploys.
+func TestReconcileKeepsRollback(t *testing.T) {
+	f := setup(t)
+	f.push(t, "main", sha("a"))
+	f.c.wg.Wait()
+	depA, err := f.c.Store.LiveDeploy(f.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(t) // snapshot main=a
+	f.push(t, "main", sha("b"))
+	f.c.wg.Wait()
+	back, err := f.c.Deployer.Rollback(context.Background(), depA.ID)
+	if err != nil || back.Status != "live" {
+		t.Fatalf("rollback = %+v %v", back, err)
+	}
+	if evs := f.reconcile(t); len(evs) != 1 || !evs[0].Polled || evs[0].SHA != sha("b") {
+		t.Fatalf("reconcile events = %+v", evs)
+	}
+	if live, err := f.c.Store.LiveDeploy(f.p.ID); err != nil || live.ID != back.ID {
+		t.Fatalf("live = %+v %v, want the rollback %s", live, err, back.ID)
+	}
+	f.gh.SetBranch(f.repo, "main", sha("c"))
+	f.reconcile(t)
+	if live, err := f.c.Store.LiveDeploy(f.p.ID); err != nil || live.Ref != sha("c") {
+		t.Fatalf("new commit not deployed: %+v %v", live, err)
+	}
+}
+
+// A stale pr_closed (the PR was reopened since) leaves the preview alone.
+func TestStalePRClosedKeepsPreview(t *testing.T) {
+	f := setup(t)
+	f.push(t, "feat", sha("a"))
+	f.gh.OpenPR(f.repo, github.Pull{Number: 5, HeadSHA: sha("a"), HeadRef: "feat", HeadRepoID: 42, BaseRepoID: 42, User: "dev"})
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, HeadRef: "feat", SHA: sha("a")})
+	f.c.wg.Wait()
+	f.handle(t, github.Event{Kind: github.EventPRClosed, PR: 5, HeadRef: "feat", SHA: sha("a"), Polled: true})
+	if pv := f.preview(t, "feat"); pv.State != "active" {
+		t.Fatalf("open PR's preview torn down: %+v", pv)
+	}
+	f.gh.ClosePR(f.repo, 5)
+	f.handle(t, github.Event{Kind: github.EventPRClosed, PR: 5, HeadRef: "feat", SHA: sha("a")})
+	if pv := f.preview(t, "feat"); pv.State != "closed" {
+		t.Fatalf("closed PR's preview kept: %+v", pv)
 	}
 }

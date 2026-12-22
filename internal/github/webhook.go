@@ -63,6 +63,9 @@ type Event struct {
 	Sender         string
 	CheckRunID     int64
 	RepoIDs        []int64 // repos_removed
+	// Polled marks an event synthesised by polling or reconcile from a
+	// listing, never set from a webhook payload.
+	Polled bool
 }
 
 // RepoScoped reports whether the event is about one repository (RepoID set).

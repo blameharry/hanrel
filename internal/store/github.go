@@ -92,6 +92,12 @@ func (s *Store) LinkRepo(teamID, project string, r github.Repo, bindUnbound bool
 	if taken > 0 {
 		return Project{}, ErrExists
 	}
+	// A fresh link starts from a fresh listing (the first only records), for
+	// the new repo and the one it replaces, so changes made while unlinked
+	// never build.
+	if _, err := tx.Exec(`DELETE FROM github_poll WHERE repo_id IN (?, ?)`, r.ID, p.GitHubRepoID); err != nil {
+		return Project{}, err
+	}
 	p.GitHubRepoID, p.GitHubRepo, p.InstallationID = r.ID, r.Owner+"/"+r.Name, r.Installation
 	if err := mustAffect(tx.Exec(`UPDATE projects SET github_repo_id = ?, github_repo = ?, installation_id = ? WHERE id = ? AND team_id = ?`,
 		p.GitHubRepoID, p.GitHubRepo, p.InstallationID, p.ID, teamID)); err != nil {
@@ -132,6 +138,9 @@ func (s *Store) AssignInstallation(id int64, teamID, account string) (prevTeam s
 	if _, err := tx.Exec(`INSERT INTO github_installations (id, team_id, account) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET team_id = excluded.team_id, account = excluded.account`, id, teamID, account); err != nil {
 		return "", 0, err
 	}
+	if _, err := tx.Exec(`DELETE FROM github_poll WHERE repo_id IN (SELECT github_repo_id FROM projects WHERE installation_id = ? AND team_id != ?)`, id, teamID); err != nil {
+		return "", 0, err
+	}
 	res, err := tx.Exec(`UPDATE projects SET github_repo_id = 0, github_repo = '', installation_id = 0 WHERE installation_id = ? AND team_id != ?`, id, teamID)
 	if err != nil {
 		return "", 0, err
@@ -158,9 +167,21 @@ func (s *Store) InstallationProjects(id int64) ([]Project, error) {
 	return s.projects(`WHERE installation_id = ? AND team_id = (SELECT team_id FROM github_installations WHERE id = ?) ORDER BY name`, id, id)
 }
 
-// UnlinkProject drops project id's link to its GitHub repo.
+// UnlinkProject drops project id's link to its GitHub repo, and the repo's
+// last listing.
 func (s *Store) UnlinkProject(id string) error {
-	return mustAffect(s.db.Exec(`UPDATE projects SET github_repo_id = 0, github_repo = '', installation_id = 0 WHERE id = ?`, id))
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if _, err := tx.Exec(`DELETE FROM github_poll WHERE repo_id = (SELECT github_repo_id FROM projects WHERE id = ?)`, id); err != nil {
+		return err
+	}
+	if err := mustAffect(tx.Exec(`UPDATE projects SET github_repo_id = 0, github_repo = '', installation_id = 0 WHERE id = ?`, id)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // InstallationSuspended reports whether installation id is suspended; an

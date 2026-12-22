@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -247,6 +248,15 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 			return err
 		}
 		if len(deps) > 0 && deps[0].Ref == ev.SHA && deps[0].Status != "failed" {
+			return nil
+		}
+		// A listing can be minutes old (webhook mode reconciles every 10
+		// minutes), so a polled push of a commit production already ran is
+		// one a rollback or a manual deploy has since replaced: never undo it.
+		if ev.Polled && slices.ContainsFunc(deps, func(d store.Deploy) bool {
+			return d.Status != "failed" && (d.Ref == ev.SHA || d.Commit == ev.SHA)
+		}) {
+			slog.Info("github polled push skipped: production already deployed this commit", "project", p.Name, "sha", ev.SHA)
 			return nil
 		}
 		if ok, err := isHead(ctx, gh, p, ev); !ok {

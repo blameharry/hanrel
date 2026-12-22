@@ -234,3 +234,51 @@ func TestGitHubPollSnapshot(t *testing.T) {
 		t.Fatalf("installations = %+v %v", is, err)
 	}
 }
+
+// Linking, unlinking and reassigning drop the repo's last listing, so a
+// relinked repo starts from a fresh (recording only) listing.
+func TestGitHubPollDroppedOnLinkChanges(t *testing.T) {
+	s, _ := open(t)
+	teamB, err := s.CreateTeam("b")
+	require(t, err == nil, "team: %v", err)
+	_, err = s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/acme/web"})
+	require(t, err == nil, "project: %v", err)
+	pb, err := s.CreateProject(Project{TeamID: teamB, Name: "bweb", RepoURL: "https://github.com/acme/other"})
+	require(t, err == nil, "project: %v", err)
+	saved := func(repo int64) {
+		require(t, s.SaveGitHubPoll(GitHubPoll{RepoID: repo, Branches: `{"feat":"x"}`, Pulls: `{}`}) == nil, "save")
+	}
+	gone := func(what string, repo int64) {
+		_, err := s.GitHubPoll(repo)
+		require(t, errors.Is(err, ErrNotFound), "%s: listing of %d kept: %v", what, repo, err)
+	}
+	repo := github.Repo{ID: 42, Owner: "acme", Name: "web", Installation: 7}
+
+	saved(42) // left over from an earlier link
+	p, err := s.LinkRepo(DefaultTeam, "web", repo, true)
+	require(t, err == nil, "link: %v", err)
+	gone("link", 42)
+
+	saved(42)
+	saved(43)
+	_, err = s.LinkRepo(DefaultTeam, "web", github.Repo{ID: 43, Owner: "acme", Name: "api", Installation: 7}, true)
+	require(t, err == nil, "relink: %v", err)
+	gone("relink, old repo", 42)
+	gone("relink, new repo", 43)
+
+	saved(43)
+	require(t, s.UnlinkProject(p.ID) == nil, "unlink")
+	gone("unlink", 43)
+
+	_, _, err = s.AssignInstallation(8, teamB, "acme")
+	require(t, err == nil, "assign: %v", err)
+	_, err = s.LinkRepo(teamB, pb.ID, github.Repo{ID: 44, Owner: "acme", Name: "other", Installation: 8}, false)
+	require(t, err == nil, "link b: %v", err)
+	saved(44)
+	saved(42) // another repo's listing is untouched
+	_, _, err = s.AssignInstallation(8, DefaultTeam, "acme")
+	require(t, err == nil, "reassign: %v", err)
+	gone("reassign", 44)
+	_, err = s.GitHubPoll(42)
+	require(t, err == nil, "unrelated listing dropped: %v", err)
+}

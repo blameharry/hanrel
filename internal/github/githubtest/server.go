@@ -99,6 +99,7 @@ type grant struct {
 type failure struct {
 	method, prefix string
 	status         int
+	header         http.Header // replaces the default headers when non nil
 }
 
 // New starts a TLS fake GitHub, closed when the test ends. It verifies every
@@ -270,7 +271,15 @@ func (s *Server) Sign(body []byte) string {
 func (s *Server) FailNext(method, pathPrefix string, status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failures = append(s.failures, failure{method, pathPrefix, status})
+	s.failures = append(s.failures, failure{method, pathPrefix, status, nil})
+}
+
+// FailNextHeader is FailNext with exactly these response headers: a 403
+// with an empty h is a permission refusal, not a rate limit.
+func (s *Server) FailNextHeader(method, pathPrefix string, status int, h http.Header) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failures = append(s.failures, failure{method, pathPrefix, status, h})
 }
 
 // record logs every request and applies FailNext.
@@ -296,7 +305,15 @@ func (s *Server) record(next http.Handler) http.Handler {
 				if tok == "" {
 					msg = "Server Error at " + r.URL.Path
 				}
-				if f.status == http.StatusForbidden {
+				switch {
+				case f.header != nil:
+					for k, v := range f.header {
+						w.Header()[k] = v
+					}
+					if f.status == http.StatusForbidden && len(f.header) == 0 {
+						msg = "Resource not accessible by integration"
+					}
+				case f.status == http.StatusForbidden:
 					w.Header().Set("Retry-After", "60")
 					msg = "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
 				}

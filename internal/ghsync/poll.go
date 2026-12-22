@@ -36,8 +36,9 @@ type pullState struct {
 // startup, then every interval, or every X-Poll-Interval when GitHub asks for
 // longer. interval 0 is webhook mode: every 10 minutes. Events go through
 // Run's queue, the webhook path, so Run must be running. A rate limited
-// cycle backs off (doubling, up to 15 minutes). Delivery ids older than 30
-// days are pruned once a day.
+// cycle backs off: doubling, at least GitHub's Retry-After or rate limit
+// reset, at most 15 minutes. Delivery ids older than 30 days are pruned
+// once a day.
 func (c *Controller) Poll(ctx context.Context, interval time.Duration) {
 	c.init()
 	after := c.after
@@ -64,7 +65,7 @@ func (c *Controller) Poll(ctx context.Context, interval time.Duration) {
 		// so an item the per page ETags cannot see is still found.
 		full := now.Sub(lastFull) >= reconcileEvery
 		hint, err := c.cycle(ctx, full)
-		if err == nil && full {
+		if err == nil && full { // per repo errors do not count: they are logged in cycle
 			lastFull = now
 		}
 		wait = max(every, hint)
@@ -73,7 +74,7 @@ func (c *Controller) Poll(ctx context.Context, interval time.Duration) {
 			return
 		case errors.Is(err, github.ErrRateLimited):
 			backoff = min(max(2*backoff, every), maxBackoff)
-			wait = max(wait, backoff)
+			wait = max(wait, backoff, min(github.RetryAfter(err), maxBackoff))
 			slog.Warn("github poll rate limited, backing off", "wait", wait, "err", err)
 		case err != nil:
 			backoff = 0
@@ -86,8 +87,9 @@ func (c *Controller) Poll(ctx context.Context, interval time.Duration) {
 
 // cycle reconciles installations, then every linked repo of a bound,
 // unsuspended installation, queueing the events. hint is the largest
-// X-Poll-Interval seen. A rate limit ends the cycle; other per repo errors
-// are logged and the cycle goes on.
+// X-Poll-Interval seen. A rate limit ends the cycle and is returned; any
+// other per repo error (a permission 403, a repo gone) is logged and the
+// cycle goes on to the next repo, so err is only box wide.
 func (c *Controller) cycle(ctx context.Context, full bool) (hint time.Duration, err error) {
 	gh, err := c.client()
 	if errors.Is(err, store.ErrNotFound) {
@@ -107,29 +109,30 @@ func (c *Controller) cycle(ctx context.Context, full bool) (hint time.Duration, 
 	if err != nil {
 		return 0, err
 	}
-	var errs []error
 	for _, p := range ps {
 		if p.GitHubRepoID == 0 {
 			continue
 		}
 		if ok, err := c.mayPoll(p); !ok {
-			errs = append(errs, err)
+			if err != nil {
+				slog.Warn("github poll", "project", p.Name, "err", err)
+			}
 			continue
 		}
 		evs, h, err := c.reconcile(ctx, gh, p, full)
 		hint = max(hint, h)
 		if errors.Is(err, github.ErrRateLimited) {
-			return hint, err
+			return hint, fmt.Errorf("%s: %w", p.Name, err)
 		}
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", p.Name, err))
+			slog.Warn("github poll", "project", p.Name, "err", err)
 			continue
 		}
 		if err := c.enqueueAll(ctx, evs); err != nil {
 			return hint, err
 		}
 	}
-	return hint, errors.Join(errs...)
+	return hint, nil
 }
 
 // mayPoll reports whether p's stored installation is bound to p's team and
@@ -147,6 +150,10 @@ func (c *Controller) mayPoll(p store.Project) (bool, error) {
 }
 
 // enqueueAll queues evs for Run in order, waiting for room.
+// ponytail: while it holds the queue full (hundreds of events at once), the
+// webhook receiver's non blocking Enqueue answers 503 and GitHub does not
+// redeliver on its own; the next reconcile catches the change. A separate
+// queue for polled events if that ever happens in practice.
 func (c *Controller) enqueueAll(ctx context.Context, evs []github.Event) error {
 	for _, ev := range evs {
 		select {
@@ -173,7 +180,7 @@ func (c *Controller) installationEvents(ctx context.Context, gh *github.Client) 
 	var evs []github.Event
 	for _, b := range bound {
 		i := slices.IndexFunc(live, func(x github.Installation) bool { return x.ID == b.ID })
-		ev := github.Event{Delivery: pollDelivery, InstallationID: b.ID}
+		ev := github.Event{Delivery: pollDelivery, Polled: true, InstallationID: b.ID}
 		switch {
 		case i < 0:
 			ev.Kind = github.EventInstallGone
@@ -265,7 +272,8 @@ func (c *Controller) reconcile(ctx context.Context, gh *github.Client, p store.P
 	}
 	evs := diff(oldB, newB, oldP, newP)
 	for i := range evs {
-		evs[i].Delivery, evs[i].InstallationID, evs[i].RepoID, evs[i].Repo = pollDelivery, p.InstallationID, p.GitHubRepoID, p.GitHubRepo
+		evs[i].Delivery, evs[i].Polled = pollDelivery, true
+		evs[i].InstallationID, evs[i].RepoID, evs[i].Repo = p.InstallationID, p.GitHubRepoID, p.GitHubRepo
 	}
 	return evs, hint, nil
 }

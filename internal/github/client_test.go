@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -336,5 +339,35 @@ func TestBranchHead(t *testing.T) {
 	}
 	if _, err := c.BranchHead(ctx, r, "a/../b"); err == nil {
 		t.Fatal("dot segment accepted")
+	}
+}
+
+// A 429, or a 403 with Retry-After or X-RateLimit-Remaining: 0, is
+// ErrRateLimited with its wait; a bare 403 (a missing permission) is not.
+func TestRateLimit(t *testing.T) {
+	s := githubtest.New(t)
+	r := s.AddRepo("acme", "web", 42, 7)
+	c := s.Client()
+	reset := strconv.FormatInt(time.Now().Add(2*time.Minute).Unix(), 10)
+	for _, tc := range []struct {
+		name    string
+		status  int
+		h       http.Header
+		limited bool
+		min     time.Duration
+		max     time.Duration
+	}{
+		{"permission", 403, http.Header{}, false, 0, 0},
+		{"429", 429, http.Header{}, true, 0, 0},
+		{"secondary", 403, http.Header{"Retry-After": {"60"}}, true, time.Minute, time.Minute},
+		{"primary", 403, http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {reset}}, true, 110 * time.Second, 2 * time.Minute},
+		{"remaining", 403, http.Header{"X-Ratelimit-Remaining": {"12"}, "X-Ratelimit-Reset": {reset}}, false, 0, 0},
+		{"not found", 404, http.Header{"Retry-After": {"60"}}, false, 0, 0},
+	} {
+		s.FailNextHeader("GET", "/repos/acme/web/branches", tc.status, tc.h)
+		_, _, _, _, err := c.Branches(context.Background(), r, "")
+		if d := github.RetryAfter(err); err == nil || errors.Is(err, github.ErrRateLimited) != tc.limited || d < tc.min || d > tc.max {
+			t.Errorf("%s: err %v, wait %s", tc.name, err, d)
+		}
 	}
 }

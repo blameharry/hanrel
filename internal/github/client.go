@@ -653,6 +653,8 @@ type statusError struct {
 	method, path string
 	status       int
 	msg          string
+	limited      bool          // a 429, or a 403 carrying rate limit headers
+	retry        time.Duration // Retry-After, or until X-RateLimit-Reset
 }
 
 func (e *statusError) Error() string {
@@ -662,9 +664,9 @@ func (e *statusError) Error() string {
 // ErrNotFound matches (errors.Is) any 404 answer.
 var ErrNotFound = errors.New("github: not found")
 
-// ErrRateLimited matches (errors.Is) a 403 or 429 answer: GitHub's primary
-// and secondary rate limits. A 403 for a missing permission matches too, so
-// a caller backing off on it waits a little longer than it needs to.
+// ErrRateLimited matches (errors.Is) a rate limit answer: a 429, or a 403
+// with Retry-After or X-RateLimit-Remaining: 0. A 403 without them (a
+// missing permission) does not match.
 var ErrRateLimited = errors.New("github: rate limited")
 
 func (e *statusError) Is(target error) bool {
@@ -672,9 +674,36 @@ func (e *statusError) Is(target error) bool {
 	case ErrNotFound:
 		return e.status == http.StatusNotFound
 	case ErrRateLimited:
-		return e.status == http.StatusForbidden || e.status == http.StatusTooManyRequests
+		return e.limited
 	}
 	return false
+}
+
+// RetryAfter is how long a rate limited err asks to wait (Retry-After, or
+// until X-RateLimit-Reset); 0 when it does not say or err is no rate limit.
+func RetryAfter(err error) time.Duration {
+	var se *statusError
+	if errors.As(err, &se) && se.limited {
+		return se.retry
+	}
+	return 0
+}
+
+// rateLimit reads a non 2xx answer's rate limit headers.
+func rateLimit(status int, h http.Header, now time.Time) (limited bool, retry time.Duration) {
+	ra, raErr := strconv.Atoi(h.Get("Retry-After"))
+	limited = status == http.StatusTooManyRequests ||
+		(status == http.StatusForbidden && (h.Get("Retry-After") != "" || h.Get("X-RateLimit-Remaining") == "0"))
+	if !limited {
+		return false, 0
+	}
+	if raErr == nil && ra > 0 {
+		return true, time.Duration(ra) * time.Second
+	}
+	if reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil && h.Get("X-RateLimit-Remaining") == "0" {
+		return true, max(time.Unix(reset, 0).Sub(now), 0)
+	}
+	return true, 0
 }
 
 // send makes one request. auth (JWT or token) goes only in the Authorization
@@ -748,7 +777,8 @@ func (c *Client) sendAs(ctx context.Context, method, u, path, auth string, in an
 	if len(msg) > 200 {
 		msg = msg[:200]
 	}
-	return reply{}, &statusError{method, path, resp.StatusCode, msg}
+	limited, retry := rateLimit(resp.StatusCode, resp.Header, time.Now())
+	return reply{}, &statusError{method, path, resp.StatusCode, msg, limited, retry}
 }
 
 func decode(rep reply, out any) error {
