@@ -3,16 +3,20 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -94,5 +98,25 @@ func TestPreviewEndToEnd(t *testing.T) {
 	bl, _ := os.ReadFile(deploy.BuildLogPath(dir, dep.ID))
 	if !strings.Contains(string(bl), "hanrel: build container hanrel-bkp-"+p.ID+"\n") {
 		t.Fatalf("preview did not build in the project's preview builder:\n%s", bl)
+	}
+}
+
+// sendHook delivers a signed webhook of kind event to serve.
+func sendHook(t *testing.T, h harness, gh *githubtest.Server, event, delivery string, payload any) {
+	t.Helper()
+	body, _ := json.Marshal(payload)
+	req, _ := http.NewRequest("POST", h.api+"/api/github/webhook", bytes.NewReader(body))
+	req.Header.Set("X-GitHub-Event", event)
+	req.Header.Set("X-GitHub-Delivery", delivery)
+	req.Header.Set("X-Hub-Signature-256", gh.Sign(body))
+	req.Header.Set("X-GitHub-Hook-Installation-Target-Type", "integration")
+	req.Header.Set("X-GitHub-Hook-Installation-Target-ID", strconv.FormatInt(gh.AppID, 10))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("webhook: %s", resp.Status)
 	}
 }

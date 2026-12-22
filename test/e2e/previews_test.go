@@ -110,26 +110,6 @@ func TestGitHubPreviewFlow(t *testing.T) {
 	}
 }
 
-// sendHook delivers a signed webhook of kind event to serve.
-func sendHook(t *testing.T, h harness, gh *githubtest.Server, event, delivery string, payload any) {
-	t.Helper()
-	body, _ := json.Marshal(payload)
-	req, _ := http.NewRequest("POST", h.api+"/api/github/webhook", bytes.NewReader(body))
-	req.Header.Set("X-GitHub-Event", event)
-	req.Header.Set("X-GitHub-Delivery", delivery)
-	req.Header.Set("X-Hub-Signature-256", gh.Sign(body))
-	req.Header.Set("X-GitHub-Hook-Installation-Target-Type", "integration")
-	req.Header.Set("X-GitHub-Hook-Installation-Target-ID", strconv.FormatInt(gh.AppID, 10))
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("webhook: %s", resp.Status)
-	}
-}
-
 // A fork PR webhook builds nothing until a maintainer reads its head and
 // approves that exact commit through the API; then the PR host serves the fork's code (fetched as
 // refs/pull/9/head from the base repo) without the project's preview env.

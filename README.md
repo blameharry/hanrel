@@ -166,22 +166,36 @@ The end-to-end test starts the real serve path in process (`serve.Run`, what `ha
 
 ## Speed
 
-The target: a warm push of a typical Next.js app with unchanged dependencies is live in under 20 seconds, `next build` included (the first build of a project is excluded). `TestWarmNextDeploy` measures it on `test/e2e/testdata/next-bench` (Next 16 app router, 12 pages, a shared layout, a client component, a local font, 16 dependencies, `package-lock.json`): one cold deploy, then a one line change to `app/page.tsx`, timed from the deploy POST until `GET /` through the proxy returns the new text. It logs `cold=<d> warm=<d>` and a breakdown (clone and detect, build with per step BuildKit times, container start, health check, route switch), and fails if warm exceeds `HANREL_BENCH_BUDGET` (default `20s`).
+The target: a warm push of a typical Next.js app with unchanged dependencies is live in under 20 seconds, `next build` included (the first build of a project is excluded). Two benchmarks measure it on `test/e2e/testdata/next-bench` (Next 16 app router, 12 pages, a shared layout, a client component, a local font, 16 dependencies, `package-lock.json`), each with one cold deploy and then a one line change to `app/page.tsx`:
+
+- `TestWarmNextDeploy`: production, built in the team's build container, timed from the deploy POST until `GET /` through the proxy returns the new text.
+- `TestWarmPreviewDeploy`: a preview of branch `bench`, linked through a fake GitHub and built in the project's preview build container, timed from the signed push webhook until the branch host returns the new text.
+
+Both log `cold=<d> warm=<d> load=<d>` and a breakdown (clone and detect, build with per step BuildKit times, the `--load` share of the build, container start, health check, route switch), and fail if warm exceeds `HANREL_BENCH_BUDGET` (default `20s`). `load` is what BuildKit spent exporting the image and streaming it into Docker (`exporting to docker image format` or `exporting to oci image format`, then `importing to docker`): the cost of building outside the Docker daemon.
+
+Warm numbers (2026-12-23, per-team builders, dev Mac):
+
+| Where | Production warm | Preview warm | `load` |
+|---|---|---|---|
+| Rootless box (`scripts/rootless-local.sh`) | 5.1 to 5.6 s | 4.7 to 4.9 s | 1.2 to 1.3 s |
+| Docker Desktop (informational) | 5.5 s | 5.5 s | 1.8 s |
+
+Before per-team builders (Docker's default builder, no `--load`) the rootless box's warm production deploy took 4.0 to 4.7 s, so the builders cost about 1 s per deploy, nearly all of it `--load`.
 
 On the reference box (8 vCPU, 32 GB, NVMe, Ubuntu 24.04, rootless Docker as user `hanrel`):
 
 ```sh
 go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
-cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run TestWarmNextDeploy
+cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'
 ```
 
-Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run TestWarmNextDeploy -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run TestWarmNextDeploy` with a `GOOS=linux` binary. The CI `bench` job runs it on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'` with a `GOOS=linux` binary. The CI `bench` job runs it on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
 
 ## Build containers
 
 Every production build runs in its team's own rootless BuildKit container, `hanrel-bk-<team ID>`, so teams never share a build cache, a cache mount, or a layer built with a secret. hanrel starts it on the team's first build (well under a second once the image is pulled) and stops it after 15 minutes without a build; its cache lives on in the volume `hanrel-bk-<team ID>-state` (garbage collected at 5 GB). Each builder gets 2 CPUs, 2 GiB and 4096 PIDs. It runs with a narrow, approved exception to the container rules, listed with its reasons in `docs/privileges.md` (Build containers).
 
-The cost: the finished image is copied from the builder into Docker with `--load`, about 1 s on a dev box and 2.5 s on a GitHub runner per build. A loopback registry can replace it if the warm deploy target is missed.
+The cost: the finished image is copied from the builder into Docker with `--load`, about 1.2 s on a dev box and 2.5 s on a GitHub runner per build (see Speed). A loopback registry can replace it if the warm deploy target is missed.
 
 Needs one `/etc/subuid` and one `/etc/subgid` range of at least 65536 ids for the hanrel user (the installer's default); serve refuses to start otherwise.
 
