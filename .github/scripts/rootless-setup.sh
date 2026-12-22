@@ -47,6 +47,12 @@ install -D -o root -g root -m 0644 "$repo/install/egress/egress.nft" /etc/hanrel
 install -D -o root -g root -m 0755 "$repo/install/egress/dockerd-egress" /usr/local/libexec/hanrel/dockerd-egress
 install -D -o root -g root -m 0644 "$repo/install/egress/host-egress.nft" /etc/hanrel/host-egress.nft
 nft -f /etc/hanrel/host-egress.nft
+# daemon.json sets userland-proxy false, which needs br_netfilter: dockerd
+# refuses to start without /proc/sys/net/bridge. Rootless dockerd cannot
+# load a module, so root loads it now and at every boot. (Built into
+# Docker Desktop's kernel, so the local box already has the sysctls.)
+[ -e /proc/sys/net/bridge/bridge-nf-call-iptables ] || modprobe br_netfilter
+echo br_netfilter >/etc/modules-load.d/hanrel.conf
 
 loginctl enable-linger hanrel
 i=0

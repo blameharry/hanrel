@@ -282,7 +282,13 @@ once):
 
 What the installer does as root, once: installs the `nftables`,
 `slirp4netns` and `util-linux` (`nsenter`) packages; writes the files above;
-loads the host table and enables `nftables.service` so it loads at boot.
+loads the host table and enables `nftables.service` so it loads at boot;
+loads the `br_netfilter` kernel module and persists it in
+`/etc/modules-load.d/hanrel.conf`. `"userland-proxy": false` needs it
+(dockerd checks `/proc/sys/net/bridge/bridge-nf-call-iptables`), and rootless
+dockerd cannot load a module. Without it dockerd does not start (the wrapper says why), so
+nothing deploys. Kernels with `CONFIG_BRIDGE_NETFILTER=y` (Docker Desktop)
+have it built in.
 hanrel's own home files (drop-in, `daemon.json`) are hanrel's to edit, which
 is the Layer 1 limit above.
 
