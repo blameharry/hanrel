@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS github_app (
   created_at     INTEGER NOT NULL
 );
 
+-- Box settings, each sealed (the DNS provider token, for one).
+CREATE TABLE IF NOT EXISTS settings (
+  key    TEXT PRIMARY KEY,
+  sealed BLOB NOT NULL
+);
+
 -- An installation belongs to the team that linked a repo from it first.
 CREATE TABLE IF NOT EXISTS github_installations (
   id        INTEGER PRIMARY KEY,

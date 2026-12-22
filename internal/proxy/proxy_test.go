@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/caddyserver/certmagic"
+	"github.com/libdns/libdns"
 )
 
 // upstream returns a test server that replies with body and records the
@@ -150,7 +155,7 @@ func TestServeWithoutTLS(t *testing.T) {
 	r.Set("a.test", addr(upstream(t, "A", nil)))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, r, Config{HTTPAddr: listen}) }()
+	go func() { done <- Serve(ctx, r, Config{HTTPAddr: listen}, nil) }()
 
 	req, _ := http.NewRequest("GET", "http://"+listen+"/", nil)
 	req.Host = "a.test"
@@ -268,5 +273,132 @@ func TestRetiredPage(t *testing.T) {
 	r.Delete("old.test")
 	if rec := do(t, r, "old.test", nil); rec.Code != 404 || r.Has("old.test") {
 		t.Fatalf("deleted: %d", rec.Code)
+	}
+}
+
+// fakeDNS is a DNS provider that must never be called in these tests.
+type fakeDNS struct{ t *testing.T }
+
+func (f fakeDNS) AppendRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	f.t.Error("DNS provider called")
+	return nil, errors.New("fake")
+}
+
+func (f fakeDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	f.t.Error("DNS provider called")
+	return nil, errors.New("fake")
+}
+
+// With a DNS provider the wildcard serves every name it covers, so on demand
+// issuance only remains for routed names outside it. Without one, preview
+// hosts are never issued on demand (Let's Encrypt's per domain budget).
+func TestDecisionWithWildcard(t *testing.T) {
+	r := NewRouter()
+	for _, h := range []string{"web-git-x.ex.com", "web.ex.com", "shop.custom.org", "web-dpl-abc.prev.net"} {
+		r.Set(h, "127.0.0.1:1")
+	}
+	ctx := context.Background()
+	dec := decision(r, Config{Wildcards: []string{"*.ex.com", "*.prev.net"}, DNS: fakeDNS{t}})
+	for _, refused := range []string{"web-git-x.ex.com", "web.ex.com", "WEB.ex.com", "web-dpl-abc.prev.net", "unrouted.org"} {
+		if dec(ctx, refused) == nil {
+			t.Errorf("with DNS: %s allowed on demand", refused)
+		}
+	}
+	if err := dec(ctx, "shop.custom.org"); err != nil {
+		t.Errorf("with DNS: routed custom domain refused: %v", err)
+	}
+
+	dec = decision(r, Config{})
+	for _, refused := range []string{"web-git-x.ex.com", "web-dpl-abc.prev.net", "unrouted.org"} {
+		if dec(ctx, refused) == nil {
+			t.Errorf("without DNS: %s allowed on demand", refused)
+		}
+	}
+	for _, allowed := range []string{"web.ex.com", "shop.custom.org"} {
+		if err := dec(ctx, allowed); err != nil {
+			t.Errorf("without DNS: routed %s refused: %v", allowed, err)
+		}
+	}
+}
+
+func TestCovered(t *testing.T) {
+	w := []string{"*.ex.com"}
+	for name, want := range map[string]bool{
+		"web.ex.com": true, "WEB.ex.com.": true, "a.b.ex.com": false, "ex.com": false, ".ex.com": false, "web.ex.com.evil": false, "webex.com": false,
+	} {
+		if got := covered(name, w); got != want {
+			t.Errorf("covered(%q) = %v", name, got)
+		}
+	}
+}
+
+// The wildcard issuer solves only DNS-01: an HTTP-01 or TLS-ALPN-01
+// challenge for a wildcard cannot succeed and only burns failed validations.
+func TestIssuerDNSOnly(t *testing.T) {
+	certs, err := NewCerts(NewRouter(), Config{DataDir: t.TempDir(), Email: "a@ex.com", CA: "https://127.0.0.1:1/dir", Wildcards: []string{"*.ex.com"}, DNS: fakeDNS{t}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer certs.Stop()
+	if len(certs.wild.Issuers) != 1 {
+		t.Fatalf("wildcard issuers = %d", len(certs.wild.Issuers))
+	}
+	iss, ok := certs.wild.Issuers[0].(*certmagic.ACMEIssuer)
+	if !ok || iss.DNS01Solver == nil || !iss.DisableHTTPChallenge || !iss.DisableTLSALPNChallenge || iss.CA != "https://127.0.0.1:1/dir" {
+		t.Fatalf("wildcard issuer = %+v", iss)
+	}
+	if certs.wild.OnDemand != nil {
+		t.Fatal("the wildcard config issues on demand")
+	}
+	if certs.WildcardTLS() == nil {
+		t.Fatal("no wildcard TLS config for the API")
+	}
+	plain, err := NewCerts(NewRouter(), Config{DataDir: t.TempDir(), Email: "a@ex.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Stop()
+	if plain.wild != nil || plain.WildcardTLS() != nil {
+		t.Fatal("wildcard config without a DNS provider")
+	}
+}
+
+// A handshake for a preview host never reaches the CA: with a DNS provider
+// only the wildcard (not yet obtained here) may serve it, and without one
+// preview hosts are refused on demand.
+func TestPreviewHandshakeNeverIssues(t *testing.T) {
+	var hits atomic.Int32
+	ca := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ca.Close()
+	r := NewRouter()
+	r.Set("web-git-x.ex.com", "127.0.0.1:1")
+	r.Set("web.ex.com", "127.0.0.1:1")
+	for _, c := range []struct {
+		cfg   Config
+		hosts []string
+	}{
+		{Config{Wildcards: []string{"*.ex.com"}, DNS: fakeDNS{t}}, []string{"web-git-x.ex.com", "web.ex.com", "other-git-y.ex.com"}},
+		{Config{}, []string{"web-git-x.ex.com", "other-git-y.ex.com"}},
+	} {
+		c.cfg.DataDir, c.cfg.Email, c.cfg.CA = t.TempDir(), "a@ex.com", ca.URL
+		certs, err := NewCerts(r, c.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc := certs.TLSConfig()
+		conn, peer := net.Pipe() // certmagic logs the remote address
+		for _, h := range c.hosts {
+			if _, err := tc.GetCertificate(&tls.ClientHelloInfo{ServerName: h, Conn: conn}); err == nil {
+				t.Errorf("%s: got a certificate", h)
+			}
+		}
+		certs.Stop()
+		_, _ = conn.Close(), peer.Close()
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the CA was contacted %d times", n)
 	}
 }

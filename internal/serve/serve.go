@@ -5,14 +5,17 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	goruntime "runtime"
 	"strings"
 	"sync"
@@ -20,6 +23,8 @@ import (
 
 	"github.com/caddyserver/certmagic"
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/libdns/cloudflare"
+	"github.com/libdns/libdns"
 
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/build"
@@ -47,6 +52,9 @@ type Options struct {
 	GitHubPollInterval time.Duration
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
 	PreviewDomain string
+	// CA overrides the ACME directory (Let's Encrypt production): tests,
+	// and a staging run before production.
+	CA string
 
 	// Test only; cmd/hanrel never sets these. AllowLocal lets builds use
 	// absolute local repo paths. A non nil listener replaces its address.
@@ -70,6 +78,15 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	previewDomain, err := PreviewDomain(o.BaseDomain, o.PreviewDomain)
+	if err != nil {
+		return err
+	}
+	if previewDomain != o.BaseDomain && (strings.HasSuffix(previewDomain, "."+o.BaseDomain) || strings.HasSuffix(o.BaseDomain, "."+previewDomain)) {
+		// ponytail: catches nesting only, not siblings under one registrable
+		// domain (that needs the public suffix list); the README says so.
+		slog.Warn("the preview domain is inside the base domain or contains it, so preview code can still set cookies production receives; use a separate registrable domain", "preview", previewDomain, "base", o.BaseDomain)
+	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	if err := os.MkdirAll(o.DataDir, 0o700); err != nil {
@@ -86,6 +103,14 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	key, err := loadKey(st, filepath.Join(o.DataDir, "master.key"))
 	if err != nil {
 		return err
+	}
+	dns, dnsToken, err := dnsProvider(st, key)
+	if err != nil {
+		return err
+	}
+	if dnsToken != "" {
+		// slog's default handler writes through the log package.
+		log.SetOutput(secrets.Redactor(log.Writer(), [][]byte{[]byte(dnsToken)}))
 	}
 	rt, err := runtime.New(ctx)
 	if err != nil {
@@ -147,7 +172,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		DrainDelay: 2 * time.Second,
 		Egress:     egressCheck,
 	}
-	d.PreviewDomain = o.PreviewDomain
+	d.PreviewDomain = previewDomain
 	gh := o.GitHubAPI
 	if gh == nil {
 		gh = &github.Client{BaseURL: "https://api.github.com"}
@@ -156,7 +181,22 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	ctrl := &ghsync.Controller{Store: st, Deployer: d, GitHub: gh, PreviewDomain: d.PreviewDomainName(), MaxBuilds: 2, MaxLive: 10, IdleStop: 7 * 24 * time.Hour}
 	d.Tokens = ctrl.Token
 
-	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, TLS: o.TLS, Email: o.Email, DataDir: o.DataDir}
+	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA}
+	var certs *proxy.Certs
+	if o.TLS {
+		if dns != nil {
+			pc.Wildcards = wildcards(o.BaseDomain, previewDomain)
+		} else {
+			slog.Warn("no DNS provider: preview hosts get no certificate; run hanrel dns set cloudflare and restart hanrel serve")
+		}
+		if certs, err = proxy.NewCerts(router, pc); err != nil {
+			return err
+		}
+		defer certs.Stop() // after every server has stopped
+		if err := certs.Manage(ctx); err != nil {
+			return err
+		}
+	}
 	if pc.HTTPListener == nil {
 		if pc.HTTPListener, err = net.Listen("tcp", o.HTTPAddr); err != nil {
 			return err
@@ -172,7 +212,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		o.Deployer(d)
 	}
 	errc := make(chan error, 2)
-	go func() { errc <- proxy.Serve(ctx, router, pc) }()
+	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	if err := d.Restore(ctx); err != nil {
 		slog.Warn("restore", "err", err)
@@ -199,7 +239,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		}
 	}
 	if apiLn != nil {
-		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, o.TLS, o.Email, o.DataDir, o.BaseDomain) }()
+		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, o, certs) }()
 	}
 	slog.Info("hanrel serving", "api", apiAddrOf(apiLn, o.APIAddr), "http", pc.HTTPListener.Addr().String(), "https", o.HTTPSAddr, "tls", o.TLS)
 	var errs []error
@@ -232,6 +272,79 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	}
 	d.WaitDrains() // at most DrainDelay: no deploy can start a new drain now
 	return errors.Join(errs...)
+}
+
+var domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// PreviewDomain checks --preview-domain and returns the domain previews live
+// under: base when preview is empty. It may equal base, never the API host.
+func PreviewDomain(base, preview string) (string, error) {
+	switch {
+	case preview == "":
+		return base, nil
+	case !domainRe.MatchString(preview):
+		return "", errors.New("--preview-domain must be a lowercase domain name")
+	case preview == "api."+base:
+		return "", errors.New("--preview-domain may not be the API host api." + base)
+	}
+	return preview, nil
+}
+
+// wildcards are the certificates DNS-01 obtains: the base domain's and,
+// if different, the preview domain's.
+func wildcards(base, preview string) []string {
+	w := []string{"*." + base}
+	if preview != base {
+		w = append(w, "*."+preview)
+	}
+	return w
+}
+
+// dnsProvider builds the stored DNS provider, or returns nil without one.
+// Its token comes back too, for the log redactor.
+func dnsProvider(st *store.Store, key []byte) (certmagic.DNSProvider, string, error) {
+	b, err := st.Setting(key, store.SettingDNS)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var in struct{ Provider, Token string }
+	if err := json.Unmarshal(b, &in); err != nil {
+		return nil, "", errors.New("dns setting: not valid JSON") // never the value: it holds the token
+	}
+	// ponytail: Cloudflare only; another provider is one libdns/<name> import
+	// and a case here.
+	switch in.Provider {
+	case "cloudflare":
+		return redactDNS{p: &cloudflare.Provider{APIToken: in.Token}, token: in.Token}, in.Token, nil
+	}
+	return nil, "", fmt.Errorf("dns setting: unknown provider %q", in.Provider)
+}
+
+// redactDNS strips the provider token from every error the provider
+// returns, so certmagic's logs and errors never carry it.
+type redactDNS struct {
+	p     certmagic.DNSProvider
+	token string
+}
+
+func (r redactDNS) redact(err error) error {
+	if err == nil || r.token == "" {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), r.token, "[redacted]"))
+}
+
+func (r redactDNS) AppendRecords(ctx context.Context, zone string, recs []libdns.Record) ([]libdns.Record, error) {
+	out, err := r.p.AppendRecords(ctx, zone, recs)
+	return out, r.redact(err)
+}
+
+func (r redactDNS) DeleteRecords(ctx context.Context, zone string, recs []libdns.Record) ([]libdns.Record, error) {
+	out, err := r.p.DeleteRecords(ctx, zone, recs)
+	return out, r.redact(err)
 }
 
 // pollInterval is Poll's interval: 0 (webhook mode) unless poll, then
@@ -399,29 +512,38 @@ func bootstrapToken(st *store.Store, out io.Writer) error {
 }
 
 // serveAPI serves h until ctx ends. With TLS (needed for a non loopback
-// address) it uses an on demand ACME certificate for api.<baseDomain>, sharing
-// the proxy's certificate storage so the proxy's port 80 answers challenges.
-func serveAPI(ctx context.Context, h http.Handler, ln net.Listener, useTLS bool, email, dataDir, baseDomain string) error {
+// address) it serves api.<base> from the "*.<base>" wildcard when certs has
+// one, and otherwise from its own ACME certificate, sharing the proxy's
+// certificate storage so the proxy's port 80 answers HTTP-01 challenges.
+func serveAPI(ctx context.Context, h http.Handler, ln net.Listener, o Options, certs *proxy.Certs) error {
 	// No WriteTimeout: it would cut off log streams.
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	errc := make(chan error, 1)
-	if useTLS {
+	switch {
+	case !o.TLS:
+		go func() { errc <- srv.Serve(ln) }()
+	case certs != nil && certs.WildcardTLS() != nil:
+		srv.TLSConfig = certs.WildcardTLS()
+		go func() { errc <- srv.ServeTLS(ln, "", "") }()
+	default:
 		var cfg *certmagic.Config
 		cache := certmagic.NewCache(certmagic.CacheOptions{
 			GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) { return cfg, nil },
 		})
 		defer cache.Stop()
-		cfg = certmagic.New(cache, certmagic.Config{Storage: &certmagic.FileStorage{Path: filepath.Join(dataDir, "certs")}})
-		cfg.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{CA: certmagic.LetsEncryptProductionCA, Email: email, Agreed: true})}
-		if err := cfg.ManageAsync(ctx, []string{"api." + baseDomain}); err != nil {
+		ca := o.CA
+		if ca == "" {
+			ca = certmagic.LetsEncryptProductionCA
+		}
+		cfg = certmagic.New(cache, certmagic.Config{Storage: &certmagic.FileStorage{Path: filepath.Join(o.DataDir, "certs")}})
+		cfg.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{CA: ca, Email: o.Email, Agreed: true})}
+		if err := cfg.ManageAsync(ctx, []string{"api." + o.BaseDomain}); err != nil {
 			_ = ln.Close()
 			return err
 		}
 		srv.TLSConfig = cfg.TLSConfig()
 		srv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, srv.TLSConfig.NextProtos...)
 		go func() { errc <- srv.ServeTLS(ln, "", "") }()
-	} else {
-		go func() { errc <- srv.Serve(ln) }()
 	}
 	var err error
 	select {

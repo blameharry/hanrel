@@ -27,8 +27,9 @@ go build ./cmd/hanrel
 
 - `--data` must be an absolute path. It is created with mode 0700 and holds the SQLite database, the master key, certificates and build logs.
 - Back up `master.key` together with `hanrel.db`: the database's env values are sealed under that key and cannot be recovered without it. `serve` creates a key only while the database holds no sealed values; if the key is missing later it refuses to start until you restore it.
-- The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`).
+- The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard with a DNS provider, otherwise its own).
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
+- `--preview-domain D` serves previews under another domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain).
 - When no valid token exists (the first start, or after every token expired or was revoked), `serve` prints a new admin token for the default team, with every action and a 90 day expiry. It is shown once and never written to disk.
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
@@ -53,6 +54,7 @@ hanrel token revoke TOKEN_ID
 hanrel audit
 hanrel previews list myapp
 hanrel previews approve myapp 42 [--sha COMMIT]   # build exactly that commit of fork PR 42; without --sha it shows the head and asks
+printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard certificates; restart serve to apply
 ```
 
 `env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
@@ -196,7 +198,7 @@ Once a project is linked to its GitHub repo (`hanrel github link`), pushes deplo
 - Pull requests from forks build only after a maintainer approves that exact commit. See [Fork pull requests](#fork-pull-requests).
 - Preview build logs and check runs are redacted with the preview's own env only. Production values are never redacted there, so preview code cannot use a check run to confirm a guessed production secret.
 
-Preview hosts live under `--preview-domain` (default: the base domain). `hanrel previews list NAME` (`GET /api/projects/{name}/previews`, `previews:read`) shows each preview's label, host, state, open pull requests, head commit and last push; never env.
+Preview hosts live under `--preview-domain` (default: the base domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain)). `hanrel previews list NAME` (`GET /api/projects/{name}/previews`, `previews:read`) shows each preview's label, host, state, open pull requests, head commit and last push; never env.
 
 ### Teardown and limits
 
@@ -245,6 +247,19 @@ A branch URL always serves the newest deploy of that branch. A per-push (deploy)
 Env has two environments. Production deploys get `production` (the default for `hanrel env set` and `PUT /api/projects/{name}/env/{key}`); previews get `preview` only (`hanrel env set NAME KEY --preview`, or `?environment=preview`), never a production value. Fork pull request previews get no env at all unless the project opts in with `hanrel project set NAME --fork-preview-env=true` (`PATCH /api/projects/{name}` `{"forkPreviewEnv": true}`, audited), which warns that code from forks will see the preview env vars. Previews run on their own network, `hanrel-<project>_pv`, and never get private egress, even when the project has opted in.
 
 Reserved project names: besides `api`, a name may not contain `-git-` or `-dpl-`, may not end in `-git` or `-dpl`, and may not have `--` as characters 3 and 4 (`xn--` and the other reserved LDH labels). Preview URLs need names of at most 48 characters. Projects created before these rules keep working; serve logs a warning for each at startup. There is no rename yet: recreate such a project under a new name before using previews.
+
+## Preview certificates and the preview domain
+
+Previews are served from DNS-01 wildcard certificates, `*.<base-domain>` and, with a separate preview domain, `*.<preview-domain>`, so a new branch or push never asks Let's Encrypt for a certificate of its own (its per domain rate limits would run out). Only Cloudflare DNS is supported.
+
+1. In Cloudflare, create an API token with **Zone, DNS, Edit** on the zone of the base domain (and the preview domain's zone, if that is a different zone). Nothing else.
+2. Point `*.<base-domain>` (and `*.<preview-domain>`) at the box with A/AAAA records.
+3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
+4. Restart `hanrel serve --tls`. The token is read at startup; changing it needs a restart.
+
+With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard, and none of them is ever issued a certificate of its own. Hosts outside the wildcards (custom domains, later) still get one on demand by HTTP-01, only when routed. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
+
+`--preview-domain` puts previews on another domain. By default previews share the base domain, so preview code (any branch, or an approved fork) can set a cookie for `<base-domain>` that every production app receives, and could plant a session or CSRF cookie there. A separate preview domain stops that, as long as it is its own registrable domain (`example-preview.com`, not `preview.example.com` or a sibling under `example.com`, which can still set cookies for `example.com`; serve warns when one domain is inside the other). It must be a lowercase domain name and may not be `api.<base-domain>`. Previews never get a host or certificate on the base domain then, and production never gets one on the preview domain.
 
 ## Known limitations
 

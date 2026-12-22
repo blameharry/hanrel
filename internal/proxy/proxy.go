@@ -1,9 +1,11 @@
 // Package proxy routes incoming HTTP(S) requests to deployments by Host header
-// and, when TLS is on, obtains certificates on demand for known hosts only.
+// and, when TLS is on, serves DNS-01 wildcard certificates and obtains others
+// on demand for known hosts only.
 package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"html"
@@ -15,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -143,12 +146,148 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.rp.ServeHTTP(w, req)
 }
 
-// Config configures Serve. A non nil listener is used instead of its address.
+// Config configures Serve and NewCerts. A non nil listener is used instead
+// of its address.
 type Config struct {
 	HTTPAddr, HTTPSAddr         string
 	HTTPListener, HTTPSListener net.Listener
-	TLS                         bool
 	Email, DataDir              string
+	// Wildcards are "*.<base>" and, if different, "*.<preview domain>",
+	// obtained by DNS-01 through DNS. A nil DNS means no wildcard, and
+	// preview hosts are refused a certificate.
+	Wildcards []string
+	DNS       certmagic.DNSProvider
+	// CA is the ACME directory; "" is Let's Encrypt production. Set by tests
+	// and for a staging run only.
+	CA string
+}
+
+// Certs holds the box's certificates. With a DNS provider the wildcards are
+// obtained by DNS-01 and serve every name they cover; every other allowed
+// host (routed and outside the wildcards: production hosts without DNS,
+// future custom domains) gets one on demand by HTTP-01.
+type Certs struct {
+	cache     *certmagic.Cache
+	wild      *certmagic.Config // nil without DNS
+	demand    *certmagic.Config
+	http      *certmagic.ACMEIssuer
+	wildcards []string
+}
+
+// NewCerts sets up certificate storage under c.DataDir and the certmagic
+// configs. Manage starts obtaining the wildcards; Stop ends maintenance.
+func NewCerts(r *Router, c Config) (*Certs, error) {
+	certDir := filepath.Join(c.DataDir, "certs")
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(certDir, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
+		return nil, err
+	}
+	ca := c.CA
+	if ca == "" {
+		ca = certmagic.LetsEncryptProductionCA
+	}
+	m := &Certs{wildcards: c.Wildcards}
+	m.cache = certmagic.NewCache(certmagic.CacheOptions{
+		GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
+			if m.wild != nil && slices.ContainsFunc(cert.Names, func(n string) bool { return slices.Contains(m.wildcards, n) }) {
+				return m.wild, nil
+			}
+			return m.demand, nil
+		},
+	})
+	storage := &certmagic.FileStorage{Path: certDir}
+	m.demand = certmagic.New(m.cache, certmagic.Config{
+		Storage:  storage,
+		OnDemand: &certmagic.OnDemandConfig{DecisionFunc: decision(r, c)},
+	})
+	m.http = certmagic.NewACMEIssuer(m.demand, certmagic.ACMEIssuer{CA: ca, Email: c.Email, Agreed: true})
+	m.demand.Issuers = []certmagic.Issuer{m.http}
+	if c.DNS != nil {
+		// No OnDemand: the wildcard config never issues during a handshake.
+		m.wild = certmagic.New(m.cache, certmagic.Config{Storage: storage})
+		m.wild.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(m.wild, certmagic.ACMEIssuer{
+			CA: ca, Email: c.Email, Agreed: true,
+			DNS01Solver:             &certmagic.DNS01Solver{DNSManager: certmagic.DNSManager{DNSProvider: c.DNS}},
+			DisableHTTPChallenge:    true,
+			DisableTLSALPNChallenge: true,
+		})}
+	}
+	return m, nil
+}
+
+// Manage obtains (in the background) and maintains the wildcards. Without
+// a DNS provider there are none.
+func (m *Certs) Manage(ctx context.Context) error {
+	if m.wild == nil {
+		return nil
+	}
+	return m.wild.ManageAsync(ctx, m.wildcards)
+}
+
+// Stop ends certificate maintenance.
+func (m *Certs) Stop() { m.cache.Stop() }
+
+// TLSConfig is the proxy's: names a wildcard covers get only the wildcard,
+// every other name goes through on demand issuance (and its decision).
+func (m *Certs) TLSConfig() *tls.Config {
+	tc := m.demand.TLSConfig()
+	tc.NextProtos = append([]string{"h2", "http/1.1"}, tc.NextProtos...)
+	if m.wild == nil {
+		return tc
+	}
+	wild, demand := m.wild.TLSConfig(), tc.GetCertificate
+	tc.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if covered(hello.ServerName, m.wildcards) {
+			return wild.GetCertificate(hello)
+		}
+		return demand(hello)
+	}
+	return tc
+}
+
+// WildcardTLS serves only the wildcard certificates, for the API host
+// (api.<base>, under "*.<base>"). It is nil without a DNS provider.
+func (m *Certs) WildcardTLS() *tls.Config {
+	if m.wild == nil {
+		return nil
+	}
+	tc := m.wild.TLSConfig()
+	tc.NextProtos = []string{"h2", "http/1.1"}
+	return tc
+}
+
+// covered reports whether one of wildcards ("*.<domain>") matches name:
+// exactly one non empty label in front of the domain.
+func covered(name string, wildcards []string) bool {
+	label, rest, ok := strings.Cut(strings.TrimSuffix(normalize(name), "."), ".")
+	return ok && label != "" && slices.Contains(wildcards, "*."+rest)
+}
+
+// isPreviewHost reports whether host's first label has a preview form
+// (project names may not contain -git- or -dpl-).
+func isPreviewHost(host string) bool {
+	label, _, _ := strings.Cut(normalize(host), ".")
+	return strings.Contains(label, "-git-") || strings.Contains(label, "-dpl-")
+}
+
+// decision is the on demand rule. Default deny: only routed hosts, never a
+// name a wildcard covers (the wildcard serves it), and never a preview host,
+// so previews cannot spend Let's Encrypt's per domain budget one host at a
+// time.
+func decision(r *Router, c Config) func(context.Context, string) error {
+	return func(_ context.Context, name string) error {
+		switch {
+		case c.DNS != nil && covered(name, c.Wildcards):
+			return errors.New("served by the wildcard certificate")
+		case isPreviewHost(name): // serve warns at startup when there is no DNS provider
+			return errors.New("preview hosts are served only by the wildcard certificate")
+		case !r.Has(name):
+			return errors.New("no deployment for host")
+		}
+		return nil
+	}
 }
 
 func newServer(addr string, h http.Handler) *http.Server {
@@ -156,49 +295,16 @@ func newServer(addr string, h http.Handler) *http.Server {
 	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 }
 
-// Serve runs the proxy until ctx is cancelled. With TLS off it serves plain
-// HTTP on HTTPAddr. With TLS on, HTTPAddr answers ACME challenges and
-// redirects to HTTPS, and HTTPSAddr serves with on-demand certificates.
-func Serve(ctx context.Context, r *Router, c Config) error {
-	if !c.TLS {
+// Serve runs the proxy until ctx is cancelled. Without certs it serves plain
+// HTTP on HTTPAddr. With certs, HTTPAddr answers HTTP-01 challenges and
+// redirects to HTTPS, and HTTPSAddr serves with certs' certificates.
+func Serve(ctx context.Context, r *Router, c Config, certs *Certs) error {
+	if certs == nil {
 		return run(ctx, []*http.Server{newServer(c.HTTPAddr, r)}, []net.Listener{c.HTTPListener}, false)
 	}
-
-	certDir := filepath.Join(c.DataDir, "certs")
-	if err := os.MkdirAll(certDir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(certDir, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
-		return err
-	}
-	var cfg *certmagic.Config
-	cache := certmagic.NewCache(certmagic.CacheOptions{
-		GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) { return cfg, nil },
-	})
-	defer cache.Stop()
-	cfg = certmagic.New(cache, certmagic.Config{
-		Storage: &certmagic.FileStorage{Path: certDir},
-		OnDemand: &certmagic.OnDemandConfig{
-			// Default deny: only hosts with a live deployment get a certificate.
-			DecisionFunc: func(_ context.Context, name string) error {
-				if r.Has(name) {
-					return nil
-				}
-				return errors.New("no deployment for host")
-			},
-		},
-	})
-	issuer := certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{
-		CA:     certmagic.LetsEncryptProductionCA,
-		Email:  c.Email,
-		Agreed: true,
-	})
-	cfg.Issuers = []certmagic.Issuer{issuer}
-
-	httpSrv := newServer(c.HTTPAddr, issuer.HTTPChallengeHandler(r.httpsRedirect()))
+	httpSrv := newServer(c.HTTPAddr, certs.http.HTTPChallengeHandler(r.httpsRedirect()))
 	httpsSrv := newServer(c.HTTPSAddr, r)
-	httpsSrv.TLSConfig = cfg.TLSConfig()
-	httpsSrv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, httpsSrv.TLSConfig.NextProtos...)
+	httpsSrv.TLSConfig = certs.TLSConfig()
 	return run(ctx, []*http.Server{httpSrv, httpsSrv}, []net.Listener{c.HTTPListener, c.HTTPSListener}, true)
 }
 

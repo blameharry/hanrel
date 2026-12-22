@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -893,5 +894,50 @@ func TestApproveAPI(t *testing.T) {
 	}
 	if d, _ := f.st.ListSlotDeploys(p.ID, pv.ID); d[0].Status != "live" || d[0].Commit != a {
 		t.Fatalf("deploy = %+v", d[0])
+	}
+}
+
+// The DNS token is stored sealed and never leaves: not in the response, the
+// audit log or a log line. Only the box owner may set it.
+func TestDNSSettingAPI(t *testing.T) {
+	f := setup(t)
+	var logs strings.Builder
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	const tok = "cf-SECRET-token-value"
+	good := `{"provider":"cloudflare","token":"` + tok + `"}`
+	for _, other := range []string{f.tokB, f.tokScop} {
+		if w := f.req(t, "PUT", "/api/settings/dns", other, good); w.Code != 404 {
+			t.Fatalf("non owner: %d %s", w.Code, w.Body)
+		}
+	}
+	for _, bad := range []string{
+		`{"provider":"route53","token":"x"}`, `{"provider":"","token":"x"}`, `{"provider":"cloudflare","token":""}`,
+		`{"provider":"cloudflare","token":"a b"}`, `{"provider":"cloudflare","token":"` + strings.Repeat("a", 257) + `"}`,
+		`{"provider":"cloudflare","token":"x","extra":1}`, `{"provider":"cloudflare"}`,
+	} {
+		if w := f.req(t, "PUT", "/api/settings/dns", f.tokA, bad); w.Code != 400 || strings.Contains(w.Body.String(), "SECRET") {
+			t.Errorf("%s: %d %s", bad, w.Code, w.Body)
+		}
+	}
+	if _, err := f.st.Setting(f.d.Key, store.SettingDNS); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a refused request stored a setting: %v", err)
+	}
+	w := f.req(t, "PUT", "/api/settings/dns", f.tokA, good)
+	if w.Code != 202 || !strings.Contains(w.Body.String(), "restart hanrel serve to apply") || strings.Contains(w.Body.String(), tok) {
+		t.Fatalf("set: %d %s", w.Code, w.Body)
+	}
+	var in struct{ Provider, Token string }
+	b, err := f.st.Setting(f.d.Key, store.SettingDNS)
+	if err != nil || json.Unmarshal(b, &in) != nil || in.Provider != "cloudflare" || in.Token != tok {
+		t.Fatalf("stored setting: %v %+v", err, in)
+	}
+	a := f.req(t, "GET", "/api/audit", f.tokA, "")
+	if !strings.Contains(a.Body.String(), "settings:dns") || strings.Contains(a.Body.String(), tok) {
+		t.Fatalf("audit: %s", a.Body)
+	}
+	if strings.Contains(logs.String(), tok) {
+		t.Fatalf("log has the token: %s", logs.String())
 	}
 }

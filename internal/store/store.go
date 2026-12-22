@@ -15,6 +15,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/validate"
 	_ "modernc.org/sqlite"
 )
@@ -447,12 +448,38 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 	return s.deploys(`WHERE status IN ('superseded', 'failed') AND container_id != '' ORDER BY created_at, rowid`)
 }
 
-// HasSealedData reports whether any env value, deploy env snapshot or GitHub
-// App is stored, so a missing master key would lose data.
+// HasSealedData reports whether any env value, deploy env snapshot, GitHub
+// App or setting is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings)`).Scan(&n)
 	return n == 1, err
+}
+
+// SettingDNS is the DNS provider setting: JSON {"provider", "token"}.
+const SettingDNS = "dns"
+
+// SetSetting stores value sealed under key as setting name, replacing it.
+func (s *Store) SetSetting(key []byte, name string, value []byte) error {
+	sealed, err := secrets.Seal(key, value)
+	if err != nil {
+		return fmt.Errorf("seal setting: %w", err)
+	}
+	_, err = s.db.Exec(`INSERT INTO settings (key, sealed) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET sealed = excluded.sealed`, name, sealed)
+	return err
+}
+
+// Setting opens setting name; ErrNotFound if it is not set.
+func (s *Store) Setting(key []byte, name string) ([]byte, error) {
+	var sealed []byte
+	if err := s.db.QueryRow(`SELECT sealed FROM settings WHERE key = ?`, name).Scan(&sealed); err != nil {
+		return nil, notFound(err)
+	}
+	v, err := secrets.Open(key, sealed)
+	if err != nil {
+		return nil, fmt.Errorf("open setting %s: %w", name, err)
+	}
+	return v, nil
 }
 
 // The environments env values live in. Production deploys read only

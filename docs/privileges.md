@@ -515,13 +515,40 @@ one per deploy.
   public IPs: private, loopback, link-local and metadata addresses (such as
   `169.254.169.254`) are blocked, and git is pinned to the checked address.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
-  On-demand issuance is default deny: only hosts with a live deployment get one.
+  On-demand issuance is default deny: only hosts with a live deployment get
+  one, never a name a wildcard covers and never a preview host.
+- **The Cloudflare API** (`api.cloudflare.com`) when a DNS provider is set,
+  to create and delete `_acme-challenge` TXT records. See The Cloudflare DNS
+  token below.
 - **Container registries** (Docker Hub and any registry a project's
   Dockerfile pulls from) on public addresses, via the rootless Docker daemon.
 
 Inbound, hanrel listens on 80 and 443 for the proxy, and the API binds
 loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
 `--tls`.
+
+## The Cloudflare DNS token
+
+With `hanrel dns set cloudflare`, hanrel holds a Cloudflare API token to
+obtain the `*.<base-domain>` (and `*.<preview-domain>`) wildcard
+certificates by ACME DNS-01.
+
+- **Scope:** create it with Zone, DNS, Edit on the one zone holding the base
+  domain (plus the preview domain's zone if that is a separate zone), and no
+  other permission. hanrel only creates and deletes `_acme-challenge` TXT
+  records with it, through `github.com/libdns/cloudflare`, while a wildcard
+  is issued or renewed.
+- **At rest:** sealed with AES-256-GCM under `master.key` in the `settings`
+  table, like env values. The CLI reads it from stdin, never argv.
+- **Never shown:** the API never returns it, the audit entry
+  (`settings:dns`) records only the provider, and errors from the DNS
+  provider have it replaced with `[redacted]` before certmagic logs them.
+  serve adds it to the log redactor at startup.
+- **Who:** only the box owner (an unscoped default team token with
+  `settings:admin`) can set it; anyone else gets 404.
+- **Changes** apply at the next `hanrel serve` start.
+- What a leaked token can do: edit DNS in that zone, so it could point the
+  base domain anywhere. Revoke it in Cloudflare and set a new one.
 
 ## What hanrel never does
 

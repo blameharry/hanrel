@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -152,6 +153,42 @@ func printable(s string, max int) bool {
 		}
 	}
 	return true
+}
+
+// setDNS stores the DNS provider token for wildcard certificates, sealed.
+// The token never appears in a response, the audit log or a log line.
+// ponytail: applies on the next serve start; hot reload of the certmagic
+// config if operators need it.
+func (s *Server) setDNS(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	var in struct {
+		Provider string `json:"provider"`
+		Token    string `json:"token"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if in.Provider != "cloudflare" {
+		writeErr(w, http.StatusBadRequest, "provider: must be cloudflare")
+		return
+	}
+	if !printable(in.Token, 256) {
+		writeErr(w, http.StatusBadRequest, "token: required, at most 256 printable ASCII characters")
+		return
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		internal(w, "dns setting", err)
+		return
+	}
+	if err := s.audit(r, tok, "settings:dns", in.Provider); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	if err := s.st.SetSetting(s.d.Key, store.SettingDNS, b); err != nil {
+		internal(w, "save dns setting", err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"message": "restart hanrel serve to apply"})
 }
 
 // linkGitHub links a project to its GitHub repo by the repo's immutable id.

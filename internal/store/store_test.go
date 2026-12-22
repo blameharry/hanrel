@@ -263,3 +263,23 @@ INSERT INTO projects VALUES ('p_old', 'default', 'old', 'https://github.com/a/b'
 	p, err = s.SetPrivateEgress(DefaultTeam, "p_old", false)
 	require(t, err == nil && !p.PrivateEgress, "unset: %+v %v", p, err)
 }
+
+// Settings are sealed at rest, replaced on set, and count as sealed data.
+func TestSettingSealed(t *testing.T) {
+	s, path := open(t)
+	key := bytes.Repeat([]byte{7}, 32)
+	_, err := s.Setting(key, "dns")
+	require(t, errors.Is(err, ErrNotFound), "missing setting: %v", err)
+	require(t, s.SetSetting(key, "dns", []byte("tok-one-Zq9xK")) == nil, "set")
+	require(t, s.SetSetting(key, "dns", []byte("tok-two-Zq9xK")) == nil, "replace")
+	got, err := s.Setting(key, "dns")
+	require(t, err == nil && string(got) == "tok-two-Zq9xK", "setting = %q, %v", got, err)
+	_, err = s.Setting(bytes.Repeat([]byte{8}, 32), "dns")
+	require(t, err != nil, "a wrong key opened the setting")
+	has, err := s.HasSealedData()
+	require(t, err == nil && has, "HasSealedData = %v, %v", has, err)
+	raw, err := os.ReadFile(path) //nolint:gosec // the test TempDir database
+	require(t, err == nil, "read db: %v", err)
+	wal, _ := os.ReadFile(path + "-wal") //nolint:gosec // the test TempDir database; no WAL is fine
+	require(t, !bytes.Contains(append(raw, wal...), []byte("Zq9xK")), "plaintext setting on disk")
+}

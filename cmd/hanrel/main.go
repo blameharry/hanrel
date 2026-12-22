@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -48,6 +47,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
   hanrel previews list NAME
   hanrel previews approve NAME PR [--sha SHA]  (build exactly that fork PR commit; without --sha, shows the head and asks)
+  hanrel dns set cloudflare                 (box owner: API token read from stdin; restart hanrel serve to apply)
 `
 
 // errUsage makes main exit 2.
@@ -123,8 +123,6 @@ func checkAPIAddr(addr string, tls bool) error {
 	return errors.New("--api: binding the API to a non loopback address requires --tls")
 }
 
-var domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-
 func checkDataDir(dir string) error {
 	if dir == "" || !filepath.IsAbs(dir) {
 		return errors.New("--data must be an absolute path")
@@ -156,8 +154,8 @@ func serveCmd(args []string, out io.Writer) error {
 	if *baseDomain == "" {
 		return fmt.Errorf("%w: --base-domain is required", errUsage)
 	}
-	if *previewDomain != "" && !domainRe.MatchString(*previewDomain) {
-		return fmt.Errorf("%w: --preview-domain must be a lowercase domain name", errUsage)
+	if _, err := serve.PreviewDomain(*baseDomain, *previewDomain); err != nil {
+		return fmt.Errorf("%w: %v", errUsage, err)
 	}
 	if err := checkAPIAddr(*apiAddr, *useTLS); err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
@@ -440,6 +438,22 @@ func (c *client) command(args []string) error {
 		return c.show("GET", "/api/audit", nil)
 	case args[0] == "github" && len(args) > 1:
 		return c.githubCommand(args[1], args[2:])
+	case name == "dns set":
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "dns set cloudflare (token on stdin)"); err != nil {
+			return err
+		}
+		_, tok, err := c.envValue("token")
+		if err != nil {
+			return err
+		}
+		if tok == "" {
+			return fmt.Errorf("%w: the token is empty (was stdin closed?)", errUsage)
+		}
+		return c.show("PUT", "/api/settings/dns", map[string]string{"provider": pos[0], "token": tok})
 	case name == "previews list":
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {

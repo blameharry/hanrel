@@ -255,3 +255,37 @@ func TestPreviewsApprove(t *testing.T) {
 		t.Fatalf("confirmed: %v, sent %q", err, calls)
 	}
 }
+
+// dns set reads the token from stdin and never prints it.
+func TestDNSSetFromStdin(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Provider, Token string }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		got = append(got, r.Method+" "+r.URL.Path+" "+in.Provider+" "+in.Token)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"message":"restart hanrel serve to apply"}`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	var out, errOut bytes.Buffer
+	if err := run([]string{"dns", "set", "cloudflare"}, strings.NewReader("cf-token-xyz\n"), &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "PUT /api/settings/dns cloudflare cf-token-xyz" {
+		t.Fatalf("sent %q", got)
+	}
+	if strings.Contains(out.String()+errOut.String(), "cf-token-xyz") || !strings.Contains(out.String(), "restart hanrel serve") {
+		t.Fatalf("output %q %q", out.String(), errOut.String())
+	}
+	for _, c := range []struct {
+		args  []string
+		stdin string
+	}{{[]string{"dns", "set", "cloudflare"}, ""}, {[]string{"dns", "set"}, "x\n"}, {[]string{"dns", "set", "cloudflare", "extra"}, "x\n"}} {
+		got = nil
+		if err := run(c.args, strings.NewReader(c.stdin), io.Discard, io.Discard); !errors.Is(err, errUsage) || len(got) != 0 {
+			t.Errorf("%v stdin %q: %v, sent %q", c.args, c.stdin, err, got)
+		}
+	}
+}
