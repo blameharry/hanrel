@@ -1,0 +1,427 @@
+// Package ghsync turns GitHub events into production deploys and previews,
+// with a check run per preview build and one edited comment per pull
+// request and project.
+package ghsync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/github"
+	"github.com/blameharry/hanrel/internal/store"
+	"github.com/blameharry/hanrel/internal/validate"
+)
+
+const (
+	queueSize    = 256
+	reportWithin = 30 * time.Second // GitHub writes for a build cancelled by shutdown
+)
+
+var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// Controller acts on GitHub events. Set the exported fields, then call Run
+// once; Enqueue and Handle may be called before or during Run.
+type Controller struct {
+	Store    *store.Store
+	Deployer *deploy.Deployer
+	// GitHub is the base client (BaseURL, HTTP, WriteGap). Its App is used
+	// when set; otherwise the stored App is loaded on first use.
+	GitHub *github.Client
+	// PreviewDomain is the domain of preview URLs in check runs and
+	// comments; it must equal Deployer.PreviewDomainName().
+	PreviewDomain string
+	MaxBuilds     int           // concurrent preview builds box wide; 0 means 2
+	MaxLive       int           // live previews per project (Task 12)
+	IdleStop      time.Duration // idle preview stop (Task 12)
+
+	initOnce sync.Once
+	queue    chan github.Event
+	slots    chan struct{}
+
+	mu      sync.Mutex
+	gh      *github.Client
+	locks   map[string]chan struct{} // one per slot key, never freed
+	pending map[string]*job          // the queued, not yet started job of a slot key
+
+	commentMu sync.Mutex
+	wg        sync.WaitGroup
+}
+
+// job is one prepared deploy waiting for its slot (and a build slot, for
+// previews). key is the project ID for production, the preview ID for a
+// preview.
+type job struct {
+	key, sha string
+	dep      store.Deploy
+	p        store.Project
+	preview  bool
+	check    int64         // the preview build's check run, 0 if creating it failed
+	cancel   chan struct{} // closed when a newer push supersedes the job
+	by       string        // the superseding SHA, set under Controller.mu before cancel closes
+}
+
+func (c *Controller) init() {
+	c.initOnce.Do(func() {
+		c.queue = make(chan github.Event, queueSize)
+		n := c.MaxBuilds
+		if n <= 0 {
+			n = 2
+		}
+		c.slots = make(chan struct{}, n)
+		c.locks = map[string]chan struct{}{}
+		c.pending = map[string]*job{}
+	})
+}
+
+// Enqueue queues ev for Run; false when the queue (256) is full.
+func (c *Controller) Enqueue(ev github.Event) bool {
+	c.init()
+	select {
+	case c.queue <- ev:
+		return true
+	default:
+		return false
+	}
+}
+
+// Run handles queued events until ctx ends, then waits for the builds it
+// started. Events are handled one at a time, in order, so two pushes to one
+// branch are never reordered; each build runs in its own goroutine.
+// ponytail: one event loop, so a slow GitHub answer delays later events; a
+// worker per repo if that ever matters.
+func (c *Controller) Run(ctx context.Context) {
+	c.init()
+	defer c.wg.Wait()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-c.queue:
+			if err := c.Handle(ctx, ev); err != nil {
+				slog.Warn("github event", "kind", ev.Kind, "delivery", ev.Delivery, "repo", ev.Repo, "err", err)
+			}
+		}
+	}
+}
+
+// Handle acts on one event. Builds it starts run in the background under ctx.
+func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
+	c.init()
+	if !ev.RepoScoped() {
+		// Installation events act only on an installation bound to a team.
+		if _, err := c.Store.InstallationTeam(ev.InstallationID); errors.Is(err, store.ErrNotFound) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return nil // teardown and suspension come with Task 12
+	}
+	// The receiver checked this already; Handle checks again for events that
+	// come from elsewhere (reconcile). A repo whose installation is unbound,
+	// bound to another team or suspended is ignored.
+	ok, err := c.Store.RefreshRepoInstallation(ev.RepoID, ev.InstallationID, ev.Repo)
+	if err != nil || !ok {
+		return err
+	}
+	p, err := c.Store.ProjectByRepo(ev.RepoID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	switch ev.Kind {
+	case github.EventPush:
+		return c.push(ctx, p, ev)
+	case github.EventPROpen:
+		return c.prOpen(ctx, p, ev)
+	}
+	return nil // branch_deleted, pr_closed: Task 12; approve, rerun: Task 11
+}
+
+// Token is Deployer.Tokens: a contents:read token for p's repo, minted from
+// the installation stored on the project (never one named by an event). Its
+// errors never contain a token.
+func (c *Controller) Token(ctx context.Context, p store.Project) (string, error) {
+	gh, err := c.client()
+	if err != nil {
+		return "", err
+	}
+	tok, err := gh.InstallationToken(ctx, p.InstallationID, p.GitHubRepoID, map[string]string{"contents": "read"})
+	if err != nil {
+		return "", fmt.Errorf("installation token: %w", err)
+	}
+	return tok.Value, nil
+}
+
+// client returns the App client, loading the stored App on first use.
+func (c *Controller) client() (*github.Client, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gh != nil {
+		return c.gh, nil
+	}
+	if c.GitHub == nil {
+		return nil, errors.New("GitHub is not configured")
+	}
+	if c.GitHub.App.ID != 0 {
+		c.gh = c.GitHub
+		return c.gh, nil
+	}
+	app, _, _, err := c.Store.GitHubApp(c.Deployer.Key)
+	if err != nil {
+		return nil, fmt.Errorf("github app: %w", err)
+	}
+	c.gh = &github.Client{BaseURL: c.GitHub.BaseURL, HTTP: c.GitHub.HTTP, WriteGap: c.GitHub.WriteGap, App: app}
+	return c.gh, nil
+}
+
+func repoOf(p store.Project) github.Repo {
+	owner, name, _ := strings.Cut(p.GitHubRepo, "/")
+	return github.Repo{ID: p.GitHubRepoID, Owner: owner, Name: name, Installation: p.InstallationID}
+}
+
+// isHead reports whether ev's SHA is still its branch's head on GitHub, so
+// an old signed delivery replayed inside the dedupe window cannot redeploy
+// an old commit.
+func isHead(ctx context.Context, gh *github.Client, p store.Project, ev github.Event) (bool, error) {
+	head, err := gh.BranchHead(ctx, repoOf(p), ev.Branch)
+	if err != nil {
+		return false, err
+	}
+	if head != ev.SHA {
+		slog.Info("github push skipped: no longer the branch head", "project", p.Name, "branch", ev.Branch, "sha", ev.SHA, "head", head)
+		return false, nil
+	}
+	return true, nil
+}
+
+// push deploys the project's branch to production, any other branch as its
+// preview. A SHA already deployed (or queued) there is skipped.
+func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event) error {
+	if !shaRe.MatchString(ev.SHA) {
+		return fmt.Errorf("push: commit %q is not a SHA", ev.SHA)
+	}
+	if err := validate.Ref(ev.Branch); err != nil {
+		slog.Info("github push skipped: branch name not allowed", "project", p.Name, "err", err)
+		return nil
+	}
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	if ev.Branch == p.Branch {
+		deps, err := c.Store.ListSlotDeploys(p.ID, "")
+		if err != nil {
+			return err
+		}
+		if len(deps) > 0 && deps[0].Ref == ev.SHA && deps[0].Status != "failed" {
+			return nil
+		}
+		if ok, err := isHead(ctx, gh, p, ev); !ok {
+			return err
+		}
+		dep, err := c.Deployer.Prepare(p.ID, ev.SHA)
+		if err != nil {
+			return err
+		}
+		c.start(ctx, &job{key: p.ID, sha: ev.SHA, dep: dep, p: p})
+		return nil
+	}
+
+	pv, err := c.Store.PreviewByBranch(p.ID, ev.Branch)
+	switch {
+	case err == nil && pv.HeadSHA == ev.SHA:
+		return nil
+	case err != nil && !errors.Is(err, store.ErrNotFound):
+		return err
+	}
+	if ok, err := isHead(ctx, gh, p, ev); !ok {
+		return err
+	}
+	dep, err := c.Deployer.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: ev.Branch}, SHA: ev.SHA})
+	if err != nil {
+		return err
+	}
+	j := &job{key: dep.PreviewID, sha: ev.SHA, dep: dep, p: p, preview: true}
+	if pv, err = c.Store.GetPreview(p.TeamID, p.ID, dep.PreviewID); err != nil {
+		c.abandon(j, err)
+		return err
+	}
+	j.check, err = gh.CreateCheckRun(ctx, repoOf(p), github.CheckRun{Name: checkName(p), HeadSHA: ev.SHA, Status: "in_progress", Title: "Building preview", Summary: "Building " + ev.SHA + "."})
+	if err != nil {
+		slog.Warn("github check run", "project", p.Name, "branch", ev.Branch, "err", err) // build anyway
+	}
+	pv.HeadSHA, pv.CheckRunID, pv.LastPushAt = ev.SHA, j.check, time.Now()
+	if err := c.Store.UpdatePreview(pv); err != nil {
+		c.abandon(j, err)
+		return err
+	}
+	c.start(ctx, j)
+	return nil
+}
+
+// prOpen records a same repo PR on its branch preview: the PR comment, and
+// the check run of its head if that is missing. The build comes from the
+// push. Fork PRs never build here (Task 11 adds the approval gate).
+func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Event) error {
+	if ev.Fork {
+		slog.Info("github fork PR not built: fork previews need approval", "project", p.Name, "pr", ev.PR)
+		return nil
+	}
+	if ev.PR <= 0 || validate.Ref(ev.HeadRef) != nil {
+		slog.Info("github PR skipped: bad number or branch name not allowed", "project", p.Name, "pr", ev.PR)
+		return nil
+	}
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	label, err := deploy.PreviewLabel(p.Name, ev.HeadRef)
+	if err != nil {
+		slog.Info("github PR skipped: no preview label", "project", p.Name, "pr", ev.PR, "err", err)
+		return nil
+	}
+	pv, err := c.Store.EnsurePreview(store.Preview{ProjectID: p.ID, Branch: ev.HeadRef, Label: label})
+	if err != nil {
+		return err
+	}
+	if pv.HeadSHA == ev.SHA && pv.CheckRunID == 0 {
+		if err := c.ensureCheck(ctx, gh, p, pv); err != nil {
+			slog.Warn("github check run", "project", p.Name, "pr", ev.PR, "err", err)
+		}
+	}
+	return c.comment(ctx, gh, p, pv.ID, ev.PR)
+}
+
+// ensureCheck creates the missing check run of pv's head from its newest
+// deploy's state.
+func (c *Controller) ensureCheck(ctx context.Context, gh *github.Client, p store.Project, pv store.Preview) error {
+	deps, err := c.Store.ListSlotDeploys(p.ID, pv.ID)
+	if err != nil || len(deps) == 0 || deps[0].Commit != pv.HeadSHA {
+		return err
+	}
+	cr := github.CheckRun{Name: checkName(p), HeadSHA: pv.HeadSHA, Status: "in_progress", Title: "Building preview", Summary: "Building " + pv.HeadSHA + "."}
+	if d := deps[0]; d.Status == "live" || d.Status == "failed" {
+		cr = c.checkRun(p, pv, d)
+	}
+	if pv.CheckRunID, err = gh.CreateCheckRun(ctx, repoOf(p), cr); err != nil {
+		return err
+	}
+	return c.Store.UpdatePreview(pv)
+}
+
+// start queues j. A queued (not yet started) job of the same slot is
+// superseded by it; a running one is not.
+func (c *Controller) start(ctx context.Context, j *job) {
+	j.cancel = make(chan struct{})
+	c.mu.Lock()
+	if old := c.pending[j.key]; old != nil {
+		old.by = j.sha
+		close(old.cancel)
+	}
+	c.pending[j.key] = j
+	lock := c.locks[j.key]
+	if lock == nil {
+		lock = make(chan struct{}, 1)
+		c.locks[j.key] = lock
+	}
+	c.mu.Unlock()
+	c.wg.Go(func() { c.run(ctx, j, lock) })
+}
+
+// acquire takes one place in sem, unless j is superseded or ctx ends first.
+func acquire(ctx context.Context, j *job, sem chan struct{}) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-j.cancel:
+	case <-ctx.Done():
+	}
+	return false
+}
+
+// run waits for j's slot (one deploy per production or preview at a time),
+// then for a preview a build slot, then deploys. While it waits, a newer
+// push to the same slot cancels it.
+func (c *Controller) run(ctx context.Context, j *job, lock chan struct{}) {
+	if !acquire(ctx, j, lock) {
+		c.drop(ctx, j)
+		return
+	}
+	defer func() { <-lock }()
+	if j.preview {
+		if !acquire(ctx, j, c.slots) {
+			c.drop(ctx, j)
+			return
+		}
+		defer func() { <-c.slots }()
+	}
+	c.mu.Lock()
+	superseded := j.by != ""
+	if !superseded {
+		delete(c.pending, j.key) // started: no longer cancellable
+	}
+	c.mu.Unlock()
+	if superseded {
+		c.drop(ctx, j)
+		return
+	}
+	dep, err := c.Deployer.Execute(ctx, j.dep)
+	if err != nil {
+		slog.Warn("github deploy failed", "project", j.p.Name, "deploy", dep.ID, "err", err)
+	}
+	if j.preview {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportWithin)
+		defer cancel()
+		c.report(rctx, j, dep)
+	}
+}
+
+// drop records a job that never started as failed: superseded by a newer
+// push, or cut off by shutdown. Its check run is cancelled.
+func (c *Controller) drop(ctx context.Context, j *job) {
+	c.mu.Lock()
+	by := j.by
+	if c.pending[j.key] == j {
+		delete(c.pending, j.key)
+	}
+	c.mu.Unlock()
+	reason := "superseded by " + by
+	if by == "" {
+		reason = "cancelled: hanrel is shutting down"
+	}
+	c.abandon(j, errors.New(reason))
+	if !j.preview || j.check == 0 {
+		return
+	}
+	gh, err := c.client()
+	if err != nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportWithin)
+	defer cancel()
+	cr := github.CheckRun{ID: j.check, Status: "completed", Conclusion: "cancelled", Title: "Superseded", Summary: "This build was " + reason + " before it started.\n"}
+	if by == "" {
+		cr.Title = "Cancelled"
+	}
+	if err := gh.UpdateCheckRun(rctx, repoOf(j.p), cr); err != nil {
+		slog.Warn("github check run", "deploy", j.dep.ID, "err", err)
+	}
+}
+
+// abandon marks j's deploy failed with err, which never holds a secret.
+func (c *Controller) abandon(j *job, err error) {
+	dep := j.dep
+	dep.Status, dep.Error = "failed", err.Error()
+	if uerr := c.Store.UpdateDeploy(dep); uerr != nil {
+		slog.Warn("record dropped deploy", "deploy", dep.ID, "err", uerr)
+	}
+}

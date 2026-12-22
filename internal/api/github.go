@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -428,4 +429,36 @@ func (s *Server) applyInstallation(ev github.Event) (queue bool, err error) {
 		return s.st.RefreshRepoInstallation(ev.RepoID, ev.InstallationID, ev.Repo)
 	}
 	return true, nil
+}
+
+// previewView is what the API shows of a preview: no env, no approval or
+// GitHub bookkeeping.
+type previewView struct {
+	ID         string    `json:"id"`
+	Branch     string    `json:"branch"`
+	Label      string    `json:"label"`
+	Host       string    `json:"host"`
+	State      string    `json:"state"`
+	PR         int       `json:"pr"`
+	Fork       bool      `json:"fork"`
+	HeadSHA    string    `json:"headSha"`
+	LastPushAt time.Time `json:"lastPushAt"`
+}
+
+// listPreviews lists a project's previews, newest push first.
+func (s *Server) listPreviews(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	pvs, err := s.st.ListPreviews(p.ID)
+	if err != nil {
+		internal(w, "list previews", err)
+		return
+	}
+	out := []previewView{}
+	for _, v := range pvs {
+		out = append(out, previewView{v.ID, v.Branch, v.Label, deploy.PreviewHost(v.Label, s.d.PreviewDomainName()), v.State, v.PR, v.Fork, v.HeadSHA, v.LastPushAt})
+	}
+	writeJSON(w, http.StatusOK, out)
 }

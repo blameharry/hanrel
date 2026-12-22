@@ -19,7 +19,8 @@ import (
 	"github.com/blameharry/hanrel/internal/runtime"
 )
 
-// Commit is the commit every fake build reports.
+// Commit is the commit a fake build reports when the request names none
+// (WantCommit ""); otherwise it reports WantCommit, like a real fetch.
 const Commit = "0123456789abcdef0123456789abcdef01234567"
 
 // Builder records build requests. Output is written to the request's Log;
@@ -54,6 +55,9 @@ func (b *Builder) Build(ctx context.Context, r build.Request) (build.Result, err
 	}
 	if err != nil {
 		return build.Result{}, err
+	}
+	if r.WantCommit != "" {
+		return build.Result{Image: r.ImageTag, Commit: r.WantCommit}, nil
 	}
 	return build.Result{Image: r.ImageTag, Commit: Commit}, nil
 }

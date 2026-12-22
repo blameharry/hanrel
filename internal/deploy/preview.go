@@ -70,8 +70,15 @@ func (s slot) scope(dep store.Deploy) build.Scope {
 }
 
 // previewHost puts a preview label under the preview domain.
-// ponytail: the preview domain is the base domain until a separate one is configurable.
-func (d *Deployer) previewHost(label string) string { return PreviewHost(label, d.BaseDomain) }
+func (d *Deployer) previewHost(label string) string { return PreviewHost(label, d.PreviewDomainName()) }
+
+// PreviewDomainName is PreviewDomain, or BaseDomain when that is unset.
+func (d *Deployer) PreviewDomainName() string {
+	if d.PreviewDomain != "" {
+		return d.PreviewDomain
+	}
+	return d.BaseDomain
+}
 
 // hosts are the hosts dep serves in its slot: the production host, or the
 // preview's branch (or PR) host then dep's per-push host.

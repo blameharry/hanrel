@@ -82,8 +82,10 @@ type Builder struct {
 	// Builders runs each build in its scope's rootless BuildKit container.
 	// nil: the daemon's default builder (tests and dev only).
 	Builders *Builders
+	// GitCAFile is a CA bundle git trusts. Tests only, and only honoured with
+	// AllowLocal: the fake GitHub's self-signed cert.
+	GitCAFile string
 
-	caFile  string           // tests only (export_test.go): trust the fake GitHub's cert
 	keepTmp func(dir string) // tests only: sees the temp dir just before removal
 
 	plannerMu sync.Mutex // one planner image build at a time
@@ -161,8 +163,8 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		}
 	}
 	gitEnv := childEnv(true, home)
-	if b.caFile != "" {
-		gitEnv = append(gitEnv, "GIT_SSL_CAINFO="+b.caFile)
+	if b.AllowLocal && b.GitCAFile != "" {
+		gitEnv = append(gitEnv, "GIT_SSL_CAINFO="+b.GitCAFile)
 	}
 	// Only the fetch sees the token; checkout and rev-parse never do.
 	fetchEnv := gitEnv

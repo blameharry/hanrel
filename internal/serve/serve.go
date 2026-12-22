@@ -25,6 +25,7 @@ import (
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/egress"
+	"github.com/blameharry/hanrel/internal/ghsync"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/runtime"
@@ -42,11 +43,15 @@ type Options struct {
 	AllowRootful                 bool
 	// GitHubPoll polls GitHub instead of receiving webhooks.
 	GitHubPoll bool
+	// PreviewDomain is where preview hosts live; "" means BaseDomain.
+	PreviewDomain string
 
 	// Test only; cmd/hanrel never sets these. AllowLocal lets builds use
 	// absolute local repo paths. A non nil listener replaces its address.
 	AllowLocal                bool
 	HTTPListener, APIListener net.Listener
+	// GitCAFile (with AllowLocal) makes builds trust the fake GitHub's cert.
+	GitCAFile string
 	// GitHubAPI replaces api.github.com (its BaseURL and HTTP client are
 	// used), for tests against githubtest.
 	GitHubAPI *github.Client
@@ -127,7 +132,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	router := proxy.NewRouter()
 	d := &deploy.Deployer{
 		Store:      st,
-		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: o.AllowLocal, Runtime: rt, WorkDir: filepath.Join(o.DataDir, "builds"), Builders: builders},
+		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: o.AllowLocal, GitCAFile: o.GitCAFile, Runtime: rt, WorkDir: filepath.Join(o.DataDir, "builds"), Builders: builders},
 		Runner:     rt,
 		Router:     router,
 		Key:        key,
@@ -136,6 +141,14 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		DrainDelay: 2 * time.Second,
 		Egress:     egressCheck,
 	}
+	d.PreviewDomain = o.PreviewDomain
+	gh := o.GitHubAPI
+	if gh == nil {
+		gh = &github.Client{BaseURL: "https://api.github.com"}
+	}
+	// Builds of linked repos fetch with a token from the project's stored installation.
+	ctrl := &ghsync.Controller{Store: st, Deployer: d, GitHub: gh, PreviewDomain: d.PreviewDomainName(), MaxBuilds: 2, MaxLive: 10, IdleStop: 7 * 24 * time.Hour}
+	d.Tokens = ctrl.Token
 
 	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, TLS: o.TLS, Email: o.Email, DataDir: o.DataDir}
 	if pc.HTTPListener == nil {
@@ -159,11 +172,13 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		slog.Warn("restore", "err", err)
 	}
 
+	ctrlDone := make(chan struct{})
+	go func() {
+		ctrl.Run(ctx)
+		close(ctrlDone)
+	}()
 	apiSrv := api.New(d, rt)
-	apiSrv.GitHub, apiSrv.GitHubPoll = o.GitHubAPI, o.GitHubPoll
-	if apiSrv.GitHub == nil {
-		apiSrv.GitHub = &github.Client{BaseURL: "https://api.github.com"}
-	}
+	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue = gh, o.GitHubPoll, ctrl.Enqueue
 	apiLn := o.APIListener
 	if apiLn == nil {
 		if apiLn, err = net.Listen("tcp", o.APIAddr); err != nil {
@@ -192,6 +207,11 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	defer cancel()
 	if err := apiSrv.Shutdown(sctx); err != nil {
 		slog.Warn("shutdown", "err", err)
+	}
+	select { // the controller's builds, cancelled with ctx
+	case <-ctrlDone:
+	case <-sctx.Done():
+		slog.Warn("shutdown: GitHub builds still running")
 	}
 	d.WaitDrains() // at most DrainDelay: no deploy can start a new drain now
 	return errors.Join(errs...)

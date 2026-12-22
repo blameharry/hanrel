@@ -30,17 +30,10 @@ func (h harness) getHost(t *testing.T, host string) (int, string) {
 	return resp.StatusCode, string(b)
 }
 
-// A preview of branch feat, deployed through serve's own deployer, serves
-// the branch's code with the preview env on its branch host, while the
-// production host keeps serving main with production env.
-func TestPreviewEndToEnd(t *testing.T) {
-	dir := t.TempDir()
-	var d *deploy.Deployer
-	h, out, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
-	t.Cleanup(func() { _ = stopServe() })
-	h.token = strings.Split(out.String(), "\n")[1]
-
-	src := repo(t, "app")
+// featBranch commits branch feat to src (its app answers "feat version=")
+// and returns its head, leaving main checked out.
+func featBranch(t *testing.T, src string) string {
+	t.Helper()
 	git(t, src, "checkout", "-q", "-b", "feat")
 	js, err := os.ReadFile(filepath.Join(src, "server.js")) //nolint:gosec // G304: the test's own temp repo
 	if err != nil {
@@ -56,6 +49,21 @@ func TestPreviewEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	git(t, src, "checkout", "-q", "main")
+	return strings.TrimSpace(string(head))
+}
+
+// A preview of branch feat, deployed through serve's own deployer, serves
+// the branch's code with the preview env on its branch host, while the
+// production host keeps serving main with production env.
+func TestPreviewEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	var d *deploy.Deployer
+	h, out, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
+	t.Cleanup(func() { _ = stopServe() })
+	h.token = strings.Split(out.String(), "\n")[1]
+
+	src := repo(t, "app")
+	head := featBranch(t, src)
 
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": src, "port": 3000}, &p)
@@ -65,7 +73,7 @@ func TestPreviewEndToEnd(t *testing.T) {
 	h.call(t, "PUT", "/api/projects/"+project+"/env/VERSION?environment=preview", map[string]string{"value": "pv"}, nil)
 
 	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
-	dep, err := d.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.TrimSpace(string(head))})
+	dep, err := d.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: head})
 	if err != nil {
 		t.Fatal(err)
 	}

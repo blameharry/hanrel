@@ -210,6 +210,12 @@ func (b *syncBuffer) String() string {
 // returns Run's error. onDeployer, if given, receives serve's deployer.
 func startServe(t *testing.T, dir string, onDeployer ...func(*deploy.Deployer)) (h harness, out *syncBuffer, stop func() error) {
 	t.Helper()
+	return startServeOpts(t, dir, nil, onDeployer...)
+}
+
+// startServeOpts is startServe with opts (if not nil) applied to the Options.
+func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeployer ...func(*deploy.Deployer)) (h harness, out *syncBuffer, stop func() error) {
+	t.Helper()
 	listen := func() net.Listener {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -221,19 +227,21 @@ func startServe(t *testing.T, dir string, onDeployer ...func(*deploy.Deployer)) 
 	out = &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() {
-		done <- serve.Run(ctx, serve.Options{
-			DataDir: dir, BaseDomain: "localtest",
-			AllowRootful: true, // what `hanrel serve --allow-rootful` sets
-			AllowLocal:   true, // test only: build from a local repo path
-			HTTPListener: httpLn, APIListener: apiLn,
-			Deployer: func(d *deploy.Deployer) {
-				for _, f := range onDeployer {
-					f(d)
-				}
-			},
-		}, out)
-	}()
+	o := serve.Options{
+		DataDir: dir, BaseDomain: "localtest",
+		AllowRootful: true, // what `hanrel serve --allow-rootful` sets
+		AllowLocal:   true, // test only: build from a local repo path
+		HTTPListener: httpLn, APIListener: apiLn,
+		Deployer: func(d *deploy.Deployer) {
+			for _, f := range onDeployer {
+				f(d)
+			}
+		},
+	}
+	if opts != nil {
+		opts(&o)
+	}
+	go func() { done <- serve.Run(ctx, o, out) }()
 	stopped := false
 	stop = func() error {
 		if stopped {

@@ -316,3 +316,20 @@ func TestServeGit(t *testing.T) {
 func basic(tok string) string {
 	return base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
 }
+
+func TestBranchHead(t *testing.T) {
+	ctx := context.Background()
+	s := githubtest.New(t)
+	r := s.AddRepo("acme", "web", 42, 7)
+	s.SetBranch(r, "feat/x", sha)
+	c := s.Client()
+	if got, err := c.BranchHead(ctx, r, "feat/x"); err != nil || got != sha {
+		t.Fatalf("feat/x = %q %v", got, err)
+	}
+	if got, err := c.BranchHead(ctx, r, "gone"); err != nil || got != "" {
+		t.Fatalf("missing branch = %q %v", got, err)
+	}
+	if _, err := c.BranchHead(ctx, r, "a/../b"); err == nil {
+		t.Fatal("dot segment accepted")
+	}
+}

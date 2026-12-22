@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,7 +28,7 @@ import (
 )
 
 const usage = `usage:
-  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll]
+  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll] [--preview-domain D]
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
@@ -44,6 +45,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
   hanrel github link NAME OWNER/REPO
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
+  hanrel previews list NAME
 `
 
 // errUsage makes main exit 2.
@@ -119,6 +121,8 @@ func checkAPIAddr(addr string, tls bool) error {
 	return errors.New("--api: binding the API to a non loopback address requires --tls")
 }
 
+var domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
 func checkDataDir(dir string) error {
 	if dir == "" || !filepath.IsAbs(dir) {
 		return errors.New("--data must be an absolute path")
@@ -137,6 +141,7 @@ func serveCmd(args []string, out io.Writer) error {
 	email := fs.String("email", "", "ACME account email")
 	allowRootful := fs.Bool("allow-rootful", false, "allow a rootful Docker daemon (CI only)")
 	githubPoll := fs.Bool("github-poll", false, "poll GitHub instead of receiving webhooks (no public API needed)")
+	previewDomain := fs.String("preview-domain", "", "previews are served at <label>.<preview-domain> (default: the base domain)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
 	} else if len(pos) > 0 {
@@ -147,6 +152,9 @@ func serveCmd(args []string, out io.Writer) error {
 	}
 	if *baseDomain == "" {
 		return fmt.Errorf("%w: --base-domain is required", errUsage)
+	}
+	if *previewDomain != "" && !domainRe.MatchString(*previewDomain) {
+		return fmt.Errorf("%w: --preview-domain must be a lowercase domain name", errUsage)
 	}
 	if err := checkAPIAddr(*apiAddr, *useTLS); err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
@@ -160,6 +168,7 @@ func serveCmd(args []string, out io.Writer) error {
 		DataDir: *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
+		PreviewDomain: *previewDomain,
 	}, out)
 }
 
@@ -428,6 +437,15 @@ func (c *client) command(args []string) error {
 		return c.show("GET", "/api/audit", nil)
 	case args[0] == "github" && len(args) > 1:
 		return c.githubCommand(args[1], args[2:])
+	case name == "previews list":
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "previews list NAME"); err != nil {
+			return err
+		}
+		return c.show("GET", "/api/projects/"+esc(pos[0])+"/previews", nil)
 	}
 	return fmt.Errorf("%w: unknown command %q\n%s", errUsage, name, usage)
 }

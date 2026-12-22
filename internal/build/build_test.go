@@ -990,8 +990,7 @@ func fakeGitHub(t *testing.T) gitHub {
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	b := &build.Builder{AllowLocal: true}
-	build.SetGitCAFile(b, ca)
+	b := &build.Builder{AllowLocal: true, GitCAFile: ca}
 	return gitHub{s: s, b: b, url: s.URL + "/acme/web.git", head: head, pr: pr}
 }
 

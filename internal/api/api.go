@@ -100,6 +100,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/github/app", "settings:admin", owner(s.createGitHubApp))
 	s.route("PUT /api/github/installations/{id}/team", "settings:admin", owner(s.assignInstallation))
 	s.route("PUT /api/projects/{name}/github", "projects:update", s.linkGitHub)
+	s.route("GET /api/projects/{name}/previews", "previews:read", s.listPreviews)
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })

@@ -117,6 +117,7 @@ func New(t *testing.T) *Server {
 	mux.HandleFunc("GET /repos/{owner}/{name}/installation", s.app(s.repoInstallation))
 	mux.HandleFunc("GET /repos/{owner}/{name}", s.repo("metadata", "read", s.getRepo))
 	mux.HandleFunc("GET /repos/{owner}/{name}/branches", s.repo("contents", "read", s.listBranches))
+	mux.HandleFunc("GET /repos/{owner}/{name}/branches/{branch...}", s.repo("contents", "read", s.getBranch))
 	mux.HandleFunc("GET /repos/{owner}/{name}/pulls", s.repo("pull_requests", "read", s.listPulls))
 	mux.HandleFunc("GET /repos/{owner}/{name}/pulls/{n}", s.repo("pull_requests", "read", s.getPull))
 	mux.HandleFunc("POST /repos/{owner}/{name}/check-runs", s.repo("checks", "write", s.createRun))
@@ -134,7 +135,7 @@ func New(t *testing.T) *Server {
 func (s *Server) Client() *github.Client {
 	hc := s.Server.Client()
 	hc.Timeout = 30 * time.Second
-	return &github.Client{BaseURL: s.URL, HTTP: hc, App: github.App{ID: s.AppID, ClientID: clientID, Key: s.Key}}
+	return &github.Client{BaseURL: s.URL, HTTP: hc, App: github.App{ID: s.AppID, ClientID: clientID, Key: s.Key}, WriteGap: time.Millisecond}
 }
 
 // SetTokenTTL sets the lifetime of installation tokens minted from now on.
@@ -493,6 +494,17 @@ func (s *Server) listBranches(w http.ResponseWriter, r *http.Request, x *repo) {
 	}
 	s.mu.Unlock()
 	s.page(w, r, items)
+}
+
+func (s *Server) getBranch(w http.ResponseWriter, r *http.Request, x *repo) {
+	s.mu.Lock()
+	sha, ok := x.branches[r.PathValue("branch")]
+	s.mu.Unlock()
+	if !ok {
+		fail(w, http.StatusNotFound, "Branch not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": r.PathValue("branch"), "commit": map[string]string{"sha": sha}})
 }
 
 func (s *Server) listPulls(w http.ResponseWriter, r *http.Request, x *repo) {

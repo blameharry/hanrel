@@ -367,7 +367,7 @@ func (e sse) Write(p []byte) (int, error) {
 }
 
 func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	dep, p, ok := s.deploy(w, r, tok)
+	dep, _, ok := s.deploy(w, r, tok)
 	if !ok {
 		return
 	}
@@ -400,7 +400,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 		writeErr(w, http.StatusBadRequest, "type: must be build or runtime")
 		return
 	}
-	vals, err := s.d.SecretValues(p.ID, dep.Env)
+	vals, err := s.d.SecretValues(dep)
 	if err != nil {
 		internal(w, "secret values", err)
 		return

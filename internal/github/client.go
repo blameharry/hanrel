@@ -21,7 +21,7 @@ const (
 	maxBody       = 10 << 20         // response cap
 	maxPages      = 100              // 10,000 items per list
 	refreshBefore = 5 * time.Minute  // installation token refresh margin
-	writeGap      = time.Second      // spacing of writes per installation
+	writeGap      = time.Second      // default spacing of writes per installation
 	httpTimeout   = 30 * time.Second // used when Client.HTTP is nil
 	perPage       = 100
 )
@@ -34,6 +34,8 @@ type Client struct {
 	BaseURL string       // https://api.github.com
 	HTTP    *http.Client // 30 s timeout
 	App     App
+	// WriteGap spaces writes per installation; 0 means 1 s. Tests shorten it.
+	WriteGap time.Duration
 
 	mu     sync.Mutex
 	tokens map[tokenKey]Token
@@ -425,6 +427,29 @@ func (c *Client) Pull(ctx context.Context, r Repo, n int) (Pull, error) {
 	return out.pull(), nil
 }
 
+// BranchHead returns the commit branch name points at, "" when the branch
+// does not exist.
+func (c *Client) BranchHead(ctx context.Context, r Repo, name string) (string, error) {
+	segs := strings.Split(name, "/")
+	for i, s := range segs {
+		if err := segment(s); err != nil {
+			return "", err
+		}
+		segs[i] = url.PathEscape(s)
+	}
+	var out struct {
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	err := c.repoCall(ctx, r, permContents, http.MethodGet, "/branches/"+strings.Join(segs, "/"), nil, &out)
+	var se *statusError
+	if errors.As(err, &se) && se.status == http.StatusNotFound {
+		return "", nil
+	}
+	return out.Commit.SHA, err
+}
+
 // Branches lists every branch. With etag from a previous call it returns
 // notModified when nothing changed. poll is X-Poll-Interval (0 if absent).
 func (c *Client) Branches(ctx context.Context, r Repo, etag string) (bs []Branch, newETag string, notModified bool, poll time.Duration, err error) {
@@ -576,7 +601,11 @@ func (c *Client) repoCall(ctx context.Context, r Repo, perms map[string]string, 
 		return err
 	}
 	if method != http.MethodGet {
-		if d := time.Until(l.lastWrite.Add(writeGap)); d > 0 {
+		gap := c.WriteGap
+		if gap <= 0 {
+			gap = writeGap
+		}
+		if d := time.Until(l.lastWrite.Add(gap)); d > 0 {
 			t := time.NewTimer(d)
 			select {
 			case <-t.C:

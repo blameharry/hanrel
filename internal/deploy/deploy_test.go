@@ -352,7 +352,7 @@ func TestEnvInjectedNotLeaked(t *testing.T) {
 		t.Fatalf("stored error leaks: %+v", got)
 	}
 
-	vals, err := e.d.SecretValues(e.p.ID, nil)
+	vals, err := e.d.SecretValues(store.Deploy{ProjectID: e.p.ID})
 	if err != nil || len(vals) != 2 {
 		t.Fatalf("secret values: %d %v", len(vals), err)
 	}
@@ -439,7 +439,7 @@ func TestEnvSnapshotPerDeploy(t *testing.T) {
 		t.Fatal("rollback did not copy the target's sealed snapshot")
 	}
 
-	vals, err := e.d.SecretValues(e.p.ID, status(t, e, d1.ID).Env)
+	vals, err := e.d.SecretValues(status(t, e, d1.ID))
 	if err != nil {
 		t.Fatal(err)
 	}

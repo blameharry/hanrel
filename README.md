@@ -51,6 +51,7 @@ hanrel rollback DEPLOY_ID
 hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30]
 hanrel token revoke TOKEN_ID
 hanrel audit
+hanrel previews list myapp
 ```
 
 `env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
@@ -180,6 +181,21 @@ Every production build runs in its team's own rootless BuildKit container, `hanr
 The cost: the finished image is copied from the builder into Docker with `--load`, about 1 s on a dev box and 2.5 s on a GitHub runner per build. A loopback registry can replace it if the warm deploy target is missed.
 
 Needs one `/etc/subuid` and one `/etc/subgid` range of at least 65536 ids for the hanrel user (the installer's default); serve refuses to start otherwise.
+
+## Previews
+
+Once a project is linked to its GitHub repo (`hanrel github link`), pushes deploy themselves:
+
+- A push to the project's branch (`main` by default) is a production deploy of exactly the pushed commit.
+- A push to any other branch builds that commit as the branch's preview. Pushing the same commit again does nothing.
+- Before deploying, hanrel asks GitHub whether the pushed commit is still the branch's head, so a replayed old delivery never redeploys an old commit.
+- At most 2 preview builds run at a time on the box (production builds do not count). A push to a branch whose previous build is still waiting for a slot cancels that build; a build that already started is never cancelled.
+- Every preview build gets a check run, `hanrel / <project>`, on its commit: in progress while it builds, then success (its details link is the branch URL) or failure (with the error and the last 50 lines of the build log, redacted). A cancelled build's check run is marked cancelled.
+- A pull request from a branch of the same repo gets one comment per project, created once and edited after every build: the branch URL, the newest push's URL, its commit and status. Branch names are escaped before they reach Markdown.
+- Pull requests from forks are not built yet.
+- Preview build logs and check runs are redacted with the preview's own env only. Production values are never redacted there, so preview code cannot use a check run to confirm a guessed production secret.
+
+Preview hosts live under `--preview-domain` (default: the base domain). `hanrel previews list NAME` (`GET /api/projects/{name}/previews`, `previews:read`) shows each preview's label, host, state, pull request, head commit and last push; never env.
 
 ## Preview URLs
 

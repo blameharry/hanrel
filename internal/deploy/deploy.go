@@ -66,6 +66,7 @@ type Deployer struct {
 	Router              *proxy.Router
 	Key                 []byte
 	BaseDomain, DataDir string
+	PreviewDomain       string        // preview hosts live under it; "" means BaseDomain
 	DrainDelay          time.Duration // 2s in serve; 0 in unit tests (old container stopped synchronously)
 	BuildTimeout        time.Duration // 0 means 30 minutes
 	// Egress checks the egress policy before every build and every
@@ -137,21 +138,27 @@ func (d *Deployer) open(sealed map[string][]byte) (map[string]string, error) {
 	return out, nil
 }
 
-// SecretValues returns the decrypted values of the project's current env
-// (both environments) and of snapshot (a deploy's sealed env), for log
-// redaction.
-func (d *Deployer) SecretValues(projectID string, snapshot map[string][]byte) ([][]byte, error) {
-	prod, err := d.Store.Env(projectID, store.EnvProduction)
-	if err != nil {
-		return nil, fmt.Errorf("read env: %w", err)
-	}
-	pv, err := d.Store.Env(projectID, store.EnvPreview)
-	if err != nil {
-		return nil, fmt.Errorf("read env: %w", err)
+// SecretValues returns the decrypted values to redact from dep's logs and
+// errors. Production: the project's current env (both environments) plus
+// dep's snapshot. Preview: dep's snapshot only, never production values:
+// preview code that prints a guessed production secret must not learn from
+// a "[redacted]" in its check run that the guess was right.
+func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
+	envs := []map[string][]byte{dep.Env}
+	if dep.PreviewID == "" {
+		prod, err := d.Store.Env(dep.ProjectID, store.EnvProduction)
+		if err != nil {
+			return nil, fmt.Errorf("read env: %w", err)
+		}
+		pv, err := d.Store.Env(dep.ProjectID, store.EnvPreview)
+		if err != nil {
+			return nil, fmt.Errorf("read env: %w", err)
+		}
+		envs = append(envs, prod, pv)
 	}
 	var vals [][]byte
 	seen := map[string]bool{}
-	for _, sealed := range []map[string][]byte{prod, pv, snapshot} {
+	for _, sealed := range envs {
 		env, err := d.open(sealed)
 		if err != nil {
 			return nil, err
@@ -254,7 +261,7 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	}
 	p := s.p
 	defer d.lock(s.lockKey())()
-	vals, err := d.SecretValues(p.ID, dep.Env)
+	vals, err := d.SecretValues(dep)
 	if err != nil {
 		return d.fail(dep, "env", err, nil)
 	}
@@ -657,9 +664,8 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 	if err != nil {
 		return err
 	}
-	p := s.p
 	defer d.lock(s.lockKey())()
-	vals, err := d.SecretValues(p.ID, x.Env)
+	vals, err := d.SecretValues(x)
 	if err != nil {
 		return err
 	}

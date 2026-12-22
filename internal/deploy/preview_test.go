@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -198,19 +199,46 @@ func TestPreviewAndProductionParallel(t *testing.T) {
 		done <- err
 	}()
 	<-pb.prodStarted
-	finished := make(chan struct{})
+	finished := make(chan error, 1)
 	go func() {
-		previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
-		close(finished)
+		dep, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
+		if err == nil {
+			_, err = e.d.Execute(context.Background(), dep)
+		}
+		finished <- err
 	}()
 	select {
-	case <-finished:
+	case err := <-finished:
+		if err != nil {
+			t.Errorf("preview deploy: %v", err)
+		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("preview deploy blocked behind the production build")
+		t.Error("preview deploy blocked behind the production build")
 	}
-	close(pb.release)
+	close(pb.release) // unblocks production, and with it a preview stuck behind it
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A preview's log redaction uses its own snapshot only: preview code that
+// prints a guessed production secret must not see it turn into [redacted].
+func TestPreviewRedactsOnlyPreviewValues(t *testing.T) {
+	e := setup(t)
+	e.setEnv(t, "PROD", "prodvalue123")
+	e.setPreviewEnv(t, "PV", "previewvalue456")
+	e.b.Output = "prodvalue123 previewvalue456\n"
+	dep := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
+	log, err := os.ReadFile(BuildLogPath(e.dataDir, dep.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(log) != "prodvalue123 [redacted]\n" {
+		t.Fatalf("preview build log = %q", log)
+	}
+	vals, err := e.d.SecretValues(dep)
+	if err != nil || len(vals) != 1 || string(vals[0]) != "previewvalue456" {
+		t.Fatalf("preview secret values = %q %v", vals, err)
 	}
 }
 
