@@ -90,3 +90,9 @@ CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
 BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
 BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+
+-- Webhook delivery ids already accepted (X-GitHub-Delivery), pruned after 30 days.
+CREATE TABLE IF NOT EXISTS github_deliveries (
+  id          TEXT PRIMARY KEY,
+  received_at INTEGER NOT NULL
+);

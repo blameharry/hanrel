@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -294,4 +295,123 @@ func (s *Server) assignInstallation(w http.ResponseWriter, r *http.Request, tok 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"installation": id, "account": insts[i].Account, "team": in.Team, "previousTeam": prev, "unlinkedProjects": unlinked,
 	})
+}
+
+const webhookPath = "/api/github/webhook"
+
+var deliveryID = regexp.MustCompile(`^[0-9a-f-]{36}$`)
+
+// webhook receives GitHub's deliveries. It authenticates by HMAC over the raw
+// body before parsing anything, drops duplicate delivery ids, applies
+// installation state (suspension, a repo's current installation) and queues
+// the event. Bad signatures count against the per-IP auth limiter.
+func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
+	ip := remoteIP(r)
+	if s.limits.blocked(ip) {
+		writeErr(w, http.StatusTooManyRequests, "too many failed auth attempts; retry later")
+		return
+	}
+	if r.ContentLength > github.MaxWebhookBody {
+		writeErr(w, http.StatusRequestEntityTooLarge, "webhook body over 5 MiB")
+		return
+	}
+	if s.Enqueue == nil {
+		writeErr(w, http.StatusServiceUnavailable, "webhooks are not enabled on this server")
+		return
+	}
+	app, secret, _, err := s.st.GitHubApp(s.d.Key)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusServiceUnavailable, "no GitHub App on this server")
+		return
+	}
+	if err != nil {
+		internal(w, "github app", err)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, github.MaxWebhookBody))
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		writeErr(w, http.StatusRequestEntityTooLarge, "webhook body over 5 MiB")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "could not read the body")
+		return
+	}
+	if github.VerifySignature(secret, body, r.Header.Get("X-Hub-Signature-256")) != nil {
+		s.limits.fail(ip)
+		writeErr(w, http.StatusUnauthorized, "webhook signature missing or invalid")
+		return
+	}
+	// ponytail: GitHub documents these headers for App webhooks, but their
+	// exact values are unverified against real GitHub (Task 17 checks them).
+	if r.Header.Get("X-GitHub-Hook-Installation-Target-Type") != "integration" ||
+		r.Header.Get("X-GitHub-Hook-Installation-Target-ID") != strconv.FormatInt(app.ID, 10) {
+		writeErr(w, http.StatusUnauthorized, "webhook is not for this App")
+		return
+	}
+	delivery := r.Header.Get("X-GitHub-Delivery")
+	if !deliveryID.MatchString(delivery) {
+		writeErr(w, http.StatusBadRequest, "X-GitHub-Delivery: must be a delivery GUID")
+		return
+	}
+	ev, ok, err := github.ParseEvent(r.Header.Get("X-GitHub-Event"), body)
+	if err == nil && ev.RepoScoped() && !ghRepo.MatchString(ev.Repo) {
+		err = errors.New("repository full_name is not owner/name")
+	}
+	if err != nil {
+		slog.Warn("api", "op", "webhook", "delivery", delivery, "err", err)
+		writeErr(w, http.StatusBadRequest, "malformed event")
+		return
+	}
+	fresh, err := s.st.RecordDelivery(delivery)
+	if err != nil {
+		internal(w, "record delivery", err)
+		return
+	}
+	if !fresh {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "duplicate"})
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "ignored"})
+		return
+	}
+	ev.Delivery = delivery
+	queue, err := s.applyInstallation(ev)
+	if err != nil {
+		_ = s.st.ForgetDelivery(delivery) // let a redelivery retry
+		internal(w, "webhook installation", err)
+		return
+	}
+	if !queue {
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "installation suspended"})
+		return
+	}
+	if !s.Enqueue(ev) {
+		if err := s.st.ForgetDelivery(delivery); err != nil {
+			slog.Error("api", "op", "forget delivery", "err", err)
+		}
+		writeErr(w, http.StatusServiceUnavailable, "event queue full; redeliver later")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "queued"})
+}
+
+// applyInstallation records an installation's suspension and refreshes the
+// linked repo's installation from repo events. It reports false for a repo
+// event from a suspended installation, which is dropped. Both writes are
+// idempotent.
+func (s *Server) applyInstallation(ev github.Event) (queue bool, err error) {
+	switch {
+	case ev.Kind == github.EventInstallSuspended || ev.Kind == github.EventInstallUnsuspended:
+		err := s.st.SetInstallationSuspended(ev.InstallationID, ev.Kind == github.EventInstallSuspended)
+		if errors.Is(err, store.ErrNotFound) { // an installation no team uses yet
+			err = nil
+		}
+		return true, err
+	case ev.RepoScoped():
+		suspended, err := s.st.RefreshRepoInstallation(ev.RepoID, ev.InstallationID, ev.Repo)
+		return !suspended, err
+	}
+	return true, nil
 }

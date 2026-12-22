@@ -54,6 +54,9 @@ type Server struct {
 	// instead of receiving webhooks. Set both before serving.
 	GitHub     *github.Client
 	GitHubPoll bool
+	// Enqueue hands a verified webhook event to the event controller; false
+	// means its queue is full. nil answers 503 on the webhook route.
+	Enqueue func(github.Event) bool
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -151,6 +154,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	if r.TLS != nil {
 		h.Set("Strict-Transport-Security", "max-age=31536000")
+	}
+	// GitHub authenticates webhooks by signature, not bearer token, and its
+	// payloads can exceed the 1 MiB API cap.
+	if r.Method == http.MethodPost && r.URL.Path == webhookPath {
+		s.webhook(w, r)
+		return
 	}
 	if r.ContentLength > maxBody {
 		writeErr(w, http.StatusRequestEntityTooLarge, "request body over 1 MiB")

@@ -1,11 +1,20 @@
 package api
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -296,5 +305,269 @@ func TestInstallationAssign(t *testing.T) {
 	}
 	if es[1].Action != "github:assign" || es[1].Target != "installation=7 account=a team="+f.teamB+" previous=default" || es[1].Actor != f.tokAID {
 		t.Fatalf("assign audit = %+v", es[1])
+	}
+}
+
+// hookFixture is a server with a stored App, a linked repo (id 100, octo/app,
+// installation 42, project alpha) and a recording Enqueue.
+type hookFixture struct {
+	fixture
+	gh     *githubtest.Server
+	queued []github.Event
+	full   bool // Enqueue answers false
+}
+
+func newHookFixture(t *testing.T) *hookFixture {
+	t.Helper()
+	h := &hookFixture{fixture: setup(t), gh: githubtest.New(t)}
+	conv, err := h.gh.Client().ConvertManifest(context.Background(), "code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.st.SaveGitHubApp(h.d.Key, conv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.st.LinkRepo(store.DefaultTeam, h.a.ID, github.Repo{ID: 100, Owner: "octo", Name: "app", Installation: 42}, true); err != nil {
+		t.Fatal(err)
+	}
+	h.s.Enqueue = func(ev github.Event) bool {
+		if h.full {
+			return false
+		}
+		h.queued = append(h.queued, ev)
+		return true
+	}
+	return h
+}
+
+type hook struct {
+	remote, event, delivery, sig, target, auth string
+	body                                       []byte
+	r                                          io.Reader // overrides body; ContentLength unknown
+}
+
+var deliveryN int
+
+// newDelivery returns a fresh GUID shaped delivery id.
+func newDelivery() string {
+	deliveryN++
+	return fmt.Sprintf("00000000-0000-0000-0000-%012d", deliveryN)
+}
+
+func pushBody(inst int64, sha string) []byte {
+	return fmt.Appendf(nil, `{"ref":"refs/heads/main","after":%q,"deleted":false,"repository":{"id":100,"full_name":"octo/app"},"sender":{"login":"alice"},"installation":{"id":%d}}`, sha, inst)
+}
+
+// send posts h, filling a valid signature, target, event and delivery
+// unless set ("-" means leave the header out).
+func (f *hookFixture) send(t *testing.T, h hook) *httptest.ResponseRecorder {
+	t.Helper()
+	if h.body == nil && h.r == nil {
+		h.body = pushBody(42, strings.Repeat("a", 40))
+	}
+	def := func(v *string, d string) {
+		switch *v {
+		case "":
+			*v = d
+		case "-":
+			*v = ""
+		}
+	}
+	def(&h.remote, "192.0.2.9:1234")
+	def(&h.event, "push")
+	def(&h.delivery, newDelivery())
+	def(&h.sig, f.gh.Sign(h.body))
+	def(&h.target, strconv.FormatInt(f.gh.AppID, 10))
+	var r *http.Request
+	if h.r != nil {
+		r = httptest.NewRequest("POST", "/api/github/webhook", h.r)
+		r.ContentLength = -1
+	} else {
+		r = httptest.NewRequest("POST", "/api/github/webhook", bytes.NewReader(h.body))
+	}
+	r.RemoteAddr = h.remote
+	set := func(k, v string) {
+		if v != "" {
+			r.Header.Set(k, v)
+		}
+	}
+	set("X-GitHub-Event", h.event)
+	set("X-GitHub-Delivery", h.delivery)
+	set("X-Hub-Signature-256", h.sig)
+	set("X-GitHub-Hook-Installation-Target-Type", "integration")
+	set("X-GitHub-Hook-Installation-Target-ID", h.target)
+	set("Authorization", h.auth)
+	w := httptest.NewRecorder()
+	f.s.ServeHTTP(w, r)
+	return w
+}
+
+// capReader yields zeros and fails the test if more than limit bytes are read.
+type capReader struct {
+	t     *testing.T
+	n     int
+	limit int
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	if c.n >= c.limit {
+		c.t.Errorf("read past %d bytes", c.limit)
+		return 0, errors.New("read too far")
+	}
+	p = p[:min(len(p), c.limit-c.n)]
+	clear(p)
+	c.n += len(p)
+	return len(p), nil
+}
+
+func TestWebhookRoute(t *testing.T) {
+	f := newHookFixture(t)
+	dup := newDelivery()
+
+	w := f.send(t, hook{delivery: dup})
+	if w.Code != 202 || len(f.queued) != 1 {
+		t.Fatalf("valid push: %d %s, queued %d", w.Code, w.Body, len(f.queued))
+	}
+	if ev := f.queued[0]; ev.Kind != github.EventPush || ev.Delivery != dup || ev.RepoID != 100 || ev.Branch != "main" {
+		t.Fatalf("queued %+v", ev)
+	}
+	if w.Header().Get("X-Frame-Options") != "DENY" || w.Header().Get("Content-Security-Policy") == "" {
+		t.Fatalf("security headers missing: %v", w.Header())
+	}
+	if w := f.send(t, hook{delivery: dup}); w.Code != 200 || len(f.queued) != 1 {
+		t.Fatalf("duplicate delivery: %d, queued %d", w.Code, len(f.queued))
+	}
+
+	for name, h := range map[string]hook{
+		"unsigned":              {sig: "-"},
+		"sha1 only":             {sig: "sha1=0123456789abcdef0123456789abcdef01234567"},
+		"wrong secret":          {sig: "sha256=" + strings.Repeat("0", 64)},
+		"wrong target id":       {target: "999"},
+		"no target id":          {target: "-"},
+		"bad delivery id":       {delivery: "not-a-guid"},
+		"missing delivery id":   {delivery: "-"},
+		"unknown event":         {event: "issues"},
+		"tag push":              {body: []byte(`{"ref":"refs/tags/v1","after":"x","repository":{"id":100,"full_name":"octo/app"},"installation":{"id":42}}`)},
+		"malformed signed json": {body: []byte(`{"ref":`)},
+	} {
+		want := map[string]int{"unsigned": 401, "sha1 only": 401, "wrong secret": 401, "wrong target id": 401, "no target id": 401,
+			"bad delivery id": 400, "missing delivery id": 400, "unknown event": 202, "tag push": 202, "malformed signed json": 400}[name]
+		h.remote = "198.51.100.1:1" // keep the limiter of the main IP clean
+		if w := f.send(t, h); w.Code != want || len(f.queued) != 1 {
+			t.Errorf("%s: %d %s (want %d), queued %d", name, w.Code, w.Body, want, len(f.queued))
+		}
+	}
+
+	// Content-Length over the cap is refused before reading.
+	big := make([]byte, github.MaxWebhookBody+1)
+	if w := f.send(t, hook{body: big, sig: "sha256=00"}); w.Code != 413 {
+		t.Fatalf("6 MiB body: %d", w.Code)
+	}
+	// Unknown length: the read stops at the cap.
+	cr := &capReader{t: t, limit: github.MaxWebhookBody + 1}
+	if w := f.send(t, hook{r: io.MultiReader(cr, strings.NewReader(strings.Repeat("x", 1<<20))), sig: "sha256=00"}); w.Code != 413 {
+		t.Fatalf("streamed 6 MiB body: %d", w.Code)
+	}
+	// A signed body over the 1 MiB API cap but under 5 MiB is accepted.
+	mid := append(pushBody(42, strings.Repeat("c", 40)), bytes.Repeat([]byte(" "), 2<<20)...)
+	if w := f.send(t, hook{body: mid}); w.Code != 202 || len(f.queued) != 2 {
+		t.Fatalf("2 MiB push: %d %s", w.Code, w.Body)
+	}
+
+	// Queue full: 503, and a redelivery of the same id is then accepted.
+	f.full = true
+	again := newDelivery()
+	if w := f.send(t, hook{delivery: again}); w.Code != 503 {
+		t.Fatalf("queue full: %d", w.Code)
+	}
+	f.full = false
+	if w := f.send(t, hook{delivery: again}); w.Code != 202 || len(f.queued) != 3 {
+		t.Fatalf("redelivery after queue full: %d, queued %d", w.Code, len(f.queued))
+	}
+
+	// 11 bad signatures from one IP, then a valid delivery is limited.
+	for range 11 {
+		f.send(t, hook{remote: "203.0.113.5:1", sig: "sha256=" + strings.Repeat("0", 64)})
+	}
+	if w := f.send(t, hook{remote: "203.0.113.5:2"}); w.Code != 429 {
+		t.Fatalf("after 11 bad signatures: %d", w.Code)
+	}
+	if len(f.queued) != 3 {
+		t.Fatalf("queued %d", len(f.queued))
+	}
+}
+
+func TestWebhookUnavailable(t *testing.T) {
+	f := setup(t)
+	gh := githubtest.New(t)
+	h := &hookFixture{fixture: f, gh: gh}
+	f.s.Enqueue = func(github.Event) bool { t.Error("enqueued without an App"); return true }
+	if w := h.send(t, hook{}); w.Code != 503 {
+		t.Fatalf("no App: %d %s", w.Code, w.Body)
+	}
+	h = newHookFixture(t)
+	h.s.Enqueue = nil
+	if w := h.send(t, hook{}); w.Code != 503 {
+		t.Fatalf("no Enqueue: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestWebhookBeforeAuth(t *testing.T) {
+	f := newHookFixture(t)
+	if w := f.send(t, hook{}); w.Code != 202 {
+		t.Fatalf("no Authorization: %d %s", w.Code, w.Body)
+	}
+	// A valid token does not stand in for the signature.
+	if w := f.send(t, hook{auth: "Bearer " + f.tokA, sig: "-"}); w.Code != 401 {
+		t.Fatalf("token without signature: %d", w.Code)
+	}
+	// Other methods on the path go through bearer auth and default deny.
+	if w := f.req(t, "GET", "/api/github/webhook", f.tokA, ""); w.Code != 403 {
+		t.Fatalf("GET with token: %d", w.Code)
+	}
+	if w := f.req(t, "GET", "/api/github/webhook", "", ""); w.Code != 401 {
+		t.Fatalf("GET without token: %d", w.Code)
+	}
+	if len(f.queued) != 1 {
+		t.Fatalf("queued %d", len(f.queued))
+	}
+}
+
+func TestWebhookInstallationState(t *testing.T) {
+	f := newHookFixture(t)
+	inst := func(action string) []byte {
+		return fmt.Appendf(nil, `{"action":%q,"installation":{"id":42},"sender":{"login":"octo"}}`, action)
+	}
+	if w := f.send(t, hook{event: "installation", body: inst("suspend")}); w.Code != 202 || len(f.queued) != 1 {
+		t.Fatalf("suspend: %d, queued %d", w.Code, len(f.queued))
+	}
+	// Pushes from a suspended installation are skipped.
+	if w := f.send(t, hook{}); w.Code != 202 || len(f.queued) != 1 {
+		t.Fatalf("push while suspended: %d, queued %d", w.Code, len(f.queued))
+	}
+	if w := f.send(t, hook{event: "installation", body: inst("unsuspend")}); w.Code != 202 || len(f.queued) != 2 {
+		t.Fatalf("unsuspend: %d, queued %d", w.Code, len(f.queued))
+	}
+	if w := f.send(t, hook{}); w.Code != 202 || len(f.queued) != 3 {
+		t.Fatalf("push after unsuspend: %d, queued %d", w.Code, len(f.queued))
+	}
+
+	// The repo moved to installation 43 of the same team: the link follows.
+	if _, _, err := f.st.AssignInstallation(43, store.DefaultTeam, "octo2"); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.send(t, hook{body: pushBody(43, strings.Repeat("b", 40))}); w.Code != 202 {
+		t.Fatalf("push from 43: %d", w.Code)
+	}
+	if p, err := f.st.ProjectByRepo(100); err != nil || p.InstallationID != 43 {
+		t.Fatalf("installation not refreshed: %+v %v", p, err)
+	}
+	// Another team's installation never takes the link.
+	if _, _, err := f.st.AssignInstallation(44, f.teamB, "evil"); err != nil {
+		t.Fatal(err)
+	}
+	f.send(t, hook{body: pushBody(44, strings.Repeat("c", 40))})
+	if p, err := f.st.ProjectByRepo(100); err != nil || p.InstallationID != 43 {
+		t.Fatalf("other team's installation took the link: %+v %v", p, err)
 	}
 }

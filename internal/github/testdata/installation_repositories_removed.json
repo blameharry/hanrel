@@ -1,0 +1,1 @@
+{"action": "removed", "installation": {"id": 42, "account": {"login": "octo", "id": 1}}, "repository_selection": "selected", "repositories_added": [], "repositories_removed": [{"id": 100, "name": "app", "full_name": "octo/app", "private": true}, {"id": 101, "name": "lib", "full_name": "octo/lib", "private": false}], "sender": {"login": "alice", "id": 7, "type": "User"}}

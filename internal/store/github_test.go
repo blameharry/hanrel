@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/github"
 )
@@ -110,4 +111,59 @@ func testPEM(t *testing.T) string {
 	k, err := rsa.GenerateKey(rand.Reader, 2048)
 	require(t, err == nil, "key: %v", err)
 	return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}))
+}
+
+func TestDeliveries(t *testing.T) {
+	s, _ := open(t)
+	const id = "72d3162e-cc78-11e3-81ab-4c9367dc0958"
+	fresh, err := s.RecordDelivery(id)
+	require(t, err == nil && fresh, "first: %v %v", fresh, err)
+	fresh, err = s.RecordDelivery(id)
+	require(t, err == nil && !fresh, "duplicate must not be fresh: %v %v", fresh, err)
+	require(t, s.ForgetDelivery(id) == nil, "forget")
+	fresh, err = s.RecordDelivery(id)
+	require(t, err == nil && fresh, "after forget: %v %v", fresh, err)
+	require(t, s.PruneDeliveries(time.Now().Add(-time.Hour)) == nil, "prune old")
+	fresh, _ = s.RecordDelivery(id)
+	require(t, !fresh, "a recent delivery must survive pruning")
+	require(t, s.PruneDeliveries(time.Now().Add(time.Second)) == nil, "prune all")
+	fresh, _ = s.RecordDelivery(id)
+	require(t, fresh, "a pruned delivery is fresh again")
+}
+
+func TestRefreshRepoInstallation(t *testing.T) {
+	s, _ := open(t)
+	teamB, err := s.CreateTeam("b")
+	require(t, err == nil, "team: %v", err)
+	_, err = s.CreateProject(Project{TeamID: DefaultTeam, Name: "a1", RepoURL: "https://github.com/acme/web"})
+	require(t, err == nil, "project: %v", err)
+	_, err = s.LinkRepo(DefaultTeam, "a1", github.Repo{ID: 42, Owner: "acme", Name: "web", Installation: 7}, true)
+	require(t, err == nil, "link: %v", err)
+	_, _, err = s.AssignInstallation(8, DefaultTeam, "acme2")
+	require(t, err == nil, "assign 8: %v", err)
+	_, _, err = s.AssignInstallation(9, teamB, "evil")
+	require(t, err == nil, "assign 9: %v", err)
+	inst := func() (int64, string) {
+		p, err := s.ProjectByRepo(42)
+		require(t, err == nil, "by repo: %v", err)
+		return p.InstallationID, p.GitHubRepo
+	}
+
+	// Moved to another installation of the same team: follow it, and the rename.
+	sus, err := s.RefreshRepoInstallation(42, 8, "acme2/web")
+	require(t, err == nil && !sus, "refresh: %v %v", sus, err)
+	id, name := inst()
+	require(t, id == 8 && name == "acme2/web", "after move: %d %s", id, name)
+
+	// Another team's installation or an unbound one never takes the link.
+	for _, other := range []int64{9, 10} {
+		_, err = s.RefreshRepoInstallation(42, other, "evil/web")
+		require(t, err == nil, "refresh %d: %v", other, err)
+		id, name = inst()
+		require(t, id == 8 && name == "acme2/web", "installation %d took the link: %d %s", other, id, name)
+	}
+
+	require(t, s.SetInstallationSuspended(8, true) == nil, "suspend")
+	sus, err = s.RefreshRepoInstallation(42, 8, "acme2/web")
+	require(t, err == nil && sus, "suspended must be reported: %v %v", sus, err)
 }

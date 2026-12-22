@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/secrets"
@@ -154,4 +155,50 @@ func (s *Store) ProjectByRepo(repoID int64) (Project, error) {
 // SetInstallationSuspended records an installation suspended or not.
 func (s *Store) SetInstallationSuspended(id int64, on bool) error {
 	return mustAffect(s.db.Exec(`UPDATE github_installations SET suspended = ? WHERE id = ?`, on, id))
+}
+
+// RecordDelivery records a webhook delivery id; fresh is false if it was
+// already recorded.
+func (s *Store) RecordDelivery(id string) (fresh bool, err error) {
+	res, err := s.db.Exec(`INSERT INTO github_deliveries (id, received_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING`, id, now())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ForgetDelivery drops a recorded delivery id, so a redelivery of an event
+// that could not be queued is processed.
+func (s *Store) ForgetDelivery(id string) error {
+	_, err := s.db.Exec(`DELETE FROM github_deliveries WHERE id = ?`, id)
+	return err
+}
+
+// PruneDeliveries drops delivery ids received before before.
+func (s *Store) PruneDeliveries(before time.Time) error {
+	_, err := s.db.Exec(`DELETE FROM github_deliveries WHERE received_at < ?`, before.UnixNano())
+	return err
+}
+
+// RefreshRepoInstallation applies an event's installation id and owner/name
+// to the project linked to repoID (a repo can move between installations or
+// be renamed). The installation id moves only to an installation bound to
+// the project's own team; any other installation leaves the link alone, so
+// its tokens never reach another team's project. It reports whether
+// installation is recorded suspended.
+func (s *Store) RefreshRepoInstallation(repoID, installation int64, repo string) (suspended bool, err error) {
+	if repoID <= 0 || installation <= 0 {
+		return false, errors.New("refresh repo installation: repo and installation ids are required")
+	}
+	if _, err := s.db.Exec(`UPDATE projects SET installation_id = ?, github_repo = ?
+		WHERE github_repo_id = ? AND team_id = (SELECT team_id FROM github_installations WHERE id = ?)`,
+		installation, repo, repoID, installation); err != nil {
+		return false, err
+	}
+	err = s.db.QueryRow(`SELECT suspended FROM github_installations WHERE id = ?`, installation).Scan(&suspended)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return suspended, err
 }
