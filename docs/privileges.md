@@ -124,7 +124,10 @@ else on the host except what Docker itself stores for the `hanrel` user.
 BuildKit's cache is shared by every build on the box. hanrel keeps the
 builds it generates (the Next.js and static templates and Railpack plans)
 apart with a per-project cache key: the first 32 hex characters of
-HMAC-SHA256(master key, "hanrel-cache-key\0" + project ID). It names every
+HMAC-SHA256(K, "hanrel-cache-key\0" + project ID), where K is derived from
+the master key with HKDF-SHA256 (info `hanrel cache key v1`; the build
+env hash uses its own subkey, and the master key itself is only the
+AES-256-GCM key). It names every
 cache mount hanrel's templates and Railpack plans use, and it is set in every
 build step's environment (`HANREL_CACHE_KEY`), so two projects with identical
 inputs never share a layer either. A repo Dockerfile or `railpack.json` can

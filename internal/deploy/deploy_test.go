@@ -1,7 +1,9 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -633,9 +635,35 @@ func TestSecretsHash(t *testing.T) {
 	if secretsHash([]byte("another key, another key, another"), "p_1", env) == h {
 		t.Error("same hash under two keys")
 	}
-	plain := sha256.Sum256([]byte("hanrel-secrets-hash\x00p_1A\x001\x00B\x002\x00C\x003\x00"))
+	msg := "hanrel-secrets-hash\x00p_1A\x001\x00B\x002\x00C\x003\x00"
+	plain := sha256.Sum256([]byte(msg))
 	if h == hex.EncodeToString(plain[:]) {
 		t.Error("hash is a plain sha256, want an HMAC")
+	}
+	if h == hmacHex(key, msg) {
+		t.Error("hash is an HMAC under the master key itself, want an HKDF subkey")
+	}
+	if h != hmacHex(subkey(key, "hanrel secrets hash v1"), msg) {
+		t.Error("hash is not an HMAC under the secrets subkey")
+	}
+}
+
+func hmacHex(key []byte, msg string) string {
+	m := hmac.New(sha256.New, key)
+	_, _ = m.Write([]byte(msg))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// The two HMAC subkeys differ from each other and from the master key, which
+// stays the AES-GCM key.
+func TestSubkeys(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	c, s := subkey(key, "hanrel cache key v1"), subkey(key, "hanrel secrets hash v1")
+	if len(c) != 32 || len(s) != 32 || bytes.Equal(c, s) || bytes.Equal(c, key) || bytes.Equal(s, key) {
+		t.Fatalf("subkeys cache=%x secrets=%x master=%x", c, s, key)
+	}
+	if got := cacheKey(key, "proj-a"); got != hmacHex(c, "hanrel-cache-key\x00proj-a")[:32] || got == hmacHex(key, "hanrel-cache-key\x00proj-a")[:32] {
+		t.Fatalf("cache key %q is not an HMAC under the cache subkey", got)
 	}
 }
 

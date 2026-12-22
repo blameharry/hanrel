@@ -4,6 +4,7 @@ package deploy
 
 import (
 	"context"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -288,22 +289,33 @@ func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy,
 	return res, errors.Join(err, w.Close(), f.Close())
 }
 
+// subkey derives a 32-byte HMAC key from the master key with HKDF-SHA256, one
+// per use (info), so the AES-GCM master key is never used as an HMAC key and
+// the two HMACs never share a key.
+func subkey(key []byte, info string) []byte {
+	k, err := hkdf.Key(sha256.New, key, nil, info, 32)
+	if err != nil {
+		panic(err) // only for a keyLength past 255*32
+	}
+	return k
+}
+
 // cacheKey names a project's build caches and layers: the first 32 hex chars
-// of HMAC-SHA256(master key, "hanrel-cache-key\x00" + project ID). Any repo
+// of HMAC-SHA256(cache subkey, "hanrel-cache-key\x00" + project ID). Any repo
 // Dockerfile or railpack.json can name an arbitrary cache mount id or layer
 // variable, so cross-project cache isolation rests on this value being
 // unguessable to other tenants; a plain project ID is not.
 func cacheKey(key []byte, projectID string) string {
-	m := hmac.New(sha256.New, key)
+	m := hmac.New(sha256.New, subkey(key, "hanrel cache key v1"))
 	_, _ = io.WriteString(m, "hanrel-cache-key\x00"+projectID) // hash writes never fail
 	return hex.EncodeToString(m.Sum(nil))[:32]
 }
 
 // secretsHash is the layer invalidation value for a build's env: hex
-// HMAC-SHA256 under key, never a plain hash, so it says nothing about the
-// values to anyone without the master key.
+// HMAC-SHA256 under a subkey of the master key, never a plain hash, so it
+// says nothing about the values to anyone without the master key.
 func secretsHash(key []byte, projectID string, env map[string]string) string {
-	m := hmac.New(sha256.New, key)
+	m := hmac.New(sha256.New, subkey(key, "hanrel secrets hash v1"))
 	_, _ = io.WriteString(m, "hanrel-secrets-hash\x00"+projectID) // hash writes never fail
 	for _, k := range slices.Sorted(maps.Keys(env)) {
 		_, _ = io.WriteString(m, k+"\x00"+env[k]+"\x00")
