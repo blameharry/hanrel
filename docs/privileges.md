@@ -121,7 +121,8 @@ else on the host except what Docker itself stores for the `hanrel` user.
 
 ## Build cache isolation
 
-BuildKit's cache is shared by every build on the box. hanrel keeps projects
+BuildKit's cache is shared by every build on the box. hanrel keeps the
+builds it generates (the Next.js and static templates and Railpack plans)
 apart with a per-project cache key: the first 32 hex characters of
 HMAC-SHA256(master key, "hanrel-cache-key\0" + project ID). It names every
 cache mount hanrel's templates and Railpack plans use, and it is set in every
@@ -131,6 +132,18 @@ name any cache mount id or variable it likes, so this isolation rests on the
 key being unguessable to other tenants: it is derived from the master key and
 never shown to users. It is not a secret in the image sense (it ends up in the
 image environment of its own project).
+
+**Repo Dockerfiles are not isolated.** A repo `Dockerfile` is built as is,
+with no key injected, and it can name any cache mount id; a cache mount
+without an `id` uses its target path as the id. So every
+`RUN --mount=type=cache` in a repo Dockerfile build shares that mount with
+every other project on the box that uses the same id or target (for example
+`/root/.cache/go-build`, `/root/.cache/pip`, `/var/cache/apt`): one tenant
+can write into a cache another tenant's Dockerfile build then reads, and so
+put its code into the other project's image. Only hanrel's generated builds
+are isolated. Until a later phase gives each project its own BuildKit
+instance or rewrites Dockerfile cache mounts, run repo Dockerfiles that use
+cache mounts only for projects that trust each other.
 
 ## Railpack planner
 

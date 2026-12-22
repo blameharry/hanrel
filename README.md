@@ -119,7 +119,8 @@ Static site and SPA notes:
 - A repo is a static site when it is one of: Vite or Create React App (`vite` or `react-scripts` in `package.json`) with a `build` script; Next.js with `output: "export"` in `next.config.*`; or no `package.json` but an `index.html` at the root (and no marker of another language, such as `go.mod` or `requirements.txt`).
 - With a build, hanrel installs and runs `build` like the Next.js template (same per project caches, env only as BuildKit secrets, never seen by the install), then serves the first of `out`, `dist` or `build` that exists. If none exists the build fails. A plain `index.html` repo is served as is, with no build.
 - The image is `nginx-unprivileged` running as a non-root user, listening on `$PORT`. A path that is not a file falls back to `/index.html`, so client side routes work.
-- Dotfiles and dot directories (`.env`, `.git`, anything starting with `.`) are never served (404), symlinks are never followed, and `.git` is never copied into the image.
+- Project env vars the bundler inlines end up in the public files: Vite inlines `VITE_*` and Create React App `REACT_APP_*` (and any value your build config copies in), so anyone who loads the site can read them. Never give a static project a secret under those names.
+- Dotfiles and dot directories (`.env`, `.git`, anything starting with `.`) are never served (404) and symlinks are never followed. `.git` is left out of the image unless your own `.dockerignore` re-adds it (`!.git`); even then nginx never serves it.
 
 Railpack notes:
 
@@ -151,9 +152,10 @@ cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run TestWar
 
 Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run TestWarmNextDeploy -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run TestWarmNextDeploy` with a `GOOS=linux` binary. The CI `bench` job runs it on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
 
-## Known limitations (Phase 1)
+## Known limitations
 
 - Repos must be public `https://` URLs. No credentials are supported, and URLs with userinfo are rejected.
 - On Linux, `DOCKER_HOST` must point at the rootless daemon's socket (for example `unix://$XDG_RUNTIME_DIR/docker.sock`).
-- Build steps and app containers can still reach cloud metadata (`169.254.169.254`) and private networks until the Phase 2 egress policy. Do not run hanrel on a cloud VM whose metadata service grants real credentials.
+- Build cache mounts in a repo `Dockerfile` are shared by every project on the box: a Dockerfile can name any cache mount id, and a mount without one uses its target path (`/root/.cache/go-build`, `/root/.cache/pip`), so one project can write into a cache another project's Dockerfile build reads. hanrel's own builds (Next.js, static, Railpack) are isolated by an unguessable per-project key. Use cache mounts in repo Dockerfiles only among projects that trust each other (see `docs/privileges.md`, Build cache isolation).
+- The egress policy (public internet only for builds and containers) needs Linux with rootless Docker and the files in `install/egress/`; there serve refuses to start without it. On a rootful daemon (`--allow-rootful`, CI only) and on dev Macs it is not enforced and serve logs `INSECURE EGRESS`: do not run hanrel that way on a cloud VM whose metadata service grants real credentials.
 - The bootstrap admin token is printed to stdout, so under systemd it is captured by journald, until the Phase 8 installer hands it over another way.
