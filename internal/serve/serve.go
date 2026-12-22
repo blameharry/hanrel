@@ -181,7 +181,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	ctrl := &ghsync.Controller{Store: st, Deployer: d, GitHub: gh, PreviewDomain: d.PreviewDomainName(), MaxBuilds: 2, MaxLive: 10, IdleStop: 7 * 24 * time.Hour}
 	d.Tokens = ctrl.Token
 
-	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA}
+	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA, APIHost: "api." + o.BaseDomain}
 	var certs *proxy.Certs
 	if o.TLS {
 		if dns != nil {
@@ -239,7 +239,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		}
 	}
 	if apiLn != nil {
-		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, o, certs) }()
+		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, certs) }()
 	}
 	slog.Info("hanrel serving", "api", apiAddrOf(apiLn, o.APIAddr), "http", pc.HTTPListener.Addr().String(), "https", o.HTTPSAddr, "tls", o.TLS)
 	var errs []error
@@ -331,8 +331,8 @@ type redactDNS struct {
 }
 
 func (r redactDNS) redact(err error) error {
-	if err == nil || r.token == "" {
-		return err
+	if err == nil || r.token == "" || !strings.Contains(err.Error(), r.token) {
+		return err // keeps the error chain
 	}
 	return errors.New(strings.ReplaceAll(err.Error(), r.token, "[redacted]"))
 }
@@ -512,38 +512,18 @@ func bootstrapToken(st *store.Store, out io.Writer) error {
 }
 
 // serveAPI serves h until ctx ends. With TLS (needed for a non loopback
-// address) it serves api.<base> from the "*.<base>" wildcard when certs has
-// one, and otherwise from its own ACME certificate, sharing the proxy's
-// certificate storage so the proxy's port 80 answers HTTP-01 challenges.
-func serveAPI(ctx context.Context, h http.Handler, ln net.Listener, o Options, certs *proxy.Certs) error {
+// address) it shares the proxy's certificates: api.<base> gets the
+// "*.<base>" wildcard when there is one, otherwise its own certificate on
+// demand, whose HTTP-01 challenge the proxy's port 80 answers.
+func serveAPI(ctx context.Context, h http.Handler, ln net.Listener, certs *proxy.Certs) error {
 	// No WriteTimeout: it would cut off log streams.
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	errc := make(chan error, 1)
-	switch {
-	case !o.TLS:
+	if certs != nil {
+		srv.TLSConfig = certs.TLSConfig()
+		go func() { errc <- srv.ServeTLS(ln, "", "") }()
+	} else {
 		go func() { errc <- srv.Serve(ln) }()
-	case certs != nil && certs.WildcardTLS() != nil:
-		srv.TLSConfig = certs.WildcardTLS()
-		go func() { errc <- srv.ServeTLS(ln, "", "") }()
-	default:
-		var cfg *certmagic.Config
-		cache := certmagic.NewCache(certmagic.CacheOptions{
-			GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) { return cfg, nil },
-		})
-		defer cache.Stop()
-		ca := o.CA
-		if ca == "" {
-			ca = certmagic.LetsEncryptProductionCA
-		}
-		cfg = certmagic.New(cache, certmagic.Config{Storage: &certmagic.FileStorage{Path: filepath.Join(o.DataDir, "certs")}})
-		cfg.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{CA: ca, Email: o.Email, Agreed: true})}
-		if err := cfg.ManageAsync(ctx, []string{"api." + o.BaseDomain}); err != nil {
-			_ = ln.Close()
-			return err
-		}
-		srv.TLSConfig = cfg.TLSConfig()
-		srv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, srv.TLSConfig.NextProtos...)
-		go func() { errc <- srv.ServeTLS(ln, "", "") }()
 	}
 	var err error
 	select {

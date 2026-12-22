@@ -516,7 +516,9 @@ one per deploy.
   `169.254.169.254`) are blocked, and git is pinned to the checked address.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
   On-demand issuance is default deny: only hosts with a live deployment get
-  one, never a name a wildcard covers and never a preview host.
+  one (or the API host), and never a preview host. Production and API hosts
+  under a wildcard use their own certificate only while no wildcard is
+  available.
 - **The Cloudflare API** (`api.cloudflare.com`) when a DNS provider is set,
   to create and delete `_acme-challenge` TXT records. See The Cloudflare DNS
   token below.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -299,4 +300,19 @@ func TestRedactDNSErrors(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	}
+	// An error without the token keeps its chain.
+	_, err := redactDNS{p: canceledDNS{}, token: "cf-secret-token"}.AppendRecords(context.Background(), "ex.com.", nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("chain lost: %v", err)
+	}
+}
+
+type canceledDNS struct{}
+
+func (canceledDNS) AppendRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	return nil, fmt.Errorf("append: %w", context.Canceled)
+}
+
+func (canceledDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	return nil, context.Canceled
 }

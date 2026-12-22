@@ -157,15 +157,20 @@ type Config struct {
 	// preview hosts are refused a certificate.
 	Wildcards []string
 	DNS       certmagic.DNSProvider
+	// APIHost (api.<base>) may get a certificate on demand, like a routed
+	// host, when no wildcard serves it.
+	APIHost string
 	// CA is the ACME directory; "" is Let's Encrypt production. Set by tests
 	// and for a staging run only.
 	CA string
 }
 
 // Certs holds the box's certificates. With a DNS provider the wildcards are
-// obtained by DNS-01 and serve every name they cover; every other allowed
-// host (routed and outside the wildcards: production hosts without DNS,
-// future custom domains) gets one on demand by HTTP-01.
+// obtained by DNS-01 and serve every name they cover. Every other allowed
+// host (routed, or the API host) gets one on demand by HTTP-01: hosts
+// outside the wildcards, and production and API hosts under one while no
+// wildcard certificate is available (first issuance, a bad token, a DNS
+// outage). Preview hosts are served only by a wildcard.
 type Certs struct {
 	cache     *certmagic.Cache
 	wild      *certmagic.Config // nil without DNS
@@ -229,8 +234,13 @@ func (m *Certs) Manage(ctx context.Context) error {
 // Stop ends certificate maintenance.
 func (m *Certs) Stop() { m.cache.Stop() }
 
-// TLSConfig is the proxy's: names a wildcard covers get only the wildcard,
-// every other name goes through on demand issuance (and its decision).
+// TLSConfig serves the proxy and the API. A name a wildcard covers gets the
+// wildcard certificate when there is one; otherwise a preview host gets
+// nothing and any other name goes through on demand issuance (and its
+// decision).
+// ponytail: a production host that fell back keeps its per-host
+// certificate renewed after the wildcard arrives (one HTTP-01 order per
+// host per renewal, as before this task).
 func (m *Certs) TLSConfig() *tls.Config {
 	tc := m.demand.TLSConfig()
 	tc.NextProtos = append([]string{"h2", "http/1.1"}, tc.NextProtos...)
@@ -239,30 +249,31 @@ func (m *Certs) TLSConfig() *tls.Config {
 	}
 	wild, demand := m.wild.TLSConfig(), tc.GetCertificate
 	tc.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		if covered(hello.ServerName, m.wildcards) {
-			return wild.GetCertificate(hello)
+		w := wildcardFor(hello.ServerName, m.wildcards)
+		if w == "" {
+			return demand(hello)
+		}
+		// Ask for the wildcard by its own name, so it wins over a per-host
+		// certificate left from a fallback.
+		wh := *hello
+		wh.ServerName = w
+		cert, err := wild.GetCertificate(&wh)
+		if err == nil || isPreviewHost(hello.ServerName) {
+			return cert, err
 		}
 		return demand(hello)
 	}
 	return tc
 }
 
-// WildcardTLS serves only the wildcard certificates, for the API host
-// (api.<base>, under "*.<base>"). It is nil without a DNS provider.
-func (m *Certs) WildcardTLS() *tls.Config {
-	if m.wild == nil {
-		return nil
-	}
-	tc := m.wild.TLSConfig()
-	tc.NextProtos = []string{"h2", "http/1.1"}
-	return tc
-}
-
-// covered reports whether one of wildcards ("*.<domain>") matches name:
-// exactly one non empty label in front of the domain.
-func covered(name string, wildcards []string) bool {
+// wildcardFor returns the one of wildcards ("*.<domain>") that matches
+// name, exactly one non empty label in front of the domain, or "".
+func wildcardFor(name string, wildcards []string) string {
 	label, rest, ok := strings.Cut(strings.TrimSuffix(normalize(name), "."), ".")
-	return ok && label != "" && slices.Contains(wildcards, "*."+rest)
+	if !ok || label == "" || !slices.Contains(wildcards, "*."+rest) {
+		return ""
+	}
+	return "*." + rest
 }
 
 // isPreviewHost reports whether host's first label has a preview form
@@ -272,17 +283,15 @@ func isPreviewHost(host string) bool {
 	return strings.Contains(label, "-git-") || strings.Contains(label, "-dpl-")
 }
 
-// decision is the on demand rule. Default deny: only routed hosts, never a
-// name a wildcard covers (the wildcard serves it), and never a preview host,
-// so previews cannot spend Let's Encrypt's per domain budget one host at a
-// time.
+// decision is the on demand rule. Default deny: only routed hosts and the
+// API host, and never a preview host, so previews cannot spend Let's
+// Encrypt's per domain budget one host at a time.
 func decision(r *Router, c Config) func(context.Context, string) error {
 	return func(_ context.Context, name string) error {
 		switch {
-		case c.DNS != nil && covered(name, c.Wildcards):
-			return errors.New("served by the wildcard certificate")
 		case isPreviewHost(name): // serve warns at startup when there is no DNS provider
 			return errors.New("preview hosts are served only by the wildcard certificate")
+		case c.APIHost != "" && normalize(name) == c.APIHost:
 		case !r.Has(name):
 			return errors.New("no deployment for host")
 		}

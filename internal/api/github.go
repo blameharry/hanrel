@@ -171,8 +171,10 @@ func (s *Server) setDNS(w http.ResponseWriter, r *http.Request, tok store.Token)
 		writeErr(w, http.StatusBadRequest, "provider: must be cloudflare")
 		return
 	}
-	if !printable(in.Token, 256) {
-		writeErr(w, http.StatusBadRequest, "token: required, at most 256 printable ASCII characters")
+	// At least 20: the log redactor skips very short values (Cloudflare
+	// tokens are 40).
+	if len(in.Token) < 20 || !printable(in.Token, 256) {
+		writeErr(w, http.StatusBadRequest, "token: 20 to 256 printable ASCII characters")
 		return
 	}
 	b, err := json.Marshal(in)

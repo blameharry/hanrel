@@ -912,10 +912,13 @@ func TestDNSSettingAPI(t *testing.T) {
 			t.Fatalf("non owner: %d %s", w.Code, w.Body)
 		}
 	}
+	// Every bad body that carries a token carries the real one, so a 400
+	// that echoes it fails here.
 	for _, bad := range []string{
-		`{"provider":"route53","token":"x"}`, `{"provider":"","token":"x"}`, `{"provider":"cloudflare","token":""}`,
-		`{"provider":"cloudflare","token":"a b"}`, `{"provider":"cloudflare","token":"` + strings.Repeat("a", 257) + `"}`,
-		`{"provider":"cloudflare","token":"x","extra":1}`, `{"provider":"cloudflare"}`,
+		`{"provider":"route53","token":"` + tok + `"}`, `{"provider":"","token":"` + tok + `"}`, `{"provider":"cloudflare","token":""}`,
+		`{"provider":"cloudflare","token":"` + tok[:19] + `"}`, `{"provider":"cloudflare","token":"cf-SECRET token-value"}`,
+		`{"provider":"cloudflare","token":"` + tok + strings.Repeat("a", 257-len(tok)) + `"}`,
+		`{"provider":"cloudflare","token":"` + tok + `","extra":1}`, `{"provider":"cloudflare","token":"` + tok + `"` + `,}`, `{"provider":"cloudflare"}`,
 	} {
 		if w := f.req(t, "PUT", "/api/settings/dns", f.tokA, bad); w.Code != 400 || strings.Contains(w.Body.String(), "SECRET") {
 			t.Errorf("%s: %d %s", bad, w.Code, w.Body)
