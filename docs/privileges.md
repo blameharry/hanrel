@@ -243,7 +243,7 @@ Every refusal jumps to one `deny` chain: TCP gets a reset, so the caller
 fails at once (an ICMP error is a soft error to a connecting TCP socket, which
 retries the SYN), everything else `icmpx admin-prohibited`. Never `drop`.
 `@optin` is runtime only and is empty after every docker restart, which fails
-closed; hanrel serve fills it again at its next sync (below). (The chains are not named `fwd` and `in`: `fwd` is an nft keyword.)
+closed; hanrel serve fills it again at its next sync, within 30 s (below). (The chains are not named `fwd` and `in`: `fwd` is an nft keyword.)
 
 The table is loaded before dockerd starts, by a wrapper the rootless docker
 service runs in place of dockerd, so a container restarted by
@@ -336,10 +336,13 @@ docker` reloads the table through the wrapper. On a rootful daemon
 `INSECURE EGRESS`.
 
 **Private egress opt-in.** Right after each check (startup, every build,
-every container start, every opt-in toggle) hanrel serve syncs `@optin` to the bridges of the
+every container start, every opt-in toggle, and every 30 s, which refills
+`@optin` after a docker restart) hanrel serve syncs `@optin` to the bridges of the
 projects that opted in (`hanrel project set NAME --private-egress=true`):
 the interface of the project network `hanrel-<name>`, `br-` plus the first
-12 hex of its Docker network ID. It adds and removes only names matching
+12 hex of its Docker network ID (each network inspect limited to 30 s; a
+project whose inspect fails is logged and left out, so its opt-in stays off
+while the sync goes on for the rest). It adds and removes only names matching
 `^br-[0-9a-f]{12}$`, one `nft add element` or `nft destroy element` per
 name (both idempotent; `destroy` needs nft 1.0.8 and Linux 6.3, which
 Ubuntu 24.04 has), with the same `nsenter` and `nft` exec as the check, and

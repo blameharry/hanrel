@@ -3,11 +3,15 @@ package serve
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
 
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/store"
@@ -143,4 +147,41 @@ func TestEgressModes(t *testing.T) {
 			t.Errorf("%+v: warning %q", c, warn)
 		}
 	}
+}
+
+// One project's failing network inspect skips only its bridge; a missing
+// network is skipped quietly; each inspect gets its own deadline.
+func TestOptInBridges(t *testing.T) {
+	ps := []store.Project{{Name: "ok"}, {Name: "gone"}, {Name: "broken"}, {Name: "ok2"}}
+	bridge := func(ctx context.Context, network string) (string, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Errorf("%s: inspect without a deadline", network)
+		}
+		switch network {
+		case "hanrel-gone":
+			return "", cerrdefs.ErrNotFound
+		case "hanrel-broken":
+			return "", errors.New("daemon error")
+		}
+		return "br-" + network, nil
+	}
+	got := optInBridges(context.Background(), ps, bridge)
+	if want := []string{"br-hanrel-ok", "br-hanrel-ok2"}; !slices.Equal(got, want) {
+		t.Fatalf("bridges %v, want %v", got, want)
+	}
+}
+
+func TestEgressResync(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := make(chan struct{}, 10)
+	done := make(chan struct{})
+	go func() {
+		egressResync(ctx, func(context.Context) error { calls <- struct{}{}; return errors.New("not loaded") }, time.Millisecond)
+		close(done)
+	}()
+	for range 3 {
+		<-calls // keeps going after a failed sync
+	}
+	cancel()
+	<-done
 }

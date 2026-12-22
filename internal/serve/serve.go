@@ -85,6 +85,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		if err := egressCheck(ctx); err != nil {
 			return fmt.Errorf("%w (see docs/privileges.md, Egress policy)", err)
 		}
+		go egressResync(ctx, egressCheck, 30*time.Second)
 	} else {
 		slog.Warn("INSECURE EGRESS: " + warn)
 	}
@@ -207,9 +208,9 @@ func runtimeCheck(goos string, rootless bool, seccomp string, allowRootful bool)
 
 // egressSync checks the egress table, then makes @optin hold the bridges
 // of every project that opted in to private ranges (a project whose network
-// does not exist yet has no bridge to add). It runs at startup and before
-// every build and container start, so a toggle takes effect at the next
-// deploy, rollback or restart.
+// does not exist yet has no bridge to add). It runs at startup, before
+// every build and container start, on every toggle and every 30 s
+// (egressResync, which refills @optin after a docker restart).
 // Syncs are serialized: concurrent deploys, rollbacks and toggles would
 // otherwise race on @optin, and a sync that read the store before a
 // revocation could add the bridge back after a later sync removed it.
@@ -225,18 +226,53 @@ func egressSync(ns egress.NS, st *store.Store, rt *runtime.Runtime) func(context
 		if err != nil {
 			return fmt.Errorf("egress opt-in: %w", err)
 		}
-		bridges := []string{}
-		for _, p := range ps {
-			b, err := rt.BridgeName(ctx, deploy.Network(p))
-			if cerrdefs.IsNotFound(err) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("egress opt-in: %w", err)
-			}
+		return ns.SyncOptIn(ctx, optInBridges(ctx, ps, rt.BridgeName))
+	}
+}
+
+// bridgeTimeout bounds one network inspect, so a hung dockerd cannot hold
+// the egress sync lock (and so every build and container start) forever.
+const bridgeTimeout = 30 * time.Second
+
+// optInBridges returns the bridges of the opted-in projects ps. A project
+// whose network does not exist yet has no bridge to add; one whose inspect
+// fails is logged and skipped, so its opt-in stays off (closed) without
+// failing the sync, and so every build and start on the box, for everyone.
+func optInBridges(ctx context.Context, ps []store.Project, bridge func(context.Context, string) (string, error)) []string {
+	bridges := []string{}
+	for _, p := range ps {
+		bctx, cancel := context.WithTimeout(ctx, bridgeTimeout)
+		b, err := bridge(bctx, deploy.Network(p))
+		cancel()
+		switch {
+		case cerrdefs.IsNotFound(err):
+		case err != nil:
+			slog.Warn("egress opt-in: skipping project, its private egress stays off until a later sync", "project", p.Name, "err", err)
+		default:
 			bridges = append(bridges, b)
 		}
-		return ns.SyncOptIn(ctx, bridges)
+	}
+	return bridges
+}
+
+// egressResync re-runs sync every interval until ctx ends, logging failures.
+// A docker restart empties @optin (fail closed); this refills it without
+// waiting for the next deploy, toggle or serve restart.
+// ponytail: a 30 s poll, so an opted-in app can lose private egress for up
+// to 30 s after a docker restart; watch the docker events stream if that
+// matters.
+func egressResync(ctx context.Context, sync func(context.Context) error, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := sync(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("egress resync", "err", err)
+			}
+		}
 	}
 }
 
