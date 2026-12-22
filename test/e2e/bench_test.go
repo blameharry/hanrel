@@ -9,6 +9,7 @@
 package e2e
 
 import (
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,7 +45,9 @@ func timedDeploy(t *testing.T, h harness, dataDir, want string) phases {
 	t.Helper()
 	var dep store.Deploy
 	start := time.Now()
-	h.call(t, "POST", "/api/projects/"+project+"/deploys", map[string]string{}, &dep)
+	if code := h.call(t, "POST", "/api/projects/"+project+"/deploys", map[string]string{}, &dep); code != http.StatusAccepted {
+		t.Fatalf("deploy POST: %d", code)
+	}
 	var p phases
 	logPath := deploy.BuildLogPath(dataDir, dep.ID)
 	deadline := start.Add(15 * time.Minute) // cold: base image pull, npm ci, next build
@@ -52,6 +55,10 @@ func timedDeploy(t *testing.T, h harness, dataDir, want string) phases {
 		now := time.Since(start)
 		if p.detected == 0 {
 			if b, _ := os.ReadFile(logPath); strings.Contains(string(b), "hanrel: detected") { //nolint:gosec // G304: serve's own log path for a store generated ID
+				// The bench times hanrel's Next.js template, not some other path.
+				if !strings.Contains(string(b), "hanrel: detected next") {
+					t.Fatalf("deploy %s did not take the Next.js template:\n%s", dep.ID, b)
+				}
 				p.detected = now
 			}
 		}
