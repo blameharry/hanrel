@@ -618,6 +618,13 @@ func railpackServes(t *testing.T, fixture, name string) {
 	dir := fixtureRepo(t, fixture)
 	emptyTmp(t)
 	b, rt := railpackBuilder(t)
+	// serve's layout: a WorkDir that does not exist yet, removed empty after.
+	b.WorkDir = filepath.Join(t.TempDir(), "builds")
+	t.Cleanup(func() {
+		if left, _ := os.ReadDir(b.WorkDir); len(left) != 0 {
+			t.Errorf("work dir not emptied: %v", left)
+		}
+	})
 	img := tag(t)
 	if log, err := buildRailpack(t, b, dir, img, "t-"+randHex(t)); err != nil {
 		t.Fatalf("Build: %v\n%s", err, log)

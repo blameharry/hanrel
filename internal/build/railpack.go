@@ -43,7 +43,7 @@ func (b *Builder) ensurePlanner(ctx context.Context, log io.Writer) error {
 		return err
 	}
 	_, _ = fmt.Fprintf(log, "hanrel: building the railpack planner image %s\n", plannerTag())
-	dir, err := os.MkdirTemp("", "hanrel-planner-")
+	dir, err := b.mkTemp("hanrel-planner-")
 	if err != nil {
 		return err
 	}

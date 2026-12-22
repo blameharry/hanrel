@@ -63,6 +63,10 @@ type Builder struct {
 	Resolve    validate.Resolver
 	AllowLocal bool
 	Runtime    *runtime.Runtime // nil: Railpack repos fail with ErrNoBuildPlan
+	// WorkDir holds each build's temp dir (serve: <data dir>/builds, 0700).
+	// It must be a path rootless dockerd sees too: the planner bind-mounts the
+	// checkout, so a PrivateTmp /tmp would not work. Empty: os.TempDir (tests).
+	WorkDir string
 
 	plannerMu sync.Mutex // one planner image build at a time
 }
@@ -102,7 +106,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		log = io.Discard
 	}
 
-	tmp, err := os.MkdirTemp("", "hanrel-build-")
+	tmp, err := b.mkTemp("hanrel-build-")
 	if err != nil {
 		return Result{}, err
 	}
@@ -183,6 +187,16 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: strings.TrimSpace(head.String())}, nil
+}
+
+// mkTemp makes a fresh 0700 temp dir under WorkDir (created 0700 if missing).
+func (b *Builder) mkTemp(pattern string) (string, error) {
+	if b.WorkDir != "" {
+		if err := os.MkdirAll(b.WorkDir, 0o700); err != nil {
+			return "", err
+		}
+	}
+	return os.MkdirTemp(b.WorkDir, pattern)
 }
 
 // buildxArgs is the one docker argv every path uses. Env reaches the build

@@ -25,8 +25,8 @@ PrivateTmp=true
 ```
 
 The bounding set limits the process to this one capability. `PrivateTmp=true`
-gives hanrel its own `/tmp`, invisible to unprivileged host processes (see
-build checkouts below).
+gives hanrel its own `/tmp`, invisible to unprivileged host processes. hanrel
+keeps no build files there (see build checkouts below).
 
 ## The rootless Docker socket
 
@@ -95,6 +95,7 @@ setuid helpers the daemon needs.
 
 Owned by `hanrel`, mode 0700, created on first start. It holds:
 
+- `builds/` (0700): one temp directory per running build, removed when it ends
 - the SQLite database (mode 0600): projects, deploys, sealed env values,
   token hashes, and the append-only audit log
 - the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if
@@ -106,9 +107,14 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
 
 ## Build checkouts
 
-Each build clones the project repo into a fresh temporary directory. Under the
-systemd unit above that is hanrel's private `/tmp` (`PrivateTmp=true`), not the
-host's shared `/tmp`. The checkout is removed after each build.
+Each build clones the project repo into a fresh 0700 temporary directory under
+`<data dir>/builds` (created 0700 on first use), never `/tmp`. The data
+directory is 0700 and owned by `hanrel`, so the checkout is private to the
+`hanrel` uid. It cannot live in `/tmp`: under the unit's `PrivateTmp=true` that
+is a mount namespace only hanrel serve sees, and the Railpack planner
+bind-mounts the checkout through rootless dockerd, which runs in a different
+mount namespace. The temp directory (checkout, secret files, generated files,
+planner output) is removed after each build, on every path.
 
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
