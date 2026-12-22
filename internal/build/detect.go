@@ -63,10 +63,11 @@ var (
 
 // Detect decides how to build the checkout at dir. dir is attacker-controlled:
 // every file is Lstat'ed, symlinks and non-regular files count as absent
-// (except a symlinked Dockerfile or .dockerignore, which is an error), and
+// (except a symlinked Dockerfile, .dockerignore or Dockerfile.dockerignore,
+// which is an error: the docker CLI would follow it to a host file), and
 // every file read is size-capped.
 func Detect(dir string) (Detected, error) {
-	for _, name := range []string{"Dockerfile", ".dockerignore"} {
+	for _, name := range []string{"Dockerfile", ".dockerignore", "Dockerfile.dockerignore"} {
 		if fi, err := os.Lstat(filepath.Join(dir, name)); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
 			return Detected{}, fmt.Errorf("%w: %s: must be a regular file, not a symlink", validate.ErrInvalid, name)
 		}

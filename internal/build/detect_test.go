@@ -69,8 +69,11 @@ func TestDetect(t *testing.T) {
 }
 
 func TestDetectSymlinks(t *testing.T) {
-	for _, name := range []string{"Dockerfile", ".dockerignore"} {
-		dir := writeFiles(t, map[string]string{"index.html": "hi"})
+	for _, name := range []string{"Dockerfile", ".dockerignore", "Dockerfile.dockerignore"} {
+		dir := writeFiles(t, map[string]string{"index.html": "hi", "Dockerfile": "FROM scratch"})
+		if name == "Dockerfile" {
+			dir = writeFiles(t, map[string]string{"index.html": "hi"})
+		}
 		if err := os.Symlink("/etc/passwd", filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
