@@ -53,16 +53,49 @@ CREATE TABLE IF NOT EXISTS deploys (
   status       TEXT NOT NULL CHECK (status IN ('building', 'starting', 'live', 'failed', 'superseded')),
   error        TEXT NOT NULL DEFAULT '',
   env          TEXT NOT NULL DEFAULT '{}', -- JSON of key to sealed value; never plaintext
-  created_at   INTEGER NOT NULL
+  created_at   INTEGER NOT NULL,
+  preview_id   TEXT NOT NULL DEFAULT '' -- '' is production; migrate adds it to older databases
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);
 
+-- Older databases (no environment column) are rebuilt by migrate, their
+-- keys kept in production.
 CREATE TABLE IF NOT EXISTS env (
-  project_id TEXT NOT NULL REFERENCES projects(id),
-  key        TEXT NOT NULL,
-  sealed     BLOB NOT NULL,
-  PRIMARY KEY (project_id, key)
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
+  key         TEXT NOT NULL,
+  sealed      BLOB NOT NULL,
+  PRIMARY KEY (project_id, environment, key)
+);
+
+-- One preview per branch, or per pull request (fork = 1 for fork PRs).
+CREATE TABLE IF NOT EXISTS previews (
+  id           TEXT PRIMARY KEY,
+  project_id   TEXT NOT NULL REFERENCES projects(id),
+  branch       TEXT NOT NULL,
+  pr           INTEGER NOT NULL DEFAULT 0,
+  fork         INTEGER NOT NULL DEFAULT 0,
+  label        TEXT NOT NULL,
+  head_sha     TEXT NOT NULL DEFAULT '',
+  approved_sha TEXT NOT NULL DEFAULT '',
+  approved_by  TEXT NOT NULL DEFAULT '',
+  check_run_id INTEGER NOT NULL DEFAULT 0,
+  comment_id   INTEGER NOT NULL DEFAULT 0,
+  state        TEXT NOT NULL CHECK (state IN ('active', 'stopped', 'closed')),
+  last_push_at INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL,
+  UNIQUE (project_id, branch, pr, fork)
+);
+
+-- Every preview host ever handed out, by its first label (all live under the
+-- preview domain). A row is never updated or reassigned: a branch host
+-- belongs to its preview (deploy_id ''), a per-push host to its deploy.
+CREATE TABLE IF NOT EXISTS routes (
+  host       TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  preview_id TEXT NOT NULL DEFAULT '',
+  deploy_id  TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS tokens (

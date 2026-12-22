@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,15 +27,20 @@ const hsts = "max-age=31536000"
 // clientIPHeaders are stripped from every request (canonical header keys).
 var clientIPHeaders = map[string]bool{"Forwarded": true, "X-Real-Ip": true, "True-Client-Ip": true, "Cf-Connecting-Ip": true}
 
-// Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>").
+// RetiredBody is what a retired host answers, with 410 Gone.
+const RetiredBody = "This deploy was replaced. The branch URL serves the latest one."
+
+// Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>"),
+// or marks them retired.
 type Router struct {
-	mu     sync.RWMutex
-	routes map[string]string
-	rp     *httputil.ReverseProxy
+	mu      sync.RWMutex
+	routes  map[string]string
+	retired map[string]bool
+	rp      *httputil.ReverseProxy
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}}
+	r := &Router{routes: map[string]string{}, retired: map[string]bool{}}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
@@ -79,23 +85,50 @@ func normalize(host string) string {
 func (r *Router) Set(host, upstreamAddr string) {
 	r.mu.Lock()
 	r.routes[normalize(host)] = upstreamAddr
+	delete(r.retired, normalize(host))
+	r.mu.Unlock()
+}
+
+// SetRetired makes host answer 410 with RetiredBody and no upstream.
+// ponytail: per-push URLs of replaced deploys are retired, not served; Phase 6
+// wakes them from their kept image.
+func (r *Router) SetRetired(host string) {
+	r.mu.Lock()
+	delete(r.routes, normalize(host))
+	r.retired[normalize(host)] = true
 	r.mu.Unlock()
 }
 
 func (r *Router) Delete(host string) {
 	r.mu.Lock()
 	delete(r.routes, normalize(host))
+	delete(r.retired, normalize(host))
 	r.mu.Unlock()
 }
 
+// Has reports whether host is routed or retired: both are answered, so both
+// get a certificate.
 func (r *Router) Has(host string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	_, ok := r.routes[normalize(host)]
-	return ok
+	return ok || r.retired[normalize(host)]
+}
+
+func (r *Router) isRetired(host string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.retired[normalize(host)]
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if r.isRetired(req.Host) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusGone)
+		_, _ = io.WriteString(w, RetiredBody) // client went away; nothing to do
+		return
+	}
 	if !r.Has(req.Host) {
 		host := normalize(req.Host)
 		if len(host) > 253 {

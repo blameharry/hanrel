@@ -425,7 +425,11 @@ is the Layer 1 limit above.
   build step would share dockerd's namespace, past Layer 1). It sets
   `"userland-proxy": false` (published ports become DNAT flows, above). It also sets
   BuildKit garbage collection (`defaultKeepStorage` 20GB), the containerd
-  image store and the crun runtime.
+  image store and the crun runtime. It sets `"default-address-pools":
+  [{"base": "172.18.0.0/15", "size": 24}]`: every project has a bridge and
+  every project with previews a second one, and Docker's default pools run
+  out at about 30 networks. That is 512 `/24`s inside `172.16.0.0/12`,
+  which `@private4` already covers, so the table needs no change.
 
 - **`hanrel-egress.conf`** also sets
   `DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false`. Docker 29 detaches the
@@ -478,6 +482,16 @@ once, including connections they opened while opted in (a connection pool
 to a private database): the next packet a container sends on one is
 refused, TCP with a reset. If that sync fails the API says the setting is saved but not applied,
 and it applies at the next successful sync.
+
+**Previews never get private egress.** A project's preview containers run
+on its own preview bridge, `hanrel-<name>_pv`, never on the production
+network `hanrel-<name>`. The sync only ever adds production networks to
+`@optin`, and the `_` keeps a preview network name from equalling any
+project's production network (project names have no `_`), so preview
+containers always get the default deny for private ranges, whatever the
+project's opt-in. Preview builds never run in the team builder: same repo
+branches use the project's preview builder, fork pull requests a throwaway
+one per deploy.
 
 ## Outbound network
 

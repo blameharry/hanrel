@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -175,6 +176,9 @@ func cleanup(t *testing.T, dir, projectID string) {
 		_ = exec.Command("docker", "rmi", "-f", "hanrel/"+project+":"+d.ID).Run()
 	}
 	_ = exec.Command("docker", "network", "rm", "hanrel-"+project).Run()
+	_ = exec.Command("docker", "network", "rm", "hanrel-"+project+"_pv").Run()
+	_ = exec.Command("docker", "rm", "-f", "hanrel-bkp-"+projectID).Run()
+	_ = exec.Command("docker", "volume", "rm", "-f", "hanrel-bkp-"+projectID+"-state").Run()
 	_ = exec.Command("docker", "rm", "-f", teamBuilder).Run()
 	_ = exec.Command("docker", "volume", "rm", "-f", teamBuilder+"-state").Run()
 	if out, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=hanrel=1", "--filter", "network=hanrel-"+project).Output(); len(bytes.TrimSpace(out)) != 0 {
@@ -203,8 +207,8 @@ func (b *syncBuffer) String() string {
 // startServe runs serve.Run on dir with fresh loopback listeners, with the
 // --allow-rootful semantics (CI and Docker Desktop are rootful) and local
 // repo builds, and waits until the API answers. stop shuts it down and
-// returns Run's error.
-func startServe(t *testing.T, dir string) (h harness, out *syncBuffer, stop func() error) {
+// returns Run's error. onDeployer, if given, receives serve's deployer.
+func startServe(t *testing.T, dir string, onDeployer ...func(*deploy.Deployer)) (h harness, out *syncBuffer, stop func() error) {
 	t.Helper()
 	listen := func() net.Listener {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -223,6 +227,11 @@ func startServe(t *testing.T, dir string) (h harness, out *syncBuffer, stop func
 			AllowRootful: true, // what `hanrel serve --allow-rootful` sets
 			AllowLocal:   true, // test only: build from a local repo path
 			HTTPListener: httpLn, APIListener: apiLn,
+			Deployer: func(d *deploy.Deployer) {
+				for _, f := range onDeployer {
+					f(d)
+				}
+			},
 		}, out)
 	}()
 	stopped := false

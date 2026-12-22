@@ -50,6 +50,9 @@ type Options struct {
 	// GitHubAPI replaces api.github.com (its BaseURL and HTTP client are
 	// used), for tests against githubtest.
 	GitHubAPI *github.Client
+	// Deployer, when set, is called with serve's deployer before Restore,
+	// so a test can drive deploys (previews) no API route starts yet.
+	Deployer func(*deploy.Deployer)
 }
 
 // Run serves until ctx ends or a server fails. The proxy listens before
@@ -145,6 +148,9 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 			_ = pc.HTTPListener.Close()
 			return err
 		}
+	}
+	if o.Deployer != nil {
+		o.Deployer(d)
 	}
 	errc := make(chan error, 2)
 	go func() { errc <- proxy.Serve(ctx, router, pc) }()

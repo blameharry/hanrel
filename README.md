@@ -41,8 +41,9 @@ The client commands live in the same binary. They read `HANREL_URL` (default `ht
 export HANREL_TOKEN=<admin token>
 hanrel project create myapp --repo https://github.com/you/myapp.git [--branch main] [--port 3000]
 hanrel project list
-hanrel project set myapp --private-egress=true|false
+hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false]
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
+printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # the preview environment
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
 hanrel logs DEPLOY_ID [--build] [-f]
@@ -187,6 +188,10 @@ Previews live under the preview domain, one DNS label per host:
 - Branch: `<project>-git-<branch>`, when the branch is already a lowercase label of `[a-z0-9-]` that fits. Any other branch becomes `<project>-git-<slug>-<h6>`: the slug is the branch lowercased with every run outside `[a-z0-9]` turned into one `-`, truncated to fit, and `h6` is the first 6 hex of the branch's SHA-256. Branches named `pr-<n>`, and branches that already end in 6 hex characters, always take the hashed form, so no branch can claim a pull request's or another branch's host.
 - Pull request: `<project>-git-pr-<n>`.
 - Deploy: `<project>-dpl-<10 base32 characters of the deploy ID's SHA-256>`.
+
+A branch URL always serves the newest deploy of that branch. A per-push (deploy) URL serves exactly that deploy and never other code: once a newer push to the same branch is live, the older per-push URL answers `410 Gone` with `This deploy was replaced. The branch URL serves the latest one.` The images of a preview's last 3 deploys are kept. A host, once handed to a branch, pull request or deploy, is never given to anything else: a branch whose label collides with another (or with a project's own name) gets no preview.
+
+Env has two environments. Production deploys get `production` (the default for `hanrel env set` and `PUT /api/projects/{name}/env/{key}`); previews get `preview` only (`hanrel env set NAME KEY --preview`, or `?environment=preview`), never a production value. Fork pull request previews get no env at all unless the project opts in with `hanrel project set NAME --fork-preview-env=true` (`PATCH /api/projects/{name}` `{"forkPreviewEnv": true}`, audited), which warns that code from forks will see the preview env vars. Previews run on their own network, `hanrel-<project>_pv`, and never get private egress, even when the project has opted in.
 
 Reserved project names: besides `api`, a name may not contain `-git-` or `-dpl-`, may not end in `-git` or `-dpl`, and may not have `--` as characters 3 and 4 (`xn--` and the other reserved LDH labels). Preview URLs need names of at most 48 characters. Projects created before these rules keep working; serve logs a warning for each at startup. There is no rename yet: recreate such a project under a new name before using previews.
 

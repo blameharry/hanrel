@@ -32,12 +32,12 @@ const usage = `usage:
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
   hanrel project list
-  hanrel project set NAME --private-egress=true|false
+  hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]
   hanrel deploy NAME [--ref R] [--wait]
   hanrel deploys NAME
   hanrel rollback DEPLOY_ID
   hanrel logs DEPLOY_ID [--build] [-f]
-  hanrel env set NAME KEY [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
+  hanrel env set NAME KEY [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
   hanrel token create [--project NAME] --actions a,b [--ttl-days N]
   hanrel token revoke ID
   hanrel audit
@@ -294,19 +294,33 @@ func (c *client) command(args []string) error {
 		return c.show("GET", "/api/projects", nil)
 	case name == "project set":
 		private := fs.String("private-egress", "", "")
+		forkEnv := fs.String("fork-preview-env", "", "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
 		}
-		on, perr := strconv.ParseBool(*private)
-		if len(pos) != 1 || perr != nil {
-			return fmt.Errorf("%w: hanrel project set NAME --private-egress=true|false", errUsage)
+		in := map[string]bool{}
+		for flag, field := range map[*string]string{private: "privateEgress", forkEnv: "forkPreviewEnv"} {
+			if *flag == "" {
+				continue
+			}
+			on, perr := strconv.ParseBool(*flag)
+			if perr != nil {
+				err = perr
+			}
+			in[field] = on
 		}
-		if err := c.show("PATCH", "/api/projects/"+esc(pos[0]), map[string]bool{"privateEgress": on}); err != nil {
+		if len(pos) != 1 || err != nil || len(in) == 0 {
+			return fmt.Errorf("%w: hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]", errUsage)
+		}
+		if err := c.show("PATCH", "/api/projects/"+esc(pos[0]), in); err != nil {
 			return err
 		}
-		if on {
+		if in["privateEgress"] {
 			_, _ = fmt.Fprintf(c.errOut, "warning: %s's containers can now reach private network ranges (your VPC and other hosts). Cloud metadata and this host stay blocked, and builds stay blocked.\n", pos[0])
+		}
+		if in["forkPreviewEnv"] {
+			_, _ = fmt.Fprintf(c.errOut, "warning: code from fork pull requests to %s (anyone on GitHub, once approved) will now see %s's preview env vars.\n", pos[0], pos[0])
 		}
 		return nil
 	case args[0] == "deploy":
@@ -369,6 +383,7 @@ func (c *client) command(args []string) error {
 		return c.logs("/api/deploys/" + esc(pos[0]) + "/logs?" + q.Encode())
 	case name == "env set":
 		allowEmpty := fs.Bool("allow-empty", false, "")
+		preview := fs.Bool("preview", false, "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
@@ -383,7 +398,11 @@ func (c *client) command(args []string) error {
 		if v == "" && !*allowEmpty {
 			return fmt.Errorf("%w: the value for %s is empty (was stdin closed?); pass --allow-empty to set an empty value", errUsage, k)
 		}
-		return c.call("PUT", "/api/projects/"+esc(pos[0])+"/env/"+esc(k), map[string]string{"value": v}, nil)
+		path := "/api/projects/" + esc(pos[0]) + "/env/" + esc(k)
+		if *preview {
+			path += "?environment=" + store.EnvPreview
+		}
+		return c.call("PUT", path, map[string]string{"value": v}, nil)
 	case name == "token create":
 		project := fs.String("project", "", "")
 		actions := fs.String("actions", "", "")

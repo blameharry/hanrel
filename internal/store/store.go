@@ -66,6 +66,8 @@ type Deploy struct {
 	// made. It is set by CreateDeploy only: a deploy is immutable.
 	Env       map[string][]byte `json:"-"`
 	CreatedAt time.Time         `json:"createdAt"`
+	// PreviewID is the preview the deploy belongs to; "" is production.
+	PreviewID string `json:"previewId"`
 }
 
 // Token.ProjectID "" means the token covers the whole team.
@@ -122,25 +124,63 @@ func Open(path string) (*Store, error) {
 // migrate adds the columns later phases introduced to a database made by an
 // earlier one. schema.sql only creates missing tables.
 func migrate(db *sql.DB) error {
-	for _, c := range []struct{ name, def string }{
-		{"private_egress", "INTEGER NOT NULL DEFAULT 0"},
-		{"github_repo_id", "INTEGER NOT NULL DEFAULT 0"},
-		{"github_repo", "TEXT NOT NULL DEFAULT ''"},
-		{"installation_id", "INTEGER NOT NULL DEFAULT 0"},
-		{"fork_preview_env", "INTEGER NOT NULL DEFAULT 0"},
+	for _, c := range []struct{ table, name, def string }{
+		{"projects", "private_egress", "INTEGER NOT NULL DEFAULT 0"},
+		{"projects", "github_repo_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"projects", "github_repo", "TEXT NOT NULL DEFAULT ''"},
+		{"projects", "installation_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"projects", "fork_preview_env", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
 	} {
-		var n int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = ?`, c.name).Scan(&n); err != nil {
+		n, err := hasColumn(db, c.table, c.name)
+		if err != nil {
 			return err
 		}
-		if n == 0 {
-			if _, err := db.Exec(`ALTER TABLE projects ADD COLUMN ` + c.name + ` ` + c.def); err != nil { //nolint:gosec // name and definition are constants above
+		if !n {
+			if _, err := db.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.name + ` ` + c.def); err != nil { //nolint:gosec // table, name and definition are constants above
 				return err
 			}
 		}
 	}
-	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0`)
+	if err := migrateEnv(db); err != nil {
+		return err
+	}
+	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0;
+CREATE INDEX IF NOT EXISTS deploys_preview ON deploys(preview_id, created_at);`)
 	return err
+}
+
+func hasColumn(db *sql.DB, table, column string) (bool, error) {
+	var n int
+	err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n)
+	return n > 0, err
+}
+
+// migrateEnv rebuilds a Phase 2 env table (keyed by project and key) with
+// the environment column, every existing key in production. SQLite cannot
+// change a primary key in place.
+func migrateEnv(db *sql.DB) error {
+	if ok, err := hasColumn(db, "env", "environment"); err != nil || ok {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if _, err := tx.Exec(`CREATE TABLE env_new (
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
+  key         TEXT NOT NULL,
+  sealed      BLOB NOT NULL,
+  PRIMARY KEY (project_id, environment, key)
+);
+INSERT INTO env_new (project_id, environment, key, sealed) SELECT project_id, 'production', key, sealed FROM env;
+DROP TABLE env;
+ALTER TABLE env_new RENAME TO env;`); err != nil {
+		return fmt.Errorf("env environments: %w", err)
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -241,6 +281,20 @@ func (s *Store) SetPrivateEgress(teamID, idOrName string, on bool) (Project, err
 	return p, nil
 }
 
+// SetForkPreviewEnv turns the preview env for fork PR previews on or off,
+// inside teamID only, and returns the project.
+func (s *Store) SetForkPreviewEnv(teamID, idOrName string, on bool) (Project, error) {
+	p, err := s.GetProject(teamID, idOrName)
+	if err != nil {
+		return Project{}, err
+	}
+	if err := mustAffect(s.db.Exec(`UPDATE projects SET fork_preview_env = ? WHERE id = ? AND team_id = ?`, on, p.ID, teamID)); err != nil {
+		return Project{}, err
+	}
+	p.ForkPreviewEnv = on
+	return p, nil
+}
+
 func (s *Store) ListProjects(teamID string) ([]Project, error) {
 	return s.projects(`WHERE team_id = ? ORDER BY name`, teamID)
 }
@@ -283,8 +337,8 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 		return Deploy{}, err
 	}
 	d.ID, d.CreatedAt = newID("d_"), time.Now()
-	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano())
+	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano(), d.PreviewID)
 	if err != nil {
 		return Deploy{}, fmt.Errorf("create deploy: %w", err)
 	}
@@ -317,13 +371,13 @@ func (s *Store) UpdateDeploy(d Deploy) error {
 		d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at`
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
 	var at int64
 	var env string
-	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at); err != nil {
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID); err != nil {
 		return d, err
 	}
 	d.CreatedAt = time.Unix(0, at)
@@ -360,10 +414,16 @@ func (s *Store) ListDeploys(projectID string, limit int) ([]Deploy, error) {
 	return s.deploys(`WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`, projectID, limit)
 }
 
-// LiveDeploy returns the newest live deploy of a project.
+// LiveDeploy returns the newest live production deploy of a project.
 func (s *Store) LiveDeploy(projectID string) (Deploy, error) {
-	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE project_id = ? AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`, projectID))
+	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE project_id = ? AND preview_id = '' AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`, projectID))
 	return d, notFound(err)
+}
+
+// ListSlotDeploys returns every deploy of one preview of a project, or of its
+// production when previewID is "", newest first.
+func (s *Store) ListSlotDeploys(projectID, previewID string) ([]Deploy, error) {
+	return s.deploys(`WHERE project_id = ? AND preview_id = ? ORDER BY created_at DESC, rowid DESC`, projectID, previewID)
 }
 
 // ListLiveDeploys returns live deploys across all teams, for Restore.
@@ -391,18 +451,39 @@ func (s *Store) HasSealedData() (bool, error) {
 	return n == 1, err
 }
 
-// SetEnv stores a sealed value under a validated key, replacing any previous value.
-func (s *Store) SetEnv(projectID, key string, sealed []byte) error {
+// The environments env values live in. Production deploys read only
+// production; previews read only preview.
+const (
+	EnvProduction = "production"
+	EnvPreview    = "preview"
+)
+
+func checkEnvironment(environment string) error {
+	if environment != EnvProduction && environment != EnvPreview {
+		return fmt.Errorf("%w: environment: must be %s or %s", validate.ErrInvalid, EnvProduction, EnvPreview)
+	}
+	return nil
+}
+
+// SetEnv stores a sealed value under a validated key in one environment,
+// replacing any previous value there.
+func (s *Store) SetEnv(projectID, environment, key string, sealed []byte) error {
+	if err := checkEnvironment(environment); err != nil {
+		return err
+	}
 	if err := validate.EnvKey(key); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`INSERT INTO env (project_id, key, sealed) VALUES (?, ?, ?) ON CONFLICT (project_id, key) DO UPDATE SET sealed = excluded.sealed`, projectID, key, sealed)
+	_, err := s.db.Exec(`INSERT INTO env (project_id, environment, key, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (project_id, environment, key) DO UPDATE SET sealed = excluded.sealed`, projectID, environment, key, sealed)
 	return err
 }
 
-// Env returns the sealed values of a project by key.
-func (s *Store) Env(projectID string) (map[string][]byte, error) {
-	rows, err := s.db.Query(`SELECT key, sealed FROM env WHERE project_id = ?`, projectID)
+// Env returns the sealed values of one environment of a project by key.
+func (s *Store) Env(projectID, environment string) (map[string][]byte, error) {
+	if err := checkEnvironment(environment); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT key, sealed FROM env WHERE project_id = ? AND environment = ?`, projectID, environment)
 	if err != nil {
 		return nil, err
 	}

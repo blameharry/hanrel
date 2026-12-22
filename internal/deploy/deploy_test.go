@@ -62,7 +62,7 @@ func (e env) setEnv(t *testing.T, k, v string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.d.Store.SetEnv(e.p.ID, k, sealed); err != nil {
+	if err := e.d.Store.SetEnv(e.p.ID, store.EnvProduction, k, sealed); err != nil {
 		t.Fatal(err)
 	}
 }

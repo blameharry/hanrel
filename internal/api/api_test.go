@@ -146,6 +146,8 @@ func projectRoutes(p store.Project, dep store.Deploy) []route {
 		{"GET", "/api/projects/" + p.Name + "/deploys", ""},
 		{"PUT", "/api/projects/" + p.Name + "/env/KEY", `{"value":"x"}`},
 		{"PATCH", "/api/projects/" + p.Name, `{"privateEgress":true}`},
+		{"PATCH", "/api/projects/" + p.Name, `{"forkPreviewEnv":true}`},
+		{"PUT", "/api/projects/" + p.Name + "/env/KEY?environment=preview", `{"value":"x"}`},
 		{"PUT", "/api/projects/" + p.Name + "/github", `{"repo":"x/` + p.Name + `"}`},
 		{"GET", "/api/deploys/" + dep.ID, ""},
 		{"POST", "/api/deploys/" + dep.ID + "/rollback", ""},
@@ -685,5 +687,53 @@ func TestPrivateEgressSyncsNow(t *testing.T) {
 	// Refused requests never sync.
 	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokB, `{"privateEgress":true}`); w.Code != 404 || calls != 2 {
 		t.Fatalf("cross team: %d, %d syncs", w.Code, calls)
+	}
+}
+
+func TestEnvEnvironmentAPI(t *testing.T) {
+	f := setup(t)
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/K?environment=preview", f.tokA, `{"value":"pv"}`); w.Code != 204 {
+		t.Fatalf("preview: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/P", f.tokA, `{"value":"prod"}`); w.Code != 204 {
+		t.Fatalf("default: %d %s", w.Code, w.Body)
+	}
+	for _, q := range []string{"staging", "PREVIEW", "production,preview"} {
+		if w := f.req(t, "PUT", "/api/projects/alpha/env/K?environment="+q, f.tokA, `{"value":"x"}`); w.Code != 400 {
+			t.Errorf("environment=%s: %d", q, w.Code)
+		}
+	}
+	pv, err := f.st.Env(f.a.ID, store.EnvPreview)
+	if err != nil || len(pv) != 1 || pv["K"] == nil {
+		t.Fatalf("preview env = %v %v", pv, err)
+	}
+	prod, err := f.st.Env(f.a.ID, store.EnvProduction)
+	if err != nil || len(prod) != 1 || prod["P"] == nil {
+		t.Fatalf("production env = %v %v", prod, err)
+	}
+	es, err := f.st.ListAudit(store.DefaultTeam, 10)
+	if err != nil || es[1].Target != "alpha/K environment=preview" || es[0].Target != "alpha/P environment=production" {
+		t.Fatalf("audit: %+v %v", es, err)
+	}
+}
+
+func TestForkPreviewEnvToggle(t *testing.T) {
+	f := setup(t)
+	var syncs int
+	f.d.Egress = func(context.Context) error { syncs++; return nil }
+	w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"forkPreviewEnv":true}`)
+	var p store.Project
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || !p.ForkPreviewEnv || p.PrivateEgress || syncs != 0 {
+		t.Fatalf("patch: %d %s, %d syncs", w.Code, w.Body, syncs)
+	}
+	if got, _ := f.st.GetProject(store.DefaultTeam, "alpha"); !got.ForkPreviewEnv {
+		t.Fatal("not saved")
+	}
+	es, err := f.st.ListAudit(store.DefaultTeam, 1)
+	if err != nil || es[0].Target != "alpha forkPreviewEnv=true" {
+		t.Fatalf("audit: %+v %v", es, err)
+	}
+	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"forkPreviewEnv":"yes"}`); w.Code != 400 {
+		t.Fatalf("bad body: %d", w.Code)
 	}
 }

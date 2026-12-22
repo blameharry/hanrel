@@ -142,31 +142,50 @@ func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request, tok store.
 	writeJSON(w, http.StatusOK, out)
 }
 
-// updateProject sets the private egress opt-in and applies it to running
-// containers (an egress sync) before answering, so an opt-out never waits
-// for the next deploy. A failed sync answers 500: the setting is saved and
-// applies at the next successful sync.
+// updateProject sets the private egress opt-in and the fork preview env
+// opt-in. A private egress change is applied to running containers (an
+// egress sync) before answering, so an opt-out never waits for the next
+// deploy. A failed sync answers 500: the setting is saved and applies at the
+// next successful sync.
 func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, ok := s.project(w, r, tok)
 	if !ok {
 		return
 	}
 	var in struct {
-		PrivateEgress *bool `json:"privateEgress"`
+		PrivateEgress  *bool `json:"privateEgress"`
+		ForkPreviewEnv *bool `json:"forkPreviewEnv"`
 	}
 	if !decode(w, r, &in, false) {
 		return
 	}
-	if in.PrivateEgress == nil {
-		writeErr(w, http.StatusBadRequest, "privateEgress: required")
+	if in.PrivateEgress == nil && in.ForkPreviewEnv == nil {
+		writeErr(w, http.StatusBadRequest, "privateEgress or forkPreviewEnv: required")
 		return
 	}
-	if err := s.audit(r, tok, "projects:update", fmt.Sprintf("%s privateEgress=%t", p.Name, *in.PrivateEgress)); err != nil {
+	target := p.Name
+	if in.PrivateEgress != nil {
+		target += fmt.Sprintf(" privateEgress=%t", *in.PrivateEgress)
+	}
+	if in.ForkPreviewEnv != nil {
+		target += fmt.Sprintf(" forkPreviewEnv=%t", *in.ForkPreviewEnv)
+	}
+	if err := s.audit(r, tok, "projects:update", target); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	p, err := s.st.SetPrivateEgress(tok.TeamID, p.ID, *in.PrivateEgress)
-	if err != nil {
+	var err error
+	if in.ForkPreviewEnv != nil {
+		if p, err = s.st.SetForkPreviewEnv(tok.TeamID, p.ID, *in.ForkPreviewEnv); err != nil {
+			internal(w, "update project", err)
+			return
+		}
+	}
+	if in.PrivateEgress == nil {
+		writeJSON(w, http.StatusOK, p)
+		return
+	}
+	if p, err = s.st.SetPrivateEgress(tok.TeamID, p.ID, *in.PrivateEgress); err != nil {
 		internal(w, "update project", err)
 		return
 	}
@@ -293,6 +312,16 @@ func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token)
 		writeErr(w, http.StatusBadRequest, "key: "+err.Error())
 		return
 	}
+	// ?environment= is production (the default) or preview; previews read
+	// only preview, production reads only production.
+	environment := r.URL.Query().Get("environment")
+	if environment == "" {
+		environment = store.EnvProduction
+	}
+	if environment != store.EnvProduction && environment != store.EnvPreview {
+		writeErr(w, http.StatusBadRequest, "environment: must be production or preview")
+		return
+	}
 	var in struct {
 		Value *string `json:"value"`
 	}
@@ -309,11 +338,11 @@ func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token)
 		return
 	}
 	// The audit entry names the key only, never the value.
-	if err := s.audit(r, tok, "env:write", p.Name+"/"+key); err != nil {
+	if err := s.audit(r, tok, "env:write", p.Name+"/"+key+" environment="+environment); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetEnv(p.ID, key, sealed); err != nil {
+	if err := s.st.SetEnv(p.ID, environment, key, sealed); err != nil {
 		internal(w, "set env", err)
 		return
 	}

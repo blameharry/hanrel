@@ -240,3 +240,33 @@ func TestUpstreamErrorLogged(t *testing.T) {
 		t.Fatalf("log = %q, want the host and the upstream error", s)
 	}
 }
+
+// A replaced deploy's per-push host answers 410 with a fixed body and never
+// reaches an upstream; Set on the host serves it again, Delete forgets it.
+func TestRetiredPage(t *testing.T) {
+	r := NewRouter()
+	called := false
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	t.Cleanup(up.Close)
+	r.Set("old.test", addr(up))
+	r.SetRetired("old.test")
+	rec := do(t, r, "OLD.test:80", nil)
+	if rec.Code != http.StatusGone || rec.Body.String() != RetiredBody || called {
+		t.Fatalf("retired: %d %q, upstream called %v", rec.Code, rec.Body.String(), called)
+	}
+	if RetiredBody != "This deploy was replaced. The branch URL serves the latest one." {
+		t.Fatalf("body = %q", RetiredBody)
+	}
+	if !r.Has("old.test") {
+		t.Fatal("a retired host keeps its certificate decision")
+	}
+	r.Set("old.test", addr(upstream(t, "back", nil)))
+	if rec := do(t, r, "old.test", nil); rec.Code != 200 || rec.Body.String() != "back" {
+		t.Fatalf("set after retire: %d %q", rec.Code, rec.Body.String())
+	}
+	r.SetRetired("old.test")
+	r.Delete("old.test")
+	if rec := do(t, r, "old.test", nil); rec.Code != 404 || r.Has("old.test") {
+		t.Fatalf("deleted: %d", rec.Code)
+	}
+}

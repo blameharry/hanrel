@@ -36,6 +36,7 @@ var ErrImagePruned = errors.New("image pruned")
 
 const (
 	keepImages          = 10
+	keepPreviewImages   = 3
 	healthTimeout       = 60 * time.Second
 	defaultBuildTimeout = 30 * time.Minute
 	restoreParallel     = 8
@@ -56,8 +57,8 @@ type Runner interface {
 	RemoveImage(ctx context.Context, ref string) error
 }
 
-// Deployer runs deploys. Deploys of one project are serialized; different
-// projects deploy in parallel. A Deployer must not be copied after first use.
+// Deployer runs deploys. Deploys of one project's production, or of one
+// preview, are serialized; everything else deploys in parallel. A Deployer must not be copied after first use.
 type Deployer struct {
 	Store               *store.Store
 	Builder             Builder
@@ -105,16 +106,18 @@ func Network(p store.Project) string { return "hanrel-" + p.Name }
 
 func containerFor(p store.Project, dep store.Deploy) string { return "hanrel-" + p.Name + "-" + dep.ID }
 
-// lock takes the project's mutex and returns its unlock.
-func (d *Deployer) lock(projectID string) func() {
+// lock takes the mutex of key (a slot's lockKey) and returns its unlock.
+// ponytail: one mutex per slot ever deployed, never freed; a few bytes per
+// preview.
+func (d *Deployer) lock(key string) func() {
 	d.mu.Lock()
 	if d.locks == nil {
 		d.locks = map[string]*sync.Mutex{}
 	}
-	l, ok := d.locks[projectID]
+	l, ok := d.locks[key]
 	if !ok {
 		l = &sync.Mutex{}
-		d.locks[projectID] = l
+		d.locks[key] = l
 	}
 	d.mu.Unlock()
 	l.Lock()
@@ -134,16 +137,21 @@ func (d *Deployer) open(sealed map[string][]byte) (map[string]string, error) {
 	return out, nil
 }
 
-// SecretValues returns the decrypted values of the project's current env and
-// of snapshot (a deploy's sealed env), for log redaction.
+// SecretValues returns the decrypted values of the project's current env
+// (both environments) and of snapshot (a deploy's sealed env), for log
+// redaction.
 func (d *Deployer) SecretValues(projectID string, snapshot map[string][]byte) ([][]byte, error) {
-	current, err := d.Store.Env(projectID)
+	prod, err := d.Store.Env(projectID, store.EnvProduction)
+	if err != nil {
+		return nil, fmt.Errorf("read env: %w", err)
+	}
+	pv, err := d.Store.Env(projectID, store.EnvPreview)
 	if err != nil {
 		return nil, fmt.Errorf("read env: %w", err)
 	}
 	var vals [][]byte
 	seen := map[string]bool{}
-	for _, sealed := range []map[string][]byte{current, snapshot} {
+	for _, sealed := range []map[string][]byte{prod, pv, snapshot} {
 		env, err := d.open(sealed)
 		if err != nil {
 			return nil, err
@@ -185,7 +193,7 @@ func (d *Deployer) Prepare(projectID, ref string) (store.Deploy, error) {
 	}
 	// The sealed env is snapshotted (ciphertext only): a deploy is immutable,
 	// so later env changes only affect later deploys.
-	snap, err := d.Store.Env(p.ID)
+	snap, err := d.Store.Env(p.ID, store.EnvProduction)
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
 	}
@@ -234,17 +242,18 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	// remove the image; Execute then fails the deploy at container start.
 	// Once inserted, the starting row keeps its image safe from prune.
 	// The target's env snapshot comes along: a rollback restores the whole deploy.
-	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
+	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, PreviewID: target.PreviewID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
 }
 
-// Execute runs a deploy from Prepare (build, then release) or PrepareRollback
-// (release only), holding the project lock.
+// Execute runs a deploy from Prepare or PreparePreview (build, then release)
+// or PrepareRollback (release only), holding its slot's lock.
 func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy, error) {
-	p, err := d.Store.ProjectByID(dep.ProjectID)
+	s, err := d.slotOf(dep)
 	if err != nil {
-		return store.Deploy{}, err
+		return d.fail(dep, "preview", err, nil)
 	}
-	defer d.lock(p.ID)()
+	p := s.p
+	defer d.lock(s.lockKey())()
 	vals, err := d.SecretValues(p.ID, dep.Env)
 	if err != nil {
 		return d.fail(dep, "env", err, nil)
@@ -266,18 +275,19 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 			// base64 Basic credential git sends.
 			vals = append(slices.Clip(vals), []byte(tok), []byte(base64.StdEncoding.EncodeToString([]byte("x-access-token:"+tok))))
 		}
-		res, err := d.build(ctx, p, dep, tok, vals)
+		res, err := d.build(ctx, s, dep, tok, vals)
 		if err != nil {
 			return d.fail(dep, "build", err, vals)
 		}
 		dep.Image, dep.Commit = res.Image, res.Commit
 	}
-	return d.release(ctx, p, dep, vals)
+	return d.release(ctx, s, dep, vals)
 }
 
 // build runs the builder, bounded by BuildTimeout, with its output redacted
 // into the 0600 log file Prepare created.
-func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy, tok string, vals [][]byte) (build.Result, error) {
+func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok string, vals [][]byte) (build.Result, error) {
+	p := s.p
 	f, err := os.OpenFile(BuildLogPath(d.DataDir, dep.ID), os.O_WRONLY|os.O_APPEND, 0) //nolint:gosec // path is DataDir plus a store generated deploy ID
 	if err != nil {
 		return build.Result{}, err
@@ -294,13 +304,16 @@ func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy,
 	defer cancel()
 	w := secrets.Redactor(f, vals)
 	want := ""
-	if p.GitHubRepoID != 0 && shaRe.MatchString(dep.Ref) {
+	switch {
+	case s.pv.ID != "":
+		want = dep.Commit // PreparePreview requires the pushed SHA
+	case p.GitHubRepoID != 0 && shaRe.MatchString(dep.Ref):
 		want = dep.Ref // a deploy from GitHub names its commit; build exactly that
 	}
 	res, err := d.Builder.Build(bctx, build.Request{
 		RepoURL: p.RepoURL, Ref: dep.Ref, GitToken: tok, WantCommit: want, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
-		Scope: build.Scope{Kind: build.ScopeTeam, ID: p.TeamID}, Log: w,
+		Scope: s.scope(dep), Log: w,
 	})
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
@@ -370,15 +383,16 @@ func (d *Deployer) egress(ctx context.Context) error {
 	return d.Egress(ctx)
 }
 
-// run decrypts dep's env snapshot, ensures the project network, checks the
+// run decrypts dep's env snapshot, ensures the slot's network, checks the
 // egress policy, and starts dep's container.
-func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (runtime.Container, error) {
+func (d *Deployer) run(ctx context.Context, s slot, dep store.Deploy) (runtime.Container, error) {
+	p := s.p
 	env, err := d.open(dep.Env)
 	if err != nil {
 		return runtime.Container{}, err
 	}
 	env["PORT"] = strconv.Itoa(p.Port)
-	if err := d.Runner.EnsureNetwork(ctx, Network(p)); err != nil {
+	if err := d.Runner.EnsureNetwork(ctx, s.network()); err != nil {
 		return runtime.Container{}, err
 	}
 	if err := d.egress(ctx); err != nil {
@@ -388,7 +402,7 @@ func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (
 	return d.Runner.Run(ctx, runtime.RunSpec{
 		Name:    containerFor(p, dep),
 		Image:   dep.Image,
-		Network: Network(p),
+		Network: s.network(),
 		Env:     env,
 		Port:    p.Port,
 		Labels:  map[string]string{"hanrel.deploy": dep.ID},
@@ -396,13 +410,25 @@ func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (
 }
 
 // release starts dep's image, waits for health, routes to it, and retires the
-// previous live deploy. The caller holds the project lock.
-func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deploy, vals [][]byte) (store.Deploy, error) {
+// previous live deploy of the slot (a preview's per-push host of that one
+// then answers the retired page). The caller holds the slot lock.
+func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [][]byte) (store.Deploy, error) {
+	p := s.p
 	dep.Status = "starting"
 	if err := d.Store.UpdateDeploy(dep); err != nil {
 		return d.fail(dep, "record", err, vals)
 	}
-	c, err := d.run(ctx, p, dep) // Run removes its own container on error
+	if s.pv.ID != "" {
+		// The per-push host is claimed for good before it is ever routed.
+		l, err := DeployLabel(p.Name, dep.ID)
+		if err == nil {
+			err = d.Store.ClaimRoute(store.Route{Host: l, ProjectID: p.ID, PreviewID: s.pv.ID, DeployID: dep.ID})
+		}
+		if err != nil {
+			return d.fail(dep, "route", err, vals)
+		}
+	}
+	c, err := d.run(ctx, s, dep) // Run removes its own container on error
 	if err != nil {
 		return d.fail(dep, "start", err, vals)
 	}
@@ -420,20 +446,24 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 		stopNew()
 		return d.fail(dep, "health check", err, vals)
 	}
-	prev, err := d.Store.LiveDeploy(p.ID)
+	prev, err := d.live(s)
 	hasPrev := err == nil
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		stopNew()
 		return d.fail(dep, "record", err, vals)
 	}
 
-	host := Host(p, d.BaseDomain)
-	d.Router.Set(host, c.Addr)
+	hosts := d.hosts(s, dep)
+	for _, h := range hosts {
+		d.Router.Set(h, c.Addr)
+	}
 	unroute := func() {
-		if hasPrev {
-			d.Router.Set(host, prev.Addr)
-		} else {
-			d.Router.Delete(host)
+		for i, h := range hosts {
+			if i == 0 && hasPrev { // the production or branch host
+				d.Router.Set(h, prev.Addr)
+			} else {
+				d.Router.Delete(h)
+			}
 		}
 	}
 	prevID := ""
@@ -447,6 +477,11 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 		return d.fail(dep, "record", err, vals)
 	}
 	dep.Status = "live"
+	if hasPrev && s.pv.ID != "" {
+		if old := d.hosts(s, prev); len(old) == 2 {
+			d.Router.SetRetired(old[1])
+		}
+	}
 
 	// The old container is stopped only once the store agrees the new one is
 	// live, so a failure above never leaves the project with nothing running.
@@ -472,25 +507,31 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 			stopOld()
 		}
 	}
-	d.prune(ctx, p, dep)
+	d.prune(ctx, s, dep)
 	return dep, nil
 }
 
-// prune keeps the images of the newest keepImages distinct images that went
-// live (live or superseded deploys) plus the live one, removes every other
+// prune keeps the images of the newest keepImages (keepPreviewImages for a
+// preview) distinct images of the slot that went live (live or superseded
+// deploys) plus the live one, removes every other
 // image (failed deploys' included), and clears Image on their deploys so
 // Rollback reports ErrImagePruned. Failed deploys and rollback rows that
 // reuse an image take no slot. The caller holds the project lock, so other
 // building or starting deploys are queued (a rollback from PrepareRollback
-// carries its image already): their images are kept too.
-func (d *Deployer) prune(ctx context.Context, p store.Project, live store.Deploy) {
-	all, err := d.Store.ListDeploys(p.ID, -1) // SQLite: negative LIMIT means no limit
+// carries its image already): their images are kept too. Other slots'
+// deploys are never looked at.
+func (d *Deployer) prune(ctx context.Context, s slot, live store.Deploy) {
+	all, err := d.Store.ListSlotDeploys(s.p.ID, s.pv.ID)
 	if err != nil {
 		return
 	}
+	n := keepImages
+	if s.pv.ID != "" {
+		n = keepPreviewImages
+	}
 	keep := map[string]bool{}
 	for _, x := range all {
-		if len(keep) == keepImages {
+		if len(keep) == n {
 			break
 		}
 		if x.Image != "" && (x.Status == "live" || x.Status == "superseded") {
@@ -579,6 +620,16 @@ func (d *Deployer) Restore(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	// Per-push hosts of replaced preview deploys answer the retired page again.
+	routes, err := d.Store.DeployRoutes()
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, rt := range routes {
+		if x, err := d.Store.GetDeploy(rt.DeployID); err == nil && x.Status == "superseded" {
+			d.Router.SetRetired(d.previewHost(rt.Host))
+		}
+	}
 	live, err := d.Store.ListLiveDeploys()
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -602,11 +653,12 @@ func (d *Deployer) Restore(ctx context.Context) error {
 }
 
 func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
-	p, err := d.Store.ProjectByID(x.ProjectID)
+	s, err := d.slotOf(x)
 	if err != nil {
 		return err
 	}
-	defer d.lock(p.ID)()
+	p := s.p
+	defer d.lock(s.lockKey())()
 	vals, err := d.SecretValues(p.ID, x.Env)
 	if err != nil {
 		return err
@@ -624,7 +676,7 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 				return err
 			}
 		}
-		if c, err = d.run(ctx, p, x); err != nil {
+		if c, err = d.run(ctx, s, x); err != nil {
 			return errors.New(redact(err.Error(), vals))
 		}
 	}
@@ -633,7 +685,9 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 	if err := d.Runner.WaitHealthy(ctx, c.Addr, healthTimeout); err != nil {
 		slog.Warn("restored deploy not healthy, routing anyway", "deploy", x.ID, "err", redact(err.Error(), vals))
 	}
-	d.Router.Set(Host(p, d.BaseDomain), c.Addr)
+	for _, h := range d.hosts(s, x) {
+		d.Router.Set(h, c.Addr)
+	}
 	if c.ID != x.ContainerID || c.Addr != x.Addr {
 		x.ContainerID, x.Addr = c.ID, c.Addr
 		return d.Store.UpdateDeploy(x)

@@ -161,8 +161,48 @@ func TestProjectSetPrivateEgressWarns(t *testing.T) {
 			t.Errorf("%s: stderr %q", c.flag, errOut.String())
 		}
 	}
-	// The flag is required.
-	if err := run([]string{"project", "set", "app"}, strings.NewReader(""), io.Discard, io.Discard); err == nil {
-		t.Fatal("project set without --private-egress accepted")
+	// A flag is required, and must be a bool.
+	for _, args := range [][]string{{"project", "set", "app"}, {"project", "set", "app", "--fork-preview-env=maybe"}} {
+		if err := run(args, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+			t.Fatalf("%v accepted", args)
+		}
+	}
+
+	// Fork preview env warns that fork code sees preview env vars.
+	for _, c := range []struct {
+		flag, body string
+		warn       bool
+	}{
+		{"--fork-preview-env=true", `{"forkPreviewEnv":true}`, true},
+		{"--fork-preview-env=false", `{"forkPreviewEnv":false}`, false},
+	} {
+		got = nil
+		var errOut bytes.Buffer
+		if err := run([]string{"project", "set", "app", c.flag}, strings.NewReader(""), io.Discard, &errOut); err != nil {
+			t.Fatalf("%s: %v", c.flag, err)
+		}
+		if len(got) != 1 || strings.TrimSpace(got[0]) != "PATCH /api/projects/app "+c.body {
+			t.Errorf("%s: sent %q", c.flag, got)
+		}
+		if strings.Contains(errOut.String(), "fork pull requests to app") != c.warn || strings.Contains(errOut.String(), "private network") {
+			t.Errorf("%s: stderr %q", c.flag, errOut.String())
+		}
+	}
+}
+
+func TestEnvSetPreview(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.URL.RequestURI()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	if err := run([]string{"env", "set", "app", "K", "--preview"}, strings.NewReader("v\n"), io.Discard, io.Discard); err != nil || got != "/api/projects/app/env/K?environment=preview" {
+		t.Fatalf("--preview: %v, sent %q", err, got)
+	}
+	if err := run([]string{"env", "set", "app", "K"}, strings.NewReader("v\n"), io.Discard, io.Discard); err != nil || got != "/api/projects/app/env/K" {
+		t.Fatalf("default: %v, sent %q", err, got)
 	}
 }

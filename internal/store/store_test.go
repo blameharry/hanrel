@@ -111,9 +111,9 @@ func TestPromoteDeployAtomic(t *testing.T) {
 func TestEnv(t *testing.T) {
 	s, _ := open(t)
 	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
-	require(t, s.SetEnv(p.ID, "A", []byte{1}) == nil && s.SetEnv(p.ID, "A", []byte{2}) == nil, "set")
-	require(t, s.SetEnv(p.ID, "1X", []byte{3}) != nil, "invalid key must fail")
-	env, err := s.Env(p.ID)
+	require(t, s.SetEnv(p.ID, EnvProduction, "A", []byte{1}) == nil && s.SetEnv(p.ID, EnvProduction, "A", []byte{2}) == nil, "set")
+	require(t, s.SetEnv(p.ID, EnvProduction, "1X", []byte{3}) != nil, "invalid key must fail")
+	env, err := s.Env(p.ID, EnvProduction)
 	require(t, err == nil && len(env) == 1 && bytes.Equal(env["A"], []byte{2}), "env: %v %v", env, err)
 }
 
@@ -213,7 +213,7 @@ func TestHasSealedData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s2.SetEnv(p2.ID, "K", []byte("sealed")); err != nil {
+	if err := s2.SetEnv(p2.ID, EnvProduction, "K", []byte("sealed")); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := s2.HasSealedData(); err != nil || !got {

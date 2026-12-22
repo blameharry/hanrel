@@ -99,7 +99,7 @@ func TestMissingKeyWithSealedData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetEnv(p.ID, "K", []byte("sealed under the lost key")); err != nil {
+	if err := st.SetEnv(p.ID, store.EnvProduction, "K", []byte("sealed under the lost key")); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
