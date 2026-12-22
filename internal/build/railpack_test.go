@@ -129,7 +129,7 @@ func TestPostProcessThirdPartyImagePassThrough(t *testing.T) {
 // --secret and no env key or value, and the processed plan has no secrets
 // anywhere, even when the plan or a repo railpack.json names some.
 func TestRailpackBuildGetsNoEnv(t *testing.T) {
-	env := map[string]string{"API_KEY": "s3cr3t-value", "DB_URL": "postgres://u:pw@db/x"}
+	env := map[string]string{"API_KEY": "s3cr3t-value", "DB_URL": "postgres://u:pw@db/x"} //nolint:gosec // G101: fake test values
 	var log strings.Builder
 	files, err := writeSecrets(t.TempDir(), buildEnv(KindRailpack, env, &log))
 	if err != nil {
