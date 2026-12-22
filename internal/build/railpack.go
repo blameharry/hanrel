@@ -1,7 +1,6 @@
 package build
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,7 +11,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -36,14 +34,13 @@ func plannerTag() string {
 	return "hanrel-internal/railpack-planner:" + RailpackVersion + "-" + hex.EncodeToString(sum[:])[:12]
 }
 
-// imageIDRe is what buildx writes to --iidfile.
-var imageIDRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-
 // ensurePlanner builds the planner image once per process and returns its
 // image ID, which the planner then runs by. The tag is computable from the
 // public Dockerfile, so an image found under it is never trusted: the first
 // Railpack build after a start rebuilds it (from BuildKit's cache, so it is
-// quick once the base layers are there) and records the ID buildx reports.
+// quick once the base layers are there) and records the ID the tag names
+// right after that build. (buildx's --iidfile is not usable: with the
+// containerd image store it holds the config digest, not the image ID.)
 func (b *Builder) ensurePlanner(ctx context.Context, log io.Writer) (string, error) {
 	b.plannerMu.Lock()
 	defer b.plannerMu.Unlock()
@@ -56,7 +53,7 @@ func (b *Builder) ensurePlanner(ctx context.Context, log io.Writer) (string, err
 		return "", err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	df, iid := filepath.Join(dir, "Dockerfile"), filepath.Join(dir, "iid")
+	df := filepath.Join(dir, "Dockerfile")
 	if err := os.WriteFile(df, plannerDockerfile, 0o600); err != nil {
 		return "", err
 	}
@@ -65,18 +62,15 @@ func (b *Builder) ensurePlanner(ctx context.Context, log io.Writer) (string, err
 	if err := os.Mkdir(ctxDir, 0o700); err != nil {
 		return "", err
 	}
-	if err := buildx(ctx, log, buildxArgs(plannerTag(), df, ctxDir, nil, "--iidfile", iid)); err != nil {
+	if err := buildx(ctx, log, buildxArgs(plannerTag(), df, ctxDir, nil)); err != nil {
 		return "", fmt.Errorf("railpack planner image: %w", err)
 	}
-	id, err := os.ReadFile(iid) //nolint:gosec // G304: hanrel's own temp dir.
+	id, err := b.Runtime.ImageID(ctx, plannerTag())
 	if err != nil {
-		return "", fmt.Errorf("railpack planner image id: %w", err)
+		return "", fmt.Errorf("railpack planner image: %w", err)
 	}
-	if !imageIDRe.Match(bytes.TrimSpace(id)) {
-		return "", fmt.Errorf("railpack planner image id: unexpected %q", bytes.TrimSpace(id))
-	}
-	b.plannerID = string(bytes.TrimSpace(id))
-	return b.plannerID, nil
+	b.plannerID = id
+	return id, nil
 }
 
 // plannerSpec is the exact container prepare runs. Task 1 findings: mise

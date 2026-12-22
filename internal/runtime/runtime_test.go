@@ -529,6 +529,17 @@ func TestRunOnceCancelRemoves(t *testing.T) {
 	}
 }
 
+func TestImageID(t *testing.T) {
+	r, _ := setup(t, onceImage)
+	ctx := context.Background()
+	if id, err := r.ImageID(ctx, onceImage); err != nil || !strings.HasPrefix(id, "sha256:") {
+		t.Errorf("ImageID(alpine) = %q, %v", id, err)
+	}
+	if _, err := r.ImageID(ctx, "hanrel-internal/nope:x"); err == nil {
+		t.Error("ImageID of a missing image succeeded")
+	}
+}
+
 // BridgeName is the interface Docker gives a user bridge network: br- and
 // the first 12 hex of its ID, which is what the egress @optin set holds.
 func TestBridgeName(t *testing.T) {

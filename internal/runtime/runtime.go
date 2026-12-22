@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -532,3 +533,18 @@ func parseBind(b string) (mount.Mount, error) {
 }
 
 func cleanAbs(p string) bool { return filepath.IsAbs(p) && filepath.Clean(p) == p }
+
+// imageIDRe is an image ID as the daemon reports it.
+var imageIDRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// ImageID returns the ID of the image ref names now.
+func (r *Runtime) ImageID(ctx context.Context, ref string) (string, error) {
+	res, err := r.cli.ImageInspect(ctx, ref)
+	if err != nil {
+		return "", fmt.Errorf("inspect image: %w", err)
+	}
+	if !imageIDRe.MatchString(res.ID) {
+		return "", fmt.Errorf("inspect image %s: unexpected ID %q", ref, res.ID)
+	}
+	return res.ID, nil
+}
