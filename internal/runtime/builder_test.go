@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 )
@@ -143,6 +144,16 @@ func TestStartBuilderHardening(t *testing.T) {
 	if moved.Container.ID == c.ID {
 		t.Error("a changed spec kept the old container")
 	}
+	// So does new content at the same path (a rewritten buildkitd.toml).
+	if err := os.WriteFile(spec.ConfigFile, []byte("# changed\n"), 0o644); err != nil { //nolint:gosec // fixture
+		t.Fatal(err)
+	}
+	if err := r.StartBuilder(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	if rewritten, err := r.cli.ContainerInspect(ctx, name, client.ContainerInspectOptions{}); err != nil || rewritten.Container.ID == moved.Container.ID {
+		t.Errorf("a rewritten config file kept the old container (%v)", err)
+	}
 
 	if err := r.StopBuilder(ctx, name); err != nil {
 		t.Fatal(err)
@@ -153,8 +164,46 @@ func TestStartBuilderHardening(t *testing.T) {
 	if names, _ := r.Builders(ctx, ""); slices.Contains(names, name) {
 		t.Errorf("Builders lists a stopped builder: %v", names)
 	}
-	// StopBuilder and RemoveBuilder refuse a container hanrel did not make.
 	if err := r.StopBuilder(ctx, "hanrel-bk-"); err == nil {
 		t.Error("StopBuilder accepted a bad name")
+	}
+
+	// StopBuilder, RemoveBuilder and StartBuilder refuse a container with a
+	// builder name that hanrel did not label as a builder.
+	other := "hanrel-bk-other_" + id
+	created, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: other, Config: &container.Config{Image: testBuildkitImage, Labels: map[string]string{testLabel: id}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = r.cli.ContainerRemove(context.Background(), created.ID, client.ContainerRemoveOptions{Force: true})
+	})
+	if err := r.StopBuilder(ctx, other); err == nil || !strings.Contains(err.Error(), "not a hanrel builder") {
+		t.Errorf("StopBuilder on an unlabeled container: %v", err)
+	}
+	if err := r.RemoveBuilder(ctx, other); err == nil || !strings.Contains(err.Error(), "not a hanrel builder") {
+		t.Errorf("RemoveBuilder on an unlabeled container: %v", err)
+	}
+	if err := r.StartBuilder(ctx, BuilderSpec{Name: other, Image: testBuildkitImage, ConfigFile: toml, SubUIDFile: subuid, SubGIDFile: subgid}); err == nil {
+		t.Error("StartBuilder took over an unlabeled container")
+	}
+	if _, err := r.cli.ContainerInspect(ctx, created.ID, client.ContainerInspectOptions{}); err != nil {
+		t.Errorf("the unlabeled container is gone: %v", err)
+	}
+
+	// StartBuilder refuses a state volume it did not label, before any chown.
+	unl := "hanrel-bk-unl_" + id
+	if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: unl + "-state"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = r.cli.ContainerRemove(context.Background(), unl, client.ContainerRemoveOptions{Force: true})
+		_, _ = r.cli.VolumeRemove(context.Background(), unl+"-state", client.VolumeRemoveOptions{Force: true})
+	})
+	if err := r.StartBuilder(ctx, BuilderSpec{Name: unl, Image: testBuildkitImage, ConfigFile: toml, SubUIDFile: subuid, SubGIDFile: subgid}); err == nil || !strings.Contains(err.Error(), "lacks the label hanrel=1") {
+		t.Errorf("StartBuilder on an unlabeled state volume: %v", err)
+	}
+	if err := r.RemoveBuilder(ctx, unl); err == nil {
+		t.Error("RemoveBuilder removed an unlabeled state volume")
 	}
 }

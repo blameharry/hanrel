@@ -665,6 +665,15 @@ func descendants(t *testing.T, root int) map[int][]int {
 // whose builders are removed at the end.
 func teamBuilders(t *testing.T) (*Builders, [2]Scope) {
 	t.Helper()
+	n := nonce()[10:]
+	scopes := [2]Scope{{ScopeTeam, "tma_" + n}, {ScopeTeam, "tmb_" + n}}
+	return rootlessBuilders(t, scopes[:]...), scopes
+}
+
+// rootlessBuilders returns product Builders on the rootless daemon and
+// removes the builders of scopes at the end.
+func rootlessBuilders(t *testing.T, scopes ...Scope) *Builders {
+	t.Helper()
 	rt, err := runtime.New(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -676,8 +685,6 @@ func teamBuilders(t *testing.T) (*Builders, [2]Scope) {
 	if err := bk.WriteConfig(true); err != nil {
 		t.Fatal(err)
 	}
-	n := nonce()[10:]
-	scopes := [2]Scope{{ScopeTeam, "tma_" + n}, {ScopeTeam, "tmb_" + n}}
 	t.Cleanup(func() {
 		for _, s := range scopes {
 			name, _ := s.Name()
@@ -686,7 +693,7 @@ func teamBuilders(t *testing.T) (*Builders, [2]Scope) {
 			}
 		}
 	})
-	return bk, scopes
+	return bk
 }
 
 // teamBuild builds dir (holding a Dockerfile) in s's builder with the
@@ -731,5 +738,56 @@ func TestTeamBuildersDoNotShareSecretLayers(t *testing.T) {
 	}
 	if strings.TrimSpace(got) != "b" {
 		t.Fatalf("team B's image /k = %q, want b (a cross-team layer hit):\n%s", got, out)
+	}
+}
+
+// TestPreviewBuilderNoProductionLayer: a project's previews build in their
+// own builder, so a production layer built with a secret mount is never
+// reused for a preview, and a preview's cache mount never reaches production.
+func TestPreviewBuilderNoProductionLayer(t *testing.T) {
+	n := nonce()[10:]
+	team, preview := Scope{ScopeTeam, "tm_" + n}, Scope{ScopePreview, "p_" + n}
+	bk := rootlessBuilders(t, team, preview)
+	dir := dockerfileDir(t, "FROM "+alpineImage+"\nRUN --mount=type=secret,id=K,env=K sh -c 'echo $K > /k'\n")
+	teamBuild(t, bk, team, dir, "hanrel/bkp-secret:prod", map[string]string{"K": "prod"})
+	out := teamBuild(t, bk, preview, dir, "hanrel/bkp-secret:preview", map[string]string{"K": "preview"})
+	got, err := dockerCmd(t.Context(), "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "hanrel/bkp-secret:preview", "cat", "/k")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, got)
+	}
+	if strings.TrimSpace(got) != "preview" {
+		t.Fatalf("preview image /k = %q, want preview (a production layer hit):\n%s", got, out)
+	}
+
+	teamBuild(t, bk, preview, dockerfileDir(t, "FROM "+alpineImage+"\nRUN --mount=type=cache,id=x,target=/c sh -c 'echo P > /c/f'\n"), "hanrel/bkp-cache:preview", nil)
+	out = teamBuild(t, bk, team, dockerfileDir(t, "FROM "+alpineImage+"\nRUN --mount=type=cache,id=x,target=/c sh -c 'cat /c/f || echo empty'\n"), "hanrel/bkp-cache:prod", nil)
+	if !regexp.MustCompile(`(?m)^#\d+ \S+ empty$`).MatchString(out) || regexp.MustCompile(`(?m)^#\d+ \S+ P$`).MatchString(out) {
+		t.Fatalf("production saw the preview's cache mount (want empty):\n%s", out)
+	}
+}
+
+// TestForkBuilderCold: every fork deploy builds in a fresh builder, so two
+// fork builds of the same repo share no cache. The same pair of builds in
+// one team builder does hit the cache, so the check is not vacuous.
+func TestForkBuilderCold(t *testing.T) {
+	n := nonce()[10:]
+	forks := []Scope{{ScopeFork, "d_a" + n}, {ScopeFork, "d_b" + n}}
+	team := Scope{ScopeTeam, "tm_" + n}
+	bk := rootlessBuilders(t, append(forks, team)...)
+	dir := dockerfileDir(t, "FROM "+alpineImage+"\nRUN echo fork > /f\n")
+	cached := regexp.MustCompile(`(?m)^#\d+ CACHED$`)
+	teamBuild(t, bk, forks[0], dir, "hanrel/bkf-cold:a", nil)
+	if out := teamBuild(t, bk, forks[1], dir, "hanrel/bkf-cold:b", nil); cached.MatchString(out) {
+		t.Fatalf("second fork build hit a cache:\n%s", out)
+	}
+	for _, s := range forks {
+		name, _ := s.Name()
+		if c, _, err := bk.Runtime.Inspect(t.Context(), name); err != nil || c.ID != "" {
+			t.Errorf("fork builder %s left after release: %q, %v", name, c.ID, err)
+		}
+	}
+	teamBuild(t, bk, team, dir, "hanrel/bkf-cold:c", nil)
+	if out := teamBuild(t, bk, team, dir, "hanrel/bkf-cold:d", nil); !cached.MatchString(out) {
+		t.Fatalf("control: the second team build hit no cache:\n%s", out)
 	}
 }

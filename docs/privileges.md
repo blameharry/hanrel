@@ -121,16 +121,28 @@ planner output) is removed after each build, on every path.
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 
-## Build containers (per-team BuildKit)
+## Build containers (rootless BuildKit per scope)
 
-Every production build runs in its team's own rootless BuildKit container,
-`hanrel-bk-<team ID>` (`moby/buildkit:<version>-rootless`, pinned by digest
-in `internal/build/pins.go`). hanrel creates it through the Docker API on the
-team's first build, registers it with buildx
-(`docker buildx create --driver remote docker-container://hanrel-bk-<team>`,
-kept in `<data dir>/buildkit/buildx` via `BUILDX_CONFIG`, never in the hanrel
-user's `~/.docker`), stops it after 15 minutes with no build, and starts it
-again on the next one. The Railpack planner image (hanrel's own Dockerfile)
+Every build runs in a rootless BuildKit container
+(`moby/buildkit:<version>-rootless`, pinned by digest in
+`internal/build/pins.go`) chosen by its scope:
+
+| Scope | Container | Used by | Lifetime |
+|---|---|---|---|
+| team | `hanrel-bk-<team ID>` | production deploys of the team's projects | stopped after 15 minutes idle, kept |
+| preview | `hanrel-bkp-<project ID>` | previews of one project | stopped after 15 minutes idle, kept |
+| fork | `hanrel-bkf-<deploy ID>` | one fork pull request deploy | removed after its build |
+
+hanrel creates each through the Docker API on its first build, registers it
+with buildx (`docker buildx create --driver remote
+docker-container://<name>`, kept in `<data dir>/buildkit/buildx` via
+`BUILDX_CONFIG`, never in the hanrel user's `~/.docker`), stops team and
+preview builders after 15 minutes with no build, and starts them again on
+the next one. A fork builder's buildx entry, container and state volume are
+removed as soon as its build ends (success, failure or cancellation), and
+serve removes every `hanrel.builder=fork` container, `hanrel-bkf-*-state`
+volume and buildx entry left by a crash at startup, before the API listens.
+All three scopes use the same flags and the same `buildkitd.toml`. The Railpack planner image (hanrel's own Dockerfile)
 stays on the daemon's `default` builder. Flags, all set by
 `internal/runtime/builder.go`:
 
@@ -142,11 +154,12 @@ stays on the daemon's `default` builder. Flags, all set by
 - Read-only rootfs; tmpfs (64 MB, 0700, uid 1000) on `/run/user/1000`,
   `/home/user/.local/tmp` and `/tmp`.
 - 2 CPUs, 2 GiB memory (no extra swap), 4096 PIDs.
-- Mounts: the volume `hanrel-bk-<team>-state` on
-  `/home/user/.local/share/buildkit` (the team's cache and image store, no
-  copy-up); read-only binds of `<data dir>/buildkit/buildkitd.toml`,
+- Mounts: the volume `<name>-state` on
+  `/home/user/.local/share/buildkit` (the scope's cache and image store, no
+  copy-up; an existing volume without `hanrel=1` is refused); read-only binds of `<data dir>/buildkit/buildkitd.toml`,
   `subuid` and `subgid` (written 0644 at every start: the builder's subuid
-  reads them; they hold no secrets). The state volume is handed to uid 1000
+  reads them; they hold no secrets). Their contents are part of the
+  builder's spec hash, so a changed config recreates the container. The state volume is handed to uid 1000
   by a one shot `chown` container: no network, `CapDrop: ALL` plus `CHOWN`,
   `no-new-privileges`, the default seccomp profile.
 - No Docker socket, no host network, no other mounts.
@@ -201,6 +214,22 @@ Each team has its own builder, so its BuildKit cache, cache mounts
 store are its own. Cross-team leaks through any of them are closed, for
 repo Dockerfiles too. `--load` copies the finished image into dockerd's
 image store under `hanrel/<project>:<deploy ID>`.
+
+Previews and production never share a builder. Each project's previews
+build in `hanrel-bkp-<project>`, so a preview never reads production's
+cache (production layers built with secret mounts would otherwise be reused
+under the preview's different secrets, and preview code would see
+production values), and production never reads a preview's cache mounts or
+layers. A project's first preview build is therefore cold. A fork pull
+request (code from outside the team) gets a fresh `hanrel-bkf-<deploy>`
+builder that reads nothing and is removed after the build, so it can neither
+read nor poison any cache.
+
+| Scope | Can read |
+|---|---|
+| team | cache of the team's earlier production builds |
+| preview | cache of the project's earlier preview builds |
+| fork | nothing |
 
 Projects in one team still share their team's builder. Inside it, hanrel
 keeps the builds it generates (the Next.js and static templates and Railpack

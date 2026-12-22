@@ -14,6 +14,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,16 +57,22 @@ func (s Scope) Name() (string, error) {
 }
 
 // Builders runs one rootless BuildKit container per scope (see
-// docs/privileges.md, Build containers), starting it on demand and stopping
-// it once idle.
+// docs/privileges.md, Build containers). Team and preview builders start on
+// demand and stop once idle; a fork builder is removed, cache and all, when
+// its build releases it.
+//
+// ponytail: one preview builder per project, so a project's first preview
+// build is cold and previews never read production cache. Production never
+// reads preview cache; reading the other way would leak production layers
+// built with secret mounts into previews.
 type Builders struct {
 	Runtime  *runtime.Runtime
 	ConfDir  string        // <data dir>/buildkit, 0700: buildkitd.toml, subuid, subgid, buildx state
 	IdleStop time.Duration // 15 * time.Minute in serve
 
 	mu sync.Mutex
-	// ponytail: one entry per builder name ever seen, never dropped; drop
-	// entries on RemoveBuilder once fork builders (one per deploy) exist.
+	// ponytail: team and preview entries are never dropped (one per team
+	// and project ever built); fork entries go when the fork is removed.
 	state map[string]*builderState
 }
 
@@ -188,7 +195,9 @@ func (b *Builders) get(name string) *builderState {
 // Acquire starts (or reuses) s's builder, registers it with buildx once,
 // waits for `docker buildx inspect --bootstrap`, and returns the buildx name
 // plus release. The builder is never idle stopped between Acquire and
-// release; release may be called more than once.
+// release; release may be called more than once. For a fork scope release
+// always removes the builder (buildx entry, container and state volume),
+// even when ctx is already cancelled.
 func (b *Builders) Acquire(ctx context.Context, s Scope, log io.Writer) (name string, release func(), err error) {
 	if name, err = s.Name(); err != nil {
 		return "", nil, err
@@ -204,6 +213,13 @@ func (b *Builders) Acquire(ctx context.Context, s Scope, log io.Writer) (name st
 			st.holders--
 			st.last = time.Now()
 			b.mu.Unlock()
+			if s.Kind == ScopeFork {
+				rctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				if err := b.remove(rctx, name); err != nil {
+					slog.Warn("remove fork builder", "builder", name, "err", err)
+				}
+			}
 		})
 	}
 	if err := b.start(ctx, st, name, log); err != nil {
@@ -211,6 +227,49 @@ func (b *Builders) Acquire(ctx context.Context, s Scope, log io.Writer) (name st
 		return "", nil, err
 	}
 	return name, release, nil
+}
+
+// remove deletes builder name: its buildx entry, its container and state
+// volume, and (with no holder left) its state entry.
+func (b *Builders) remove(ctx context.Context, name string) error {
+	st := b.get(name)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	var errs []error
+	if out, err := b.docker(ctx, "buildx", "rm", name); err != nil && !strings.Contains(out, "no builder") {
+		errs = append(errs, fmt.Errorf("buildx rm %s: %w: %s", name, err, lastLine(out)))
+	}
+	errs = append(errs, b.Runtime.RemoveBuilder(ctx, name))
+	b.mu.Lock()
+	if st.holders == 0 && b.state[name] == st {
+		delete(b.state, name)
+	}
+	b.mu.Unlock()
+	st.registered = false
+	return errors.Join(errs...)
+}
+
+// Cleanup removes every fork builder (container, state volume, buildx
+// entry) a crash left behind. serve calls it before the API listens.
+func (b *Builders) Cleanup(ctx context.Context) error {
+	names, err := b.Runtime.BuilderLeftovers(ctx, string(ScopeFork))
+	if err != nil {
+		return err
+	}
+	out, err := b.docker(ctx, "buildx", "ls", "--format", "{{.Name}}")
+	if err != nil {
+		return fmt.Errorf("buildx ls: %w: %s", err, lastLine(out))
+	}
+	for _, n := range strings.Fields(out) {
+		if strings.HasPrefix(n, "hanrel-"+scopeInfix[ScopeFork]+"-") && !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	var errs []error
+	for _, n := range names {
+		errs = append(errs, b.remove(ctx, n))
+	}
+	return errors.Join(errs...)
 }
 
 func (b *Builders) start(ctx context.Context, st *builderState, name string, log io.Writer) error {
@@ -286,6 +345,9 @@ func (b *Builders) stopIdle(ctx context.Context) {
 		return
 	}
 	for _, name := range names {
+		if strings.HasPrefix(name, "hanrel-"+scopeInfix[ScopeFork]+"-") {
+			continue // removed on release, never idle stopped
+		}
 		st := b.get(name)
 		// st.mu first: an Acquire that took a hold before the check below
 		// keeps it running; one after it waits for st.mu and starts it again.

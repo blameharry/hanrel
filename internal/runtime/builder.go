@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -54,7 +56,17 @@ func (r *Runtime) StartBuilder(ctx context.Context, s BuilderSpec) error {
 		return fmt.Errorf("builder %s: no image", s.Name)
 	}
 	cfg, hc := builderConfig(s, builderKind[m[1]])
-	raw, err := json.Marshal([]any{cfg, hc})
+	// The files' bytes are in the hash too: a rewritten buildkitd.toml or
+	// subuid range recreates the builder.
+	spec := []any{cfg, hc}
+	for _, p := range []string{s.ConfigFile, s.SubUIDFile, s.SubGIDFile} {
+		b, err := os.ReadFile(p) //nolint:gosec // G304: hanrel's own config files, checked above
+		if err != nil {
+			return fmt.Errorf("builder %s: %w", s.Name, err)
+		}
+		spec = append(spec, b)
+	}
+	raw, err := json.Marshal(spec)
 	if err != nil {
 		return err
 	}
@@ -163,14 +175,19 @@ func (r *Runtime) ensureImage(ctx context.Context, ref string) error {
 	return nil
 }
 
-// prepareState creates the state volume (if missing) and hands it to the
-// builder's uid 1000 with a one shot chown container: no network, CapDrop
-// ALL plus CHOWN, no-new-privileges, the default seccomp profile. The
-// builder mounts it with NoCopy, since Docker's copy-up of the image's dir
-// fails rootless (set xattr system.posix_acl_default: invalid argument).
+// prepareState creates the state volume (if missing; an existing one must
+// carry hanrel=1) and hands it to the builder's uid 1000 with a one shot
+// chown container: no network, CapDrop ALL plus CHOWN, no-new-privileges,
+// the default seccomp profile. The builder mounts it with NoCopy, since
+// Docker's copy-up of the image's dir fails rootless (set xattr
+// system.posix_acl_default: invalid argument).
 func (r *Runtime) prepareState(ctx context.Context, volume, image string) error {
-	if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: map[string]string{"hanrel": "1"}}); err != nil {
+	v, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: map[string]string{"hanrel": "1"}})
+	if err != nil {
 		return err
+	}
+	if v.Volume.Labels["hanrel"] != "1" {
+		return fmt.Errorf("refusing to use volume %s: it lacks the label hanrel=1", volume)
 	}
 	pids := DefaultLimits.PIDs
 	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
@@ -289,6 +306,38 @@ func (r *Runtime) Builders(ctx context.Context, kind string) ([]string, error) {
 			if n = strings.TrimPrefix(n, "/"); builderNameRe.MatchString(n) {
 				names = append(names, n)
 			}
+		}
+	}
+	return names, nil
+}
+
+// BuilderLeftovers returns the names of every builder of kind with a
+// container (running or not) or a <name>-state volume. Cleanup uses it to
+// find what a crash left behind.
+func (r *Runtime) BuilderLeftovers(ctx context.Context, kind string) ([]string, error) {
+	f := client.Filters{}.Add("label", "hanrel=1")
+	cs, err := r.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: f.Add("label", "hanrel.builder="+kind)})
+	if err != nil {
+		return nil, fmt.Errorf("list builders: %w", err)
+	}
+	vs, err := r.cli.VolumeList(ctx, client.VolumeListOptions{Filters: client.Filters{}.Add("label", "hanrel=1")})
+	if err != nil {
+		return nil, fmt.Errorf("list volumes: %w", err)
+	}
+	var names []string
+	add := func(n string) {
+		if m := builderNameRe.FindStringSubmatch(n); m != nil && builderKind[m[1]] == kind && !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	for _, c := range cs.Items {
+		for _, n := range c.Names {
+			add(strings.TrimPrefix(n, "/"))
+		}
+	}
+	for _, v := range vs.Items {
+		if n, ok := strings.CutSuffix(v.Name, "-state"); ok {
+			add(n)
 		}
 	}
 	return names, nil

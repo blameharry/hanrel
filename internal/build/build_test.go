@@ -807,3 +807,143 @@ func TestBuildersIdleStop(t *testing.T) {
 		t.Error("Acquire did not restart the stopped builder")
 	}
 }
+
+// itestBuilders returns Builders on the test daemon with a private ConfDir.
+func itestBuilders(t *testing.T) (*build.Builders, *runtime.Runtime) {
+	t.Helper()
+	rt, err := runtime.New(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bk := &build.Builders{Runtime: rt, ConfDir: filepath.Join(t.TempDir(), "buildkit"), IdleStop: time.Hour}
+	if err := bk.WriteConfig(rt.Rootless()); err != nil {
+		t.Fatal(err)
+	}
+	return bk, rt
+}
+
+// builderLeft lists what is left of builder name: its container, its state
+// volume and its buildx entry in bk's ConfDir.
+func builderLeft(t *testing.T, bk *build.Builders, name string) []string {
+	t.Helper()
+	var left []string
+	if out, err := exec.Command("docker", "container", "inspect", name).CombinedOutput(); err == nil { //nolint:gosec // G204: test, name from Scope.Name
+		left = append(left, "container")
+	} else if !strings.Contains(string(out), "No such") {
+		t.Fatalf("inspect %s: %v\n%s", name, err, out)
+	}
+	if out, err := exec.Command("docker", "volume", "inspect", name+"-state").CombinedOutput(); err == nil { //nolint:gosec // G204: as above
+		left = append(left, "volume")
+	} else if !strings.Contains(string(out), "no such") && !strings.Contains(string(out), "No such") {
+		t.Fatalf("inspect %s-state: %v\n%s", name, err, out)
+	}
+	cmd := exec.Command("docker", "buildx", "ls", "--format", "{{.Name}}")
+	cmd.Env = append(os.Environ(), "BUILDX_CONFIG="+filepath.Join(bk.ConfDir, "buildx"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("buildx ls: %v\n%s", err, out)
+	}
+	if slices.Contains(strings.Fields(string(out)), name) {
+		left = append(left, "buildx")
+	}
+	return left
+}
+
+// cancelAt cancels a context once the log it collects contains marker.
+type cancelAt struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	marker string
+	cancel context.CancelFunc
+}
+
+func (c *cancelAt) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.buf.Write(p)
+	if strings.Contains(c.buf.String(), c.marker) {
+		c.cancel()
+	}
+	return len(p), nil
+}
+
+func TestForkBuilderRemoved(t *testing.T) {
+	bk, rt := itestBuilders(t)
+	s := build.Scope{Kind: build.ScopeFork, ID: "d_" + randHex(t)[:8]}
+	name, err := s.Name()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.RemoveBuilder(context.Background(), name) })
+
+	got, release, err := bk.Acquire(t.Context(), s, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != name {
+		t.Fatalf("Acquire = %q, want %q", got, name)
+	}
+	if left := builderLeft(t, bk, name); len(left) != 3 {
+		t.Fatalf("while held: %v, want container, volume and buildx", left)
+	}
+	release()
+	if left := builderLeft(t, bk, name); len(left) != 0 {
+		t.Fatalf("after release: %v left", left)
+	}
+
+	// A build whose ctx is cancelled mid step removes it too.
+	dir, _ := repo(t, map[string][]byte{"Dockerfile": []byte("FROM alpine:3\nRUN sleep 60\n")})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	log := &cancelAt{marker: "sleep 60", cancel: cancel}
+	b := &build.Builder{AllowLocal: true, Builders: bk}
+	_, err = b.Build(ctx, build.Request{RepoURL: dir, Ref: "main", ImageTag: tag(t), CacheKey: "p_test", Scope: s, Log: log})
+	if err == nil || ctx.Err() == nil {
+		t.Fatalf("Build = %v, ctx %v; want a cancelled build\n%s", err, ctx.Err(), log.buf.String())
+	}
+	if !strings.Contains(log.buf.String(), name) {
+		t.Fatalf("build did not reach %s:\n%s", name, log.buf.String())
+	}
+	if left := builderLeft(t, bk, name); len(left) != 0 {
+		t.Fatalf("after a cancelled build: %v left", left)
+	}
+}
+
+func TestCleanupRemovesForkLeftovers(t *testing.T) {
+	bk, rt := itestBuilders(t)
+	n := randHex(t)[:8]
+	fork, team, preview := build.Scope{Kind: build.ScopeFork, ID: "d_" + n}, build.Scope{Kind: build.ScopeTeam, ID: "itest_" + n}, build.Scope{Kind: build.ScopePreview, ID: "p_" + n}
+	names := map[build.Scope]string{}
+	for _, s := range []build.Scope{fork, team, preview} {
+		name, err := s.Name()
+		if err != nil {
+			t.Fatal(err)
+		}
+		names[s] = name
+		t.Cleanup(func() {
+			if err := rt.RemoveBuilder(context.Background(), name); err != nil {
+				t.Errorf("RemoveBuilder %s: %v", name, err)
+			}
+		})
+		_, release, err := bk.Acquire(t.Context(), s, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s != fork {
+			release()
+		}
+	}
+	// A fresh Builders, as at serve startup after a crash, sharing ConfDir.
+	fresh := &build.Builders{Runtime: rt, ConfDir: bk.ConfDir, IdleStop: time.Hour}
+	if err := fresh.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if left := builderLeft(t, bk, names[fork]); len(left) != 0 {
+		t.Errorf("fork builder after Cleanup: %v left", left)
+	}
+	for _, s := range []build.Scope{team, preview} {
+		if left := builderLeft(t, bk, names[s]); len(left) != 3 {
+			t.Errorf("%s builder after Cleanup: %v, want container, volume and buildx", s.Kind, left)
+		}
+	}
+}

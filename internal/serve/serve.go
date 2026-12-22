@@ -101,10 +101,14 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 			}
 		}
 	}
-	// Every production build runs in its team's rootless BuildKit container.
+	// Every build runs in a rootless BuildKit container: its team's for
+	// production, its project's for previews, a throwaway one for forks.
 	builders := &build.Builders{Runtime: rt, ConfDir: filepath.Join(o.DataDir, "buildkit"), IdleStop: 15 * time.Minute}
 	if err := builders.WriteConfig(rt.Rootless()); err != nil {
 		return fmt.Errorf("build containers: %w", err)
+	}
+	if err := builders.Cleanup(ctx); err != nil {
+		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
 	go builders.Run(ctx)
 	if err := bootstrapToken(st, out); err != nil {
