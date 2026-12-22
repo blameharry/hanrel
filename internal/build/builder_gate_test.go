@@ -416,6 +416,14 @@ func startBuilder(ctx context.Context, cli *client.Client, bx *gateCLI, name str
 	_, _ = cli.ContainerRemove(bg, name, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	_, _ = cli.VolumeRemove(bg, name+"-state", client.VolumeRemoveOptions{Force: true})
 
+	// The state volume is made and handed to uid 1000 by a one shot
+	// container (chown only), and the builder mounts it with NoCopy:
+	// Docker's copy-up of the image's dir fails rootless on the runner
+	// (set xattr system.posix_acl_default: invalid argument).
+	if out, err := dockerCmd(ctx, "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges:true",
+		"--label", "hanrel=1", "-v", name+"-state:/state", alpineImage, "chown", "1000:1000", "/state"); err != nil {
+		return 0, out, fmt.Errorf("state volume: %w", err)
+	}
 	pids := int64(4096)
 	tmpfs := "size=64m,mode=0700,uid=1000"
 	cfg := &container.Config{
@@ -445,7 +453,7 @@ func startBuilder(ctx context.Context, cli *client.Client, bx *gateCLI, name str
 		Tmpfs:          map[string]string{"/run/user/1000": tmpfs, "/home/user/.local/tmp": tmpfs, "/tmp": tmpfs},
 		Resources:      container.Resources{Memory: 2 << 30, MemorySwap: 2 << 30, NanoCPUs: 2e9, PidsLimit: &pids},
 		Mounts: []mount.Mount{
-			{Type: mount.TypeVolume, Source: name + "-state", Target: "/home/user/.local/share/buildkit"},
+			{Type: mount.TypeVolume, Source: name + "-state", Target: "/home/user/.local/share/buildkit", VolumeOptions: &mount.VolumeOptions{NoCopy: true}},
 			{Type: mount.TypeBind, Source: fs.toml, Target: "/home/user/.config/buildkit/buildkitd.toml", ReadOnly: true},
 			{Type: mount.TypeBind, Source: fs.subuid, Target: "/etc/subuid", ReadOnly: true},
 			{Type: mount.TypeBind, Source: fs.subuid, Target: "/etc/subgid", ReadOnly: true},
