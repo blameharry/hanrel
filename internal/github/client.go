@@ -212,7 +212,7 @@ func (c *Client) ConvertManifest(ctx context.Context, code string) (Conversion, 
 		PEM           string `json:"pem"`
 		HTMLURL       string `json:"html_url"`
 	}
-	rep, err := c.send(ctx, http.MethodPost, c.BaseURL+"/app-manifests/"+url.PathEscape(code)+"/conversions", "", nil, "")
+	rep, err := c.sendAs(ctx, http.MethodPost, c.BaseURL+"/app-manifests/"+url.PathEscape(code)+"/conversions", "/app-manifests/[redacted]/conversions", "", nil, "")
 	if err != nil {
 		return Conversion{}, err
 	}
@@ -632,6 +632,12 @@ func (c *Client) send(ctx context.Context, method, u, auth string, in any, etag 
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path = path[:i]
 	}
+	return c.sendAs(ctx, method, u, path, auth, in, etag)
+}
+
+// sendAs is send with path as the only label for u in errors, for URLs that
+// carry a credential (the manifest code).
+func (c *Client) sendAs(ctx context.Context, method, u, path, auth string, in any, etag string) (reply, error) {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -680,11 +686,11 @@ func (c *Client) send(ctx context.Context, method, u, auth string, in any, etag 
 	}
 	_ = json.Unmarshal(b, &e)
 	msg := e.Message
+	if auth != "" { // scrub before truncating, or a token crossing the cut leaves a fragment
+		msg = strings.ReplaceAll(msg, auth, "[redacted]")
+	}
 	if len(msg) > 200 {
 		msg = msg[:200]
-	}
-	if auth != "" {
-		msg = strings.ReplaceAll(msg, auth, "[redacted]")
 	}
 	return reply{}, &statusError{method, path, resp.StatusCode, msg}
 }

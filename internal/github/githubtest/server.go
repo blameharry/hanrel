@@ -269,7 +269,9 @@ func (s *Server) record(next http.Handler) http.Handler {
 			if f.method == r.Method && strings.HasPrefix(r.URL.Path, f.prefix) {
 				s.failures = slices.Delete(s.failures, i, i+1)
 				s.mu.Unlock()
-				msg := "Server Error"
+				// A 500 echoes the caller's credential across byte 200 so tests
+				// prove the client scrubs it (before truncating) from errors.
+				msg := "Server Error " + strings.Repeat("x", 180) + " " + tok
 				if f.status == http.StatusForbidden {
 					w.Header().Set("Retry-After", "60")
 					msg = "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."

@@ -108,15 +108,33 @@ func TestClientErrorsOmitToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.FailNext("GET", "/repos/acme/web/branches", 500)
+	// The fake echoes the token across the 200 byte cut, so a fragment
+	// would survive truncating before scrubbing.
 	_, _, _, _, err = c.Branches(ctx, r, "")
 	if err == nil {
 		t.Fatal("no error")
 	}
-	if msg := err.Error(); strings.Contains(msg, tok.Value) || strings.Contains(msg, "Authorization") || !strings.Contains(msg, "500") {
+	if msg := err.Error(); strings.Contains(msg, tok.Value[:6]) || strings.Contains(msg, "Authorization") || !strings.Contains(msg, "500") || !strings.Contains(msg, "[redac") {
 		t.Fatalf("error %q", msg)
 	}
 	if calls := s.Calls("GET", "/repos/acme/web/branches"); len(calls) != 1 || calls[0].Token != tok.Value {
 		t.Fatalf("branches did not reuse the cached contents:read token: %+v", calls)
+	}
+
+	// The manifest code is a credential: never in an error, whether GitHub
+	// fails or the request never completes.
+	s.FailNext("POST", "/app-manifests/", 500)
+	_, err = c.ConvertManifest(ctx, "code-secret-123")
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err2 := c.ConvertManifest(cancelled, "code-secret-123")
+	for _, e := range []error{err, err2} {
+		if e == nil || strings.Contains(e.Error(), "code-secret") {
+			t.Fatalf("manifest error %v", e)
+		}
+	}
+	if calls := s.Calls("POST", "/app-manifests/code-secret-123/"); len(calls) != 1 {
+		t.Fatalf("manifest calls %d", len(calls))
 	}
 }
 
