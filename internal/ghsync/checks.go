@@ -2,6 +2,7 @@ package ghsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +20,7 @@ const (
 	logLines   = 50       // build log lines in a failed check run
 	logTail    = 64 << 10 // bytes read from the end of a build log
 	maxSummary = 60000    // GitHub caps a check run summary at 65535
+	maxError   = 4000     // bytes of a deploy error in a check run
 )
 
 // mdEscape makes attacker controlled text (branch names, PR titles, fork
@@ -99,11 +101,27 @@ func (c *Controller) failureSummary(dep store.Deploy) string {
 		return "The build failed; its log could not be redacted, so it is not shown here. Read it with hanrel logs " + dep.ID + " --build.\n"
 	}
 	tail := lastLines(deploy.BuildLogPath(c.Deployer.DataDir, dep.ID), logLines)
-	s := "Error:\n" + fence(redact(dep.Error, vals)) + "\nLast build log lines:\n" + fence(redact(tail, vals))
-	if len(s) > maxSummary {
-		s = strings.ToValidUTF8(s[:maxSummary], "") + "\n(truncated)\n"
+	head := "Error:\n" + fence(redact(clip(dep.Error, maxError), vals)) + "\nLast build log lines:\n"
+	// Keep the newest log lines: trim the tail from its front, at a line
+	// start, before fencing, so the fence always closes.
+	tail = redact(tail, vals)
+	if budget := maxSummary - len(head) - 100; len(tail) > budget {
+		tail = tail[len(tail)-budget:]
+		if i := strings.IndexByte(tail, '\n'); i >= 0 {
+			tail = tail[i+1:]
+		}
+		tail = strings.ToValidUTF8(tail, "")
 	}
+	s := head + fence(tail)
 	return s
+}
+
+// clip keeps the first n bytes of s.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + " (truncated)"
 }
 
 func redact(s string, vals [][]byte) string {
@@ -156,9 +174,10 @@ func (c *Controller) commentBody(p store.Project, pv store.Preview) string {
 		mdEscape(p.Name), mdEscape(pv.Branch), status, c.url(pv.Label), push, mdEscape(commit))
 }
 
-// comment creates the PR comment of pv (pr != 0) or edits the existing one,
-// from the store's current state. Comment writes are serialized, so the last
-// write always reflects the newest state.
+// comment creates or edits hanrel's comment on PR pr of the preview, or,
+// with pr 0, on every open PR of it. Each PR gets its own comment, created
+// once and edited after. Comment writes are serialized and the body is read
+// from the store under the lock, so the last write reflects the newest state.
 func (c *Controller) comment(ctx context.Context, gh *github.Client, p store.Project, previewID string, pr int) error {
 	c.commentMu.Lock()
 	defer c.commentMu.Unlock()
@@ -166,19 +185,27 @@ func (c *Controller) comment(ctx context.Context, gh *github.Client, p store.Pro
 	if err != nil {
 		return err
 	}
-	body := c.commentBody(p, pv)
-	if pv.CommentID != 0 {
-		return gh.UpdateComment(ctx, repoOf(p), pv.CommentID, body)
-	}
-	if pr == 0 {
-		return nil // no PR yet: pr_open creates the comment
-	}
-	id, err := gh.CreateComment(ctx, repoOf(p), pr, body)
+	prs, err := c.Store.PreviewPRs(pv.ID)
 	if err != nil {
 		return err
 	}
-	pv.CommentID = id
-	return c.Store.UpdatePreview(pv)
+	body := c.commentBody(p, pv)
+	var errs []error
+	for _, x := range prs {
+		if (pr != 0 && x.PR != pr) || (pr == 0 && !x.Open) {
+			continue
+		}
+		if x.CommentID != 0 {
+			errs = append(errs, gh.UpdateComment(ctx, repoOf(p), x.CommentID, body))
+			continue
+		}
+		id, err := gh.CreateComment(ctx, repoOf(p), x.PR, body)
+		if err == nil {
+			err = c.Store.SetPreviewPRComment(pv.ID, x.PR, id)
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // report completes j's check run and refreshes the PR comment.

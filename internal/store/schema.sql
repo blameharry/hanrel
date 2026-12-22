@@ -88,6 +88,17 @@ CREATE TABLE IF NOT EXISTS previews (
   UNIQUE (project_id, branch, pr, fork)
 );
 
+-- The one comment hanrel keeps on each pull request a preview serves (a
+-- branch can head several PRs). open is cleared when the PR closes; a reopen
+-- edits the same comment again.
+CREATE TABLE IF NOT EXISTS preview_prs (
+  preview_id TEXT NOT NULL REFERENCES previews(id),
+  pr         INTEGER NOT NULL,
+  comment_id INTEGER NOT NULL DEFAULT 0,
+  open       INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (preview_id, pr)
+);
+
 -- Every preview host ever handed out, by its first label (all live under the
 -- preview domain). A row is never updated or reassigned: a branch host
 -- belongs to its preview (deploy_id ''), a per-push host to its deploy.

@@ -753,6 +753,15 @@ func TestPreviewsListAuthz(t *testing.T) {
 	if err := f.st.UpdatePreview(p); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.st.OpenPreviewPR(p.ID, 4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.OpenPreviewPR(p.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ClosePreviewPR(p.ID, 3); err != nil {
+		t.Fatal(err)
+	}
 	f.d.PreviewDomain = "preview.test"
 	w := f.req(t, "GET", "/api/projects/alpha/previews", f.tokScop, "")
 	var got []map[string]any
@@ -760,7 +769,7 @@ func TestPreviewsListAuthz(t *testing.T) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	g := got[0]
-	if g["label"] != "alpha-git-feat" || g["host"] != "alpha-git-feat.preview.test" || g["state"] != "active" || g["pr"] != float64(0) || g["headSha"] != strings.Repeat("a", 40) {
+	if g["label"] != "alpha-git-feat" || g["host"] != "alpha-git-feat.preview.test" || g["state"] != "active" || g["pr"] != float64(0) || g["headSha"] != strings.Repeat("a", 40) || fmt.Sprint(g["openPrs"]) != "[4]" {
 		t.Fatalf("preview = %v", g)
 	}
 	for _, banned := range []string{"env", "approvedBy", "checkRunId", "commentId"} {

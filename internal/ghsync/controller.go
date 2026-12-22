@@ -142,8 +142,10 @@ func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 		return c.push(ctx, p, ev)
 	case github.EventPROpen:
 		return c.prOpen(ctx, p, ev)
+	case github.EventPRClosed:
+		return c.prClosed(p, ev)
 	}
-	return nil // branch_deleted, pr_closed: Task 12; approve, rerun: Task 11
+	return nil // branch_deleted and preview teardown: Task 12; approve, rerun: Task 11
 }
 
 // Token is Deployer.Tokens: a contents:read token for p's repo, minted from
@@ -276,6 +278,9 @@ func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Even
 		slog.Info("github fork PR not built: fork previews need approval", "project", p.Name, "pr", ev.PR)
 		return nil
 	}
+	if ev.HeadRef == p.Branch {
+		return nil // the production branch has no preview
+	}
 	if ev.PR <= 0 || validate.Ref(ev.HeadRef) != nil {
 		slog.Info("github PR skipped: bad number or branch name not allowed", "project", p.Name, "pr", ev.PR)
 		return nil
@@ -293,12 +298,31 @@ func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Even
 	if err != nil {
 		return err
 	}
+	if _, err := c.Store.OpenPreviewPR(pv.ID, ev.PR); err != nil {
+		return err
+	}
 	if pv.HeadSHA == ev.SHA && pv.CheckRunID == 0 {
 		if err := c.ensureCheck(ctx, gh, p, pv); err != nil {
 			slog.Warn("github check run", "project", p.Name, "pr", ev.PR, "err", err)
 		}
 	}
 	return c.comment(ctx, gh, p, pv.ID, ev.PR)
+}
+
+// prClosed marks a same repo PR closed on its branch preview, so builds stop
+// editing its comment (a reopen resumes it). Teardown comes with Task 12.
+func (c *Controller) prClosed(p store.Project, ev github.Event) error {
+	if ev.Fork || ev.PR <= 0 {
+		return nil
+	}
+	pv, err := c.Store.PreviewByBranch(p.ID, ev.HeadRef)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return c.Store.ClosePreviewPR(pv.ID, ev.PR)
 }
 
 // ensureCheck creates the missing check run of pv's head from its newest

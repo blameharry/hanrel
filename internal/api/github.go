@@ -439,7 +439,8 @@ type previewView struct {
 	Label      string    `json:"label"`
 	Host       string    `json:"host"`
 	State      string    `json:"state"`
-	PR         int       `json:"pr"`
+	PR         int       `json:"pr"`      // a fork preview's PR; 0 for a branch preview
+	OpenPRs    []int     `json:"openPrs"` // same repo PRs the branch preview serves
 	Fork       bool      `json:"fork"`
 	HeadSHA    string    `json:"headSha"`
 	LastPushAt time.Time `json:"lastPushAt"`
@@ -458,7 +459,18 @@ func (s *Server) listPreviews(w http.ResponseWriter, r *http.Request, tok store.
 	}
 	out := []previewView{}
 	for _, v := range pvs {
-		out = append(out, previewView{v.ID, v.Branch, v.Label, deploy.PreviewHost(v.Label, s.d.PreviewDomainName()), v.State, v.PR, v.Fork, v.HeadSHA, v.LastPushAt})
+		prs, err := s.st.PreviewPRs(v.ID)
+		if err != nil {
+			internal(w, "preview prs", err)
+			return
+		}
+		open := []int{}
+		for _, x := range prs {
+			if x.Open {
+				open = append(open, x.PR)
+			}
+		}
+		out = append(out, previewView{v.ID, v.Branch, v.Label, deploy.PreviewHost(v.Label, s.d.PreviewDomainName()), v.State, v.PR, open, v.Fork, v.HeadSHA, v.LastPushAt})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

@@ -141,3 +141,22 @@ func TestRouteHostUnique(t *testing.T) {
 	_, err = s.Route("foo-git-bar")
 	require(t, errors.Is(err, ErrNotFound), "no route row for a refused host: %v", err)
 }
+
+func TestPreviewPRs(t *testing.T) {
+	s, _ := open(t)
+	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
+	pv, _ := s.EnsurePreview(Preview{ProjectID: p.ID, Branch: "feat", Label: "web-git-feat"})
+	x, err := s.OpenPreviewPR(pv.ID, 5)
+	require(t, err == nil && x == PreviewPR{PR: 5, Open: true}, "open 5: %+v %v", x, err)
+	require(t, s.SetPreviewPRComment(pv.ID, 5, 900) == nil, "comment 5")
+	require(t, s.SetPreviewPRComment(pv.ID, 6, 901) != nil, "comment on an unknown PR must fail")
+	_, err = s.OpenPreviewPR(pv.ID, 6)
+	require(t, err == nil, "open 6: %v", err)
+	require(t, s.ClosePreviewPR(pv.ID, 5) == nil, "close 5")
+	prs, err := s.PreviewPRs(pv.ID)
+	require(t, err == nil && len(prs) == 2 && prs[0] == PreviewPR{5, 900, false} && prs[1] == PreviewPR{6, 0, true}, "prs: %+v %v", prs, err)
+	x, err = s.OpenPreviewPR(pv.ID, 5)
+	require(t, err == nil && x == PreviewPR{5, 900, true}, "reopen keeps the comment: %+v %v", x, err)
+	_, err = s.OpenPreviewPR(pv.ID, 0)
+	require(t, err != nil, "PR 0 must fail")
+}

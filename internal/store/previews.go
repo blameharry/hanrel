@@ -186,3 +186,54 @@ func (s *Store) LivePreviewDeploy(previewID string) (Deploy, error) {
 	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE preview_id = ? AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`, previewID))
 	return d, notFound(err)
 }
+
+// PreviewPR is a pull request a preview serves, with hanrel's comment on it
+// (CommentID 0: not posted yet).
+type PreviewPR struct {
+	PR        int   `json:"pr"`
+	CommentID int64 `json:"-"`
+	Open      bool  `json:"open"`
+}
+
+// OpenPreviewPR records pr open on previewID and returns its row (a
+// reopened PR keeps its comment).
+func (s *Store) OpenPreviewPR(previewID string, pr int) (PreviewPR, error) {
+	if previewID == "" || pr <= 0 {
+		return PreviewPR{}, errors.New("preview pr: preview and a positive PR number required")
+	}
+	if _, err := s.db.Exec(`INSERT INTO preview_prs (preview_id, pr) VALUES (?, ?) ON CONFLICT (preview_id, pr) DO UPDATE SET open = 1`, previewID, pr); err != nil {
+		return PreviewPR{}, err
+	}
+	out := PreviewPR{PR: pr}
+	err := s.db.QueryRow(`SELECT comment_id, open FROM preview_prs WHERE preview_id = ? AND pr = ?`, previewID, pr).Scan(&out.CommentID, &out.Open)
+	return out, err
+}
+
+// SetPreviewPRComment records the comment hanrel posted on pr.
+func (s *Store) SetPreviewPRComment(previewID string, pr int, commentID int64) error {
+	return mustAffect(s.db.Exec(`UPDATE preview_prs SET comment_id = ? WHERE preview_id = ? AND pr = ?`, commentID, previewID, pr))
+}
+
+// ClosePreviewPR marks pr closed; an unknown PR is not an error.
+func (s *Store) ClosePreviewPR(previewID string, pr int) error {
+	_, err := s.db.Exec(`UPDATE preview_prs SET open = 0 WHERE preview_id = ? AND pr = ?`, previewID, pr)
+	return err
+}
+
+// PreviewPRs returns the PRs of a preview, by number.
+func (s *Store) PreviewPRs(previewID string) ([]PreviewPR, error) {
+	rows, err := s.db.Query(`SELECT pr, comment_id, open FROM preview_prs WHERE preview_id = ? ORDER BY pr`, previewID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
+	var out []PreviewPR
+	for rows.Next() {
+		var x PreviewPR
+		if err := rows.Scan(&x.PR, &x.CommentID, &x.Open); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}

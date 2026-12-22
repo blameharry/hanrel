@@ -191,11 +191,11 @@ Once a project is linked to its GitHub repo (`hanrel github link`), pushes deplo
 - Before deploying, hanrel asks GitHub whether the pushed commit is still the branch's head, so a replayed old delivery never redeploys an old commit.
 - At most 2 preview builds run at a time on the box (production builds do not count). A push to a branch whose previous build is still waiting for a slot cancels that build; a build that already started is never cancelled.
 - Every preview build gets a check run, `hanrel / <project>`, on its commit: in progress while it builds, then success (its details link is the branch URL) or failure (with the error and the last 50 lines of the build log, redacted). A cancelled build's check run is marked cancelled.
-- A pull request from a branch of the same repo gets one comment per project, created once and edited after every build: the branch URL, the newest push's URL, its commit and status. Branch names are escaped before they reach Markdown.
+- Each pull request from a branch of the same repo gets its own comment per project (a branch heading two PRs gets two), created once and edited after every build while the PR is open: the branch URL, the newest push's URL, its commit and status. A reopened PR's comment is edited again, never duplicated. Branch names are escaped before they reach Markdown. A PR whose head is the production branch gets no preview and no comment.
 - Pull requests from forks are not built yet.
 - Preview build logs and check runs are redacted with the preview's own env only. Production values are never redacted there, so preview code cannot use a check run to confirm a guessed production secret.
 
-Preview hosts live under `--preview-domain` (default: the base domain). `hanrel previews list NAME` (`GET /api/projects/{name}/previews`, `previews:read`) shows each preview's label, host, state, pull request, head commit and last push; never env.
+Preview hosts live under `--preview-domain` (default: the base domain). `hanrel previews list NAME` (`GET /api/projects/{name}/previews`, `previews:read`) shows each preview's label, host, state, open pull requests, head commit and last push; never env.
 
 ## Preview URLs
 

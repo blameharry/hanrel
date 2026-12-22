@@ -275,3 +275,59 @@ func TestFailureCheckRedacted(t *testing.T) {
 		t.Fatalf("summary:\n%s", cr.Summary)
 	}
 }
+
+// Each PR from one branch gets and edits its own comment; a closed PR's
+// comment is left alone, and a reopen edits it again.
+func TestTwoPRsOneBranch(t *testing.T) {
+	f := setup(t)
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, Branch: "main", HeadRef: "feat", SHA: sha("a")})
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 6, Branch: "release", HeadRef: "feat", SHA: sha("a")})
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	count := func(path string) int { return len(f.gh.Calls("POST", path)) }
+	if count("/repos/acme/web/issues/5/comments") != 1 || count("/repos/acme/web/issues/6/comments") != 1 {
+		t.Fatal("each PR needs exactly one comment")
+	}
+	edits := func() int { return len(f.gh.Calls("PATCH", "/repos/acme/web/issues/comments/")) }
+	if n := edits(); n != 2 {
+		t.Fatalf("%d edits after one build, want one per PR", n)
+	}
+	if c5, c6 := f.gh.Comments(f.repo, 5), f.gh.Comments(f.repo, 6); len(c5) != 1 || len(c6) != 1 || !strings.Contains(c5[0], "Ready") || !strings.Contains(c6[0], "Ready") {
+		t.Fatalf("comments: %q %q", c5, c6)
+	}
+
+	f.handle(t, github.Event{Kind: github.EventPRClosed, PR: 5, Branch: "main", HeadRef: "feat", SHA: sha("a")})
+	f.push(t, "feat", sha("b"))
+	f.c.wg.Wait()
+	if n := edits(); n != 3 {
+		t.Fatalf("%d edits, want only PR 6's", n)
+	}
+	if c5 := f.gh.Comments(f.repo, 5)[0]; strings.Contains(c5, sha("b")) {
+		t.Fatal("closed PR's comment edited")
+	}
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, Branch: "main", HeadRef: "feat", SHA: sha("b")})
+	if count("/repos/acme/web/issues/5/comments") != 1 || !strings.Contains(f.gh.Comments(f.repo, 5)[0], sha("b")) {
+		t.Fatal("reopen must edit its own comment, not post a new one")
+	}
+}
+
+func TestPROpenFromProductionBranch(t *testing.T) {
+	f := setup(t)
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 8, Branch: "release", HeadRef: "main", SHA: sha("a")})
+	if pvs, _ := f.c.Store.ListPreviews(f.p.ID); len(pvs) != 0 || len(f.gh.Comments(f.repo, 8)) != 0 {
+		t.Fatalf("production branch PR made previews %+v", pvs)
+	}
+}
+
+// A long failed log keeps its newest lines and a closed fence.
+func TestFailureSummaryKeepsTail(t *testing.T) {
+	f := setup(t)
+	f.b.Output = strings.Repeat(strings.Repeat("x", 3000)+"\n", 49) + "LASTLINE\n"
+	f.b.SetErr(errors.New("exit status 1"))
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	s := f.run(t, sha("a")).Summary
+	if len(s) > maxSummary || !strings.HasSuffix(s, "LASTLINE\n```\n") || !strings.Contains(s, "exit status 1") {
+		t.Fatalf("summary: %d bytes, ends %q", len(s), s[max(0, len(s)-40):])
+	}
+}
