@@ -475,6 +475,13 @@ func TestRunOnceBinds(t *testing.T) {
 	r, _ := setup(t, onceImage)
 	ctx := context.Background()
 	ro, rw := t.TempDir(), t.TempDir()
+	// Like planRailpack's out dir: under rootful Docker the container's root
+	// has no CAP_DAC_OVERRIDE and is not the dir's owner, so a 0755 dir is
+	// read only to it. (Rootless and Docker Desktop's file sharing map the
+	// owner, which hid this locally.)
+	if err := os.Chmod(rw, 0o777); err != nil { //nolint:gosec // G302: the container's uid must write here
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(ro, "in"), []byte("hello"), 0o644); err != nil { //nolint:gosec // the container must read it
 		t.Fatal(err)
 	}
