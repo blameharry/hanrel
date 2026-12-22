@@ -69,6 +69,7 @@ type Builder struct {
 	WorkDir string
 
 	plannerMu sync.Mutex // one planner image build at a time
+	plannerID string     // image ID of this process's planner build, under plannerMu
 }
 
 // Build validates r, fetches r.Ref at depth 1 into a fresh temp dir, and runs

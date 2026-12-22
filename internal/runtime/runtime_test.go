@@ -529,17 +529,6 @@ func TestRunOnceCancelRemoves(t *testing.T) {
 	}
 }
 
-func TestImageExists(t *testing.T) {
-	r, _ := setup(t, onceImage)
-	ctx := context.Background()
-	if ok, err := r.ImageExists(ctx, onceImage); err != nil || !ok {
-		t.Errorf("ImageExists(alpine) = %v, %v", ok, err)
-	}
-	if ok, err := r.ImageExists(ctx, "hanrel-internal/nope:x"); err != nil || ok {
-		t.Errorf("ImageExists(nope) = %v, %v", ok, err)
-	}
-}
-
 // BridgeName is the interface Docker gives a user bridge network: br- and
 // the first 12 hex of its ID, which is what the egress @optin set holds.
 func TestBridgeName(t *testing.T) {

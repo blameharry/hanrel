@@ -238,7 +238,8 @@ func TestRailpackCacheKeyPassed(t *testing.T) {
 
 func TestPlannerSpec(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "leak")
-	s := plannerSpec("/s", "/o")
+	const id = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	s := plannerSpec(id, "/s", "/o")
 	if !reflect.DeepEqual(s.Env, []string{"HOME=/root"}) {
 		t.Errorf("Env %v", s.Env)
 	}
@@ -248,8 +249,8 @@ func TestPlannerSpec(t *testing.T) {
 	if !reflect.DeepEqual(s.Cmd, []string{"prepare", "/src", "--plan-out", "/out/plan.json", "--info-out", "/out/info.json"}) {
 		t.Errorf("Cmd %v", s.Cmd)
 	}
-	if s.Image != plannerTag() {
-		t.Errorf("Image %q, want %q", s.Image, plannerTag())
+	if s.Image != id {
+		t.Errorf("Image %q, want the recorded image ID %q", s.Image, id)
 	}
 	// Task 1 findings: mise needs the network (behind the egress table) and a
 	// writable /tmp/railpack that keeps the baked, checked mise; no tmpfs.

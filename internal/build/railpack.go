@@ -1,6 +1,7 @@
 package build
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -34,28 +36,47 @@ func plannerTag() string {
 	return "hanrel-internal/railpack-planner:" + RailpackVersion + "-" + hex.EncodeToString(sum[:])[:12]
 }
 
-// ensurePlanner builds the planner image once, if the daemon does not have it.
-func (b *Builder) ensurePlanner(ctx context.Context, log io.Writer) error {
+// imageIDRe is what buildx writes to --iidfile.
+var imageIDRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// ensurePlanner builds the planner image once per process and returns its
+// image ID, which the planner then runs by. The tag is computable from the
+// public Dockerfile, so an image found under it is never trusted: the first
+// Railpack build after a start rebuilds it (from BuildKit's cache, so it is
+// quick once the base layers are there) and records the ID buildx reports.
+func (b *Builder) ensurePlanner(ctx context.Context, log io.Writer) (string, error) {
 	b.plannerMu.Lock()
 	defer b.plannerMu.Unlock()
-	ok, err := b.Runtime.ImageExists(ctx, plannerTag())
-	if err != nil || ok {
-		return err
+	if b.plannerID != "" {
+		return b.plannerID, nil
 	}
 	_, _ = fmt.Fprintf(log, "hanrel: building the railpack planner image %s\n", plannerTag())
 	dir, err := b.mkTemp("hanrel-planner-")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	df := filepath.Join(dir, "Dockerfile")
+	df, iid := filepath.Join(dir, "Dockerfile"), filepath.Join(dir, "iid")
 	if err := os.WriteFile(df, plannerDockerfile, 0o600); err != nil {
-		return err
+		return "", err
 	}
-	if err := buildx(ctx, log, buildxArgs(plannerTag(), df, dir, nil)); err != nil {
-		return fmt.Errorf("railpack planner image: %w", err)
+	// The context is an empty subdir: the Dockerfile copies nothing from it.
+	ctxDir := filepath.Join(dir, "ctx")
+	if err := os.Mkdir(ctxDir, 0o700); err != nil {
+		return "", err
 	}
-	return nil
+	if err := buildx(ctx, log, buildxArgs(plannerTag(), df, ctxDir, nil, "--iidfile", iid)); err != nil {
+		return "", fmt.Errorf("railpack planner image: %w", err)
+	}
+	id, err := os.ReadFile(iid) //nolint:gosec // G304: hanrel's own temp dir.
+	if err != nil {
+		return "", fmt.Errorf("railpack planner image id: %w", err)
+	}
+	if !imageIDRe.Match(bytes.TrimSpace(id)) {
+		return "", fmt.Errorf("railpack planner image id: unexpected %q", bytes.TrimSpace(id))
+	}
+	b.plannerID = string(bytes.TrimSpace(id))
+	return b.plannerID, nil
 }
 
 // plannerSpec is the exact container prepare runs. Task 1 findings: mise
@@ -67,9 +88,9 @@ func (b *Builder) ensurePlanner(ctx context.Context, log io.Writer) error {
 // one, railpack#867). Caps dropped, no-new-privileges and the image's USER
 // 65532 come from RunOnce and the image. No env from hanrel: railpack forwards
 // GITHUB_TOKEN to mise and builds mise's own HOME, so HOME is inert here.
-func plannerSpec(src, out string) runtime.OnceSpec {
+func plannerSpec(image, src, out string) runtime.OnceSpec {
 	return runtime.OnceSpec{
-		Image:          plannerTag(),
+		Image:          image,
 		Cmd:            []string{"prepare", "/src", "--plan-out", "/out/plan.json", "--info-out", "/out/info.json"},
 		Binds:          []string{src + ":/src:ro", out + ":/out:rw"},
 		Env:            []string{"HOME=/root"},
@@ -84,11 +105,11 @@ var errPlannerTimeout = fmt.Errorf("railpack prepare: timed out after %s", plann
 
 // prepare runs railpack prepare on src in the planner container and returns
 // plan.json. out must be a fresh dir the container uid can write.
-func (b *Builder) prepare(ctx context.Context, src, out string, log io.Writer) ([]byte, error) {
+func (b *Builder) prepare(ctx context.Context, image, src, out string, log io.Writer) ([]byte, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, plannerTimeout, errPlannerTimeout)
 	defer cancel()
 	// The planner prints attacker-influenced output: cap what reaches the log.
-	code, err := b.Runtime.RunOnce(ctx, plannerSpec(src, out), &capWriter{w: log, left: maxPlannerLog})
+	code, err := b.Runtime.RunOnce(ctx, plannerSpec(image, src, out), &capWriter{w: log, left: maxPlannerLog})
 	if cerr := plannerCtxErr(ctx); cerr != nil {
 		return nil, cerr
 	}
@@ -359,10 +380,11 @@ func (b *Builder) planRailpack(ctx context.Context, tmp, src string, r Request, 
 	if err := shareRead(src); err != nil {
 		return "", nil, err
 	}
-	if err := b.ensurePlanner(ctx, log); err != nil {
+	image, err := b.ensurePlanner(ctx, log)
+	if err != nil {
 		return "", nil, err
 	}
-	plan, err := b.prepare(ctx, src, out, log)
+	plan, err := b.prepare(ctx, image, src, out, log)
 	if err != nil {
 		return "", nil, err
 	}

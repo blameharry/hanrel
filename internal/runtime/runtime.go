@@ -532,15 +532,3 @@ func parseBind(b string) (mount.Mount, error) {
 }
 
 func cleanAbs(p string) bool { return filepath.IsAbs(p) && filepath.Clean(p) == p }
-
-// ImageExists reports whether ref is present in the local image store.
-func (r *Runtime) ImageExists(ctx context.Context, ref string) (bool, error) {
-	_, err := r.cli.ImageInspect(ctx, ref)
-	if cerrdefs.IsNotFound(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("inspect image: %w", err)
-	}
-	return true, nil
-}

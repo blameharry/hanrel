@@ -157,7 +157,10 @@ one-shot container, never on the host:
   (`hanrel-internal/railpack-planner:<version>-<hash>`), on pinned base images,
   with railpack and mise checked against sha256 values recorded in that file.
   The baked mise sits where railpack looks for it (`/tmp/railpack/mise`), so
-  railpack never downloads its own unchecked copy (railpack#867).
+  railpack never downloads its own unchecked copy (railpack#867). hanrel
+  builds it once per process (the first Railpack build after a start) and
+  runs it by the image ID buildx reports for that build, never by the tag,
+  which anyone can compute from the public Dockerfile.
 - Network: the default bridge, behind the egress table. mise resolves tool
   versions online (mise-versions, nodejs.org, GitHub) and railpack builds
   mise's env from scratch, so it cannot run offline. Deploy checks the egress
