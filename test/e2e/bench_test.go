@@ -13,6 +13,7 @@ package e2e
 
 import (
 	"encoding/pem"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -96,7 +97,7 @@ func benchBudget(t *testing.T) time.Duration {
 }
 
 // timedDeploy POSTs a production deploy and times it until GET / on the
-// production host contains want.
+// production host contains want. The build must run in the team's builder.
 func timedDeploy(t *testing.T, h harness, dataDir, want string) phases {
 	t.Helper()
 	var dep store.Deploy
@@ -104,7 +105,7 @@ func timedDeploy(t *testing.T, h harness, dataDir, want string) phases {
 	if code := h.call(t, "POST", "/api/projects/"+project+"/deploys", map[string]string{}, &dep); code != http.StatusAccepted {
 		t.Fatalf("deploy POST: %d", code)
 	}
-	return timeDeploy(t, h, dataDir, start, dep.ID, func() bool {
+	return timeDeploy(t, h, dataDir, start, dep.ID, teamBuilder, func() bool {
 		_, body, err := h.get()
 		return err == nil && strings.Contains(body, want)
 	})
@@ -112,8 +113,8 @@ func timedDeploy(t *testing.T, h harness, dataDir, want string) phases {
 
 // timeDeploy polls deploy id's record, its build log and served (true once
 // the proxy answers with the new version) and returns the phases as offsets
-// from start.
-func timeDeploy(t *testing.T, h harness, dataDir string, start time.Time, id string, served func() bool) phases {
+// from start. The build log must name builder as its build container.
+func timeDeploy(t *testing.T, h harness, dataDir string, start time.Time, id, builder string, served func() bool) phases {
 	t.Helper()
 	dep := store.Deploy{ID: id}
 	var p phases
@@ -154,6 +155,9 @@ func timeDeploy(t *testing.T, h harness, dataDir string, start time.Time, id str
 			var steps []string
 			log, _ := os.ReadFile(logPath) //nolint:gosec // G304: serve's own log path for a store generated ID
 			p.load = loadTime(string(log))
+			if !strings.Contains(string(log), "hanrel: build container "+builder+"\n") {
+				t.Errorf("deploy %s did not build in %s", dep.ID, builder)
+			}
 			for l := range strings.Lines(string(log)) {
 				if buildStepRe.MatchString(l) {
 					steps = append(steps, strings.TrimRight(l, "\n"))
@@ -224,6 +228,9 @@ func TestWarmNextDeploy(t *testing.T) {
 
 	warm := timedDeploy(t, h, dir, "marker=warm")
 	t.Logf("warm: %v", warm)
+	if warm.load == 0 {
+		t.Errorf("warm deploy logged no --load steps")
+	}
 	if _, body, _ := h.get(); !strings.Contains(body, "env=<!-- -->1") && !strings.Contains(body, "env=1") {
 		t.Errorf("NEXT_PUBLIC_MARKER=1 did not reach the build: %q", body)
 	}
@@ -261,7 +268,11 @@ func TestWarmPreviewDeploy(t *testing.T) {
 			t.Errorf("serve: %v", err)
 		}
 	})
-	h.token = strings.Split(out.String(), "\n")[1]
+	lines := strings.Split(out.String(), "\n")
+	if len(lines) < 2 || !strings.HasPrefix(lines[0], "Admin token") {
+		t.Fatalf("serve printed no bootstrap token: %q", out.String())
+	}
+	h.token = lines[1]
 	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
 	// The link route wants a github.com URL, so the test links in the store.
 	p, err := d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: project, RepoURL: gh.URL + "/acme/" + project + ".git", Branch: "main", Port: 3000})
@@ -311,9 +322,16 @@ func TestWarmPreviewDeploy(t *testing.T) {
 				t.Fatalf("no preview deploy for %s", sha)
 			}
 		}
-		return timeDeploy(t, h, dir, start, id, func() bool {
-			_, body := h.getHost(t, branchHost)
-			return strings.Contains(body, want)
+		return timeDeploy(t, h, dir, start, id, "hanrel-bkp-"+p.ID, func() bool {
+			req, _ := http.NewRequest("GET", h.proxy+"/", nil)
+			req.Host = branchHost
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return false
+			}
+			defer func() { _ = resp.Body.Close() }()
+			b, _ := io.ReadAll(resp.Body)
+			return strings.Contains(string(b), want)
 		})
 	}
 
@@ -332,6 +350,9 @@ func TestWarmPreviewDeploy(t *testing.T) {
 
 	warm := push("0b5c2f9e-1111-4222-8333-000000000002", "marker=warm")
 	t.Logf("warm: %v", warm)
+	if warm.load == 0 {
+		t.Errorf("warm preview deploy logged no --load steps")
+	}
 	t.Logf("cold=%v warm=%v load=%v budget=%v", cold.served.Round(10*time.Millisecond), warm.served.Round(10*time.Millisecond), warm.load.Round(10*time.Millisecond), budget)
 	if warm.served > budget {
 		t.Fatalf("warm preview deploy took %v, over the %v budget (%v)", warm.served, budget, warm)
