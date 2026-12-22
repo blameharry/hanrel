@@ -80,7 +80,7 @@ jobs:
   # public internet. scripts/rootless-local.sh runs the same locally.
   rootless:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,15 +95,17 @@ jobs:
         run: go test -c -tags rootless -o /tmp/build.test ./internal/build/
       # hanrel cannot read the runner's checkout, so the binary runs from a
       # world readable copy of the package's testdata.
-      - name: Railpack gate as hanrel
+      # TestBuilderGate: the per-team rootless BuildKit container under
+      # Ubuntu's AppArmor userns restriction (the local box has no AppArmor).
+      - name: Railpack and builder gates as hanrel
         run: |
           mkdir -p /tmp/gate
           cp -R internal/build/testdata /tmp/gate/
           chmod -R a+rX /tmp/gate /tmp/build.test
           cd /tmp/gate
           uid=$(id -u hanrel)
-          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH \
-            /tmp/build.test -test.v -test.timeout 30m -test.run TestRailpackGate
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH $(cat /etc/hanrel-ci.env) \
+            /tmp/build.test -test.v -test.timeout 35m -test.run 'TestRailpackGate|TestBuilderGate'
       - name: Build the e2e test binary (egress proof and end to end)
         run: go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
       # The setup script started the egress fixtures and wrote their

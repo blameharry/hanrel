@@ -23,6 +23,16 @@ const nodeImage = "node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae
 
 const nginxImage = "nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e"
 
+// BuildKitVersion is the per-team rootless builder (moby/buildkit) release.
+const BuildKitVersion = "v0.35.2"
+
+// buildkitImage is the rootless BuildKit image every team builder runs.
+const buildkitImage = "moby/buildkit:" + BuildKitVersion + "-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585"
+
+// frontendAllow is buildkitd.toml's gateway allowlist: exactly these two
+// repositories (repo Dockerfiles' docker/dockerfile and the Railpack frontend).
+var frontendAllow = []string{"docker.io/docker/dockerfile", "ghcr.io/railwayapp/railpack-frontend"}
+
 // bunVersion is the newest bun release older than two weeks on 2026-12-21
 // (1.5.0 was three days old), the same age floor railpack's mise uses.
 const bunVersion = "1.4.5"

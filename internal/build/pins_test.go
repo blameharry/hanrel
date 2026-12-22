@@ -2,6 +2,7 @@ package build
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -34,6 +35,12 @@ func TestPinsAreDigests(t *testing.T) {
 		if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(bunSHA256[arch]) {
 			t.Errorf("bunSHA256[%s] = %q, want a sha256", arch, bunSHA256[arch])
 		}
+	}
+	if !regexp.MustCompile(`^moby/buildkit:` + regexp.QuoteMeta(BuildKitVersion) + `-rootless@sha256:[0-9a-f]{64}$`).MatchString(buildkitImage) {
+		t.Errorf("buildkitImage = %q, want moby/buildkit:%s-rootless pinned by digest", buildkitImage, BuildKitVersion)
+	}
+	if want := []string{"docker.io/docker/dockerfile", "ghcr.io/railwayapp/railpack-frontend"}; !slices.Equal(frontendAllow, want) {
+		t.Errorf("frontendAllow = %q, want exactly %q", frontendAllow, want)
 	}
 	if !strings.HasPrefix(railpackFrontend, "ghcr.io/railwayapp/railpack-frontend:"+RailpackVersion+"@") {
 		t.Errorf("frontend %q does not match RailpackVersion %s", railpackFrontend, RailpackVersion)

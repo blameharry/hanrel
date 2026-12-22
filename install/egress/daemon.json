@@ -1,6 +1,7 @@
 {
   "dns": ["10.0.2.3"],
   "userland-proxy": false,
+  "icc": false,
   "builder": {
     "entitlements": {"network-host": false, "security-insecure": false},
     "gc": {"enabled": true, "defaultKeepStorage": "20GB"}
