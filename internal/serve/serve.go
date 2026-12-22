@@ -89,6 +89,15 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	} else {
 		slog.Warn("INSECURE EGRESS: " + warn)
 	}
+	// Names that predate the preview URL reservations keep working, but their
+	// previews could collide, so say so once at startup.
+	if all, err := st.AllProjects(); err == nil {
+		for _, p := range all {
+			if err := validate.ProjectName(p.Name); err != nil {
+				slog.Warn("project name is now reserved; rename it before using previews", "project", p.Name, "err", err)
+			}
+		}
+	}
 	if err := bootstrapToken(st, out); err != nil {
 		return err
 	}

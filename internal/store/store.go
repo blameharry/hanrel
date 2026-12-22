@@ -229,6 +229,9 @@ func (s *Store) ListProjects(teamID string) ([]Project, error) {
 	return s.projects(`WHERE team_id = ? ORDER BY name`, teamID)
 }
 
+// AllProjects returns the projects of every team.
+func (s *Store) AllProjects() ([]Project, error) { return s.projects(`ORDER BY name`) }
+
 // PrivateEgressProjects returns the opted in projects of every team, for
 // the egress sync.
 func (s *Store) PrivateEgressProjects() ([]Project, error) {
