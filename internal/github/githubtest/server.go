@@ -177,7 +177,8 @@ func (s *Server) DeleteBranch(r github.Repo, name string) {
 	delete(s.get(r).branches, name)
 }
 
-// OpenPR opens (or replaces) PR p.Number.
+// OpenPR opens (or replaces) PR p.Number. State "closed" keeps it readable
+// by number but out of the open list, like a closed PR on GitHub.
 func (s *Server) OpenPR(r github.Repo, p github.Pull) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -513,7 +514,9 @@ func (s *Server) listPulls(w http.ResponseWriter, r *http.Request, x *repo) {
 	nums := slices.Sorted(maps.Keys(x.pulls))
 	slices.Reverse(nums) // newest first, like GitHub
 	for _, n := range nums {
-		items = append(items, pullJSON(x.pulls[n]))
+		if x.pulls[n].State != "closed" {
+			items = append(items, pullJSON(x.pulls[n]))
+		}
 	}
 	s.mu.Unlock()
 	s.page(w, r, items)
@@ -534,10 +537,14 @@ func (s *Server) getPull(w http.ResponseWriter, r *http.Request, x *repo) {
 func pullJSON(p github.Pull) map[string]any {
 	var head any
 	if p.HeadRepoID != 0 {
-		head = map[string]any{"id": p.HeadRepoID, "fork": p.Fork}
+		head = map[string]any{"id": p.HeadRepoID, "full_name": p.HeadRepo, "fork": p.Fork}
+	}
+	state := p.State
+	if state == "" {
+		state = "open"
 	}
 	return map[string]any{
-		"number": p.Number, "state": "open", "user": map[string]string{"login": p.User},
+		"number": p.Number, "title": p.Title, "state": state, "user": map[string]string{"login": p.User},
 		"head": map[string]any{"sha": p.HeadSHA, "ref": p.HeadRef, "repo": head},
 		"base": map[string]any{"repo": map[string]any{"id": p.BaseRepoID}},
 	}

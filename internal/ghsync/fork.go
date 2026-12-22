@@ -17,7 +17,8 @@ import (
 // Approval refusals callers can tell apart.
 var (
 	ErrNotHead = errors.New("not the pull request's current head commit")
-	ErrNotFork = errors.New("not an open fork pull request")
+	ErrNotFork = errors.New("not a fork pull request")
+	ErrClosed  = errors.New("the pull request is closed")
 )
 
 type ipKey struct{}
@@ -121,25 +122,21 @@ func (c *Controller) gate(ctx context.Context, gh *github.Client, p store.Projec
 	return c.Store.UpdatePreview(*pv)
 }
 
-// findFork returns the fork preview a check run event is about: its PR when
-// GitHub names one (it usually does not for forks), else the fork preview
-// whose current head is the run's commit.
+// findFork returns the fork preview whose current check run is ev's run.
+// Only the run id ties a click to a PR: two fork PRs can share a head
+// commit, and GitHub names no PR on check runs of forks.
 func (c *Controller) findFork(p store.Project, ev github.Event) (store.Preview, bool, error) {
-	if ev.PR > 0 {
-		pv, err := c.Store.PreviewByPR(p.ID, ev.PR, true)
-		if errors.Is(err, store.ErrNotFound) {
-			return pv, false, nil
-		}
-		return pv, err == nil, err
+	if ev.CheckRunID == 0 {
+		return store.Preview{}, false, nil
 	}
 	pvs, err := c.Store.ListPreviews(p.ID)
 	if err != nil {
 		return store.Preview{}, false, err
 	}
-	// ponytail: a scan of the project's previews per button click; a
-	// head_sha index if projects ever hold thousands.
+	// ponytail: a scan of the project's previews per click; a check_run_id
+	// index if projects ever hold thousands.
 	for _, pv := range pvs {
-		if pv.Fork && pv.HeadSHA == ev.SHA {
+		if pv.Fork && pv.CheckRunID == ev.CheckRunID {
 			return pv, true, nil
 		}
 	}
@@ -184,20 +181,21 @@ func (c *Controller) approveEvent(ctx context.Context, p store.Project, ev githu
 		return err
 	}
 	if !ok || sha != pv.HeadSHA {
-		return c.audit(ctx, p, ev.PR, sha, by, "not the head commit's check run")
+		return c.audit(ctx, p, ev.PR, sha, by, "not the current approval check run")
 	}
 	_, err = c.Approve(ctx, p, pv.PR, sha, by)
-	if errors.Is(err, ErrNotHead) || errors.Is(err, ErrNotFork) {
+	if errors.Is(err, ErrNotHead) || errors.Is(err, ErrNotFork) || errors.Is(err, ErrClosed) {
 		return nil // audited by Approve
 	}
 	return err
 }
 
-// Approve records approval of exactly sha (the PR's current head when sha is
-// "") for fork PR pr and queues its build, returning the approved SHA. by is
-// "github:<login>" (button) or "token:<token id>" (CLI); the caller has
-// checked by may approve. It fails with ErrNotHead if sha is not the PR's
-// current head, ErrNotFork if pr is not an open fork PR. Every approval and
+// Approve records approval of exactly sha for fork PR pr and queues its
+// build, returning sha. There is no "approve the current head": a human
+// approves the commit they reviewed. by is "github:<login>" (button) or
+// "token:<token id>" (CLI); the caller has checked by may approve. It fails
+// with ErrNotHead if sha is not the PR's current head, ErrNotFork if pr is
+// not a fork PR, ErrClosed if it is closed. Every approval and
 // refusal is audited. The build fetches refs/pull/<n>/head from the base repo
 // and must find sha there, in a throwaway fork builder, with no env unless
 // the project opted in.
@@ -206,8 +204,8 @@ func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, 
 	if pr <= 0 {
 		return "", fmt.Errorf("%w: pr: must be a positive number", validate.ErrInvalid)
 	}
-	if sha != "" && !shaRe.MatchString(sha) {
-		return "", fmt.Errorf("%w: sha: must be 40 lowercase hex chars", validate.ErrInvalid)
+	if !shaRe.MatchString(sha) {
+		return "", fmt.Errorf("%w: sha: required, the 40 lowercase hex chars of the reviewed commit", validate.ErrInvalid)
 	}
 	gh, err := c.client()
 	if err != nil {
@@ -220,13 +218,13 @@ func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, 
 	defer c.forkMu.Unlock()
 	pull, err := forkHead(ctx, gh, p, pr)
 	if errors.Is(err, ErrNotFork) {
-		return "", errors.Join(err, c.audit(ctx, p, pr, sha, by, "not an open fork pull request"))
+		return "", errors.Join(err, c.audit(ctx, p, pr, sha, by, "not a fork pull request"))
 	}
 	if err != nil {
 		return "", err
 	}
-	if sha == "" {
-		sha = pull.HeadSHA
+	if pull.State != "open" {
+		return "", errors.Join(ErrClosed, c.audit(ctx, p, pr, sha, by, "pull request is closed"))
 	}
 	if sha != pull.HeadSHA {
 		return "", errors.Join(ErrNotHead, c.audit(ctx, p, pr, sha, by, "not the head commit"))
@@ -317,4 +315,17 @@ func (c *Controller) lifetime(ctx context.Context) context.Context {
 		return c.runCtx
 	}
 	return context.WithoutCancel(ctx)
+}
+
+// ForkPull returns fork PR pr as GitHub reports it now, for a maintainer to
+// review before approving its head. ErrNotFork if it is not a fork PR.
+func (c *Controller) ForkPull(ctx context.Context, p store.Project, pr int) (github.Pull, error) {
+	if pr <= 0 {
+		return github.Pull{}, fmt.Errorf("%w: pr: must be a positive number", validate.ErrInvalid)
+	}
+	gh, err := c.client()
+	if err != nil {
+		return github.Pull{}, err
+	}
+	return forkHead(ctx, gh, p, pr)
 }

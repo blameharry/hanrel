@@ -479,18 +479,60 @@ func (s *Server) listPreviews(w http.ResponseWriter, r *http.Request, tok store.
 
 var hexSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// approvePreview approves a fork PR's commit for a preview build: sha, or
-// the PR's current head when sha is empty. The controller audits the
-// approval or refusal as token:<id>, with the caller's IP.
-func (s *Server) approvePreview(w http.ResponseWriter, r *http.Request, tok store.Token) {
+// prParam resolves {name} and a canonical positive {pr} of a linked
+// project, writing 404, 400 or 409 otherwise.
+func (s *Server) prParam(w http.ResponseWriter, r *http.Request, tok store.Token) (store.Project, int, bool) {
 	p, ok := s.project(w, r, tok)
 	if !ok {
-		return
+		return p, 0, false
 	}
 	raw := r.PathValue("pr")
 	pr, err := strconv.Atoi(raw)
 	if err != nil || pr <= 0 || strconv.Itoa(pr) != raw {
 		writeErr(w, http.StatusBadRequest, "pr: must be a positive pull request number")
+		return p, 0, false
+	}
+	if p.GitHubRepoID == 0 {
+		writeErr(w, http.StatusConflict, "project is not linked to a GitHub repo")
+		return p, 0, false
+	}
+	return p, pr, true
+}
+
+// forkPull shows a fork PR as GitHub reports it now (head commit, head repo
+// and branch, author, title, state), so a maintainer can name the exact
+// commit they approve.
+func (s *Server) forkPull(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, pr, ok := s.prParam(w, r, tok)
+	if !ok {
+		return
+	}
+	if s.ForkPull == nil {
+		writeErr(w, http.StatusServiceUnavailable, "GitHub previews are not enabled on this server")
+		return
+	}
+	pull, err := s.ForkPull(r.Context(), p, pr)
+	if errors.Is(err, ghsync.ErrNotFork) {
+		writeErr(w, http.StatusNotFound, "pull request not found or not from a fork")
+		return
+	}
+	if err != nil {
+		slog.Error("api", "op", "fork pull", "project", p.Name, "pr", pr, "err", err)
+		writeErr(w, http.StatusBadGateway, "could not read the pull request from GitHub")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pr": pr, "sha": pull.HeadSHA, "headRepo": pull.HeadRepo, "branch": pull.HeadRef, "user": pull.User, "title": pull.Title, "state": pull.State,
+	})
+}
+
+// approvePreview approves exactly the commit sha of a fork PR for a preview
+// build. sha is required: approval names the commit a human reviewed, never
+// "whatever the head is now". The controller audits the approval or refusal
+// as token:<id>, with the caller's IP.
+func (s *Server) approvePreview(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, pr, ok := s.prParam(w, r, tok)
+	if !ok {
 		return
 	}
 	var in struct {
@@ -499,12 +541,8 @@ func (s *Server) approvePreview(w http.ResponseWriter, r *http.Request, tok stor
 	if !decode(w, r, &in, true) {
 		return
 	}
-	if in.SHA != "" && !hexSHA.MatchString(in.SHA) {
-		writeErr(w, http.StatusBadRequest, "sha: must be 40 lowercase hex chars")
-		return
-	}
-	if p.GitHubRepoID == 0 {
-		writeErr(w, http.StatusConflict, "project is not linked to a GitHub repo")
+	if !hexSHA.MatchString(in.SHA) {
+		writeErr(w, http.StatusBadRequest, "sha: required, the full 40 hex commit you reviewed (GET /api/projects/{name}/previews/{pr} shows the current head)")
 		return
 	}
 	if s.Approve == nil {
@@ -515,9 +553,11 @@ func (s *Server) approvePreview(w http.ResponseWriter, r *http.Request, tok stor
 	sha, err := s.Approve(ghsync.WithIP(r.Context(), remoteIP(r)), p, pr, in.SHA, by)
 	switch {
 	case errors.Is(err, ghsync.ErrNotHead):
-		writeErr(w, http.StatusConflict, "sha: not the pull request's current head commit; a newer push needs its own approval")
+		writeErr(w, http.StatusConflict, "sha: not the pull request's current head commit; a newer push needs its own review and approval")
+	case errors.Is(err, ghsync.ErrClosed):
+		writeErr(w, http.StatusConflict, "the pull request is closed; closed pull requests are not built")
 	case errors.Is(err, ghsync.ErrNotFork):
-		writeErr(w, http.StatusNotFound, "pull request not found, closed, or not from a fork (same repo branches build on push)")
+		writeErr(w, http.StatusNotFound, "pull request not found or not from a fork (same repo branches build on push)")
 	case errors.Is(err, validate.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case err != nil:

@@ -22,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
@@ -46,7 +47,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel github link NAME OWNER/REPO
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
   hanrel previews list NAME
-  hanrel previews approve NAME PR [--sha SHA]  (build a fork PR's commit, default its current head)
+  hanrel previews approve NAME PR [--sha SHA]  (build exactly that fork PR commit; without --sha, shows the head and asks)
 `
 
 // errUsage makes main exit 2.
@@ -456,13 +457,56 @@ func (c *client) command(args []string) error {
 		if err := need(2, pos, "previews approve NAME PR [--sha SHA]"); err != nil {
 			return err
 		}
-		in := map[string]string{}
-		if *sha != "" {
-			in["sha"] = *sha
+		if *sha == "" {
+			if *sha, err = c.confirmHead(pos[0], pos[1]); err != nil {
+				return err
+			}
 		}
-		return c.show("POST", "/api/projects/"+esc(pos[0])+"/previews/"+esc(pos[1])+"/approve", in)
+		return c.show("POST", "/api/projects/"+esc(pos[0])+"/previews/"+esc(pos[1])+"/approve", map[string]string{"sha": *sha})
 	}
 	return fmt.Errorf("%w: unknown command %q\n%s", errUsage, name, usage)
+}
+
+// isTerminal reports whether r is an interactive terminal. A var so tests
+// can stand in for a TTY.
+var isTerminal = func(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// printable drops control and format characters (terminal escapes, bidi
+// overrides) from GitHub user text before it reaches the terminal.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// confirmHead shows fork PR pr's current head commit, head repo, branch,
+// author and title, and on a terminal asks to approve that exact commit. It
+// returns the commit, so the approval names what the human saw.
+func (c *client) confirmHead(project, pr string) (string, error) {
+	if !isTerminal(c.in) {
+		return "", fmt.Errorf("%w: previews approve needs --sha SHA when stdin is not a terminal", errUsage)
+	}
+	var head struct{ SHA, HeadRepo, Branch, User, Title, State string }
+	if err := c.call("GET", "/api/projects/"+esc(project)+"/previews/"+esc(pr), nil, &head); err != nil {
+		return "", err
+	}
+	_, _ = fmt.Fprintf(c.errOut, "PR %s: %q by %s, from %s branch %s (%s)\nhead %s\napprove %s? [y/N] ",
+		pr, printable(head.Title), printable(head.User), printable(head.HeadRepo), printable(head.Branch), printable(head.State), printable(head.SHA), printable(head.SHA))
+	line, _ := bufio.NewReader(c.in).ReadString('\n')
+	if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
+		return "", errors.New("not approved")
+	}
+	return head.SHA, nil
 }
 
 // envValue splits KEY, KEY=- or KEY=VALUE. The first two read the value from

@@ -60,6 +60,9 @@ type Server struct {
 	// Approve approves a fork PR's commit (ghsync.Controller.Approve); nil
 	// answers 503 on the approve route.
 	Approve func(ctx context.Context, p store.Project, pr int, sha, by string) (string, error)
+	// ForkPull reads a fork PR from GitHub (ghsync.Controller.ForkPull); nil
+	// answers 503 on the fork PR route.
+	ForkPull func(ctx context.Context, p store.Project, pr int) (github.Pull, error)
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -104,6 +107,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("PUT /api/github/installations/{id}/team", "settings:admin", owner(s.assignInstallation))
 	s.route("PUT /api/projects/{name}/github", "projects:update", s.linkGitHub)
 	s.route("GET /api/projects/{name}/previews", "previews:read", s.listPreviews)
+	s.route("GET /api/projects/{name}/previews/{pr}", "previews:read", s.forkPull)
 	s.route("POST /api/projects/{name}/previews/{pr}/approve", "previews:approve", s.approvePreview)
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.

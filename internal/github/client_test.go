@@ -236,8 +236,8 @@ func TestRepoCalls(t *testing.T) {
 		}
 	}
 
-	same := github.Pull{Number: 5, HeadSHA: sha, HeadRef: "feat", HeadRepoID: 42, BaseRepoID: 42, User: "maya"}
-	fork := github.Pull{Number: 6, HeadSHA: sha, HeadRef: "main", HeadRepoID: 99, BaseRepoID: 42, Fork: true, User: "eve"}
+	same := github.Pull{Number: 5, HeadSHA: sha, HeadRef: "feat", HeadRepoID: 42, BaseRepoID: 42, HeadRepo: "acme/web", User: "maya", Title: "Add feat", State: "open"}
+	fork := github.Pull{Number: 6, HeadSHA: sha, HeadRef: "main", HeadRepoID: 99, BaseRepoID: 42, HeadRepo: "eve/web", Fork: true, User: "eve", Title: "Fix <b>", State: "open"}
 	s.OpenPR(r, same)
 	s.OpenPR(r, fork)
 	if p, err := c.Pull(ctx, r, 6); err != nil || p != fork {
@@ -247,7 +247,12 @@ func TestRepoCalls(t *testing.T) {
 	if err != nil || nm || len(ps) != 2 || ps[0] != fork || ps[1] != same {
 		t.Fatalf("pulls %+v, %v", ps, err)
 	}
-	s.ClosePR(r, 6)
+	closed := fork
+	closed.State = "closed"
+	s.OpenPR(r, closed)
+	if p, err := c.Pull(ctx, r, 6); err != nil || p != closed {
+		t.Fatalf("closed pull %+v, %v", p, err)
+	}
 	if ps, _, nm, _, err := c.OpenPulls(ctx, r, etag); err != nil || nm || len(ps) != 1 || ps[0] != same {
 		t.Fatalf("after close %+v, %v", ps, err)
 	}

@@ -1,6 +1,7 @@
 package build
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -8,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/blameharry/hanrel/internal/validate"
 )
 
 func TestScopeName(t *testing.T) {
@@ -128,5 +131,13 @@ func TestSubIDCount(t *testing.T) {
 		if c.want != 0 && (err != nil || got != c.want) {
 			t.Errorf("%q: got %d, %v; want %d", c.file, got, err, c.want)
 		}
+	}
+}
+
+func TestFetchRefNeedsWantCommit(t *testing.T) {
+	b := &Builder{AllowLocal: true}
+	_, err := b.Build(t.Context(), Request{RepoURL: t.TempDir(), Ref: "main", FetchRef: "refs/pull/3/head", ImageTag: "hanrel/web:d_1", CacheKey: "k"})
+	if !errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), "expected commit") {
+		t.Fatalf("got %v", err)
 	}
 }

@@ -52,7 +52,7 @@ hanrel token create [--project myapp] --actions deploys:create,deploys:read [--t
 hanrel token revoke TOKEN_ID
 hanrel audit
 hanrel previews list myapp
-hanrel previews approve myapp 42 [--sha COMMIT]   # build fork PR 42's head (or exactly COMMIT)
+hanrel previews approve myapp 42 [--sha COMMIT]   # build exactly that commit of fork PR 42; without --sha it shows the head and asks
 ```
 
 `env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
@@ -203,9 +203,9 @@ Preview hosts live under `--preview-domain` (default: the base domain). `hanrel 
 Anyone on GitHub can open a pull request from a fork, so hanrel never builds fork code on its own:
 
 - A fork PR (opened, reopened or pushed to) gets a `hanrel / <project>` check run that ends `action_required`, titled `Approval needed`, with an "Approve and build" button, and the PR comment says it waits for approval. Nothing builds.
-- Approve with the button or with `hanrel previews approve NAME PR [--sha COMMIT]` (`POST /api/projects/{name}/previews/{pr}/approve`, body `{"sha": "<40 hex>"}` optional, needs `previews:approve`). Without a SHA the PR's current head is approved; the response names the approved SHA. A SHA that is not the current head is refused with 409.
+- Approve with the button (it approves the commit its check run is on) or with `hanrel previews approve NAME PR [--sha COMMIT]` (`POST /api/projects/{name}/previews/{pr}/approve`, body `{"sha": "<40 hex>"}`, needs `previews:approve`). The API always needs the exact commit: there is no "approve whatever the head is now", since the author could push between your review and your approval. Without `--sha` the CLI reads the PR (`GET /api/projects/{name}/previews/{pr}`, `previews:read`: head commit, fork repo and branch, author, title, state), shows it and asks `approve <sha>? [y/N]`, then sends that commit; with no terminal it refuses. A SHA that is not the current head, or a closed PR, is refused with 409.
 - Who can approve: a token with `previews:approve` for the project, or on GitHub a collaborator whose repository permission (asked from GitHub's collaborator permission API at click time) is admin, maintain or write. Read and triage are refused, and the refusal is shown in the check run; who opened or pushed the PR, or their author association, never counts.
-- Approval is per commit. A new push to the fork clears it, cancels a build of the old commit that has not started yet, and asks again. A click on the check run of an older commit is refused. The build fetches `refs/pull/<n>/head` from the base repo and fails if that is not the approved commit, so a push that lands between approval and fetch builds nothing.
+- Approval is per commit. A new push to the fork clears it, cancels a build of the old commit that has not started yet, and asks again. A click is tied to its PR by the check run's id, never by commit alone (two fork PRs can share a head); a click on any run other than the PR's current approval run, such as one on an older commit, is refused. The build fetches `refs/pull/<n>/head` from the base repo and fails if that is not the approved commit, so a push that lands between approval and fetch builds nothing.
 - Every approval and refusal is in the audit log (`previews:approve`, `<project> pr=<n> sha=<sha> by=<github:login or token:id>`).
 - A fork PR's preview is `<project>-git-pr-<n>`, never a branch host (a fork's `main` is not the project's `main`), and a renamed fork branch keeps the same preview.
 - Fork builds run in a throwaway BuildKit builder of their own, removed after the build. The installation token is only used to fetch that one ref of the base repo.

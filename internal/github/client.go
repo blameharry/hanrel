@@ -100,13 +100,16 @@ type CheckAction struct {
 type Branch struct{ Name, SHA string }
 
 // Pull is a pull request. Fork is true when the head lives in another repo
-// (or the head repo was deleted, HeadRepoID 0).
+// (or the head repo was deleted, HeadRepoID 0). HeadRepo is the head repo's
+// owner/name; State is "open" or "closed". Title, HeadRef, HeadRepo and
+// User are attacker controlled text.
 type Pull struct {
 	Number                 int
 	HeadSHA, HeadRef       string
 	HeadRepoID, BaseRepoID int64
+	HeadRepo               string
 	Fork                   bool
-	User                   string
+	User, Title, State     string
 }
 
 // Narrowest permissions per kind of call.
@@ -391,7 +394,9 @@ func (c *Client) Permission(ctx context.Context, r Repo, user string) (string, e
 }
 
 type pullJSON struct {
-	Number int `json:"number"`
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	State  string `json:"state"`
 	User   struct {
 		Login string `json:"login"`
 	} `json:"user"`
@@ -399,7 +404,8 @@ type pullJSON struct {
 		SHA  string `json:"sha"`
 		Ref  string `json:"ref"`
 		Repo *struct {
-			ID int64 `json:"id"`
+			ID       int64  `json:"id"`
+			FullName string `json:"full_name"`
 		} `json:"repo"`
 	} `json:"head"`
 	Base struct {
@@ -410,9 +416,9 @@ type pullJSON struct {
 }
 
 func (p pullJSON) pull() Pull {
-	out := Pull{Number: p.Number, HeadSHA: p.Head.SHA, HeadRef: p.Head.Ref, BaseRepoID: p.Base.Repo.ID, User: p.User.Login}
+	out := Pull{Number: p.Number, HeadSHA: p.Head.SHA, HeadRef: p.Head.Ref, BaseRepoID: p.Base.Repo.ID, User: p.User.Login, Title: p.Title, State: p.State}
 	if p.Head.Repo != nil {
-		out.HeadRepoID = p.Head.Repo.ID
+		out.HeadRepoID, out.HeadRepo = p.Head.Repo.ID, p.Head.Repo.FullName
 	}
 	out.Fork = out.HeadRepoID == 0 || out.HeadRepoID != out.BaseRepoID
 	return out

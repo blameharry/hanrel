@@ -153,7 +153,8 @@ func projectRoutes(p store.Project, dep store.Deploy) []route {
 		{"PUT", "/api/projects/" + p.Name + "/env/KEY?environment=preview", `{"value":"x"}`},
 		{"PUT", "/api/projects/" + p.Name + "/github", `{"repo":"x/` + p.Name + `"}`},
 		{"GET", "/api/projects/" + p.Name + "/previews", ""},
-		{"POST", "/api/projects/" + p.Name + "/previews/6/approve", `{}`},
+		{"POST", "/api/projects/" + p.Name + "/previews/6/approve", `{"sha":"` + strings.Repeat("a", 40) + `"}`},
+		{"GET", "/api/projects/" + p.Name + "/previews/6", ""},
 		{"GET", "/api/deploys/" + dep.ID, ""},
 		{"POST", "/api/deploys/" + dep.ID + "/rollback", ""},
 		{"GET", "/api/deploys/" + dep.ID + "/logs", ""},
@@ -801,20 +802,43 @@ func TestApproveAPI(t *testing.T) {
 	}
 	ctrl := &ghsync.Controller{Store: f.st, Deployer: f.d, GitHub: gh.Client(), PreviewDomain: "example.test"}
 	f.d.Tokens = ctrl.Token
-	f.s.Approve = ctrl.Approve
+	f.s.Approve, f.s.ForkPull = ctrl.Approve, ctrl.ForkPull
 	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	gh.OpenPR(repo, github.Pull{Number: 6, HeadSHA: a, HeadRef: "feat", HeadRepoID: 99, BaseRepoID: 42, Fork: true, User: "outsider"})
+	pull := github.Pull{Number: 6, HeadSHA: a, HeadRef: "feat", HeadRepoID: 99, BaseRepoID: 42, HeadRepo: "outsider/alpha", Fork: true, User: "outsider", Title: "Speed up"}
+	gh.OpenPR(repo, pull)
 	path := "/api/projects/alpha/previews/6/approve"
 
 	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"previews:read"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := f.req(t, "POST", path, plain, `{}`); w.Code != 403 {
+	if w := f.req(t, "POST", path, plain, `{"sha":"`+a+`"}`); w.Code != 403 {
 		t.Fatalf("without previews:approve: %d", w.Code)
 	}
+	// The head a maintainer reviews before approving, readable with previews:read.
+	w := f.req(t, "GET", "/api/projects/alpha/previews/6", plain, "")
+	var head map[string]any
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &head) != nil || head["sha"] != a || head["headRepo"] != "outsider/alpha" || head["branch"] != "feat" || head["title"] != "Speed up" || head["user"] != "outsider" || head["state"] != "open" {
+		t.Fatalf("fork pull: %d %s", w.Code, w.Body)
+	}
+	approver, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"previews:approve"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "GET", "/api/projects/alpha/previews/6", approver, ""); w.Code != 403 {
+		t.Fatalf("fork pull without previews:read: %d", w.Code)
+	}
+	if w := f.req(t, "GET", "/api/projects/alpha/previews/7", plain, ""); w.Code != 404 {
+		t.Fatalf("fork pull of a missing PR: %d", w.Code)
+	}
+	// No approval of "whatever the head is now".
+	for _, body := range []string{"", `{}`, `{"sha":""}`} {
+		if w := f.req(t, "POST", path, f.tokA, body); w.Code != 400 || !strings.Contains(w.Body.String(), "sha: required") {
+			t.Fatalf("no sha %q: %d %s", body, w.Code, w.Body)
+		}
+	}
 	for _, pr := range []string{"0", "abc", "-1", "06", "1e3"} {
-		if w := f.req(t, "POST", "/api/projects/alpha/previews/"+pr+"/approve", f.tokA, `{}`); w.Code != 400 {
+		if w := f.req(t, "POST", "/api/projects/alpha/previews/"+pr+"/approve", f.tokA, `{"sha":"`+a+`"}`); w.Code != 400 {
 			t.Fatalf("pr=%s: %d %s", pr, w.Code, w.Body)
 		}
 	}
@@ -824,10 +848,17 @@ func TestApproveAPI(t *testing.T) {
 	if w := f.req(t, "POST", path, f.tokA, `{"sha":"`+b+`"}`); w.Code != 409 {
 		t.Fatalf("wrong sha: %d %s", w.Code, w.Body)
 	}
-	if w := f.req(t, "POST", "/api/projects/alpha/previews/7/approve", f.tokA, `{}`); w.Code != 404 {
+	if w := f.req(t, "POST", "/api/projects/alpha/previews/7/approve", f.tokA, `{"sha":"`+a+`"}`); w.Code != 404 {
 		t.Fatalf("no such PR: %d %s", w.Code, w.Body)
 	}
-	w := f.req(t, "POST", path, f.tokA, "")
+	closed := pull
+	closed.State = "closed"
+	gh.OpenPR(repo, closed)
+	if w := f.req(t, "POST", path, f.tokA, `{"sha":"`+a+`"}`); w.Code != 409 || !strings.Contains(w.Body.String(), "closed") {
+		t.Fatalf("closed PR: %d %s", w.Code, w.Body)
+	}
+	gh.OpenPR(repo, pull)
+	w = f.req(t, "POST", path, f.tokA, `{"sha":"`+a+`"}`)
 	var out struct {
 		PR         int
 		SHA        string
@@ -836,14 +867,14 @@ func TestApproveAPI(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.SHA != a || out.PR != 6 || out.ApprovedBy != "token:"+f.tokAID {
 		t.Fatalf("approve: %d %s", w.Code, w.Body)
 	}
-	es, err := f.st.ListAudit(store.DefaultTeam, 3)
+	es, err := f.st.ListAudit(store.DefaultTeam, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if e := es[0]; e.Action != "previews:approve" || e.Actor != "token:"+f.tokAID || e.Target != "alpha pr=6 sha="+a+" by=token:"+f.tokAID || e.IP != "192.0.2.1" {
 		t.Fatalf("audit = %+v", e)
 	}
-	if !strings.Contains(es[2].Target, "sha="+b) || !strings.Contains(es[2].Target, "refused: not the head commit") || !strings.Contains(es[1].Target, "pr=7 sha= by=") {
+	if !strings.HasSuffix(es[1].Target, "refused: pull request is closed") || !strings.Contains(es[2].Target, "pr=7 sha="+a) || !strings.Contains(es[3].Target, "sha="+b) || !strings.Contains(es[3].Target, "refused: not the head commit") {
 		t.Fatalf("refusal audits = %+v", es[1:])
 	}
 	pv, err := f.st.PreviewByPR(p.ID, 6, true)

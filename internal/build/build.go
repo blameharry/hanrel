@@ -56,6 +56,7 @@ type Request struct {
 	// argv, URLs, .git, build secrets, the planner or the image.
 	GitToken string
 	// FetchRef is what to fetch; "" means Ref. For fork PRs: refs/pull/<n>/head.
+	// It requires WantCommit.
 	FetchRef string
 	// WantCommit (40 hex), when set, must equal the fetched HEAD, or Build
 	// fails before anything is detected or built.
@@ -113,6 +114,10 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	}
 	if r.WantCommit != "" && !commitRe.MatchString(r.WantCommit) {
 		return Result{}, fmt.Errorf("%w: commit: must be 40 lowercase hex chars", validate.ErrInvalid)
+	}
+	if r.FetchRef != "" && r.WantCommit == "" {
+		// A fetch ref (a fork PR head) is never trusted to name the commit.
+		return Result{}, fmt.Errorf("%w: a fetch ref needs the expected commit", validate.ErrInvalid)
 	}
 	// Tests only: AllowLocal also lets a local path or the fake GitHub on a
 	// loopback IP past the public address check and the pin.

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/store"
+	"github.com/blameharry/hanrel/internal/validate"
 )
 
 // forkPR points fork PR pr (head branch on another repo) at s on the fake
@@ -203,7 +205,10 @@ func TestForkApprovalResetOnSynchronize(t *testing.T) {
 	if _, err := f.c.Approve(context.Background(), f.p, 6, sha("a"), "token:t1"); !errors.Is(err, ErrNotHead) {
 		t.Fatalf("approve old head: %v", err)
 	}
-	if got, err := f.c.Approve(context.Background(), f.p, 6, "", "token:t1"); err != nil || got != sha("b") {
+	if _, err := f.c.Approve(context.Background(), f.p, 6, "", "token:t1"); !errors.Is(err, validate.ErrInvalid) {
+		t.Fatalf("approve without a sha: %v", err)
+	}
+	if got, err := f.c.Approve(context.Background(), f.p, 6, sha("b"), "token:t1"); err != nil || got != sha("b") {
 		t.Fatalf("approve head: %s %v", got, err)
 	}
 	f.c.wg.Wait()
@@ -287,7 +292,7 @@ func TestForkApproveStaleCheckRun(t *testing.T) {
 	if pv, _ := f.c.Store.PreviewByPR(f.p.ID, 6, true); pv.ApprovedSHA != "" {
 		t.Fatalf("stale approval recorded: %+v", pv)
 	}
-	if a := f.audits(t); len(a) != 1 || !strings.Contains(a[0], "sha="+sha("a")) || !strings.Contains(a[0], "refused: not the head") {
+	if a := f.audits(t); len(a) != 1 || !strings.Contains(a[0], "sha="+sha("a")) || !strings.Contains(a[0], "refused: not the current approval check run") {
 		t.Fatalf("audit = %q", a)
 	}
 }
@@ -394,4 +399,49 @@ func codeSpan(s string) (string, bool) {
 		inner = inner[1 : len(inner)-1]
 	}
 	return inner, true
+}
+
+// Two fork PRs on one head commit: a click on PR 6's run approves PR 6, never
+// PR 7, whichever the store lists first.
+func TestForkApproveTwoPRsOneSHA(t *testing.T) {
+	for _, x := range []struct{ pr, other int }{{6, 7}, {7, 6}} {
+		f2 := setup(t)
+		f2.gh.SetPermission(f2.repo, "writer", "write")
+		f2.forkPR(t, 6, "feat", sha("a"))
+		f2.forkPR(t, 7, "copy", sha("a"))
+		f2.clickApprove(t, f2.gh.CheckRuns(f2.repo)[x.pr-6], "writer")
+		f2.c.wg.Wait()
+		mine, _ := f2.c.Store.PreviewByPR(f2.p.ID, x.pr, true)
+		other, _ := f2.c.Store.PreviewByPR(f2.p.ID, x.other, true)
+		if mine.ApprovedSHA != sha("a") || other.ApprovedSHA != "" || len(f2.b.Requests()) != 1 || f2.b.Requests()[0].FetchRef != "refs/pull/"+strconv.Itoa(x.pr)+"/head" {
+			t.Fatalf("click on PR %d: mine %+v other %+v requests %+v", x.pr, mine, other, f2.b.Requests())
+		}
+	}
+	// A click on a run that is no fork preview's current run is refused.
+	f := setup(t)
+	f.gh.SetPermission(f.repo, "writer", "write")
+	f.forkPR(t, 6, "feat", sha("a"))
+	f.clickApprove(t, github.CheckRun{ID: 99999, HeadSHA: sha("a")}, "writer")
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 0 {
+		t.Fatalf("unknown run built %d times", n)
+	}
+}
+
+func TestForkApproveClosedPR(t *testing.T) {
+	f := setup(t)
+	f.gh.SetPermission(f.repo, "writer", "write")
+	f.forkPR(t, 6, "feat", sha("a"))
+	f.gh.OpenPR(f.repo, github.Pull{Number: 6, HeadSHA: sha("a"), HeadRef: "feat", HeadRepoID: 99, BaseRepoID: 42, Fork: true, User: "outsider", State: "closed"})
+	if _, err := f.c.Approve(context.Background(), f.p, 6, sha("a"), "token:t1"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("approve closed PR: %v", err)
+	}
+	f.clickApprove(t, f.run(t, sha("a")), "writer")
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 0 {
+		t.Fatalf("closed PR built %d times", n)
+	}
+	if a := f.audits(t); len(a) != 2 || !strings.HasSuffix(a[0], "refused: pull request is closed") {
+		t.Fatalf("audit = %q", a)
+	}
 }

@@ -129,8 +129,8 @@ func sendHook(t *testing.T, h harness, gh *githubtest.Server, event, delivery st
 	}
 }
 
-// A fork PR webhook builds nothing until a maintainer approves its head
-// through the API; then the PR host serves the fork's code (fetched as
+// A fork PR webhook builds nothing until a maintainer reads its head and
+// approves that exact commit through the API; then the PR host serves the fork's code (fetched as
 // refs/pull/9/head from the base repo) without the project's preview env.
 func TestForkPreviewFlow(t *testing.T) {
 	gh := githubtest.New(t)
@@ -189,8 +189,15 @@ func TestForkPreviewFlow(t *testing.T) {
 		t.Fatalf("fork PR deployed before approval: %+v", deps)
 	}
 
+	// The maintainer reads the head, then approves exactly that commit (what
+	// hanrel previews approve does after its prompt).
+	var shown struct{ SHA, User string }
+	h.call(t, "GET", "/api/projects/"+project+"/previews/9", nil, &shown)
+	if shown.SHA != head || shown.User != "outsider" {
+		t.Fatalf("fork PR shown as %+v", shown)
+	}
 	var approved struct{ SHA string }
-	h.call(t, "POST", "/api/projects/"+project+"/previews/9/approve", map[string]string{}, &approved)
+	h.call(t, "POST", "/api/projects/"+project+"/previews/9/approve", map[string]string{"sha": shown.SHA}, &approved)
 	if approved.SHA != head {
 		t.Fatalf("approved %q, want %s", approved.SHA, head)
 	}

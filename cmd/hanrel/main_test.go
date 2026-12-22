@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -208,20 +209,49 @@ func TestEnvSetPreview(t *testing.T) {
 }
 
 func TestPreviewsApprove(t *testing.T) {
-	var path, body string
+	sha := strings.Repeat("a", 40)
+	var calls []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		path, body = r.Method+" "+r.URL.RequestURI(), string(b)
-		_, _ = io.WriteString(w, `{"pr":6,"sha":"x"}`)
+		calls = append(calls, r.Method+" "+r.URL.RequestURI()+" "+string(b))
+		if r.Method == "GET" {
+			_, _ = io.WriteString(w, `{"pr":6,"sha":"`+sha+`","headRepo":"eve/web","branch":"feat","user":"eve","title":"Fix\u001b[2J it","state":"open"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"pr":6,"sha":"`+sha+`"}`)
 	}))
 	defer srv.Close()
 	t.Setenv("HANREL_URL", srv.URL)
 	t.Setenv("HANREL_TOKEN", "tok")
-	sha := strings.Repeat("a", 40)
-	if err := run([]string{"previews", "approve", "web", "6", "--sha", sha}, strings.NewReader(""), io.Discard, io.Discard); err != nil || path != "POST /api/projects/web/previews/6/approve" || body != `{"sha":"`+sha+`"}` {
-		t.Fatalf("%v: sent %q %q", err, path, body)
+	approve := "POST /api/projects/web/previews/6/approve {\"sha\":\"" + sha + "\"}"
+
+	// --sha sends exactly that commit, without asking.
+	if err := run([]string{"previews", "approve", "web", "6", "--sha", sha}, strings.NewReader(""), io.Discard, io.Discard); err != nil || len(calls) != 1 || calls[0] != approve {
+		t.Fatalf("%v: sent %q", err, calls)
 	}
-	if err := run([]string{"previews", "approve", "web", "6"}, strings.NewReader(""), io.Discard, io.Discard); err != nil || body != "{}" {
-		t.Fatalf("%v: sent %q", err, body)
+	// Without --sha and without a terminal it refuses and sends nothing.
+	calls = nil
+	if err := run([]string{"previews", "approve", "web", "6"}, strings.NewReader("y\n"), io.Discard, io.Discard); !errors.Is(err, errUsage) || len(calls) != 0 {
+		t.Fatalf("no tty: %v, sent %q", err, calls)
+	}
+
+	defer func(f func(io.Reader) bool) { isTerminal = f }(isTerminal)
+	isTerminal = func(io.Reader) bool { return true }
+	// On a terminal it shows the head and approves only on yes.
+	var shown bytes.Buffer
+	if err := run([]string{"previews", "approve", "web", "6"}, strings.NewReader("n\n"), io.Discard, &shown); err == nil || len(calls) != 1 || !strings.HasPrefix(calls[0], "GET /api/projects/web/previews/6") {
+		t.Fatalf("declined: %v, sent %q", err, calls)
+	}
+	for _, want := range []string{"eve/web", "feat", "approve " + sha + "? [y/N]", `"Fix[2J it"`} {
+		if !strings.Contains(shown.String(), want) {
+			t.Fatalf("prompt lacks %q:\n%s", want, shown.String())
+		}
+	}
+	if strings.Contains(shown.String(), "\x1b") {
+		t.Fatal("terminal escape from the PR title reached the terminal")
+	}
+	calls = nil
+	if err := run([]string{"previews", "approve", "web", "6"}, strings.NewReader("y\n"), io.Discard, io.Discard); err != nil || len(calls) != 2 || calls[1] != approve {
+		t.Fatalf("confirmed: %v, sent %q", err, calls)
 	}
 }
