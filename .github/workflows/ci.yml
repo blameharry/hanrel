@@ -48,6 +48,7 @@ jobs:
 
   integration:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,13 +61,17 @@ jobs:
           sudo .github/scripts/install-crun.sh
           conf=/etc/docker/daemon.json
           if [ -s "$conf" ]; then cur=$(sudo cat "$conf"); else cur='{}'; fi
-          echo "$cur" | jq --arg p /usr/local/bin/crun '.runtimes.crun.path = $p' | sudo tee "$conf" >/dev/null
+          # The containerd image store: dockerd 28 refuses Railpack's MergeOp
+          # without it (docs/privileges.md).
+          echo "$cur" | jq --arg p /usr/local/bin/crun '.runtimes.crun.path = $p | .features["containerd-snapshotter"] = true' | sudo tee "$conf" >/dev/null
           sudo systemctl restart docker
           docker info --format '{{json .Runtimes}}' | grep -q '"crun"'
       # The runner's Docker is rootful. The e2e test runs the real serve path
       # in process (serve.Run) with AllowRootful, what --allow-rootful sets;
       # nothing else sets it (see docs/privileges.md).
-      - run: go test -tags integration ./...
+      # internal/build runs about 20 sequential image builds (three cold
+      # Railpack builds pull the builder image): past the 10 minute default.
+      - run: go test -tags integration -timeout 30m ./...
 
   # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
   # with the egress policy installed as the installer ships it. Gates
