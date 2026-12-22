@@ -15,6 +15,19 @@ import (
 
 func (f fixture) runner() *deploytest.Runner { return f.c.Deployer.Runner.(*deploytest.Runner) }
 
+// audited reports whether the audit log has an entry of actor and action
+// whose target contains target.
+func (f fixture) audited(t *testing.T, actor, action, target string) bool {
+	t.Helper()
+	es, err := f.c.Store.ListAudit(store.DefaultTeam, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.ContainsFunc(es, func(e store.AuditEntry) bool {
+		return e.Actor == actor && e.Action == action && strings.Contains(e.Target, target)
+	})
+}
+
 func (f fixture) preview(t *testing.T, branch string) store.Preview {
 	t.Helper()
 	pv, err := f.c.Store.PreviewByBranch(f.p.ID, branch)
@@ -76,6 +89,9 @@ func TestBranchDeleteTeardown(t *testing.T) {
 	}
 	if got := f.preview(t, "feat"); got.State != "closed" {
 		t.Fatalf("state = %q", got.State)
+	}
+	if !f.audited(t, "github", "previews:teardown", "web preview=web-git-feat reason=branch deleted") {
+		t.Fatal("teardown not audited")
 	}
 
 	// The branch restored at the same commit builds again.
@@ -194,8 +210,8 @@ func TestMaxLivePreviews(t *testing.T) {
 		f.c.wg.Wait()
 	}
 	first := f.preview(t, "one")
-	if first.State != "stopped" {
-		t.Fatalf("oldest preview state %q", first.State)
+	if first.State != "stopped" || !f.audited(t, "hanrel", "previews:stop", "preview=web-git-one reason=live preview limit") {
+		t.Fatalf("oldest preview state %q, or its stop not audited", first.State)
 	}
 	f.gone(t, first)
 	deps, _ := f.c.Store.ListSlotDeploys(f.p.ID, first.ID)
@@ -267,6 +283,9 @@ func TestInstallationRemoved(t *testing.T) {
 			if _, err := f.c.Store.LiveDeploy(f.p.ID); err != nil {
 				t.Fatalf("production touched: %v", err)
 			}
+			if !f.audited(t, "github", "previews:teardown", "web preview=web-git-feat") || !f.audited(t, "github", "github:unlink", "web repo=acme/web") {
+				t.Fatal("teardown or unlink not audited")
+			}
 		})
 	}
 }
@@ -276,6 +295,14 @@ func TestInstallationRemovedOtherInstallation(t *testing.T) {
 	f := setup(t)
 	f.push(t, "feat", sha("b"))
 	f.c.wg.Wait()
+	// Installation 8 is bound, to another team, so its events are acted on.
+	teamB, err := f.c.Store.CreateTeam("b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.c.Store.AssignInstallation(8, teamB, "other"); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.c.Handle(context.Background(), github.Event{Kind: github.EventInstallGone, InstallationID: 8}); err != nil {
 		t.Fatal(err)
 	}
@@ -306,5 +333,8 @@ func TestInstallationSuspended(t *testing.T) {
 	f.c.wg.Wait()
 	if n := len(f.b.Requests()); n != 1 {
 		t.Fatalf("%d builds after unsuspend", n)
+	}
+	if !f.audited(t, "github", "github:suspend", "installation=7") || !f.audited(t, "github", "github:unsuspend", "installation=7") {
+		t.Fatal("suspension not audited")
 	}
 }

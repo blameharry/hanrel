@@ -185,3 +185,24 @@ func TestGitHubWebhookSecretOnly(t *testing.T) {
 	_, _, err = s.GitHubWebhook(bytes.Repeat([]byte{8}, 32))
 	require(t, err != nil, "wrong key must fail")
 }
+
+// InstallationProjects lists only projects of the team the installation is
+// bound to, even if a project of another team still names it.
+func TestInstallationProjects(t *testing.T) {
+	s, _ := open(t)
+	teamB, _ := s.CreateTeam("b")
+	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "a1", RepoURL: "https://github.com/acme/web"})
+	if _, err := s.LinkRepo(DefaultTeam, p.ID, github.Repo{ID: 42, Owner: "acme", Name: "web", Installation: 7}, true); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := s.InstallationProjects(7)
+	require(t, err == nil && len(ps) == 1 && ps[0].ID == p.ID, "bound team: %+v %v", ps, err)
+	// A stale link: the installation now belongs to team b.
+	if _, err := s.db.Exec(`UPDATE github_installations SET team_id = ? WHERE id = 7`, teamB); err != nil {
+		t.Fatal(err)
+	}
+	ps, err = s.InstallationProjects(7)
+	require(t, err == nil && len(ps) == 0, "other team's project listed: %+v %v", ps, err)
+	ps, err = s.InstallationProjects(9)
+	require(t, err == nil && len(ps) == 0, "unbound: %+v %v", ps, err)
+}

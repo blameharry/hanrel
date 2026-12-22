@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/store"
@@ -232,11 +233,9 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 	if err := d.Store.RetirePreview(pv.ID, state); err != nil {
 		return err
 	}
-	d.mu.Lock()
-	if cancel := d.builds[pv.ID]; cancel != nil {
-		cancel()
+	if err := d.cancelRetired(pv.ID); err != nil {
+		return err
 	}
-	d.mu.Unlock()
 	defer d.lock(slot{p: p, pv: pv}.lockKey())()
 	if pv, err = d.Store.PreviewByID(pv.ID); err != nil {
 		return err
@@ -244,13 +243,34 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 	return d.shutdown(ctx, slot{p: p, pv: pv})
 }
 
+// cancelRetired cancels the deploy running in previewID's slot unless a push
+// has made the preview active again. The state is read under d.mu, where
+// deploys register: a push's deploy is created after its ActivatePreview, so
+// a registered deploy seen with the preview not active predates that push.
+func (d *Deployer) cancelRetired(previewID string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	cancel := d.builds[previewID]
+	if cancel == nil {
+		return nil
+	}
+	pv, err := d.Store.PreviewByID(previewID)
+	if err != nil {
+		return err
+	}
+	if pv.State != "active" {
+		cancel()
+	}
+	return nil
+}
+
 // shutdown cleans up s's preview after a state change; the caller holds the
 // slot lock. A stopped or closed preview is retired in the store again (a
 // deploy that passed its state check before the change has gone live by
 // now), every host of it is unrouted, every container stopped and, when
 // closed, every image removed. A preview a push made active again meanwhile
-// keeps its live deploy and branch host; only the retired deploys' leftovers
-// go.
+// keeps its live deploy and, if it has one, its branch host (routed to it);
+// only the retired deploys' leftovers go.
 func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 	revived := s.pv.State == "active"
 	if !revived {
@@ -262,6 +282,9 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 	if err != nil {
 		return err
 	}
+	// Without a live deploy the branch host must not stay pointed at a
+	// stopped container's address, which Docker can give to another one.
+	keepBranch := revived && slices.ContainsFunc(deps, func(x store.Deploy) bool { return x.Status == "live" })
 	var errs []error
 	removed := map[string]bool{}
 	for _, x := range deps {
@@ -269,7 +292,7 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 			continue
 		}
 		for i, h := range d.hosts(s, x) {
-			if i > 0 || !revived {
+			if i > 0 || !keepBranch {
 				d.Router.Delete(h)
 			}
 		}

@@ -126,12 +126,13 @@ func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 	c.init()
 	if !ev.RepoScoped() {
 		// Installation events act only on an installation bound to a team.
-		if _, err := c.Store.InstallationTeam(ev.InstallationID); errors.Is(err, store.ErrNotFound) {
+		team, err := c.Store.InstallationTeam(ev.InstallationID)
+		if errors.Is(err, store.ErrNotFound) {
 			return nil
 		} else if err != nil {
 			return err
 		}
-		return c.installation(ctx, ev)
+		return c.installation(ctx, team, ev)
 	}
 	// The receiver checked this already; Handle checks again for events that
 	// come from elsewhere (reconcile). A repo whose installation is unbound,

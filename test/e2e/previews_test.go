@@ -260,7 +260,6 @@ func TestTeardownFlow(t *testing.T) {
 	h, out, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
 		o.GitHubAPI, o.GitCAFile = gh.Client(), ca
 	}, func(x *deploy.Deployer) { d = x })
-	t.Cleanup(func() { _ = stopServe() })
 	h.token = strings.Split(out.String(), "\n")[1]
 	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
 	p, err := d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: project, RepoURL: gh.URL + "/acme/" + project + ".git", Branch: "main", Port: 3000})
@@ -268,7 +267,7 @@ func TestTeardownFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cleanup(t, dir, p.ID) })
-	t.Cleanup(func() { _ = stopServe() })
+	t.Cleanup(func() { _ = stopServe() }) // runs first: serve stops before cleanup
 	if _, err := d.Store.LinkRepo(store.DefaultTeam, p.ID, r, true); err != nil {
 		t.Fatal(err)
 	}

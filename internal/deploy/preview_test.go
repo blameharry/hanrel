@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -440,5 +441,59 @@ func TestRestoreSkipsClosedPreview(t *testing.T) {
 	}
 	if got := status(t, e, d1.ID); got.Status != "superseded" || got.Image != "" || !slices.Contains(e.r.RemovedImages(), d1.Image) {
 		t.Fatalf("deploy = %+v, removed %v", got, e.r.RemovedImages())
+	}
+}
+
+// A stop racing a push: the push reactivates the preview while the stop
+// waits for the slot, and the push's build fails. The stop must neither
+// cancel that build nor leave the branch host routed to the stopped
+// container.
+func TestStopRacingPush(t *testing.T) {
+	e := setup(t)
+	d1 := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
+	pv, _ := e.d.Store.PreviewByID(d1.PreviewID)
+	branch := PreviewHost(pv.Label, "example.test")
+	unlock := e.d.lock(slot{p: e.p, pv: pv}.lockKey()) // a deploy holds the slot
+	stopped := make(chan error, 1)
+	go func() { stopped <- e.d.StopPreview(context.Background(), pv.ID) }()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if got, _ := e.d.Store.PreviewByID(pv.ID); got.State == "stopped" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never stopped")
+		}
+	}
+	e.b.SetErr(errors.New("compile error"))
+	dep2, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if _, err := e.d.Execute(context.Background(), dep2); err == nil || !strings.Contains(err.Error(), "compile error") {
+		t.Fatalf("push build: %v", err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if e.d.Router.Has(branch) {
+		t.Fatal("branch host still routed to the stopped container")
+	}
+	if len(e.r.Running()) != 0 {
+		t.Fatalf("running = %v", e.r.Running())
+	}
+
+	// A deploy registered after the push reactivated the preview is never
+	// cancelled by the stop that raced it.
+	ctx, done := e.d.track(context.Background(), pv.ID)
+	defer done()
+	if err := e.d.cancelRetired(pv.ID); err != nil || ctx.Err() != nil {
+		t.Fatalf("active preview's deploy cancelled: %v %v", err, ctx.Err())
+	}
+	if err := e.d.Store.RetirePreview(pv.ID, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.cancelRetired(pv.ID); err != nil || ctx.Err() == nil {
+		t.Fatalf("stopped preview's deploy not cancelled: %v", err)
 	}
 }
