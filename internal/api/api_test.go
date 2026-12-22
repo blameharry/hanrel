@@ -1,0 +1,619 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/deploy/deploytest"
+	"github.com/blameharry/hanrel/internal/proxy"
+	"github.com/blameharry/hanrel/internal/store"
+)
+
+// fakeLogs emits one line containing the value of the env var TOKEN.
+type fakeLogs struct{}
+
+func (fakeLogs) Logs(_ context.Context, _ string, _ bool, w io.Writer) error {
+	_, err := io.WriteString(w, "secret=s3cret\n")
+	return err
+}
+
+type fixture struct {
+	s       *Server
+	st      *store.Store
+	d       *deploy.Deployer
+	teamB   string
+	a, a2   store.Project // team A (the default team)
+	depA    store.Deploy  // a live deploy of a
+	tokA    string        // team A, every action
+	tokAID  string
+	tokB    string // team B, every action
+	tokScop string // team A, scoped to project a, every action
+}
+
+func setup(t *testing.T) fixture {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "hanrel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	r := &deploytest.Runner{}
+	t.Cleanup(r.Close)
+	d := &deploy.Deployer{Store: st, Builder: &deploytest.Builder{}, Runner: r, Router: proxy.NewRouter(), Key: make([]byte, 32), BaseDomain: "example.test", DataDir: dir}
+	s := New(d, fakeLogs{})
+	t.Cleanup(s.Wait) // runs before the store closes
+
+	f := fixture{s: s, st: st, d: d}
+	if f.teamB, err = st.CreateTeam("b"); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(name string) store.Project {
+		p, err := st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: name, RepoURL: "https://203.0.113.10/x/" + name + ".git"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	f.a, f.a2 = mk("alpha"), mk("alpha2")
+	if f.depA, err = d.Deploy(context.Background(), f.a.ID, "main"); err != nil {
+		t.Fatal(err)
+	}
+	tok := func(team, project string) (string, string) {
+		plain, saved, err := st.CreateToken(store.Token{TeamID: team, ProjectID: project, Actions: AllActions()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plain, saved.ID
+	}
+	f.tokA, f.tokAID = tok(store.DefaultTeam, "")
+	f.tokB, _ = tok(f.teamB, "")
+	f.tokScop, _ = tok(store.DefaultTeam, f.a.ID)
+	return f
+}
+
+func (f fixture) req(t *testing.T, method, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.reqFrom(t, "192.0.2.1:1234", method, path, token, body)
+}
+
+func (f fixture) reqFrom(t *testing.T, remote, method, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.RemoteAddr = remote
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	f.s.ServeHTTP(w, r)
+	return w
+}
+
+func TestNoTokenIs401(t *testing.T) {
+	f := setup(t)
+	for _, tok := range []string{"", "nope"} {
+		if w := f.req(t, "GET", "/api/projects", tok, ""); w.Code != 401 || !strings.Contains(w.Body.String(), `"error"`) {
+			t.Fatalf("token %q: %d %s", tok, w.Code, w.Body)
+		}
+	}
+}
+
+func TestExpiredTokenIs401(t *testing.T) {
+	f := setup(t)
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: AllActions(), ExpiresAt: time.Now().Add(-time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "GET", "/api/projects", plain, ""); w.Code != 401 {
+		t.Fatalf("expired: %d", w.Code)
+	}
+}
+
+func TestFailedAuthRateLimited(t *testing.T) {
+	f := setup(t)
+	for i := range 10 {
+		if w := f.reqFrom(t, "198.51.100.7:1", "GET", "/api/projects", "bad", ""); w.Code != 401 {
+			t.Fatalf("attempt %d: %d", i+1, w.Code)
+		}
+	}
+	if w := f.reqFrom(t, "198.51.100.7:2", "GET", "/api/projects", "bad", ""); w.Code != 429 {
+		t.Fatalf("11th bad token: %d", w.Code)
+	}
+	if w := f.reqFrom(t, "198.51.100.7:3", "GET", "/api/projects", f.tokA, ""); w.Code != 429 {
+		t.Fatalf("limited IP with a good token: %d", w.Code)
+	}
+	if w := f.reqFrom(t, "198.51.100.8:1", "GET", "/api/projects", f.tokA, ""); w.Code != 200 {
+		t.Fatalf("other IP with a good token: %d", w.Code)
+	}
+}
+
+type route struct{ method, path, body string }
+
+// projectRoutes are every route that names project p, or its deploy dep, or a token.
+func projectRoutes(p store.Project, dep store.Deploy) []route {
+	return []route{
+		{"POST", "/api/projects/" + p.Name + "/deploys", `{}`},
+		{"GET", "/api/projects/" + p.Name + "/deploys", ""},
+		{"PUT", "/api/projects/" + p.Name + "/env/KEY", `{"value":"x"}`},
+		{"GET", "/api/deploys/" + dep.ID, ""},
+		{"POST", "/api/deploys/" + dep.ID + "/rollback", ""},
+		{"GET", "/api/deploys/" + dep.ID + "/logs", ""},
+		{"GET", "/api/deploys/" + dep.ID + "/logs?type=build", ""},
+		{"POST", "/api/tokens", `{"projectId":"` + p.ID + `","actions":["projects:read"]}`},
+		{"POST", "/api/tokens", `{"projectId":"` + p.Name + `","actions":["projects:read"]}`},
+	}
+}
+
+func listNames(t *testing.T, f fixture, tok string) []string {
+	t.Helper()
+	w := f.req(t, "GET", "/api/projects", tok, "")
+	if w.Code != 200 {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+	var ps []store.Project
+	if err := json.Unmarshal(w.Body.Bytes(), &ps); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, p := range ps {
+		names = append(names, p.Name)
+	}
+	return names
+}
+
+func TestAuthzCrossTeam(t *testing.T) {
+	f := setup(t)
+	routes := append(projectRoutes(f.a, f.depA), route{"DELETE", "/api/tokens/" + f.tokAID, ""})
+	for _, rt := range routes {
+		if w := f.req(t, rt.method, rt.path, f.tokB, rt.body); w.Code != 404 {
+			t.Errorf("%s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
+		}
+	}
+	if names := listNames(t, f, f.tokB); len(names) != 0 {
+		t.Fatalf("team B lists %v", names)
+	}
+	if _, err := f.st.AuthToken(f.tokA); err != nil {
+		t.Fatalf("team A token was revoked by team B: %v", err)
+	}
+	w := f.req(t, "GET", "/api/audit", f.tokB, "")
+	if w.Code != 200 || strings.Contains(w.Body.String(), "alpha") {
+		t.Fatalf("team B audit: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestAuthzCrossProject(t *testing.T) {
+	f := setup(t)
+	depA2, err := f.d.Deploy(context.Background(), f.a2.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := append(projectRoutes(f.a2, depA2), route{"DELETE", "/api/tokens/" + f.tokAID, ""})
+	for _, rt := range routes {
+		if w := f.req(t, rt.method, rt.path, f.tokScop, rt.body); w.Code != 404 {
+			t.Errorf("%s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
+		}
+	}
+	if names := listNames(t, f, f.tokScop); len(names) != 1 || names[0] != "alpha" {
+		t.Fatalf("scoped token lists %v", names)
+	}
+	// A scoped token can neither create team projects nor read the team audit log.
+	if w := f.req(t, "POST", "/api/projects", f.tokScop, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git"}`); w.Code != 403 {
+		t.Fatalf("scoped project create: %d", w.Code)
+	}
+	if w := f.req(t, "GET", "/api/audit", f.tokScop, ""); w.Code != 403 {
+		t.Fatalf("scoped audit: %d", w.Code)
+	}
+	// A token it creates stays scoped to its project.
+	w := f.req(t, "POST", "/api/tokens", f.tokScop, `{"actions":["projects:read"]}`)
+	if w.Code != 201 {
+		t.Fatalf("scoped token create: %d %s", w.Code, w.Body)
+	}
+	var out struct{ Token string }
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if child, err := f.st.AuthToken(out.Token); err != nil || child.ProjectID != f.a.ID {
+		t.Fatalf("child token = %+v, %v", child, err)
+	}
+	// In scope routes work.
+	if w := f.req(t, "GET", "/api/deploys/"+f.depA.ID, f.tokScop, ""); w.Code != 200 {
+		t.Fatalf("own deploy: %d", w.Code)
+	}
+}
+
+func TestMissingActionIs403(t *testing.T) {
+	f := setup(t)
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"deploys:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "POST", "/api/projects/alpha/deploys", plain, `{}`); w.Code != 403 {
+		t.Fatalf("deploy without deploys:create: %d", w.Code)
+	}
+	if w := f.req(t, "GET", "/api/projects/alpha/deploys", plain, ""); w.Code != 200 {
+		t.Fatalf("deploys:read: %d", w.Code)
+	}
+	if w := f.req(t, "GET", "/api/nothing-here", f.tokA, ""); w.Code != 403 {
+		t.Fatalf("unmapped route: %d", w.Code)
+	}
+}
+
+func TestTokenCannotEscalate(t *testing.T) {
+	f := setup(t)
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"tokens:create", "deploys:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "POST", "/api/tokens", plain, `{"actions":["deploys:read","deploys:create"]}`); w.Code != 403 {
+		t.Fatalf("escalation: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "POST", "/api/tokens", plain, `{"actions":["deploys:read"],"ttlDays":366}`); w.Code != 400 {
+		t.Fatalf("ttl over a year: %d", w.Code)
+	}
+	if w := f.req(t, "POST", "/api/tokens", plain, `{"actions":["deploys:read"],"ttlDays":30}`); w.Code != 201 {
+		t.Fatalf("subset: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestEnvNeverReturned(t *testing.T) {
+	f := setup(t)
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/TOKEN", f.tokA, `{"value":"s3cret"}`); w.Code != 204 || strings.Contains(w.Body.String(), "s3cret") {
+		t.Fatalf("set env: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`); w.Code != 202 {
+		t.Fatalf("deploy: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	for _, p := range []string{"/api/projects", "/api/projects/alpha/deploys", "/api/deploys/" + f.depA.ID, "/api/audit",
+		"/api/deploys/" + f.depA.ID + "/logs", "/api/deploys/" + f.depA.ID + "/logs?type=build"} {
+		w := f.req(t, "GET", p, f.tokA, "")
+		if w.Code != 200 || strings.Contains(w.Body.String(), "s3cret") {
+			t.Fatalf("GET %s: %d %s", p, w.Code, w.Body)
+		}
+	}
+}
+
+func TestLogsRedacted(t *testing.T) {
+	f := setup(t)
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/TOKEN", f.tokA, `{"value":"s3cret"}`); w.Code != 204 {
+		t.Fatalf("set env: %d", w.Code)
+	}
+	w := f.req(t, "GET", "/api/deploys/"+f.depA.ID+"/logs?follow=1", f.tokA, "")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("logs: %d %v", w.Code, w.Header())
+	}
+	if b := w.Body.String(); !strings.Contains(b, "data: secret=[redacted]\n\n") || strings.Contains(b, "s3cret") {
+		t.Fatalf("body = %q", b)
+	}
+	if w := f.req(t, "GET", "/api/deploys/"+f.depA.ID+"/logs?type=nope", f.tokA, ""); w.Code != 400 {
+		t.Fatalf("bad type: %d", w.Code)
+	}
+}
+
+func TestBodyTooLarge413(t *testing.T) {
+	f := setup(t)
+	big := `{"value":"` + strings.Repeat("a", 2<<20) + `"}`
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/BIG", f.tokA, big); w.Code != 413 {
+		t.Fatalf("content length: %d", w.Code)
+	}
+	r := httptest.NewRequest("PUT", "/api/projects/alpha/env/BIG", strings.NewReader(big))
+	r.ContentLength = -1 // chunked: only MaxBytesReader can catch it
+	r.Header.Set("Authorization", "Bearer "+f.tokA)
+	w := httptest.NewRecorder()
+	f.s.ServeHTTP(w, r)
+	if w.Code != 413 {
+		t.Fatalf("chunked: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestUnknownFields400(t *testing.T) {
+	f := setup(t)
+	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git","bogus":1}`); w.Code != 400 {
+		t.Fatalf("unknown field: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestProjectCreateValidation(t *testing.T) {
+	f := setup(t)
+	for body, field := range map[string]string{
+		`{"name":"Bad_Name","repoUrl":"https://203.0.113.10/x/b.git"}`:           "name",
+		`{"name":"beta","repoUrl":"git@github.com:x/b.git"}`:                     "repoUrl",
+		`{"name":"beta","repoUrl":"ssh://git@github.com/x/b.git"}`:               "repoUrl",
+		`{"name":"beta","repoUrl":"https://127.0.0.1/x/b.git"}`:                  "repoUrl",
+		`{"name":"beta","repoUrl":"/tmp/repo"}`:                                  "repoUrl",
+		`{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git","branch":"-x"}`: "branch",
+		`{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git","port":70000}`:  "port",
+	} {
+		w := f.req(t, "POST", "/api/projects", f.tokA, body)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), field) {
+			t.Errorf("%s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"git@github.com:x/b.git"}`); !strings.Contains(w.Body.String(), "phase 3") {
+		t.Errorf("ssh message: %s", w.Body)
+	}
+	w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git"}`)
+	var p store.Project
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Name != "beta" || p.Branch != "main" || p.Port != 3000 {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "POST", "/api/projects", f.tokB, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git"}`); w.Code != 409 {
+		t.Fatalf("taken name: %d", w.Code)
+	}
+}
+
+func TestDeployAndRollback(t *testing.T) {
+	f := setup(t)
+	if w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{"ref":"--upload-pack=x"}`); w.Code != 400 || !strings.Contains(w.Body.String(), "ref") {
+		t.Fatalf("bad ref: %d %s", w.Code, w.Body)
+	}
+	w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, "")
+	var dep store.Deploy
+	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &dep) != nil || dep.Status != "building" || dep.Ref != "main" {
+		t.Fatalf("deploy: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	if got, _ := f.st.GetDeploy(dep.ID); got.Status != "live" {
+		t.Fatalf("deploy after wait = %+v", got)
+	}
+	w = f.req(t, "POST", "/api/deploys/"+f.depA.ID+"/rollback", f.tokA, "")
+	var rb store.Deploy
+	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &rb) != nil || rb.Image != f.depA.Image {
+		t.Fatalf("rollback: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	if live, _ := f.st.LiveDeploy(f.a.ID); live.ID != rb.ID {
+		t.Fatalf("live = %+v, want %s", live, rb.ID)
+	}
+	if w := f.req(t, "DELETE", "/api/tokens/"+f.tokAID, f.tokA, ""); w.Code != 204 {
+		t.Fatalf("revoke: %d", w.Code)
+	}
+	if w := f.req(t, "GET", "/api/projects", f.tokA, ""); w.Code != 401 {
+		t.Fatalf("revoked token: %d", w.Code)
+	}
+}
+
+func TestSecurityHeaders(t *testing.T) {
+	f := setup(t)
+	want := map[string]string{
+		"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+		"X-Frame-Options":         "DENY",
+		"X-Content-Type-Options":  "nosniff",
+		"Referrer-Policy":         "no-referrer",
+	}
+	for _, tok := range []string{f.tokA, ""} {
+		w := f.req(t, "GET", "/api/projects", tok, "")
+		for k, v := range want {
+			if got := w.Header().Get(k); got != v {
+				t.Errorf("token %v: %s = %q", tok != "", k, got)
+			}
+		}
+		if w.Header().Get("Strict-Transport-Security") != "" {
+			t.Errorf("HSTS over plain HTTP")
+		}
+	}
+	r := httptest.NewRequest("GET", "https://api.example.test/api/projects", nil)
+	r.Header.Set("Authorization", "Bearer "+f.tokA)
+	w := httptest.NewRecorder()
+	f.s.ServeHTTP(w, r)
+	if w.Header().Get("Strict-Transport-Security") == "" {
+		t.Fatal("no HSTS over TLS")
+	}
+}
+
+func TestAuditWritten(t *testing.T) {
+	f := setup(t)
+	before, err := f.st.ListAudit(store.DefaultTeam, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []route{
+		{"POST", "/api/projects/alpha/deploys", `{}`},
+		{"PUT", "/api/projects/alpha/env/API_KEY", `{"value":"hunter22"}`},
+		{"POST", "/api/tokens", `{"actions":["projects:read"]}`},
+	} {
+		if w := f.req(t, rt.method, rt.path, f.tokA, rt.body); w.Code >= 300 {
+			t.Fatalf("%s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
+		}
+	}
+	f.s.Wait()
+	after, err := f.st.ListAudit(store.DefaultTeam, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]store.AuditEntry{}
+	for _, e := range after[:len(after)-len(before)] {
+		got[e.Action] = e
+		if e.Actor != f.tokAID || e.IP != "192.0.2.1" || e.TeamID != store.DefaultTeam {
+			t.Errorf("entry = %+v", e)
+		}
+	}
+	for _, a := range []string{"deploys:create", "env:write", "tokens:create"} {
+		if _, ok := got[a]; !ok {
+			t.Errorf("no %s entry in %+v", a, got)
+		}
+	}
+	if e := got["env:write"]; !strings.Contains(e.Target, "API_KEY") || strings.Contains(e.Target, "hunter22") {
+		t.Fatalf("env entry = %+v", e)
+	}
+}
+
+func TestJSONCamelCase(t *testing.T) {
+	f := setup(t)
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/K", f.tokA, `{"value":"v"}`); w.Code != 204 { // one audit entry
+		t.Fatalf("set env: %d", w.Code)
+	}
+	check := func(path string, want, banned []string) {
+		t.Helper()
+		w := f.req(t, "GET", path, f.tokA, "")
+		var objs []map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &objs); err != nil || len(objs) == 0 {
+			var one map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &one); err != nil {
+				t.Fatalf("%s: %v %s", path, err, w.Body)
+			}
+			objs = []map[string]any{one}
+		}
+		for _, k := range want {
+			if _, ok := objs[0][k]; !ok {
+				t.Errorf("%s: no %q in %v", path, k, objs[0])
+			}
+		}
+		for _, k := range banned {
+			if _, ok := objs[0][k]; ok {
+				t.Errorf("%s: exposes %q", path, k)
+			}
+		}
+	}
+	check("/api/projects", []string{"id", "teamId", "name", "repoUrl", "branch", "port", "createdAt"}, []string{"ID", "Name"})
+	dep := []string{"id", "projectId", "ref", "commit", "image", "status", "error", "createdAt"}
+	hidden := []string{"containerId", "addr", "ContainerID", "Addr", "env", "Env"}
+	check("/api/deploys/"+f.depA.ID, dep, hidden)
+	check("/api/projects/alpha/deploys", dep, hidden)
+	check("/api/audit", []string{"id", "teamId", "actor", "action", "target", "ip", "at"}, nil)
+}
+
+// blockingBuilder builds until its context is cancelled.
+type blockingBuilder struct{ started chan struct{} }
+
+func (b blockingBuilder) Build(ctx context.Context, _ build.Request) (build.Result, error) {
+	close(b.started)
+	<-ctx.Done()
+	return build.Result{}, ctx.Err()
+}
+
+// Shutdown cancels in flight deploys and returns only once they have
+// finished, so serve can close the store after it.
+func TestShutdownWaitsForDeploys(t *testing.T) {
+	f := setup(t)
+	bb := blockingBuilder{started: make(chan struct{})}
+	f.d.Builder = bb
+	w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`)
+	var dep store.Deploy
+	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &dep) != nil {
+		t.Fatalf("deploy: %d %s", w.Code, w.Body)
+	}
+	<-bb.started
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := f.s.Shutdown(ctx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	// Execute has returned: the deploy is recorded failed while the store is still open.
+	if got, err := f.st.GetDeploy(dep.ID); err != nil || got.Status != "failed" {
+		t.Fatalf("after shutdown: %+v %v", got, err)
+	}
+}
+
+func TestShutdownTimesOut(t *testing.T) {
+	s := &Server{}
+	s.wg.Add(1) // a goroutine that never finishes
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	s.cancel = func() {}
+	if err := s.Shutdown(ctx); err == nil {
+		t.Fatal("shutdown did not time out")
+	}
+	s.wg.Done()
+}
+
+func TestRateLimitIPv6PrefixAndCap(t *testing.T) {
+	f := setup(t)
+	for i := range 10 {
+		addr := fmt.Sprintf("[2001:db8:1:2::%x]:1", i+1)
+		if w := f.reqFrom(t, addr, "GET", "/api/projects", "bad", ""); w.Code != 401 {
+			t.Fatalf("attempt %d: %d", i+1, w.Code)
+		}
+	}
+	if w := f.reqFrom(t, "[2001:db8:1:2:ffff::1]:1", "GET", "/api/projects", f.tokA, ""); w.Code != 429 {
+		t.Fatalf("same /64, new address: %d", w.Code)
+	}
+	if w := f.reqFrom(t, "[2001:db8:1:3::1]:1", "GET", "/api/projects", f.tokA, ""); w.Code != 200 {
+		t.Fatalf("other /64: %d", w.Code)
+	}
+
+	var l ipLimiter
+	for i := range maxLimiters + 500 {
+		l.fail(fmt.Sprintf("10.%d.%d.%d", i>>16&255, i>>8&255, i&255))
+		if len(l.m) > maxLimiters {
+			t.Fatalf("limiter map has %d entries", len(l.m))
+		}
+	}
+}
+
+func TestChildTokenCappedAtParentExpiry(t *testing.T) {
+	f := setup(t)
+	parentExp := time.Now().Add(time.Hour)
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"tokens:create", "deploys:read"}, ExpiresAt: parentExp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := f.req(t, "POST", "/api/tokens", plain, `{"actions":["deploys:read"],"ttlDays":365}`)
+	var out struct {
+		Token     string    `json:"token"`
+		ExpiresAt time.Time `json:"expiresAt"`
+	}
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	child, err := f.st.AuthToken(out.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.ExpiresAt.After(parentExp) || out.ExpiresAt.After(parentExp) {
+		t.Fatalf("child expires %v, after parent %v", child.ExpiresAt, parentExp)
+	}
+}
+
+// The build log can be followed as soon as the deploy is accepted, even while
+// the deploy waits behind another one of the same project.
+func TestBuildLogRightAfterDeploy(t *testing.T) {
+	f := setup(t)
+	block := make(chan struct{})
+	f.d.Builder = &deploytest.Builder{Block: block}
+	t.Cleanup(func() { close(block) })
+	var ids []string
+	for range 2 {
+		w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`)
+		var dep store.Deploy
+		if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &dep) != nil {
+			t.Fatalf("deploy: %d %s", w.Code, w.Body)
+		}
+		ids = append(ids, dep.ID)
+	}
+	if w := f.req(t, "GET", "/api/deploys/"+ids[1]+"/logs?type=build", f.tokA, ""); w.Code != 200 {
+		t.Fatalf("build log of a queued deploy: %d %s", w.Code, w.Body)
+	}
+}
+
+// Once Shutdown begins no background deploy starts (it would race wg.Wait).
+func TestNoDeployAfterShutdown(t *testing.T) {
+	f := setup(t)
+	if err := f.s.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/projects/alpha/deploys", "/api/deploys/" + f.depA.ID + "/rollback"} {
+		w := f.req(t, "POST", path, f.tokA, `{}`)
+		if w.Code != 503 {
+			t.Fatalf("POST %s after shutdown: %d %s", path, w.Code, w.Body)
+		}
+	}
+	ds, err := f.st.ListDeploys(f.a.ID, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range ds {
+		if d.Status == "building" || d.Status == "starting" {
+			t.Fatalf("deploy left %s: %+v", d.Status, d)
+		}
+	}
+}

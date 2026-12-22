@@ -1,0 +1,274 @@
+// Package deploytest has in-memory fakes of the deploy Builder and Runner for
+// tests that must not need Docker. Fake containers are real loopback HTTP
+// servers that answer every request with their container name, so a
+// proxy.Router pointed at one can be checked end to end.
+package deploytest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/runtime"
+)
+
+// Commit is the commit every fake build reports.
+const Commit = "0123456789abcdef0123456789abcdef01234567"
+
+// Builder records build requests. Output is written to the request's Log;
+// a non nil Err fails the build after that. A non nil Block makes Build wait,
+// after writing Output, until Block is closed or ctx ends (then it returns
+// ctx.Err(), like a killed build).
+type Builder struct {
+	mu       sync.Mutex
+	requests []build.Request
+	Output   string
+	Err      error
+	Block    chan struct{}
+}
+
+func (b *Builder) Build(ctx context.Context, r build.Request) (build.Result, error) {
+	b.mu.Lock()
+	b.requests = append(b.requests, r)
+	out, err, block := b.Output, b.Err, b.Block
+	b.mu.Unlock()
+	if out == "" {
+		out = "building " + r.ImageTag + "\n"
+	}
+	if r.Log != nil {
+		_, _ = io.WriteString(r.Log, out)
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return build.Result{}, ctx.Err()
+		}
+	}
+	if err != nil {
+		return build.Result{}, err
+	}
+	return build.Result{Image: r.ImageTag, Commit: Commit}, nil
+}
+
+// Requests returns a copy of every request seen so far.
+func (b *Builder) Requests() []build.Request {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]build.Request(nil), b.requests...)
+}
+
+// SetErr changes the error later builds return.
+func (b *Builder) SetErr(err error) {
+	b.mu.Lock()
+	b.Err = err
+	b.mu.Unlock()
+}
+
+type container struct {
+	spec    runtime.RunSpec
+	srv     *httptest.Server
+	running bool
+}
+
+// Runner fakes runtime.Runtime. Call Close (or register it with t.Cleanup)
+// to shut down the servers of containers still running.
+type Runner struct {
+	mu         sync.Mutex
+	n          int
+	containers map[string]*container
+	specs      []runtime.RunSpec
+	networks   []string
+	removed    []string
+	healthErr  error
+	runErr     error
+
+	healthDelay           time.Duration
+	inHealth, maxInHealth int
+}
+
+func (r *Runner) EnsureNetwork(_ context.Context, name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.networks = append(r.networks, name)
+	return nil
+}
+
+// Run starts a loopback server that answers with s.Name. Like Docker, a name
+// already in use (running or stopped) is an error.
+func (r *Runner) Run(_ context.Context, s runtime.RunSpec) (runtime.Container, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.specs = append(r.specs, s)
+	if r.runErr != nil {
+		return runtime.Container{}, r.runErr
+	}
+	for _, c := range r.containers {
+		if c.spec.Name == s.Name {
+			return runtime.Container{}, fmt.Errorf("container name %s already in use", s.Name)
+		}
+	}
+	if r.containers == nil {
+		r.containers = map[string]*container{}
+	}
+	r.n++
+	id := fmt.Sprintf("c%d", r.n)
+	name := s.Name
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, name)
+	}))
+	r.containers[id] = &container{spec: s, srv: srv, running: true}
+	return runtime.Container{ID: id, Addr: srv.Listener.Addr().String()}, nil
+}
+
+func (r *Runner) Inspect(_ context.Context, id string) (runtime.Container, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.containers[id]
+	if !ok {
+		return runtime.Container{}, false, nil
+	}
+	return runtime.Container{ID: id, Addr: c.srv.Listener.Addr().String()}, c.running, nil
+}
+
+// WaitHealthy returns the error set by SetHealthErr, else nil if a running
+// container serves addr.
+func (r *Runner) WaitHealthy(_ context.Context, addr string, _ time.Duration) error {
+	r.mu.Lock()
+	r.inHealth++
+	r.maxInHealth = max(r.maxInHealth, r.inHealth)
+	delay := r.healthDelay
+	r.mu.Unlock()
+	time.Sleep(delay)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.inHealth--
+	if r.healthErr != nil {
+		return r.healthErr
+	}
+	for _, c := range r.containers {
+		if c.running && c.srv.Listener.Addr().String() == addr {
+			return nil
+		}
+	}
+	return errors.New("no running container at " + addr)
+}
+
+// Stop removes the container, found by ID or, like Docker, by name. A
+// missing container is not an error.
+func (r *Runner) Stop(_ context.Context, id string) error {
+	r.mu.Lock()
+	for cid, c := range r.containers {
+		if c.spec.Name == id {
+			id = cid
+		}
+	}
+	c, ok := r.containers[id]
+	delete(r.containers, id)
+	r.mu.Unlock()
+	if ok && c.running {
+		c.srv.Close()
+	}
+	return nil
+}
+
+func (r *Runner) RemoveImage(_ context.Context, ref string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.removed = append(r.removed, ref)
+	return nil
+}
+
+// Kill stops a container but keeps it, like a crash or a daemon restart.
+func (r *Runner) Kill(id string) {
+	r.mu.Lock()
+	c, ok := r.containers[id]
+	wasRunning := ok && c.running
+	if ok {
+		c.running = false
+	}
+	r.mu.Unlock()
+	if wasRunning {
+		c.srv.Close()
+	}
+}
+
+// SetHealthErr makes WaitHealthy fail with err (nil restores health checks).
+func (r *Runner) SetHealthErr(err error) {
+	r.mu.Lock()
+	r.healthErr = err
+	r.mu.Unlock()
+}
+
+// SetHealthDelay makes every WaitHealthy call take d.
+func (r *Runner) SetHealthDelay(d time.Duration) {
+	r.mu.Lock()
+	r.healthDelay = d
+	r.mu.Unlock()
+}
+
+// MaxConcurrentHealth returns the most WaitHealthy calls seen in flight at once.
+func (r *Runner) MaxConcurrentHealth() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.maxInHealth
+}
+
+// SetRunErr makes Run fail with err (nil restores it).
+func (r *Runner) SetRunErr(err error) {
+	r.mu.Lock()
+	r.runErr = err
+	r.mu.Unlock()
+}
+
+// Running returns the IDs of running containers.
+func (r *Runner) Running() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var ids []string
+	for id, c := range r.containers {
+		if c.running {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// Specs returns a copy of every RunSpec passed to Run.
+func (r *Runner) Specs() []runtime.RunSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]runtime.RunSpec(nil), r.specs...)
+}
+
+// Networks returns every name passed to EnsureNetwork.
+func (r *Runner) Networks() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.networks...)
+}
+
+// RemovedImages returns every ref passed to RemoveImage.
+func (r *Runner) RemovedImages() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.removed...)
+}
+
+// Close shuts down the servers of running containers.
+func (r *Runner) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.containers {
+		if c.running {
+			c.srv.Close()
+			c.running = false
+		}
+	}
+}

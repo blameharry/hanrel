@@ -1,0 +1,446 @@
+// Package store is hanrel's SQLite state: teams, projects, deploys, sealed
+// env, hashed API tokens, and the append-only audit log. All SQL is parameterized.
+package store
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/validate"
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schema string
+
+// ErrNotFound is returned for missing rows, and for rows in another team.
+var ErrNotFound = errors.New("not found")
+
+// DefaultTeam is the ID of the team Open creates.
+const DefaultTeam = "default"
+
+const defaultTokenTTL = 90 * 24 * time.Hour
+
+type Project struct {
+	ID        string    `json:"id"`
+	TeamID    string    `json:"teamId"`
+	Name      string    `json:"name"`
+	RepoURL   string    `json:"repoUrl"`
+	Branch    string    `json:"branch"`
+	Port      int       `json:"port"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// Deploy.Status is one of "building", "starting", "live", "failed", "superseded".
+// ContainerID, Addr and Env are internal and never serialized.
+type Deploy struct {
+	ID          string `json:"id"`
+	ProjectID   string `json:"projectId"`
+	Ref         string `json:"ref"`
+	Commit      string `json:"commit"`
+	Image       string `json:"image"`
+	ContainerID string `json:"-"`
+	Addr        string `json:"-"`
+	Status      string `json:"status"`
+	Error       string `json:"error"`
+	// Env is the project's sealed env (key to ciphertext) when the deploy was
+	// made. It is set by CreateDeploy only: a deploy is immutable.
+	Env       map[string][]byte `json:"-"`
+	CreatedAt time.Time         `json:"createdAt"`
+}
+
+// Token.ProjectID "" means the token covers the whole team.
+type Token struct {
+	ID        string    `json:"id"`
+	TeamID    string    `json:"teamId"`
+	ProjectID string    `json:"projectId"`
+	Actions   []string  `json:"actions"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+type AuditEntry struct {
+	ID     int64     `json:"id"`
+	TeamID string    `json:"teamId"`
+	Actor  string    `json:"actor"`
+	Action string    `json:"action"`
+	Target string    `json:"target"`
+	IP     string    `json:"ip"`
+	At     time.Time `json:"at"`
+}
+
+type Store struct{ db *sql.DB }
+
+// Open opens (creating if needed, mode 0600) the database at path, applies
+// the schema, and ensures the default team exists.
+func Open(path string) (*Store, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // path is the operator configured database file, not user input
+	if err != nil {
+		return nil, fmt.Errorf("open db: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("open db: %w", err)
+	}
+	dsn := (&url.URL{Scheme: "file", Opaque: url.PathEscape(path), RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open db: %w", err)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close() // already failing; the original error is returned
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	if _, err := db.Exec(`INSERT OR IGNORE INTO teams (id, name, created_at) VALUES (?, ?, ?)`, DefaultTeam, DefaultTeam, now()); err != nil {
+		_ = db.Close() // already failing; the original error is returned
+		return nil, fmt.Errorf("create default team: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func now() int64 { return time.Now().UnixNano() }
+
+func newID(prefix string) string {
+	b := make([]byte, 12)
+	rand.Read(b)
+	return prefix + hex.EncodeToString(b) // the '_' keeps IDs disjoint from project names
+}
+
+func notFound(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func mustAffect(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreateTeam(name string) (string, error) {
+	id := newID("tm_")
+	_, err := s.db.Exec(`INSERT INTO teams (id, name, created_at) VALUES (?, ?, ?)`, id, name, now())
+	return id, err
+}
+
+// CreateProject validates the name, which is globally unique because it is the subdomain.
+func (s *Store) CreateProject(p Project) (Project, error) {
+	if err := validate.ProjectName(p.Name); err != nil {
+		return Project{}, err
+	}
+	if p.Branch == "" {
+		p.Branch = "main"
+	}
+	if err := validate.Ref(p.Branch); err != nil {
+		return Project{}, err
+	}
+	if p.Port == 0 {
+		p.Port = 3000
+	}
+	if p.Port < 1 || p.Port > 65535 {
+		return Project{}, fmt.Errorf("%w: port", validate.ErrInvalid)
+	}
+	p.ID, p.CreatedAt = newID("p_"), time.Now()
+	_, err := s.db.Exec(`INSERT INTO projects (id, team_id, name, repo_url, branch, port, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.TeamID, p.Name, p.RepoURL, p.Branch, p.Port, p.CreatedAt.UnixNano())
+	if err != nil {
+		return Project{}, fmt.Errorf("create project: %w", err)
+	}
+	return p, nil
+}
+
+const projectCols = `id, team_id, name, repo_url, branch, port, created_at`
+
+func scanProject(row interface{ Scan(...any) error }) (Project, error) {
+	var p Project
+	var at int64
+	err := row.Scan(&p.ID, &p.TeamID, &p.Name, &p.RepoURL, &p.Branch, &p.Port, &at)
+	p.CreatedAt = time.Unix(0, at)
+	return p, err
+}
+
+// GetProject finds a project by ID or name inside teamID only.
+func (s *Store) GetProject(teamID, idOrName string) (Project, error) {
+	p, err := scanProject(s.db.QueryRow(`SELECT `+projectCols+` FROM projects WHERE team_id = ? AND (id = ? OR name = ?)`, teamID, idOrName, idOrName))
+	return p, notFound(err)
+}
+
+// ProjectByID finds a project by ID in any team. It is not team scoped:
+// callers must have authorized the request already (deploy, restore).
+func (s *Store) ProjectByID(id string) (Project, error) {
+	p, err := scanProject(s.db.QueryRow(`SELECT `+projectCols+` FROM projects WHERE id = ?`, id))
+	return p, notFound(err)
+}
+
+func (s *Store) ListProjects(teamID string) ([]Project, error) {
+	rows, err := s.db.Query(`SELECT `+projectCols+` FROM projects WHERE team_id = ? ORDER BY name`, teamID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
+	var out []Project
+	for rows.Next() {
+		p, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
+	if d.Status == "" {
+		d.Status = "building"
+	}
+	if d.Env == nil {
+		d.Env = map[string][]byte{}
+	}
+	env, err := json.Marshal(d.Env)
+	if err != nil {
+		return Deploy{}, err
+	}
+	d.ID, d.CreatedAt = newID("d_"), time.Now()
+	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano())
+	if err != nil {
+		return Deploy{}, fmt.Errorf("create deploy: %w", err)
+	}
+	return d, nil
+}
+
+// PromoteDeploy marks newID live and, when prevID is not empty, prevID
+// superseded, in one transaction: either both change or neither does.
+func (s *Store) PromoteDeploy(newID, prevID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if prevID != "" {
+		if err := mustAffect(tx.Exec(`UPDATE deploys SET status = 'superseded' WHERE id = ?`, prevID)); err != nil {
+			return err
+		}
+	}
+	if err := mustAffect(tx.Exec(`UPDATE deploys SET status = 'live', error = '' WHERE id = ?`, newID)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateDeploy overwrites every mutable field of the deploy with ID d.ID.
+// Env is not mutable.
+func (s *Store) UpdateDeploy(d Deploy) error {
+	return mustAffect(s.db.Exec(`UPDATE deploys SET commit_sha = ?, image = ?, container_id = ?, addr = ?, status = ?, error = ? WHERE id = ?`,
+		d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
+}
+
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at`
+
+func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
+	var d Deploy
+	var at int64
+	var env string
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at); err != nil {
+		return d, err
+	}
+	d.CreatedAt = time.Unix(0, at)
+	if err := json.Unmarshal([]byte(env), &d.Env); err != nil {
+		return d, fmt.Errorf("deploy env snapshot: %w", err)
+	}
+	return d, nil
+}
+
+func (s *Store) deploys(query string, args ...any) ([]Deploy, error) {
+	rows, err := s.db.Query(`SELECT `+deployCols+` FROM deploys `+query, args...) //nolint:gosec // deployCols and every query passed here are constants; values are bound as args
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
+	var out []Deploy
+	for rows.Next() {
+		d, err := scanDeploy(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetDeploy(id string) (Deploy, error) {
+	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE id = ?`, id))
+	return d, notFound(err)
+}
+
+// ListDeploys returns up to limit deploys, newest first.
+func (s *Store) ListDeploys(projectID string, limit int) ([]Deploy, error) {
+	return s.deploys(`WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`, projectID, limit)
+}
+
+// LiveDeploy returns the newest live deploy of a project.
+func (s *Store) LiveDeploy(projectID string) (Deploy, error) {
+	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE project_id = ? AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`, projectID))
+	return d, notFound(err)
+}
+
+// ListLiveDeploys returns live deploys across all teams, for Restore.
+func (s *Store) ListLiveDeploys() ([]Deploy, error) {
+	return s.deploys(`WHERE status = 'live' ORDER BY created_at, rowid`)
+}
+
+// InterruptedDeploys returns deploys left in building or starting across all
+// teams, for Restore.
+func (s *Store) InterruptedDeploys() ([]Deploy, error) {
+	return s.deploys(`WHERE status IN ('building', 'starting') ORDER BY created_at, rowid`)
+}
+
+// RetiredWithContainer returns superseded and failed deploys that still
+// record a container, across all teams, for Restore to stop.
+func (s *Store) RetiredWithContainer() ([]Deploy, error) {
+	return s.deploys(`WHERE status IN ('superseded', 'failed') AND container_id != '' ORDER BY created_at, rowid`)
+}
+
+// HasSealedData reports whether any env value or any deploy env snapshot is
+// stored, so a missing master key would lose data.
+func (s *Store) HasSealedData() (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null'))`).Scan(&n)
+	return n == 1, err
+}
+
+// SetEnv stores a sealed value under a validated key, replacing any previous value.
+func (s *Store) SetEnv(projectID, key string, sealed []byte) error {
+	if err := validate.EnvKey(key); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO env (project_id, key, sealed) VALUES (?, ?, ?) ON CONFLICT (project_id, key) DO UPDATE SET sealed = excluded.sealed`, projectID, key, sealed)
+	return err
+}
+
+// Env returns the sealed values of a project by key.
+func (s *Store) Env(projectID string) (map[string][]byte, error) {
+	rows, err := s.db.Query(`SELECT key, sealed FROM env WHERE project_id = ?`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
+	out := map[string][]byte{}
+	for rows.Next() {
+		var k string
+		var v []byte
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+func hashToken(plaintext string) string {
+	sum := sha256.Sum256([]byte(plaintext))
+	return hex.EncodeToString(sum[:])
+}
+
+// CreateToken makes a token from 32 random bytes and stores only its SHA-256
+// hash. The plaintext is returned once. A zero ExpiresAt means 90 days.
+func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) {
+	raw := make([]byte, 32)
+	rand.Read(raw)
+	plaintext = hex.EncodeToString(raw)
+	if t.ExpiresAt.IsZero() {
+		t.ExpiresAt = time.Now().Add(defaultTokenTTL)
+	}
+	if t.Actions == nil {
+		t.Actions = []string{}
+	}
+	actions, err := json.Marshal(t.Actions)
+	if err != nil {
+		return "", Token{}, err
+	}
+	t.ID = newID("t_")
+	_, err = s.db.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		t.ID, t.TeamID, t.ProjectID, string(actions), hashToken(plaintext), t.ExpiresAt.UnixNano())
+	if err != nil {
+		return "", Token{}, fmt.Errorf("create token: %w", err)
+	}
+	return plaintext, t, nil
+}
+
+// AuthToken returns the token for plaintext, or ErrNotFound if it is unknown, revoked or expired.
+func (s *Store) AuthToken(plaintext string) (Token, error) {
+	var t Token
+	var actions string
+	var exp int64
+	err := s.db.QueryRow(`SELECT id, team_id, project_id, actions, expires_at FROM tokens WHERE hash = ? AND revoked_at IS NULL AND expires_at > ?`,
+		hashToken(plaintext), now()).Scan(&t.ID, &t.TeamID, &t.ProjectID, &actions, &exp)
+	if err != nil {
+		return Token{}, notFound(err)
+	}
+	if err := json.Unmarshal([]byte(actions), &t.Actions); err != nil {
+		return Token{}, fmt.Errorf("token actions: %w", err)
+	}
+	t.ExpiresAt = time.Unix(0, exp)
+	return t, nil
+}
+
+// RevokeToken marks a token of teamID revoked. A non empty projectID limits
+// it to tokens scoped to that project. Revoking twice keeps the first time.
+func (s *Store) RevokeToken(teamID, projectID, id string) error {
+	return mustAffect(s.db.Exec(`UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? AND team_id = ? AND (? = '' OR project_id = ?)`,
+		now(), id, teamID, projectID, projectID))
+}
+
+// HasValidToken reports whether any token is unrevoked and unexpired.
+func (s *Store) HasValidToken() (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM tokens WHERE revoked_at IS NULL AND expires_at > ?)`, now()).Scan(&n)
+	return n == 1, err
+}
+
+// Audit appends an entry. Triggers reject any UPDATE or DELETE on the table.
+func (s *Store) Audit(e AuditEntry) error {
+	if e.At.IsZero() {
+		e.At = time.Now()
+	}
+	_, err := s.db.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
+		e.TeamID, e.Actor, e.Action, e.Target, e.IP, e.At.UnixNano())
+	return err
+}
+
+// ListAudit returns up to limit entries of a team, newest first.
+func (s *Store) ListAudit(teamID string, limit int) ([]AuditEntry, error) {
+	rows, err := s.db.Query(`SELECT id, team_id, actor, action, target, ip, at FROM audit WHERE team_id = ? ORDER BY id DESC LIMIT ?`, teamID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		var at int64
+		if err := rows.Scan(&e.ID, &e.TeamID, &e.Actor, &e.Action, &e.Target, &e.IP, &at); err != nil {
+			return nil, err
+		}
+		e.At = time.Unix(0, at)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
