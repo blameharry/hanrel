@@ -92,9 +92,10 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request, tok store
 		return
 	}
 	if !s.allowLocal || !filepath.IsAbs(in.RepoURL) {
-		// Phase 1 is https only: ssh would offer the host's keys to any server a tenant names.
+		// https only: ssh would offer the host's keys to any server a tenant names.
+		// Private GitHub repos are fetched over https once linked (installation tokens).
 		if !strings.HasPrefix(in.RepoURL, "https://") {
-			bad("repoUrl", "only https repository URLs are supported; ssh arrives in phase 3")
+			bad("repoUrl", "ssh is not supported, only https repository URLs; to deploy a private GitHub repo, link the GitHub repo to the project")
 			return
 		}
 		if err := validate.GitURL(r.Context(), in.RepoURL, s.resolve); err != nil {

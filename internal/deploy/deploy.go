@@ -7,6 +7,7 @@ import (
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,6 +71,9 @@ type Deployer struct {
 	// container start (deploys, rollbacks, Restore); an error refuses them.
 	// nil skips it: dev Macs and --allow-rootful CI.
 	Egress func(ctx context.Context) error
+	// Tokens returns a read token for a project linked to a GitHub repo
+	// (GitHubRepoID != 0). nil: builds fetch without one.
+	Tokens func(ctx context.Context, p store.Project) (string, error)
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
@@ -252,7 +257,16 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		if err := d.egress(ctx); err != nil {
 			return d.fail(dep, "egress", err, vals)
 		}
-		res, err := d.build(ctx, p, dep, vals)
+		tok, err := d.token(ctx, p)
+		if err != nil {
+			return d.fail(dep, "github token", err, vals)
+		}
+		if tok != "" {
+			// The build log and every later failure redact the token and the
+			// base64 Basic credential git sends.
+			vals = append(slices.Clip(vals), []byte(tok), []byte(base64.StdEncoding.EncodeToString([]byte("x-access-token:"+tok))))
+		}
+		res, err := d.build(ctx, p, dep, tok, vals)
 		if err != nil {
 			return d.fail(dep, "build", err, vals)
 		}
@@ -263,7 +277,7 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 
 // build runs the builder, bounded by BuildTimeout, with its output redacted
 // into the 0600 log file Prepare created.
-func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy, vals [][]byte) (build.Result, error) {
+func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy, tok string, vals [][]byte) (build.Result, error) {
 	f, err := os.OpenFile(BuildLogPath(d.DataDir, dep.ID), os.O_WRONLY|os.O_APPEND, 0) //nolint:gosec // path is DataDir plus a store generated deploy ID
 	if err != nil {
 		return build.Result{}, err
@@ -279,8 +293,12 @@ func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy,
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	w := secrets.Redactor(f, vals)
+	want := ""
+	if p.GitHubRepoID != 0 && shaRe.MatchString(dep.Ref) {
+		want = dep.Ref // a deploy from GitHub names its commit; build exactly that
+	}
 	res, err := d.Builder.Build(bctx, build.Request{
-		RepoURL: p.RepoURL, Ref: dep.Ref, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
+		RepoURL: p.RepoURL, Ref: dep.Ref, GitToken: tok, WantCommit: want, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
 		Scope: build.Scope{Kind: build.ScopeTeam, ID: p.TeamID}, Log: w,
 	})
@@ -288,6 +306,17 @@ func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy,
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
 	}
 	return res, errors.Join(err, w.Close(), f.Close())
+}
+
+var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// token is the GitHub read token for p's build, "" when p is not linked or
+// no Tokens func is set.
+func (d *Deployer) token(ctx context.Context, p store.Project) (string, error) {
+	if d.Tokens == nil || p.GitHubRepoID == 0 {
+		return "", nil
+	}
+	return d.Tokens(ctx, p)
 }
 
 // subkey derives a 32-byte HMAC key from the master key with HKDF-SHA256, one

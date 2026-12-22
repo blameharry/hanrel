@@ -2,6 +2,7 @@ package build
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/netip"
 	"os"
@@ -50,12 +51,39 @@ func TestFetchArgs(t *testing.T) {
 	pin := []string{"-c", "http.curloptResolve=h:443:1.2.3.4"}
 	got := fetchArgs("https://h/a", "main", pin, false)
 	want := []string{"-c", "protocol.ext.allow=never", "-c", "protocol.ssh.allow=never", "-c", "protocol.file.allow=never", "-c", "http.followRedirects=false",
-		"-c", "http.curloptResolve=h:443:1.2.3.4", "fetch", "--depth", "1", "--no-tags", "--", "https://h/a", "main"}
+		"-c", "credential.helper=", "-c", "http.curloptResolve=h:443:1.2.3.4", "fetch", "--depth", "1", "--no-tags", "--", "https://h/a", "main"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}
 	if got := fetchArgs("/repo", "main", nil, true); !slices.Contains(got, "protocol.file.allow=always") {
 		t.Fatalf("local fetch must allow file protocol: %q", got)
+	}
+}
+
+func TestGitAuthEnv(t *testing.T) {
+	got := gitAuthEnv("https://github.com/a/b", "ghs_x")
+	want := []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader",
+		"GIT_CONFIG_VALUE_0=Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:ghs_x"))}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	if got := gitAuthEnv("https://127.0.0.1:8443/a/b.git", "t"); got[1] != "GIT_CONFIG_KEY_0=http.https://127.0.0.1:8443/.extraHeader" {
+		t.Fatalf("port dropped from the header's URL: %q", got[1])
+	}
+}
+
+func TestBuildRejectsBadCommitAndFetchRef(t *testing.T) {
+	b := &Builder{AllowLocal: true}
+	for _, r := range []Request{
+		{RepoURL: "/r", Ref: "main", WantCommit: "abc"},
+		{RepoURL: "/r", Ref: "main", WantCommit: strings.Repeat("G", 40)},
+		{RepoURL: "/r", Ref: "main", FetchRef: "--upload-pack=x"},
+		{RepoURL: "/r", Ref: "main", GitToken: "ghs_x"}, // a token only ever goes to an https host
+	} {
+		r.ImageTag, r.CacheKey = "hanrel/x:y", "p_1"
+		if _, err := b.Build(context.Background(), r); !errors.Is(err, validate.ErrInvalid) {
+			t.Errorf("%+v: got %v, want ErrInvalid", r, err)
+		}
 	}
 }
 
@@ -66,13 +94,17 @@ func TestGitEnvIsMinimal(t *testing.T) {
 	// The runtime's client ignores contexts, so build must too, or build and
 	// run could reach different daemons.
 	t.Setenv("DOCKER_CONTEXT", "other")
+	// An inherited askpass (VS Code sets GIT_ASKPASS) would make git prompt or hang.
+	t.Setenv("GIT_ASKPASS", "/bin/echo")
+	t.Setenv("SSH_ASKPASS", "/bin/echo")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
 	env := childEnv(true, "/tmp/home")
 	if slices.Contains(childEnv(false, ""), "DOCKER_CONTEXT=other") {
 		t.Error("DOCKER_CONTEXT passed to docker buildx")
 	}
 	for _, kv := range env {
-		if kv == "HANREL_SECRET=x" {
-			t.Fatal("leaked parent env")
+		if kv == "HANREL_SECRET=x" || strings.HasPrefix(kv, "GIT_ASKPASS=") || strings.HasPrefix(kv, "SSH_ASKPASS=") || strings.HasPrefix(kv, "GIT_CONFIG_COUNT=") {
+			t.Fatalf("leaked parent env %s", kv)
 		}
 	}
 	for _, kv := range []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "HOME=/tmp/home"} {
@@ -94,8 +126,8 @@ func TestBuildRejectsBadImageTag(t *testing.T) {
 	}
 }
 
-// Phase 1 has no deploy keys, so ssh URLs are refused before any resolve or
-// subprocess: ssh would offer the hanrel user's own keys to any host.
+// ssh URLs are refused before any resolve or subprocess: ssh would offer the
+// hanrel user's own keys to any host.
 func TestBuildRejectsSSH(t *testing.T) {
 	resolved := false
 	b := &Builder{Resolve: func(context.Context, string) ([]netip.Addr, error) {

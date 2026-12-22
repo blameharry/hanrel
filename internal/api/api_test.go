@@ -343,7 +343,7 @@ func TestProjectCreateValidation(t *testing.T) {
 			t.Errorf("%s: %d %s", body, w.Code, w.Body)
 		}
 	}
-	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"git@github.com:x/b.git"}`); !strings.Contains(w.Body.String(), "phase 3") {
+	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"git@github.com:x/b.git"}`); !strings.Contains(w.Body.String(), "link the GitHub repo") {
 		t.Errorf("ssh message: %s", w.Body)
 	}
 	w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git"}`)

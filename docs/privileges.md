@@ -118,6 +118,25 @@ bind-mounts the checkout through rootless dockerd, which runs in a different
 mount namespace. The temp directory (checkout, secret files, generated files,
 planner output) is removed after each build, on every path.
 
+Only https repository URLs are fetched; ssh is refused, because OpenSSH would
+offer the `hanrel` user's own keys and config to any host a tenant names.
+Private GitHub repos are reached by linking the repo to the project: each
+build of a linked project asks the GitHub App for an installation token scoped
+to that one repo with only `contents: read`, which GitHub expires after 1 hour.
+The token lives only in hanrel's memory and in the environment of the one
+`git fetch` child, as `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0`
+setting `http.https://<host>/.extraHeader` to
+`Authorization: Basic base64(x-access-token:<token>)`, so it is sent only to
+the repo's host. It is never in argv (visible to every local user in `ps`),
+the URL, `.git/config`, the build log, build secrets, the Railpack planner or
+the image. The git child inherits no `GIT_ASKPASS`, `SSH_ASKPASS` or
+`GIT_CONFIG_*` from hanrel, runs with `GIT_TERMINAL_PROMPT=0` and an empty
+`credential.helper`, and refuses redirects; the host's IP stays pinned as for
+public repos. hanrel redacts the token and its base64 form from the build log
+and from a failed deploy's error. Deploys from GitHub fetch the commit by SHA,
+and the build fails before anything is built if the fetched HEAD is not that
+commit.
+
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 

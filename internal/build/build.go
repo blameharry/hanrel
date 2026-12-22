@@ -5,6 +5,7 @@ package build
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ var (
 	dockerTagRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 	// cacheKeyRe is the per-project cache key, the only thing that names a cache mount.
 	cacheKeyRe = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+	commitRe   = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
 // checkImageTag allows hanrel/<project>:<tag> where <project> passes
@@ -49,11 +51,20 @@ const waitDelay = 5 * time.Second
 // Request names what to build. ImageTag is set by the caller (hanrel/<project>:<deployID>).
 type Request struct {
 	RepoURL, Ref, ImageTag string
-	Env                    map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
-	CacheKey               string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
-	SecretsHash            string            // hex HMAC from deploy, changes when any env value changes
-	Scope                  Scope             // whose builder runs the build (used when Builder.Builders is set)
-	Log                    io.Writer
+	// GitToken is an installation token for RepoURL ("" for public repos). It
+	// only ever reaches the git fetch child, in its env (gitAuthEnv): never
+	// argv, URLs, .git, build secrets, the planner or the image.
+	GitToken string
+	// FetchRef is what to fetch; "" means Ref. For fork PRs: refs/pull/<n>/head.
+	FetchRef string
+	// WantCommit (40 hex), when set, must equal the fetched HEAD, or Build
+	// fails before anything is detected or built.
+	WantCommit  string
+	Env         map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
+	CacheKey    string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
+	SecretsHash string            // hex HMAC from deploy, changes when any env value changes
+	Scope       Scope             // whose builder runs the build (used when Builder.Builders is set)
+	Log         io.Writer
 }
 
 // Result is the built image tag and the commit it was built from.
@@ -72,6 +83,9 @@ type Builder struct {
 	// nil: the daemon's default builder (tests and dev only).
 	Builders *Builders
 
+	caFile  string           // tests only (export_test.go): trust the fake GitHub's cert
+	keepTmp func(dir string) // tests only: sees the temp dir just before removal
+
 	plannerMu sync.Mutex // one planner image build at a time
 	plannerID string     // image ID of this process's planner build, under plannerMu
 }
@@ -88,16 +102,32 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	if err := validate.Ref(r.Ref); err != nil {
 		return Result{}, err
 	}
+	fetch := r.Ref
+	if r.FetchRef != "" {
+		if err := validate.Ref(r.FetchRef); err != nil {
+			return Result{}, err
+		}
+		fetch = r.FetchRef
+	}
+	if r.WantCommit != "" && !commitRe.MatchString(r.WantCommit) {
+		return Result{}, fmt.Errorf("%w: commit: must be 40 lowercase hex chars", validate.ErrInvalid)
+	}
+	// Tests only: AllowLocal also lets a local path or the fake GitHub on a
+	// loopback IP past the public address check and the pin.
 	local := b.AllowLocal && filepath.IsAbs(r.RepoURL)
+	loopback := b.AllowLocal && loopbackHTTPS(r.RepoURL)
 	var pin []string
 	if !local && !strings.HasPrefix(r.RepoURL, "https://") {
-		// ponytail: ssh (ssh:// and git@host:path) is refused in phase 1. OpenSSH
-		// reads the hanrel user's ~/.ssh keys and config from the passwd home, so it
-		// would offer them to any host a tenant names. Phase 3 adds ssh with isolated
-		// per-project deploy keys, -F /dev/null, IdentitiesOnly and its own known_hosts.
-		return Result{}, fmt.Errorf("%w: git url: only https repository URLs are supported; ssh is not supported until deploy keys arrive (phase 3)", validate.ErrInvalid)
+		// ponytail: ssh (ssh:// and git@host:path) is refused. OpenSSH reads the
+		// hanrel user's ~/.ssh keys and config from the passwd home, so it would
+		// offer them to any host a tenant names. Private GitHub repos need no ssh:
+		// linking the repo fetches it over https with an installation token.
+		return Result{}, fmt.Errorf("%w: git url: ssh is not supported, only https repository URLs; to deploy a private GitHub repo, link the GitHub repo to the project", validate.ErrInvalid)
 	}
-	if !local {
+	if r.GitToken != "" && local {
+		return Result{}, fmt.Errorf("%w: git token: only sent to an https repository", validate.ErrInvalid)
+	}
+	if !local && !loopback {
 		if err := validate.GitURL(ctx, r.RepoURL, b.Resolve); err != nil {
 			return Result{}, err
 		}
@@ -115,7 +145,12 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	defer func() { _ = os.RemoveAll(tmp) }()
+	defer func() {
+		if b.keepTmp != nil {
+			b.keepTmp(tmp)
+		}
+		_ = os.RemoveAll(tmp)
+	}()
 	// HOME is an empty sibling of the checkout, never the checkout itself:
 	// a repo shipping its own .gitconfig must not become git's global config.
 	// secrets is outside src, so it is never part of the build context.
@@ -126,10 +161,18 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		}
 	}
 	gitEnv := childEnv(true, home)
-	git := func(stdout io.Writer, args ...string) error {
-		//nolint:gosec // G204: fixed binary, no shell; args are literals plus a URL and ref that passed validate.GitURL/Ref (or an absolute path only when AllowLocal, which only tests set).
+	if b.caFile != "" {
+		gitEnv = append(gitEnv, "GIT_SSL_CAINFO="+b.caFile)
+	}
+	// Only the fetch sees the token; checkout and rev-parse never do.
+	fetchEnv := gitEnv
+	if r.GitToken != "" {
+		fetchEnv = append(slices.Clip(gitEnv), gitAuthEnv(r.RepoURL, r.GitToken)...)
+	}
+	git := func(env []string, stdout io.Writer, args ...string) error {
+		//nolint:gosec // G204: fixed binary, no shell; args are literals plus a URL and ref that passed validate.GitURL/Ref (or an absolute path or loopback URL only when AllowLocal, which only tests set).
 		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = src, gitEnv, stdout, log, waitDelay
+		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = src, env, stdout, log, waitDelay
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("git %s: %w", args[firstVerb(args)], err)
 		}
@@ -137,17 +180,22 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	}
 	var head bytes.Buffer
 	for _, step := range []struct {
+		env  []string
 		out  io.Writer
 		args []string
 	}{
-		{log, []string{"init", "-q"}},
-		{log, fetchArgs(r.RepoURL, r.Ref, pin, local)},
-		{log, []string{"checkout", "-q", "FETCH_HEAD"}},
-		{&head, []string{"rev-parse", "HEAD"}},
+		{gitEnv, log, []string{"init", "-q"}},
+		{fetchEnv, log, fetchArgs(r.RepoURL, fetch, pin, local)},
+		{gitEnv, log, []string{"checkout", "-q", "FETCH_HEAD"}},
+		{gitEnv, &head, []string{"rev-parse", "HEAD"}},
 	} {
-		if err := git(step.out, step.args...); err != nil {
+		if err := git(step.env, step.out, step.args...); err != nil {
 			return Result{}, err
 		}
+	}
+	commit := strings.TrimSpace(head.String())
+	if r.WantCommit != "" && commit != r.WantCommit {
+		return Result{}, fmt.Errorf("fetched commit %s is not the expected %s", commit, r.WantCommit)
 	}
 
 	d, err := Detect(src)
@@ -200,7 +248,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	if err := buildx(ctx, log, env, buildxArgs(builder, r.ImageTag, dockerfile, src, files, extra...)); err != nil {
 		return Result{}, err
 	}
-	return Result{Image: r.ImageTag, Commit: strings.TrimSpace(head.String())}, nil
+	return Result{Image: r.ImageTag, Commit: commit}, nil
 }
 
 // buildEnv is the env a build gets as BuildKit secrets. Railpack builds get
@@ -289,15 +337,39 @@ func firstVerb(args []string) int {
 }
 
 // fetchArgs builds the git fetch argv. Redirects are refused so a pinned
-// https fetch cannot be bounced to an unvalidated host.
+// https fetch (and its auth header) cannot be bounced to an unvalidated host.
+// credential.helper is emptied so no helper is asked for or stores a credential.
 func fetchArgs(repoURL, ref string, pin []string, local bool) []string {
 	file := "never"
 	if local {
 		file = "always"
 	}
-	args := []string{"-c", "protocol.ext.allow=never", "-c", "protocol.ssh.allow=never", "-c", "protocol.file.allow=" + file, "-c", "http.followRedirects=false"}
+	args := []string{"-c", "protocol.ext.allow=never", "-c", "protocol.ssh.allow=never", "-c", "protocol.file.allow=" + file, "-c", "http.followRedirects=false", "-c", "credential.helper="}
 	args = append(args, pin...)
 	return append(args, "fetch", "--depth", "1", "--no-tags", "--", repoURL, ref)
+}
+
+// gitAuthEnv is the env that gives git an Authorization header for token,
+// sent only to repoURL's scheme://host[:port]. Env, not -c: argv is visible to
+// every local user in ps, and env never reaches .git/config.
+func gitAuthEnv(repoURL, token string) []string {
+	u, err := url.Parse(repoURL)
+	if err != nil {
+		return nil // the caller validated repoURL; without a header the fetch just fails
+	}
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	return []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http." + u.Scheme + "://" + u.Host + "/.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Basic " + basic}
+}
+
+// loopbackHTTPS reports whether raw is https to a literal loopback IP (the
+// fake GitHub in tests). Only consulted when AllowLocal is set.
+func loopbackHTTPS(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	a, err := netip.ParseAddr(u.Hostname())
+	return err == nil && a.IsLoopback()
 }
 
 // pinArgs re-resolves an https host, requires every address to be public, and
@@ -335,7 +407,8 @@ func pinArgs(ctx context.Context, raw string, resolve validate.Resolver) ([]stri
 // childEnv is the whole environment a build subprocess sees: PATH, the docker
 // client variables if set (XDG_RUNTIME_DIR locates the rootless socket), and
 // for git the variables that keep it away from the hanrel user's config and
-// from ever prompting. hanrel's own environment may hold secrets, so nothing
+// from ever prompting (GIT_ASKPASS, SSH_ASKPASS and GIT_CONFIG_* are never
+// inherited: an editor's askpass would make git hang). hanrel's own environment may hold secrets, so nothing
 // else is inherited. DOCKER_CONTEXT is left out on purpose: the runtime's API
 // client ignores contexts, and build and run must reach the same daemon.
 func childEnv(git bool, home string) []string {
