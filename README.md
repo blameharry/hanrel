@@ -68,7 +68,7 @@ hanrel project set myapp --private-egress=true
 ```
 
 - Only the project's running containers gain private ranges (RFC 1918, CGNAT and the other reserved IPv4 ranges). Cloud metadata (`169.254.0.0/16`, Azure WireServer), the host's own addresses and loopback stay blocked, and so does every build, including this project's: build steps run on `docker0`, which the policy never lets opt in.
-- The change applies to the project's running containers before the command returns, both ways. If hanrel cannot apply it (the egress sync fails), the request fails with `privateEgress saved but not yet applied`: the setting is stored and applies at the next successful sync (any deploy, rollback or `hanrel serve` start), and the reason is in the serve log.
+- The change applies to the project's running containers before the command returns, both ways. Opting out also cuts connections they opened while opted in (a connection pool to a private database): the next packet a container sends on one is refused. If hanrel cannot apply it (the egress sync fails), the request fails with `privateEgress saved but not yet applied`: the setting is stored and applies at the next successful sync (any deploy, rollback or `hanrel serve` start), and the reason is in the serve log.
 - The toggle is `PATCH /api/projects/{name}` with `{"privateEgress": true}`, needs `projects:update`, and is audited as `projects:update` with the target `<name> privateEgress=<bool>`.
 
 ## Tokens and scopes

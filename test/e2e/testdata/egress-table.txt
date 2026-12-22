@@ -42,12 +42,13 @@ table inet hanrel_egress {
 		type filter hook forward priority filter - 10; policy accept;
 		oifname "docker0" return
 		oifname "br-*" return
-		ct state established,related accept
+		ct direction reply accept
 		iifname { "br-*", "docker0" } ip daddr 10.0.2.3 meta l4proto { tcp, udp } th dport 53 accept
 		iifname { "br-*", "docker0" } ip daddr @never4 counter jump deny
 		iifname "docker0" ip daddr @private4 counter jump deny
 		iifname @optin ip daddr @private4 accept
 		iifname { "br-*", "docker0" } ip daddr @private4 counter jump deny
+		ct state established,related accept
 		iifname { "br-*", "docker0" } ip6 daddr != 2000::/3 counter jump deny
 		iifname { "br-*", "docker0" } ip6 daddr @never6 counter jump deny
 	}

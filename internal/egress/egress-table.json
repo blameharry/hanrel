@@ -324,16 +324,13 @@
                 "expr": [
                     {
                         "match": {
-                            "op": "in",
+                            "op": "==",
                             "left": {
                                 "ct": {
-                                    "key": "state"
+                                    "key": "direction"
                                 }
                             },
-                            "right": [
-                                "established",
-                                "related"
-                            ]
+                            "right": "reply"
                         }
                     },
                     {
@@ -448,8 +445,8 @@
                     },
                     {
                         "counter": {
-                            "packets": 4,
-                            "bytes": 240
+                            "packets": 0,
+                            "bytes": 0
                         }
                     },
                     {
@@ -577,8 +574,8 @@
                     },
                     {
                         "counter": {
-                            "packets": 3,
-                            "bytes": 153
+                            "packets": 0,
+                            "bytes": 0
                         }
                     },
                     {
@@ -594,7 +591,34 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_fwd",
-                "handle": 24,
+                "handle": 23,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "in",
+                            "left": {
+                                "ct": {
+                                    "key": "state"
+                                }
+                            },
+                            "right": [
+                                "established",
+                                "related"
+                            ]
+                        }
+                    },
+                    {
+                        "accept": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 25,
                 "expr": [
                     {
                         "match": {
@@ -648,7 +672,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_fwd",
-                "handle": 26,
+                "handle": 27,
                 "expr": [
                     {
                         "match": {
@@ -697,7 +721,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_in",
-                "handle": 29,
+                "handle": 30,
                 "expr": [
                     {
                         "match": {
@@ -744,8 +768,8 @@
                     },
                     {
                         "counter": {
-                            "packets": 1,
-                            "bytes": 60
+                            "packets": 0,
+                            "bytes": 0
                         }
                     },
                     {
@@ -761,7 +785,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 30,
+                "handle": 31,
                 "expr": [
                     {
                         "match": {
@@ -788,7 +812,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 31,
+                "handle": 32,
                 "expr": [
                     {
                         "match": {
@@ -812,7 +836,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 34,
+                "handle": 35,
                 "expr": [
                     {
                         "match": {
@@ -880,7 +904,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 36,
+                "handle": 37,
                 "expr": [
                     {
                         "match": {
@@ -937,7 +961,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 38,
+                "handle": 39,
                 "expr": [
                     {
                         "match": {
@@ -975,7 +999,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 40,
+                "handle": 41,
                 "expr": [
                     {
                         "match": {
@@ -1028,7 +1052,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 41,
+                "handle": 42,
                 "expr": [
                     {
                         "match": {
@@ -1061,7 +1085,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 42,
+                "handle": 43,
                 "expr": [
                     {
                         "match": {
@@ -1094,7 +1118,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 43,
+                "handle": 44,
                 "expr": [
                     {
                         "match": {
@@ -1115,8 +1139,8 @@
                     },
                     {
                         "counter": {
-                            "packets": 14,
-                            "bytes": 956
+                            "packets": 7,
+                            "bytes": 468
                         }
                     },
                     {
@@ -1132,7 +1156,7 @@
                 "family": "inet",
                 "table": "hanrel_egress",
                 "chain": "egress_out",
-                "handle": 44,
+                "handle": 45,
                 "expr": [
                     {
                         "match": {

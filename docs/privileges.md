@@ -185,15 +185,19 @@ Dockerfile asks for (`ADD <url>`, git build contexts, `FROM` pulls). The
 table `inet hanrel_egress` (comment `hanrel-egress v1`) has three base
 chains at priority -10, ahead of Docker's own:
 
-- `egress_fwd` (forward: containers and build steps) allows established
-  traffic and DNS to `10.0.2.3:53`, rejects `@never4` (link-local, metadata,
+- `egress_fwd` (forward: containers and build steps) allows reply traffic
+  on flows a container did not open itself (`ct direction reply`) and DNS
+  to `10.0.2.3:53`, then checks every other packet, not only the first of
+  a connection, so a connection opened while a bridge was in `@optin` is
+  refused at its next packet once it is not: it rejects `@never4` (link-local, metadata,
   WireServer, loopback, `0.0.0.0/8`, the slirp4netns subnet `10.0.2.0/24`),
   rejects `@private4` from `docker0` unconditionally (build steps never opt
   in, even if `docker0` were put in `@optin`), lets bridges in `@optin`
   reach `@private4`, rejects `@private4` (RFC 1918, CGNAT, reserved, 6to4
   relay, documentation, multicast, class E) for every other bridge, and
   allows IPv6 only to global unicast `2000::/3` minus `@never6` (Teredo,
-  6to4, documentation `2001:db8::/32` and `3fff::/20`).
+  6to4, documentation `2001:db8::/32` and `3fff::/20`). Established
+  connections skip only the IPv6 checks, which never change at runtime.
 - `egress_in` (input) rejects new connections from the bridges to
   listeners in the namespace itself (dockerd, the bridge gateways).
 - `egress_out` (output: dockerd's own connections, which is where `ADD
@@ -326,7 +330,9 @@ holds anything else (`docker0`, a wildcard), so a member hanrel would never
 add fails closed. `docker0` could not open private ranges anyway: build
 steps on it are rejected before the `@optin` rule. A toggle syncs before
 the API answers, so an opt-out cuts the project's running containers off at
-once; if that sync fails the API says the setting is saved but not applied,
+once, including connections they opened while opted in (a connection pool
+to a private database): the next packet a container sends on one is
+refused, TCP with a reset. If that sync fails the API says the setting is saved but not applied,
 and it applies at the next successful sync.
 
 ## Outbound network

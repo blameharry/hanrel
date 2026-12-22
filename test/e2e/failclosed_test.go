@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/egress"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -165,12 +167,71 @@ func optinMembers(t *testing.T) string {
 	return ""
 }
 
+// holdScript keeps one UDP flow (a ping every half second, each answered
+// "pong") and one TCP connection (an HTTP request whose headers never end,
+// one header line a second) open to $1, and prints TCPEND when the TCP
+// connection ends.
+const holdScript = `(while true; do echo ping; sleep 0.5; done) | nc -u "$1" 18082 &
+(printf 'GET / HTTP/1.0\r\n'; while true; do printf 'X-Hold: 1\r\n'; sleep 1; done) | nc "$1" 18080
+echo TCPEND
+exec sleep 600
+`
+
+type heldConn struct {
+	rt *runtime.Runtime
+	id string
+}
+
+func (h heldConn) logs(t *testing.T) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := h.rt.Logs(context.Background(), h.id, false, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
+}
+
+// holdPrivate starts a container on network that holds a UDP flow and a TCP
+// connection open to the private address ip, and waits until both work.
+func holdPrivate(t *testing.T, rt *runtime.Runtime, network, ip string) heldConn {
+	t.Helper()
+	ctx := context.Background()
+	c, err := rt.Run(ctx, runtime.RunSpec{Image: probeImage, Network: network, Cmd: []string{"sh", "-c", holdScript, "hold", ip}, Labels: map[string]string{"hanrel.test": "egress"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Stop(ctx, c.ID) })
+	h := heldConn{rt, c.ID}
+	time.Sleep(3 * time.Second)
+	if out := h.logs(t); strings.Count(out, "pong") < 2 || strings.Contains(out, "TCPEND") {
+		t.Fatalf("held connections not open while opted in: %q", out)
+	}
+	return h
+}
+
+// cut asserts the opt-out ended both held flows: the TCP connection is
+// reset and no more pongs arrive.
+func (h heldConn) cut(t *testing.T) {
+	t.Helper()
+	time.Sleep(3 * time.Second)
+	before := h.logs(t)
+	time.Sleep(3 * time.Second)
+	after := h.logs(t)
+	if !strings.Contains(after, "TCPEND") {
+		t.Errorf("held TCP connection still open after opting out: %q", after)
+	}
+	if n, m := strings.Count(before, "pong"), strings.Count(after, "pong"); m != n {
+		t.Errorf("held UDP flow still answered after opting out: %d -> %d pongs", n, m)
+	}
+}
+
 // TestEgressOptIn drives the opt-in through the API: a private project's
 // containers reach a private address that is not the host's (TCP and UDP),
 // while cloud metadata and the host itself stay blocked; another project's
 // network and a build step (docker0) still see private ranges blocked; set
 // back to false, the PATCH itself takes the bridge out of @optin, with no
-// deploy, and the running app is blocked again.
+// deploy, the running app is blocked again, and connections it opened while
+// opted in (TCP and UDP) are cut.
 func TestEgressOptIn(t *testing.T) {
 	dir := t.TempDir()
 	h, out, stopServe := startServe(t, dir)
@@ -219,6 +280,7 @@ func TestEgressOptIn(t *testing.T) {
 		t.Fatalf("@optin = %q, want %s", got, br)
 	}
 	checkProbe(t, probeOn(t, rt, "hanrel-"+project, private), private)
+	held := holdPrivate(t, rt, "hanrel-"+project, nonhost)
 
 	// Another project's network, and a build step while app is opted in.
 	projectNet(t, rt)
@@ -235,6 +297,7 @@ func TestEgressOptIn(t *testing.T) {
 		t.Fatalf("@optin after opting out = %q", got)
 	}
 	checkProbe(t, probeOn(t, rt, "hanrel-"+project, blocked), blocked)
+	held.cut(t)
 	if err := stopServe(); err != nil {
 		t.Fatalf("stop serve: %v", err)
 	}
