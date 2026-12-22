@@ -730,3 +730,80 @@ func TestDetectBuildBun(t *testing.T) {
 		t.Fatalf("GET /: %d %s", code, body)
 	}
 }
+
+// TestBuildersIdleStop builds through a team builder (the product path:
+// Scope, Acquire, the builder's buildx name, --load), then checks the idle
+// stop: a builder with a holder stays up, and once released it is stopped
+// within IdleStop plus one tick.
+func TestBuildersIdleStop(t *testing.T) {
+	rt, err := runtime.New(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bk := &build.Builders{Runtime: rt, ConfDir: filepath.Join(t.TempDir(), "buildkit"), IdleStop: 2 * time.Second}
+	if err := bk.WriteConfig(rt.Rootless()); err != nil {
+		t.Fatal(err)
+	}
+	s := build.Scope{Kind: build.ScopeTeam, ID: "itest_" + randHex(t)[:8]}
+	name, err := s.Name()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rt.RemoveBuilder(context.Background(), name); err != nil {
+			t.Errorf("RemoveBuilder: %v", err)
+		}
+	})
+	running := func() bool {
+		t.Helper()
+		_, up, err := rt.Inspect(t.Context(), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return up
+	}
+
+	dir, _ := repo(t, map[string][]byte{"Dockerfile": []byte("FROM alpine:3\nRUN echo built > /built\n")})
+	img := tag(t)
+	var log bytes.Buffer
+	b := &build.Builder{AllowLocal: true, Builders: bk}
+	if _, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: "p_test", Scope: s, Log: &log}); err != nil {
+		t.Fatalf("Build: %v\n%s", err, log.String())
+	}
+	if !strings.Contains(log.String(), name) {
+		t.Errorf("build log does not name the builder %s:\n%s", name, log.String())
+	}
+	if out := run(t, "", "docker", "run", "--rm", img, "cat", "/built"); out != "built" {
+		t.Errorf("image /built = %q", out)
+	}
+
+	_, release, err := bk.Acquire(t.Context(), s, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go bk.Run(ctx)
+	time.Sleep(3 * bk.IdleStop) // at least two ticks past IdleStop
+	if !running() {
+		t.Fatal("builder stopped while a holder had not released it")
+	}
+	release()
+	release() // a second release is a no-op
+	deadline := time.Now().Add(70 * time.Second)
+	for running() {
+		if time.Now().After(deadline) {
+			t.Fatal("idle builder still running 70 s after release")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	// The next Acquire starts it again.
+	_, release, err = bk.Acquire(t.Context(), s, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if !running() {
+		t.Error("Acquire did not restart the stopped builder")
+	}
+}

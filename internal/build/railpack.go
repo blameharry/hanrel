@@ -62,7 +62,7 @@ func (b *Builder) ensurePlanner(ctx context.Context, log io.Writer) (string, err
 	if err := os.Mkdir(ctxDir, 0o700); err != nil {
 		return "", err
 	}
-	if err := buildx(ctx, log, buildxArgs(plannerTag(), df, ctxDir, nil)); err != nil {
+	if err := buildx(ctx, log, childEnv(false, ""), buildxArgs("default", plannerTag(), df, ctxDir, nil)); err != nil {
 		return "", fmt.Errorf("railpack planner image: %w", err)
 	}
 	id, err := b.Runtime.ImageID(ctx, plannerTag())

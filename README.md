@@ -152,6 +152,14 @@ cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run TestWar
 
 Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run TestWarmNextDeploy -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run TestWarmNextDeploy` with a `GOOS=linux` binary. The CI `bench` job runs it on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
 
+## Build containers
+
+Every production build runs in its team's own rootless BuildKit container, `hanrel-bk-<team ID>`, so teams never share a build cache, a cache mount, or a layer built with a secret. hanrel starts it on the team's first build (well under a second once the image is pulled) and stops it after 15 minutes without a build; its cache lives on in the volume `hanrel-bk-<team ID>-state` (garbage collected at 5 GB). Each builder gets 2 CPUs, 2 GiB and 4096 PIDs. It runs with a narrow, approved exception to the container rules, listed with its reasons in `docs/privileges.md` (Build containers).
+
+The cost: the finished image is copied from the builder into Docker with `--load`, about 1 s on a dev box and 2.5 s on a GitHub runner per build. A loopback registry can replace it if the warm deploy target is missed.
+
+Needs one `/etc/subuid` and one `/etc/subgid` range of at least 65536 ids for the hanrel user (the installer's default); serve refuses to start otherwise.
+
 ## Preview URLs
 
 Previews live under the preview domain, one DNS label per host:
@@ -160,12 +168,12 @@ Previews live under the preview domain, one DNS label per host:
 - Pull request: `<project>-git-pr-<n>`.
 - Deploy: `<project>-dpl-<10 base32 characters of the deploy ID's SHA-256>`.
 
-Reserved project names: besides `api`, a name may not contain `-git-` or `-dpl-`, may not end in `-git` or `-dpl`, and may not have `--` as characters 3 and 4 (`xn--` and the other reserved LDH labels). Preview URLs need names of at most 48 characters. Projects created before these rules keep working; serve logs a warning for each at startup.
+Reserved project names: besides `api`, a name may not contain `-git-` or `-dpl-`, may not end in `-git` or `-dpl`, and may not have `--` as characters 3 and 4 (`xn--` and the other reserved LDH labels). Preview URLs need names of at most 48 characters. Projects created before these rules keep working; serve logs a warning for each at startup. There is no rename yet: recreate such a project under a new name before using previews.
 
 ## Known limitations
 
 - Repos must be public `https://` URLs. No credentials are supported, and URLs with userinfo are rejected.
 - On Linux, `DOCKER_HOST` must point at the rootless daemon's socket (for example `unix://$XDG_RUNTIME_DIR/docker.sock`).
-- Build cache mounts in a repo `Dockerfile` are shared by every project on the box: a Dockerfile can name any cache mount id, and a mount without one uses its target path (`/root/.cache/go-build`, `/root/.cache/pip`), so one project can write into a cache another project's Dockerfile build reads. hanrel's own builds (Next.js, static, Railpack) are isolated by an unguessable per-project key. Use cache mounts in repo Dockerfiles only among projects that trust each other (see `docs/privileges.md`, Build cache isolation).
+- Build cache mounts in a repo `Dockerfile` are shared by the projects of one team (each team has its own builder): a Dockerfile can name any cache mount id, so one project can write into a cache another project of the same team reads. hanrel's own builds (Next.js, static, Railpack) are isolated per project by an unguessable key. Put projects that do not trust each other in different teams (see `docs/privileges.md`, Build cache isolation).
 - The egress policy (public internet only for builds and containers) needs Linux with rootless Docker and the files in `install/egress/`; there serve refuses to start without it. On a rootful daemon (`--allow-rootful`, CI only) and on dev Macs it is not enforced and serve logs `INSECURE EGRESS`: do not run hanrel that way on a cloud VM whose metadata service grants real credentials.
 - The bootstrap admin token is printed to stdout, so under systemd it is captured by journald, until the Phase 8 installer hands it over another way.

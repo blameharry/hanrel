@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
@@ -440,18 +441,18 @@ func startBuilder(ctx context.Context, cli *client.Client, bx *gateCLI, name str
 		// The approved builder exception: rootlesskit needs a nested user
 		// namespace and mounts (no Docker seccomp profile), buildkitd needs
 		// an unmasked /proc for each step, and newuidmap is setuid (no
-		// no-new-privileges). apparmor=unconfined is a no-op rootless.
-		// systempaths=unconfined is CLI only: the API form is empty (non
+		// no-new-privileges). No apparmor=unconfined: it is not part of the
+		// exception and is a no-op rootless. systempaths=unconfined is CLI only: the API form is empty (non
 		// nil) MaskedPaths and ReadonlyPaths, exactly what the CLI sends.
-		SecurityOpt:    []string{"seccomp=unconfined", "apparmor=unconfined"},
+		SecurityOpt:    []string{"seccomp=unconfined"},
 		MaskedPaths:    []string{},
 		ReadonlyPaths:  []string{},
 		Privileged:     false,
 		ReadonlyRootfs: true,
 		// /tmp too: rootlesskit's child makes its bind0 dir under /tmp
 		// whatever TMPDIR says, and the rootfs is read only.
-		Tmpfs:          map[string]string{"/run/user/1000": tmpfs, "/home/user/.local/tmp": tmpfs, "/tmp": tmpfs},
-		Resources:      container.Resources{Memory: 2 << 30, MemorySwap: 2 << 30, NanoCPUs: 2e9, PidsLimit: &pids},
+		Tmpfs:     map[string]string{"/run/user/1000": tmpfs, "/home/user/.local/tmp": tmpfs, "/tmp": tmpfs},
+		Resources: container.Resources{Memory: 2 << 30, MemorySwap: 2 << 30, NanoCPUs: 2e9, PidsLimit: &pids},
 		Mounts: []mount.Mount{
 			{Type: mount.TypeVolume, Source: name + "-state", Target: "/home/user/.local/share/buildkit", VolumeOptions: &mount.VolumeOptions{NoCopy: true}},
 			{Type: mount.TypeBind, Source: fs.toml, Target: "/home/user/.config/buildkit/buildkitd.toml", ReadOnly: true},
@@ -520,11 +521,6 @@ func stepCached(t *testing.T, out, step string) bool {
 		t.Fatalf("no %q step in log:\n%s", step, out)
 	}
 	return strings.Contains(out, "\n#"+m[1]+" CACHED\n")
-}
-
-func lastLine(s string) string {
-	s = strings.TrimSpace(s)
-	return s[strings.LastIndexByte(s, '\n')+1:]
 }
 
 type probeTarget struct {
@@ -662,4 +658,78 @@ func descendants(t *testing.T, root int) map[int][]int {
 		t.Fatal(errors.New("builder init pid not found in /proc (is dockerd in another pid namespace?)"))
 	}
 	return got
+}
+
+// teamBuilders returns product Builders on the rootless daemon (config from
+// the hanrel user's real /etc/subuid and /etc/subgid) and two team scopes,
+// whose builders are removed at the end.
+func teamBuilders(t *testing.T) (*Builders, [2]Scope) {
+	t.Helper()
+	rt, err := runtime.New(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rt.Rootless() {
+		t.Fatal("not rootless docker")
+	}
+	bk := &Builders{Runtime: rt, ConfDir: filepath.Join(t.TempDir(), "buildkit"), IdleStop: time.Hour}
+	if err := bk.WriteConfig(true); err != nil {
+		t.Fatal(err)
+	}
+	n := nonce()[10:]
+	scopes := [2]Scope{{ScopeTeam, "tma_" + n}, {ScopeTeam, "tmb_" + n}}
+	t.Cleanup(func() {
+		for _, s := range scopes {
+			name, _ := s.Name()
+			if err := rt.RemoveBuilder(context.Background(), name); err != nil {
+				t.Errorf("RemoveBuilder %s: %v", name, err)
+			}
+		}
+	})
+	return bk, scopes
+}
+
+// teamBuild builds dir (holding a Dockerfile) in s's builder with the
+// product argv and returns the plain progress log.
+func teamBuild(t *testing.T, bk *Builders, s Scope, dir, tag string, env map[string]string) string {
+	t.Helper()
+	var log bytes.Buffer
+	name, release, err := bk.Acquire(t.Context(), s, &log)
+	if err != nil {
+		t.Fatalf("Acquire %+v: %v\n%s", s, err, log.String())
+	}
+	defer release()
+	files, err := writeSecrets(t.TempDir(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = dockerCmd(context.Background(), "rmi", "-f", tag) })
+	args := buildxArgs(name, tag, filepath.Join(dir, "Dockerfile"), dir, files, "--progress", "plain")
+	if err := buildx(t.Context(), &log, bk.env(), args); err != nil {
+		t.Fatalf("build %s in %s: %v\n%s", tag, name, err, log.String())
+	}
+	return log.String()
+}
+
+func TestTeamBuildersDoNotShareCacheMounts(t *testing.T) {
+	bk, teams := teamBuilders(t)
+	teamBuild(t, bk, teams[0], dockerfileDir(t, "FROM "+alpineImage+"\nRUN --mount=type=cache,id=shared,target=/c sh -c 'echo A > /c/f'\n"), "hanrel/bkt-cache:a", nil)
+	out := teamBuild(t, bk, teams[1], dockerfileDir(t, "FROM "+alpineImage+"\nRUN --mount=type=cache,id=shared,target=/c sh -c 'cat /c/f || echo empty'\n"), "hanrel/bkt-cache:b", nil)
+	if !regexp.MustCompile(`(?m)^#\d+ \S+ empty$`).MatchString(out) || regexp.MustCompile(`(?m)^#\d+ \S+ A$`).MatchString(out) {
+		t.Fatalf("team B saw team A's cache mount (want empty):\n%s", out)
+	}
+}
+
+func TestTeamBuildersDoNotShareSecretLayers(t *testing.T) {
+	bk, teams := teamBuilders(t)
+	dir := dockerfileDir(t, "FROM "+alpineImage+"\nRUN --mount=type=secret,id=K,env=K sh -c 'echo $K > /k'\n")
+	teamBuild(t, bk, teams[0], dir, "hanrel/bkt-secret:a", map[string]string{"K": "a"})
+	out := teamBuild(t, bk, teams[1], dir, "hanrel/bkt-secret:b", map[string]string{"K": "b"})
+	got, err := dockerCmd(t.Context(), "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "hanrel/bkt-secret:b", "cat", "/k")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, got)
+	}
+	if strings.TrimSpace(got) != "b" {
+		t.Fatalf("team B's image /k = %q, want b (a cross-team layer hit):\n%s", got, out)
+	}
 }

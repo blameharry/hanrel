@@ -54,7 +54,7 @@ func TestValidateRef(t *testing.T) {
 }
 
 func TestValidateNamesAndKeys(t *testing.T) {
-	for _, n := range []string{"web", "a-1", "a", "a-b--c", strings.Repeat("a", 63)} {
+	for _, n := range []string{"web", "a-1", "a", "a--b", "a-b--c", strings.Repeat("a", 63)} {
 		require(t, ProjectName(n) == nil, "%q should be a valid name", n)
 	}
 	for _, n := range []string{"Web", "-a", "a_b", "a-", "web-", "api", strings.Repeat("a", 64), ""} {

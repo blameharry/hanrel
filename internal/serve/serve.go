@@ -89,15 +89,24 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	} else {
 		slog.Warn("INSECURE EGRESS: " + warn)
 	}
-	// Names that predate the preview URL reservations keep working, but their
-	// previews could collide, so say so once at startup.
-	if all, err := st.AllProjects(); err == nil {
+	// Names that predate the preview URL reservations keep working, but
+	// another project's preview could land on their production host, so say
+	// so once at startup.
+	if all, err := st.AllProjects(); err != nil {
+		slog.Warn("reserved project name check", "err", err)
+	} else {
 		for _, p := range all {
 			if err := validate.ProjectName(p.Name); err != nil {
-				slog.Warn("project name is now reserved; rename it before using previews", "project", p.Name, "err", err)
+				slog.Warn("project name uses a reserved preview form: another project's preview could be served on this project's production host. There is no rename yet; recreate the project under a new name.", "project", p.Name, "err", err)
 			}
 		}
 	}
+	// Every production build runs in its team's rootless BuildKit container.
+	builders := &build.Builders{Runtime: rt, ConfDir: filepath.Join(o.DataDir, "buildkit"), IdleStop: 15 * time.Minute}
+	if err := builders.WriteConfig(rt.Rootless()); err != nil {
+		return fmt.Errorf("build containers: %w", err)
+	}
+	go builders.Run(ctx)
 	if err := bootstrapToken(st, out); err != nil {
 		return err
 	}
@@ -105,7 +114,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	router := proxy.NewRouter()
 	d := &deploy.Deployer{
 		Store:      st,
-		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: o.AllowLocal, Runtime: rt, WorkDir: filepath.Join(o.DataDir, "builds")},
+		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: o.AllowLocal, Runtime: rt, WorkDir: filepath.Join(o.DataDir, "builds"), Builders: builders},
 		Runner:     rt,
 		Router:     router,
 		Key:        key,

@@ -117,7 +117,7 @@ func TestBuildRejectsSSH(t *testing.T) {
 }
 
 func TestBuildxArgs(t *testing.T) {
-	got := buildxArgs("hanrel/app:d1", "/w/Dockerfile", "/src", map[string]string{"B": "/w/B", "A": "/w/A"})
+	got := buildxArgs("default", "hanrel/app:d1", "/w/Dockerfile", "/src", map[string]string{"B": "/w/B", "A": "/w/A"})
 	want := []string{"buildx", "build", "--builder", "default", "--provenance=false", "--load", "-t", "hanrel/app:d1", "-f", "/w/Dockerfile",
 		"--secret", "id=A,src=/w/A", "--secret", "id=B,src=/w/B", "/src"}
 	if !slices.Equal(got, want) {
@@ -128,7 +128,7 @@ func TestBuildxArgs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range buildxArgs("hanrel/app:d1", "/w/Dockerfile", "/src", files, "--target", "x") {
+	for _, a := range buildxArgs("default", "hanrel/app:d1", "/w/Dockerfile", "/src", files, "--target", "x") {
 		if strings.Contains(a, "s3cr3tvalue") || strings.Contains(a, "hunter2") {
 			t.Errorf("argv element %q contains a secret value", a)
 		}

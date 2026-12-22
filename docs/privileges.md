@@ -104,6 +104,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
 - `logs/` (0700): build logs (0600), with known secret values redacted
+- `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
+  (0644, no secrets) and buildx's builder list
 
 ## Build checkouts
 
@@ -119,34 +121,100 @@ planner output) is removed after each build, on every path.
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 
+## Build containers (per-team BuildKit)
+
+Every production build runs in its team's own rootless BuildKit container,
+`hanrel-bk-<team ID>` (`moby/buildkit:<version>-rootless`, pinned by digest
+in `internal/build/pins.go`). hanrel creates it through the Docker API on the
+team's first build, registers it with buildx
+(`docker buildx create --driver remote docker-container://hanrel-bk-<team>`,
+kept in `<data dir>/buildkit/buildx` via `BUILDX_CONFIG`, never in the hanrel
+user's `~/.docker`), stops it after 15 minutes with no build, and starts it
+again on the next one. The Railpack planner image (hanrel's own Dockerfile)
+stays on the daemon's `default` builder. Flags, all set by
+`internal/runtime/builder.go`:
+
+- Network `bridge` (`docker0`) only, never a project network. Restart policy
+  `no`.
+- User `1000:1000` (the image's `user`), a hanrel subuid on the host.
+- `CapDrop: ALL`, `CapAdd: SETUID, SETGID` (rootlesskit's `newuidmap` and
+  `newgidmap` need them). Never `Privileged`.
+- Read-only rootfs; tmpfs (64 MB, 0700, uid 1000) on `/run/user/1000`,
+  `/home/user/.local/tmp` and `/tmp`.
+- 2 CPUs, 2 GiB memory (no extra swap), 4096 PIDs.
+- Mounts: the volume `hanrel-bk-<team>-state` on
+  `/home/user/.local/share/buildkit` (the team's cache and image store, no
+  copy-up); read-only binds of `<data dir>/buildkit/buildkitd.toml`,
+  `subuid` and `subgid` (written 0644 at every start: the builder's subuid
+  reads them; they hold no secrets). The state volume is handed to uid 1000
+  by a one shot `chown` container: no network, `CapDrop: ALL` plus `CHOWN`,
+  `no-new-privileges`, the default seccomp profile.
+- No Docker socket, no host network, no other mounts.
+- `buildkitd.toml`: `insecure-entitlements = []` (the daemon itself refuses
+  `RUN --security=insecure` and `--network=host`, whatever the client asks),
+  GC at 5 GB, `max-parallelism = 2`, build history kept 1 day or 50 entries,
+  and a frontend allowlist of exactly `docker.io/docker/dockerfile` and
+  `ghcr.io/railwayapp/railpack-frontend`.
+- `subuid` and `subgid`: `user:1:999` and `user:1001:<n-1000>`, where n is
+  the size of hanrel's own range in `/etc/subuid` (or `/etc/subgid`). Step
+  uid 0 is the builder's uid 1000; no step uid maps to the builder's uid 0,
+  which is hanrel itself. serve refuses to start if hanrel has no range,
+  several ranges, or one under 65536 ids (steps need 65534, nobody).
+
+**Approved exception (Harshit, builder container only).** Three of the
+default container rules are off for this container and nothing else:
+
+- No Docker default seccomp profile (`seccomp=unconfined`): rootlesskit
+  creates a nested user namespace and mounts inside it, which the default
+  profile blocks.
+- `systempaths=unconfined` (sent through the API as empty `MaskedPaths` and
+  `ReadonlyPaths`): buildkitd mounts a fresh `/proc` for each build step,
+  which the kernel refuses while `/proc` has masked or read-only sub-mounts.
+- No `no-new-privileges`: `newuidmap` and `newgidmap` are setuid, and
+  no-new-privileges disables setuid.
+
+`apparmor=unconfined` is not set: it is not part of the exception and is a
+no-op under rootless Docker.
+
+What still applies: every build step runs under BuildKit's own process
+sandbox with its own seccomp filter (`Seccomp: 2`, proven by the builder
+gate test) and no capabilities beyond BuildKit's default set; steps run in
+the builder's user namespace, so step root is a hanrel subuid on the host;
+the builder sits on `docker0`, behind the egress table like every other
+build (public internet only); and `"icc": false` in the daemon config drops
+traffic between containers on `docker0`, so one team's builder (or step)
+cannot reach another's.
+
+Residual risk: a build step that escapes BuildKit's sandbox lands in the
+builder container with `SETUID`/`SETGID`, no Docker seccomp filter and
+unmasked `/proc`, as a hanrel subuid. From there the kernel's user namespace
+code is more reachable than from a user container, so a kernel bug in that
+area is the main path out. It still cannot reach the Docker socket, other
+teams' builders or state volumes, hanrel's data directory, or the network
+beyond what the egress table allows.
+
 ## Build cache isolation
 
-BuildKit's cache is shared by every build on the box. hanrel keeps the
-builds it generates (the Next.js and static templates and Railpack plans)
-apart with a per-project cache key: the first 32 hex characters of
-HMAC-SHA256(K, "hanrel-cache-key\0" + project ID), where K is derived from
-the master key with HKDF-SHA256 (info `hanrel cache key v1`; the build
-env hash uses its own subkey, and the master key itself is only the
-AES-256-GCM key). It names every
-cache mount hanrel's templates and Railpack plans use, and it is set in every
-build step's environment (`HANREL_CACHE_KEY`), so two projects with identical
-inputs never share a layer either. A repo Dockerfile or `railpack.json` can
-name any cache mount id or variable it likes, so this isolation rests on the
-key being unguessable to other tenants: it is derived from the master key and
-never shown to users. It is not a secret in the image sense (it ends up in the
-image environment of its own project).
+Each team has its own builder, so its BuildKit cache, cache mounts
+(`RUN --mount=type=cache`, any id), layers built with secret mounts
+(BuildKit leaves secret contents out of cache keys), and the builder's image
+store are its own. Cross-team leaks through any of them are closed, for
+repo Dockerfiles too. `--load` copies the finished image into dockerd's
+image store under `hanrel/<project>:<deploy ID>`.
 
-**Repo Dockerfiles are not isolated.** A repo `Dockerfile` is built as is,
-with no key injected, and it can name any cache mount id; a cache mount
-without an `id` uses its target path as the id. So every
-`RUN --mount=type=cache` in a repo Dockerfile build shares that mount with
-every other project on the box that uses the same id or target (for example
-`/root/.cache/go-build`, `/root/.cache/pip`, `/var/cache/apt`): one tenant
-can write into a cache another tenant's Dockerfile build then reads, and so
-put its code into the other project's image. Only hanrel's generated builds
-are isolated. Until a later phase gives each project its own BuildKit
-instance or rewrites Dockerfile cache mounts, run repo Dockerfiles that use
-cache mounts only for projects that trust each other.
+Projects in one team still share their team's builder. Inside it, hanrel
+keeps the builds it generates (the Next.js and static templates and Railpack
+plans) apart with a per-project cache key: the first 32 hex characters of
+HMAC-SHA256(K, "hanrel-cache-key\0" + project ID), where K is derived from
+the master key with HKDF-SHA256 (info `hanrel cache key v1`; the build env
+hash uses its own subkey, and the master key itself is only the AES-256-GCM
+key). It names every cache mount hanrel's templates and Railpack plans use,
+and it is set in every build step's environment (`HANREL_CACHE_KEY`), so two
+projects with identical inputs never share a layer either. It is never shown
+to users (it does end up in the image environment of its own project). A
+repo Dockerfile gets no key: its cache mounts and layers are shared with the
+other projects of the same team, which can write into a cache another
+project's build then reads. Teams are the trust boundary.
 
 ## Railpack planner
 

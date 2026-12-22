@@ -822,3 +822,21 @@ func TestDrainAfterWaitDrains(t *testing.T) {
 		t.Fatalf("running = %v, want only %s", run, d2.ContainerID)
 	}
 }
+
+func TestDeployUsesTeamScope(t *testing.T) {
+	e := setup(t)
+	team, err := e.d.Store.CreateTeam("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.d.Store.CreateProject(store.Project{TeamID: team, Name: "other", RepoURL: "https://example.com/other.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.p = p
+	deployOK(t, e)
+	want := build.Scope{Kind: build.ScopeTeam, ID: team}
+	if got := e.b.Requests()[0].Scope; got != want {
+		t.Fatalf("Scope = %+v, want %+v", got, want)
+	}
+}

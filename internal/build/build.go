@@ -52,6 +52,7 @@ type Request struct {
 	Env                    map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
 	CacheKey               string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
 	SecretsHash            string            // hex HMAC from deploy, changes when any env value changes
+	Scope                  Scope             // whose builder runs the build (used when Builder.Builders is set)
 	Log                    io.Writer
 }
 
@@ -67,6 +68,9 @@ type Builder struct {
 	// It must be a path rootless dockerd sees too: the planner bind-mounts the
 	// checkout, so a PrivateTmp /tmp would not work. Empty: os.TempDir (tests).
 	WorkDir string
+	// Builders runs each build in its scope's rootless BuildKit container.
+	// nil: the daemon's default builder (tests and dev only).
+	Builders *Builders
 
 	plannerMu sync.Mutex // one planner image build at a time
 	plannerID string     // image ID of this process's planner build, under plannerMu
@@ -184,7 +188,16 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := buildx(ctx, log, buildxArgs(r.ImageTag, dockerfile, src, files, extra...)); err != nil {
+	builder, env := "default", childEnv(false, "")
+	if b.Builders != nil {
+		name, release, err := b.Builders.Acquire(ctx, r.Scope, log)
+		if err != nil {
+			return Result{}, err
+		}
+		defer release()
+		builder, env = name, b.Builders.env()
+	}
+	if err := buildx(ctx, log, env, buildxArgs(builder, r.ImageTag, dockerfile, src, files, extra...)); err != nil {
 		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: strings.TrimSpace(head.String())}, nil
@@ -215,8 +228,8 @@ func (b *Builder) mkTemp(pattern string) (string, error) {
 
 // buildxArgs is the one docker argv every path uses. Env reaches the build
 // only as --secret files; never build args, --allow or --network.
-func buildxArgs(tag, dockerfile, ctxDir string, secretFiles map[string]string, extra ...string) []string {
-	args := []string{"buildx", "build", "--builder", "default", "--provenance=false", "--load", "-t", tag, "-f", dockerfile}
+func buildxArgs(builder, tag, dockerfile, ctxDir string, secretFiles map[string]string, extra ...string) []string {
+	args := []string{"buildx", "build", "--builder", builder, "--provenance=false", "--load", "-t", tag, "-f", dockerfile}
 	for _, k := range slices.Sorted(maps.Keys(secretFiles)) {
 		args = append(args, "--secret", "id="+k+",src="+secretFiles[k])
 	}
@@ -251,13 +264,14 @@ func writeSecrets(dir string, env map[string]string) (map[string]string, error) 
 	return files, nil
 }
 
-// buildx runs docker with args. On ctx cancel buildx gets SIGINT, which makes
+// buildx runs docker with args and env (childEnv, plus BUILDX_CONFIG for a
+// team builder). On ctx cancel buildx gets SIGINT, which makes
 // it cancel the BuildKit solve itself instead of relying on the daemon to
 // notice a killed client; WaitDelay still bounds the wait and then kills it.
-func buildx(ctx context.Context, log io.Writer, args []string) error {
+func buildx(ctx context.Context, log io.Writer, env, args []string) error {
 	//nolint:gosec // G204: fixed binary, no shell; args come from buildxArgs with a checked tag, hanrel's own paths and validated env keys.
 	cmd := exec.CommandContext(ctx, "docker", args...)
-	cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = childEnv(false, ""), log, log, waitDelay
+	cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = env, log, log, waitDelay
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("docker buildx build: %w", err)

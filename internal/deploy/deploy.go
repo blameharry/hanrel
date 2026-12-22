@@ -281,7 +281,8 @@ func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy,
 	w := secrets.Redactor(f, vals)
 	res, err := d.Builder.Build(bctx, build.Request{
 		RepoURL: p.RepoURL, Ref: dep.Ref, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
-		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env), Log: w,
+		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
+		Scope: build.Scope{Kind: build.ScopeTeam, ID: p.TeamID}, Log: w,
 	})
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)

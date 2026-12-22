@@ -31,6 +31,8 @@ const (
 	project = "app"
 	host    = "app.localtest"
 	secret  = "topsecretvalue"
+	// teamBuilder is the default team's build container.
+	teamBuilder = "hanrel-bk-" + store.DefaultTeam
 )
 
 func git(t *testing.T, dir string, args ...string) {
@@ -173,6 +175,8 @@ func cleanup(t *testing.T, dir, projectID string) {
 		_ = exec.Command("docker", "rmi", "-f", "hanrel/"+project+":"+d.ID).Run()
 	}
 	_ = exec.Command("docker", "network", "rm", "hanrel-"+project).Run()
+	_ = exec.Command("docker", "rm", "-f", teamBuilder).Run()
+	_ = exec.Command("docker", "volume", "rm", "-f", teamBuilder+"-state").Run()
 	if out, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=hanrel=1", "--filter", "network=hanrel-"+project).Output(); len(bytes.TrimSpace(out)) != 0 {
 		t.Errorf("containers left behind: %s", out)
 	}
@@ -279,6 +283,9 @@ func TestEndToEnd(t *testing.T) {
 
 	d1 := h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
 	expectVersion(t, h, "version=1")
+	if bl := h.text(t, "/api/deploys/"+d1.ID+"/logs?type=build"); !strings.Contains(bl, "hanrel: build container "+teamBuilder+"\n") {
+		t.Fatalf("build did not run in the team builder %s:\n%s", teamBuilder, bl)
+	}
 
 	var logs string
 	for range 20 { // the log line may lag the health check slightly

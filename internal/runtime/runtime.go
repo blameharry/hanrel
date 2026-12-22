@@ -2,7 +2,8 @@
 // container it starts is hardened: all capabilities dropped (with a small
 // allowlist that can be added back), no-new-privileges, the daemon's default
 // seccomp profile, CPU, memory and PID limits, a bridge network, no mounts,
-// and a port published on loopback only.
+// and a port published on loopback only. The
+// per-team BuildKit containers (builder.go) are the one documented exception.
 package runtime
 
 import (

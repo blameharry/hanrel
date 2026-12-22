@@ -1,0 +1,17 @@
+# Written by hanrel serve at every start; edits are overwritten.
+# No entitlements: RUN --security=insecure and --network=host are refused
+# by the daemon itself, whatever the client asks for.
+insecure-entitlements = []
+
+[worker.oci]
+  gc = true
+  maxUsedSpace = "5GB"
+  max-parallelism = 2
+
+# Only these frontends may run (# syntax= and BUILDKIT_SYNTAX).
+[frontend."gateway.v0"]
+  allowedRepositories = [{{range $i, $r := .Allow}}{{if $i}}, {{end}}{{printf "%q" $r}}{{end}}]
+
+[history]
+  maxAge = 86400
+  maxEntries = 50
