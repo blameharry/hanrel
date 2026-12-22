@@ -126,7 +126,7 @@ Railpack notes:
 
 - Everything else Railpack can plan builds through Railpack v0.46.1, pinned: Node servers (Express and friends, with a `start` script), Astro, Remix and React Router, SvelteKit, Nuxt, TanStack Start, Angular SSR, Python, Go, Ruby, PHP, Rust, Java (Maven, Gradle), Elixir, Deno, .NET, Gleam, Zig, C++, shell scripts and Procfiles.
 - `railpack prepare` runs in a locked down container (see `docs/privileges.md`), never on the host. Railpack's builder and runtime images are pinned by digest; a plan naming one hanrel has no digest for is refused.
-- Project env vars reach the build only as BuildKit secrets; the dependency install never sees them. Caches and layers are per project, keyed by an unguessable per-project value derived from the master key (see `docs/privileges.md`).
+- Env vars are available to the running app, not during Railpack builds; use a Dockerfile, or a framework hanrel builds itself, if you need build-time env. The build log names the skipped keys (never the values). Caches and layers are per project, keyed by an unguessable per-project value derived from the master key (see `docs/privileges.md`).
 - Railpack images run as root inside the container (railpack#286). Under rootless Docker that is an unprivileged host uid with all capabilities dropped. Add a Dockerfile if you want a non-root image.
 
 ## Tests

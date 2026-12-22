@@ -179,7 +179,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	default:
 		return Result{}, ErrNoBuildPlan
 	}
-	files, err := writeSecrets(secretDir, r.Env)
+	files, err := writeSecrets(secretDir, buildEnv(d.Kind, r.Env, log))
 	if err != nil {
 		return Result{}, err
 	}
@@ -187,6 +187,19 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: strings.TrimSpace(head.String())}, nil
+}
+
+// buildEnv is the env a build gets as BuildKit secrets. Railpack builds get
+// none (owner ruling): its frontend would hand every secret to every step,
+// dependency install included. The skip is logged by key, never by value.
+func buildEnv(kind Kind, env map[string]string, log io.Writer) map[string]string {
+	if kind != KindRailpack {
+		return env
+	}
+	if len(env) > 0 {
+		_, _ = fmt.Fprintf(log, "hanrel: env vars %s are available to the running app, not during Railpack builds; use a Dockerfile, or a framework hanrel builds itself, if you need build-time env\n", strings.Join(slices.Sorted(maps.Keys(env)), ", "))
+	}
+	return nil
 }
 
 // mkTemp makes a fresh 0700 temp dir under WorkDir (created 0700 if missing).

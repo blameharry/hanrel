@@ -605,10 +605,21 @@ func railpackBuilder(t *testing.T) (*build.Builder, *runtime.Runtime) {
 	return &build.Builder{AllowLocal: true, Runtime: rt}, rt
 }
 
+// buildRailpack builds with a project env set: Railpack builds skip it
+// (owner ruling), say so by key in the log, and still succeed.
 func buildRailpack(t *testing.T, b *build.Builder, dir, img, key string) (string, error) {
 	t.Helper()
 	var log bytes.Buffer
-	_, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: key, SecretsHash: randHex(t), Log: &log})
+	env := map[string]string{"RAILPACK_ENV": "railpack-env-" + randHex(t)}
+	_, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: key, SecretsHash: randHex(t), Env: env, Log: &log})
+	if err == nil {
+		if !strings.Contains(log.String(), "hanrel: env vars RAILPACK_ENV are available to the running app, not during Railpack builds") {
+			t.Errorf("no env skip line in the build log:\n%s", log.String())
+		}
+		if strings.Contains(log.String(), env["RAILPACK_ENV"]) {
+			t.Error("build log contains the env value")
+		}
+	}
 	return log.String(), err
 }
 

@@ -168,18 +168,17 @@ func plannerErrors(info []byte) string {
 //     plan is refused; other images pass through (a repo railpack.json has the
 //     same power as a repo Dockerfile). Map values that happen to be keyed
 //     "image" (variables, assets, caches) are data, not images;
-//   - top level secrets are exactly the user's env keys; install* steps get
-//     none (dependency install scripts never see user secrets); any other
-//     step with secrets gets ["*"]: for a partial list the frontend pulls
-//     alpine:latest by tag and writes a plain sha256 of the values into a
-//     layer, which breaks the digest pin and HMAC rules;
+//   - secrets are [] at the top level and in every step, whatever the plan
+//     or a repo railpack.json says: Railpack builds get no project env (owner
+//     ruling; the frontend would hand every secret to every step, dependency
+//     install included). Env vars reach the running app only;
 //   - every step gets HANREL_CACHE_KEY=<cacheKey> in its variables: the
 //     frontend's cache-key only names cache mounts, and BuildKit's layer key
 //     ignores mount ids, so without it two projects with identical inputs
 //     would share layers (cross-tenant poisoning). cacheKey is deploy's
 //     per-project HMAC, not a secret; no user key is ever added to variables;
 //   - .git is excluded from the build context.
-func postProcess(plan []byte, secretKeys []string, cacheKey string) ([]byte, error) {
+func postProcess(plan []byte, cacheKey string) ([]byte, error) {
 	if !cacheKeyRe.MatchString(cacheKey) {
 		return nil, fmt.Errorf("%w: cache key: must match [a-z0-9_-]{1,64}", validate.ErrInvalid)
 	}
@@ -191,11 +190,7 @@ func postProcess(plan []byte, secretKeys []string, cacheKey string) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
-	secrets := make([]any, 0, len(secretKeys))
-	for _, k := range slices.Sorted(slices.Values(secretKeys)) {
-		secrets = append(secrets, k)
-	}
-	m["secrets"] = secrets
+	m["secrets"] = []any{}
 
 	steps, err := list(top["steps"], "steps")
 	if err != nil {
@@ -206,7 +201,7 @@ func postProcess(plan []byte, secretKeys []string, cacheKey string) ([]byte, err
 		if !ok {
 			return nil, errors.New("railpack plan: step is not an object")
 		}
-		f, err := fields(step, "name", "inputs", "secrets", "variables", "commands")
+		f, err := fields(step, "inputs", "secrets", "variables", "commands")
 		if err != nil {
 			return nil, err
 		}
@@ -233,16 +228,7 @@ func postProcess(plan []byte, secretKeys []string, cacheKey string) ([]byte, err
 		}
 		vars["HANREL_CACHE_KEY"] = cacheKey
 		step["variables"] = vars
-		used, err := list(f["secrets"], "step secrets")
-		if err != nil {
-			return nil, err
-		}
-		switch name, _ := f["name"].(string); {
-		case strings.HasPrefix(name, "install"):
-			step["secrets"] = []any{}
-		case len(used) > 0:
-			step["secrets"] = []any{"*"}
-		}
+		step["secrets"] = []any{}
 	}
 
 	if top["deploy"] != nil {
@@ -346,17 +332,13 @@ func pinImage(obj map[string]any) error {
 }
 
 // railpackArgs are the extra buildx args for a plan: the frontend pinned by
-// digest, the per-project cache key and the secrets HMAC. Never github-token
-// (the frontend exposes it to the build).
-func railpackArgs(r Request) ([]string, error) {
-	if !hexRe.MatchString(r.SecretsHash) {
-		return nil, fmt.Errorf("%w: secrets hash: must be hex", validate.ErrInvalid)
-	}
+// digest and the per-project cache key. No secrets-hash (no env reaches a
+// Railpack build) and never github-token (the frontend exposes it to the build).
+func railpackArgs(r Request) []string {
 	return []string{
 		"--build-arg", "BUILDKIT_SYNTAX=" + railpackFrontend,
 		"--build-arg", "cache-key=" + r.CacheKey,
-		"--build-arg", "secrets-hash=" + r.SecretsHash,
-	}, nil
+	}
 }
 
 // planRailpack plans src in the planner container and writes the processed
@@ -365,10 +347,6 @@ func railpackArgs(r Request) ([]string, error) {
 // is made world readable and out world writable. Nothing outside the temp
 // dir can reach either.
 func (b *Builder) planRailpack(ctx context.Context, tmp, src string, r Request, log io.Writer) (string, []string, error) {
-	extra, err := railpackArgs(r)
-	if err != nil {
-		return "", nil, err
-	}
 	out, gen := filepath.Join(tmp, "plan-out"), filepath.Join(tmp, "gen")
 	for _, d := range []string{out, gen} {
 		if err := os.Mkdir(d, 0o700); err != nil {
@@ -388,11 +366,7 @@ func (b *Builder) planRailpack(ctx context.Context, tmp, src string, r Request, 
 	if err != nil {
 		return "", nil, err
 	}
-	keys := make([]string, 0, len(r.Env))
-	for k := range r.Env {
-		keys = append(keys, k)
-	}
-	if plan, err = postProcess(plan, keys, r.CacheKey); err != nil {
+	if plan, err = postProcess(plan, r.CacheKey); err != nil {
 		return "", nil, err
 	}
 	// gen, not out: the container could have left anything in out.
@@ -400,7 +374,7 @@ func (b *Builder) planRailpack(ctx context.Context, tmp, src string, r Request, 
 	if err := os.WriteFile(df, plan, 0o600); err != nil {
 		return "", nil, err
 	}
-	return df, extra, nil
+	return df, railpackArgs(r), nil
 }
 
 // shareRead adds world read (and search, for dirs) to every regular file and

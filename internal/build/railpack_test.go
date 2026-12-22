@@ -68,7 +68,7 @@ func TestPostProcessPinsRailpackImages(t *testing.T) {
 	deploy["inputs"] = append(deploy["inputs"].([]any), map[string]any{"image": "ghcr.io/railwayapp/railpack-builder:mise-2026.12.3", "include": []any{"/x"}})
 	in, _ = json.Marshal(m)
 
-	out, err := postProcess(in, nil, "proj-a")
+	out, err := postProcess(in, "proj-a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestPostProcessUnknownRailpackTag(t *testing.T) {
 			deploy["inputs"] = []any{bad}
 		}
 		in, _ := json.Marshal(m)
-		_, err := postProcess(in, nil, "proj-a")
+		_, err := postProcess(in, "proj-a")
 		want := "railpack image ghcr.io/railwayapp/railpack-builder:mise-0.0.0 has no recorded digest (pins.go)"
 		if err == nil || err.Error() != want {
 			t.Errorf("%s: err %v, want %q", where, err, want)
@@ -116,7 +116,7 @@ func TestPostProcessThirdPartyImagePassThrough(t *testing.T) {
 	m := decodePlan(t, nodePlan(t))
 	steps(t, m)[0]["inputs"] = []any{map[string]any{"image": "debian:12"}}
 	in, _ := json.Marshal(m)
-	out, err := postProcess(in, nil, "proj-a")
+	out, err := postProcess(in, "proj-a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,55 +125,65 @@ func TestPostProcessThirdPartyImagePassThrough(t *testing.T) {
 	}
 }
 
-func TestPostProcessSecrets(t *testing.T) {
-	out, err := postProcess(nodePlan(t), []string{"B", "A"}, "proj-a")
+// Railpack builds get no project env (owner ruling): the argv carries no
+// --secret and no env key or value, and the processed plan has no secrets
+// anywhere, even when the plan or a repo railpack.json names some.
+func TestRailpackBuildGetsNoEnv(t *testing.T) {
+	env := map[string]string{"API_KEY": "s3cr3t-value", "DB_URL": "postgres://u:pw@db/x"}
+	var log strings.Builder
+	files, err := writeSecrets(t.TempDir(), buildEnv(KindRailpack, env, &log))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := decodePlan(t, out)
-	if got := m["secrets"]; !reflect.DeepEqual(got, []any{"A", "B"}) {
-		t.Errorf("secrets %v, want [A B]", got)
-	}
-	installs := 0
-	for _, s := range steps(t, m) {
-		if strings.HasPrefix(s["name"].(string), "install") {
-			installs++
-			if got, ok := s["secrets"].([]any); !ok || len(got) != 0 {
-				t.Errorf("step %v secrets %v, want []", s["name"], s["secrets"])
+	r := Request{CacheKey: "proj-a", SecretsHash: "abc123", Env: env}
+	args := buildxArgs("hanrel/x:1", "/gen/plan.json", "/src", files, railpackArgs(r)...)
+	for _, a := range args {
+		for _, bad := range []string{"--secret", "secrets-hash", "API_KEY", "DB_URL", "s3cr3t-value", "pw@db"} {
+			if strings.Contains(a, bad) {
+				t.Errorf("argv has %q: %v", bad, args)
 			}
 		}
 	}
-	if installs == 0 {
-		t.Fatal("fixture has no install step")
+	if !strings.Contains(log.String(), "API_KEY, DB_URL are available to the running app, not during Railpack builds") || strings.Contains(log.String(), "s3cr3t") || strings.Contains(log.String(), "pw@db") {
+		t.Errorf("skip log line %q: want the keys, never the values", log.String())
 	}
-	var walk func(any)
-	walk = func(v any) {
-		switch v := v.(type) {
-		case map[string]any:
-			if vars, ok := v["variables"].(map[string]any); ok {
-				for _, k := range []string{"A", "B"} {
-					if _, ok := vars[k]; ok {
-						t.Errorf("variables contain user key %s: %v", k, vars)
-					}
-				}
-			}
-			for _, x := range v {
-				walk(x)
-			}
-		case []any:
-			for _, x := range v {
-				walk(x)
-			}
+	if got := buildEnv(KindNext, env, &log); !reflect.DeepEqual(got, env) {
+		t.Errorf("Next build env %v, want the project env", got)
+	}
+
+	m := decodePlan(t, nodePlan(t))
+	m["secrets"] = []any{"API_KEY"}
+	for _, st := range steps(t, m) {
+		st["secrets"] = []any{"*"}
+	}
+	in, _ := json.Marshal(m)
+	out, err := postProcess(in, "proj-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "API_KEY") || strings.Contains(string(out), `"*"`) {
+		t.Errorf("processed plan names a secret:\n%s", out)
+	}
+	got := decodePlan(t, out)
+	if !reflect.DeepEqual(got["secrets"], []any{}) {
+		t.Errorf("secrets %v, want []", got["secrets"])
+	}
+	for _, st := range steps(t, got) {
+		if !reflect.DeepEqual(st["secrets"], []any{}) {
+			t.Errorf("step %v secrets %v, want []", st["name"], st["secrets"])
 		}
 	}
-	walk(m)
+	bad := `{"steps":[{"name":"build","secrets":"API_KEY"}]}`
+	if out, err := postProcess([]byte(bad), "proj-a"); err != nil || strings.Contains(string(out), "API_KEY") {
+		t.Errorf("string secrets: %v %s", err, out)
+	}
 }
 
 // The frontend's cache-key only names cache mounts; BuildKit's layer key
 // ignores mount ids. Every step must carry the project so two projects with
 // identical inputs never share a layer.
 func TestPostProcessCacheKeyInEveryStep(t *testing.T) {
-	out, err := postProcess(nodePlan(t), nil, "proj-a")
+	out, err := postProcess(nodePlan(t), "proj-a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,13 +193,13 @@ func TestPostProcessCacheKeyInEveryStep(t *testing.T) {
 			t.Errorf("step %v variables %v, want HANREL_CACHE_KEY=proj-a", s["name"], vars)
 		}
 	}
-	if _, err := postProcess(nodePlan(t), nil, "Bad Key"); err == nil {
+	if _, err := postProcess(nodePlan(t), "Bad Key"); err == nil {
 		t.Error("invalid cache key accepted")
 	}
 }
 
 func TestPostProcessExcludesGit(t *testing.T) {
-	out, err := postProcess(nodePlan(t), nil, "proj-a")
+	out, err := postProcess(nodePlan(t), "proj-a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,20 +216,15 @@ func TestPostProcessRejectsMalformed(t *testing.T) {
 		"variables not map": `{"steps":[{"name":"x","variables":[]}]}`,
 		"image not string":  `{"steps":[{"inputs":[{"image":1}]}]}`,
 	} {
-		if _, err := postProcess([]byte(p), nil, "proj-a"); err == nil {
+		if _, err := postProcess([]byte(p), "proj-a"); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 }
 
 func TestRailpackCacheKeyPassed(t *testing.T) {
-	r := Request{CacheKey: "proj-a", SecretsHash: "abc123"}
-	extra, err := railpackArgs(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := buildxArgs("hanrel/x:1", "/gen/plan.json", "/src", nil, extra...)
-	for _, want := range []string{"cache-key=proj-a", "BUILDKIT_SYNTAX=" + railpackFrontend, "secrets-hash=abc123"} {
+	args := buildxArgs("hanrel/x:1", "/gen/plan.json", "/src", nil, railpackArgs(Request{CacheKey: "proj-a"})...)
+	for _, want := range []string{"cache-key=proj-a", "BUILDKIT_SYNTAX=" + railpackFrontend} {
 		if i := slices.Index(args, want); i < 1 || args[i-1] != "--build-arg" {
 			t.Errorf("args %v lack --build-arg %s", args, want)
 		}
@@ -228,9 +233,6 @@ func TestRailpackCacheKeyPassed(t *testing.T) {
 		if strings.Contains(a, "github-token") {
 			t.Errorf("args pass a github token: %v", args)
 		}
-	}
-	if _, err := railpackArgs(Request{CacheKey: "proj-a", SecretsHash: "x y"}); err == nil {
-		t.Error("non-hex secrets hash accepted")
 	}
 }
 
@@ -290,33 +292,6 @@ func TestCapWriter(t *testing.T) {
 	}
 }
 
-// A partial secrets list makes the frontend pull alpine:latest by tag and
-// write a plain sha256 of the values into a layer: it must become ["*"].
-func TestPostProcessPartialSecretsBecomeAll(t *testing.T) {
-	m := decodePlan(t, nodePlan(t))
-	for _, s := range steps(t, m) {
-		s["secrets"] = []any{"API_KEY"}
-	}
-	in, _ := json.Marshal(m)
-	out, err := postProcess(in, []string{"API_KEY"}, "proj-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range steps(t, decodePlan(t, out)) {
-		want := []any{"*"}
-		if strings.HasPrefix(s["name"].(string), "install") {
-			want = []any{}
-		}
-		if !reflect.DeepEqual(s["secrets"], want) {
-			t.Errorf("step %v secrets %v, want %v", s["name"], s["secrets"], want)
-		}
-	}
-	bad := `{"steps":[{"name":"build","secrets":"API_KEY"}]}`
-	if _, err := postProcess([]byte(bad), nil, "proj-a"); err == nil {
-		t.Error("secrets as a string accepted")
-	}
-}
-
 // The frontend decodes with encoding/json, which matches keys
 // case-insensitively (strings.EqualFold, including U+017F and U+212A): every
 // key hanrel reads or writes is matched the same way and canonicalized.
@@ -332,24 +307,24 @@ func TestPostProcessMixedCaseKeys(t *testing.T) {
 	  "Exclude": ["node_modules"],
 	  "SECRETS": ["OLD"]
 	}`
-	out, err := postProcess([]byte(plan), []string{"K"}, "proj-a")
+	out, err := postProcess([]byte(plan), "proj-a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(out), `"`+tagged+`"`) {
 		t.Errorf("a tag-only railpack image survived:\n%s", out)
 	}
-	for _, k := range []string{`"Steps"`, `"Image"`, `"IMAGE"`, `"Secrets"`, `"SECRETS"`, `"DEPLOY"`, `"Exclude"`, `"Variables"`, `"ſecrets"`, `"NAME"`, `"Inputs"`, `"Base"`, `"Commands"`} {
+	for _, k := range []string{`"Steps"`, `"Image"`, `"IMAGE"`, `"Secrets"`, `"SECRETS"`, `"DEPLOY"`, `"Exclude"`, `"Variables"`, `"ſecrets"`, `"Inputs"`, `"Base"`, `"Commands"`} {
 		if strings.Contains(string(out), k) {
 			t.Errorf("non-canonical key %s left in output:\n%s", k, out)
 		}
 	}
 	m := decodePlan(t, out)
-	if !reflect.DeepEqual(m["secrets"], []any{"K"}) {
+	if !reflect.DeepEqual(m["secrets"], []any{}) {
 		t.Errorf("secrets %v", m["secrets"])
 	}
 	st := steps(t, m)
-	if !reflect.DeepEqual(st[0]["secrets"], []any{}) || !reflect.DeepEqual(st[1]["secrets"], []any{"*"}) {
+	if !reflect.DeepEqual(st[0]["secrets"], []any{}) || !reflect.DeepEqual(st[1]["secrets"], []any{}) {
 		t.Errorf("step secrets %v %v", st[0]["secrets"], st[1]["secrets"])
 	}
 	if v := st[0]["variables"].(map[string]any); v["HANREL_CACHE_KEY"] != "proj-a" || v["X"] != "1" {
@@ -372,7 +347,7 @@ func TestPostProcessDuplicateFoldedKeys(t *testing.T) {
 		"variables": `{"steps":[{"variables":{},"VARIABLES":{"A":"1"}}]}`,
 		"deploy":    `{"deploy":{},"Deploy":{"base":{"image":"x"}}}`,
 	} {
-		if _, err := postProcess([]byte(p), nil, "proj-a"); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		if _, err := postProcess([]byte(p), "proj-a"); err == nil || !strings.Contains(err.Error(), "duplicate") {
 			t.Errorf("%s: err %v, want a duplicate key error", name, err)
 		}
 	}
@@ -385,7 +360,7 @@ func TestPostProcessImageNamesInDataIgnored(t *testing.T) {
 	p := `{"caches":{"image":{"directory":"/c","type":"shared"}},
 	  "steps":[{"name":"build","variables":{"image":"` + bad + `"},"assets":{"image":"` + bad + `"}}],
 	  "deploy":{"variables":{"image":"` + bad + `"}}}`
-	out, err := postProcess([]byte(p), nil, "proj-a")
+	out, err := postProcess([]byte(p), "proj-a")
 	if err != nil {
 		t.Fatal(err)
 	}

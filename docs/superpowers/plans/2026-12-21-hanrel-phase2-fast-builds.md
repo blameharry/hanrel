@@ -16,10 +16,10 @@
 ## Global Constraints
 
 - Detection order, verbatim from the spec: repo Dockerfile > hanrel Next template > hanrel static template > Railpack > fail with a clear message.
-- `railpack prepare` never runs on the host. It runs in a hardened, network-isolated container from a hanrel-owned image with a checksum-verified, pinned `mise`; repo mounted read only; timeout; no secrets; no GitHub token.
+- `railpack prepare` never runs on the host. It runs in a hardened container (ruled at Task 1: on the default bridge behind the egress table, not network isolated) from a hanrel-owned image with a checksum-verified, pinned `mise`; repo mounted read only; timeout; no secrets; no GitHub token.
 - Railpack pinned to one version, `v0.46.1`; frontend `ghcr.io/railwayapp/railpack-frontend:v0.46.1@sha256:b496b103f716c43992c61bb525411f505942136811c336b30329421a038a59ef`. Planner and frontend versions move together.
 - Every image hanrel names (templates, planner, railpack builder and runtime, test probes) is pinned by multi-arch index digest. Every downloaded binary is checked against a sha256 recorded in the repo (bun included: the templates fetch its GitHub release zip per arch, checked against `bunSHA256` in pins.go). Exception, ruled at phase end: pnpm and yarn come through the node image's corepack, which verifies the npm registry signatures of what it downloads itself; no sha256 is recorded for them. GitHub Actions pinned by commit SHA.
-- User env reaches builds only as BuildKit secrets (`--secret id=K,src=<0600 file>`), never as build args, plan `variables`, or child process env. The layer invalidation value is `HMAC-SHA256(master key, ...)`, never a plain hash.
+- User env reaches builds only as BuildKit secrets (`--secret id=K,src=<0600 file>`), never as build args, plan `variables`, or child process env. Railpack builds get no user env at all (owner ruling at phase end). The layer invalidation value is `HMAC-SHA256(master key, ...)`, never a plain hash.
 - Every build passes a per-project cache key (`Request.CacheKey`, the project ID). No cache mount id without it.
 - `--provenance=false` and `--builder default` on every `docker buildx build`. Never pass `--allow` or `--network`.
 - Egress table: `table inet hanrel_egress`, comment `hanrel-egress v1`. Blocks 169.254.0.0/16, 168.63.129.16, fd00:ec2::254 (via the IPv6 global unicast allowlist), host loopback, 10.0.2.0/24 except 10.0.2.3:53, private and reserved ranges; allows the public internet. Opt-in is per bridge, runtime only; builds are always denied.
