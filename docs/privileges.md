@@ -25,8 +25,8 @@ PrivateTmp=true
 ```
 
 The bounding set limits the process to this one capability. `PrivateTmp=true`
-gives hanrel its own `/tmp`, invisible to unprivileged host processes (see
-build checkouts below).
+gives hanrel its own `/tmp`, invisible to unprivileged host processes. hanrel
+keeps no build files there (see build checkouts below).
 
 ## The rootless Docker socket
 
@@ -41,7 +41,11 @@ being the `hanrel` user, not root. A container escape lands as an unprivileged
 user. All Docker calls live in `internal/runtime`, and every user container
 gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
 limits of 1 CPU, 1 GiB memory and 512 PIDs. `crun` is used when the daemon has
-it registered.
+it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
+(release binary checked against its sha256, as
+`.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
+because Ubuntu 24.04's crun 1.14 rejects the OCI spec version Docker 28
+writes.
 
 On Linux, `hanrel serve` refuses to start against a rootful daemon. The
 `--allow-rootful` flag overrides this and exists for CI only: GitHub's
@@ -70,6 +74,18 @@ them at runtime.
   the `hanrel` user manager (and so `XDG_RUNTIME_DIR` and the rootless Docker
   user service) when `hanrel` logs in. Lingering starts them at boot, so
   deployed apps come back after a reboot.
+- **AppArmor profile for `rootlesskit`** (`install/rootless/apparmor-rootlesskit`,
+  installed to `/etc/apparmor.d/usr.bin.rootlesskit` and loaded with
+  `apparmor_parser -r`). Ubuntu 24.04 sets
+  `kernel.apparmor_restrict_unprivileged_userns=1`, which blocks the user
+  namespace rootlesskit creates. The profile grants `userns` to
+  `/usr/bin/rootlesskit` only, as in Docker's rootless docs; nothing else on
+  the host gains unprivileged user namespaces.
+- **The containerd image store** (`"features": {"containerd-snapshotter":
+  true}` in the `hanrel` user's `~/.config/docker/daemon.json`; the default
+  from Docker 29). Railpack builds use BuildKit MergeOp, which dockerd 28
+  refuses without it. It changes where the daemon stores images, not any
+  privilege.
 
 The rootless daemon runs as a separate systemd user service, not as a child of
 `hanrel serve`, so `NoNewPrivileges=true` on hanrel's unit does not block the
@@ -79,6 +95,7 @@ setuid helpers the daemon needs.
 
 Owned by `hanrel`, mode 0700, created on first start. It holds:
 
+- `builds/` (0700): one temp directory per running build, removed when it ends
 - the SQLite database (mode 0600): projects, deploys, sealed env values,
   token hashes, and the append-only audit log
 - the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if
@@ -90,15 +107,279 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
 
 ## Build checkouts
 
-Each build clones the project repo into a fresh temporary directory. Under the
-systemd unit above that is hanrel's private `/tmp` (`PrivateTmp=true`), not the
-host's shared `/tmp`. The checkout is removed after each build.
+Each build clones the project repo into a fresh 0700 temporary directory under
+`<data dir>/builds` (created 0700 on first use), never `/tmp`. The data
+directory is 0700 and owned by `hanrel`, so the checkout is private to the
+`hanrel` uid. It cannot live in `/tmp`: under the unit's `PrivateTmp=true` that
+is a mount namespace only hanrel serve sees, and the Railpack planner
+bind-mounts the checkout through rootless dockerd, which runs in a different
+mount namespace. The temp directory (checkout, secret files, generated files,
+planner output) is removed after each build, on every path.
 
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 
+## Build cache isolation
+
+BuildKit's cache is shared by every build on the box. hanrel keeps the
+builds it generates (the Next.js and static templates and Railpack plans)
+apart with a per-project cache key: the first 32 hex characters of
+HMAC-SHA256(K, "hanrel-cache-key\0" + project ID), where K is derived from
+the master key with HKDF-SHA256 (info `hanrel cache key v1`; the build
+env hash uses its own subkey, and the master key itself is only the
+AES-256-GCM key). It names every
+cache mount hanrel's templates and Railpack plans use, and it is set in every
+build step's environment (`HANREL_CACHE_KEY`), so two projects with identical
+inputs never share a layer either. A repo Dockerfile or `railpack.json` can
+name any cache mount id or variable it likes, so this isolation rests on the
+key being unguessable to other tenants: it is derived from the master key and
+never shown to users. It is not a secret in the image sense (it ends up in the
+image environment of its own project).
+
+**Repo Dockerfiles are not isolated.** A repo `Dockerfile` is built as is,
+with no key injected, and it can name any cache mount id; a cache mount
+without an `id` uses its target path as the id. So every
+`RUN --mount=type=cache` in a repo Dockerfile build shares that mount with
+every other project on the box that uses the same id or target (for example
+`/root/.cache/go-build`, `/root/.cache/pip`, `/var/cache/apt`): one tenant
+can write into a cache another tenant's Dockerfile build then reads, and so
+put its code into the other project's image. Only hanrel's generated builds
+are isolated. Until a later phase gives each project its own BuildKit
+instance or rewrites Dockerfile cache mounts, run repo Dockerfiles that use
+cache mounts only for projects that trust each other.
+
+## Railpack planner
+
+Repos that fall through to Railpack are planned by `railpack prepare` in a
+one-shot container, never on the host:
+
+- The image is built by hanrel from `internal/build/planner/Dockerfile`
+  (`hanrel-internal/railpack-planner:<version>-<hash>`), on pinned base images,
+  with railpack and mise checked against sha256 values recorded in that file.
+  The baked mise sits where railpack looks for it (`/tmp/railpack/mise`), so
+  railpack never downloads its own unchecked copy (railpack#867). hanrel
+  builds it once per process (the first Railpack build after a start) and
+  runs it by the image ID buildx reports for that build, never by the tag,
+  which anyone can compute from the public Dockerfile.
+- Network: the default bridge, behind the egress table. mise resolves tool
+  versions online (mise-versions, nodejs.org, GitHub) and railpack builds
+  mise's env from scratch, so it cannot run offline. Deploy checks the egress
+  table before every build, so the planner gets the same public internet only
+  policy as a build step.
+- Writable rootfs: railpack writes lock files and mise's cache, data and state
+  directories next to the checked mise binary in `/tmp/railpack/mise`. A
+  read-only rootfs fails, and a tmpfs there would hide the checked binary. The
+  writable layer is removed with the container.
+- All capabilities dropped, `no-new-privileges`, the daemon's default seccomp
+  profile, hanrel's default CPU, memory and PID limits.
+- Runs as uid 65532 (distroless nonroot), a subuid on the host.
+- The checkout is mounted read only at `/src`. The only writable mount is a
+  fresh output directory inside the build's 0700 temp directory (mode 0777 so
+  the subuid can write it; nothing outside hanrel's temp directory can reach
+  it). hanrel reads `plan.json` and `info.json` from it only as size-capped
+  regular files, never through a symlink, and writes the processed plan to a
+  separate 0700 directory. To let uid 65532 read the checkout, hanrel adds
+  world read to its files and dirs; the checkout stays inside the 0700 temp dir.
+- Killed and removed after 2 minutes. Its output in the build log is capped.
+- No env from hanrel: only `HOME=/root`. No secrets, no GitHub token.
+
+Railpack-built runtime images run as root inside the container (railpack#286,
+accepted). Under rootless Docker that root is an unprivileged host uid, with
+all capabilities dropped and `no-new-privileges`, like every user container.
+The upgrade path is a hand-written template for a language when it matters.
+
+## Egress policy
+
+Builds and user containers reach the public internet and nothing else: no
+cloud metadata (`169.254.169.254`, all of `169.254.0.0/16`, Azure WireServer
+`168.63.129.16`, `fd00:ec2::254`), no host loopback, no address of the host
+itself, no private or reserved range. Two layers enforce it.
+
+**Layer 1: a table in the rootlesskit network namespace.** Every runtime
+container (on its project bridge `br-<id>`) and every BuildKit `RUN` step (on
+the default bridge `docker0`) egresses through that namespace before
+slirp4netns turns its packets into host sockets. So does dockerd itself:
+with Docker 28 it runs inside that namespace, and it makes the fetches a
+Dockerfile asks for (`ADD <url>`, git build contexts, `FROM` pulls). The
+table `inet hanrel_egress` (comment `hanrel-egress v1`) has three base
+chains at priority -10, ahead of Docker's own:
+
+- `egress_fwd` (forward: containers and build steps) allows reply traffic
+  on flows a container did not open itself (`ct direction reply`) and DNS
+  to `10.0.2.3:53`, then checks every other packet, not only the first of
+  a connection, so a connection opened while a bridge was in `@optin` is
+  refused at its next packet once it is not: it rejects `@never4` (link-local, metadata,
+  WireServer, loopback, `0.0.0.0/8`, the slirp4netns subnet `10.0.2.0/24`),
+  rejects `@private4` from `docker0` unconditionally (build steps never opt
+  in, even if `docker0` were put in `@optin`), lets bridges in `@optin`
+  reach `@private4`, rejects `@private4` (RFC 1918, CGNAT, reserved, 6to4
+  relay, documentation, multicast, class E) for every other bridge, and
+  allows IPv6 only to global unicast `2000::/3` minus `@never6` (Teredo,
+  6to4, documentation `2001:db8::/32` and `3fff::/20`). Established
+  connections skip only the IPv6 checks, which never change at runtime.
+- `egress_in` (input) rejects new connections from the bridges to
+  listeners in the namespace itself (dockerd, the bridge gateways).
+- `egress_out` (output: dockerd's own connections, which is where `ADD
+  <url>`, git contexts and pulls come from) allows established traffic,
+  published port flows (`ct status dnat`, see below), ICMPv6 neighbour
+  discovery and MLD and IGMP reports on lo and the bridges, and DNS to
+  `10.0.2.3:53`. It rejects every other connection to lo or a bridge
+  (container IPs, bridge gateways, loopback listeners), `@never4`,
+  `@private4`, and IPv6 outside `2000::/3` or in `@never6`. There is no
+  opt-in here: a private registry or private `ADD` source for dockerd is a
+  later phase's opt-in.
+
+`daemon.json` sets `"userland-proxy": false`, so a published port is not a
+docker-proxy listener in the namespace but a DNAT rule: rootlesskit's port
+driver dials `127.0.0.1:<host port>` inside the namespace and Docker's nat
+`OUTPUT` rule rewrites it to the container. That is the one way in from
+`egress_out`, and it reaches exactly what the app's public URL reaches
+(hanrel publishes every app on `127.0.0.1` only). At the filter hook the
+packet still carries the pre-DNAT output interface (lo), so the rule matches
+the DNAT, not the interface; only Docker's publish rules DNAT in this
+namespace.
+
+Every refusal jumps to one `deny` chain: TCP gets a reset, so the caller
+fails at once (an ICMP error is a soft error to a connecting TCP socket, which
+retries the SYN), everything else `icmpx admin-prohibited`. Never `drop`.
+`@optin` is runtime only and is empty after every docker restart, which fails
+closed; hanrel serve fills it again at its next sync, within 30 s (below). (The chains are not named `fwd` and `in`: `fwd` is an nft keyword.)
+
+The table is loaded before dockerd starts, by a wrapper the rootless docker
+service runs in place of dockerd, so a container restarted by
+`unless-stopped` never runs without it. The wrapper uses `set -e`: if the
+ruleset does not load, dockerd does not start and nothing deploys.
+
+**Layer 2: a static floor on the host.** Table `inet hanrel_host_egress`
+rejects, for sockets owned by uid `hanrel` (slirp4netns carrying all container
+and build traffic, dockerd, hanrel serve): `169.254.0.0/16`, `168.63.129.16`,
+`fd00:ec2::254`, `fe80::/10`, and new connections to the host's own
+addresses except loopback (`fib daddr type local`). Replies from hanrel's
+listeners to a client on a host address still pass. Private ranges and
+loopback stay open here (hanrel serve proxies to `127.0.0.1`, and runtime
+opt-in must pass). TCP is refused with a reset (slirp4netns passes it on to the
+container as a refused connection, which fails at once; an ICMP error reaches
+the container as a soft "host unreachable" and hangs until its timeout),
+everything else with `icmpx admin-prohibited`.
+
+**The limit.** Layer 1 is enforced by the uid it constrains: it stops tenant
+code (containers and build steps have their own netns, no `CAP_NET_ADMIN`,
+and no handle on this one), not a compromised hanrel process, which owns the
+namespace and its own systemd drop-ins and could flush the table. Layer 2 is
+root owned and holds even then, but only for the destinations that are never
+opt-in.
+
+**Files** (shipped in `install/egress/`, installed by the installer as root,
+once):
+
+| File | Installed at | Owner, mode |
+|---|---|---|
+| `egress.nft` | `/etc/hanrel/egress.nft` | root:root 0644 |
+| `dockerd-egress` | `/usr/local/libexec/hanrel/dockerd-egress` | root:root 0755 |
+| `hanrel-egress.conf` | `~hanrel/.config/systemd/user/docker.service.d/hanrel-egress.conf` | hanrel 0644 |
+| `daemon.json` | `~hanrel/.config/docker/daemon.json` | hanrel 0644 |
+| `host-egress.nft` | `/etc/hanrel/host-egress.nft`, included from `/etc/nftables.conf` | root:root 0644 |
+
+What the installer does as root, once: installs the `nftables`,
+`slirp4netns` and `util-linux` (`nsenter`) packages; writes the files above;
+loads the host table and enables `nftables.service` so it loads at boot;
+loads the `br_netfilter` kernel module and persists it in
+`/etc/modules-load.d/hanrel.conf`. `"userland-proxy": false` needs it
+(dockerd checks `/proc/sys/net/bridge/bridge-nf-call-iptables`), and rootless
+dockerd cannot load a module. Without it dockerd does not start (the wrapper says why), so
+nothing deploys. Kernels with `CONFIG_BRIDGE_NETFILTER=y` (Docker Desktop)
+have it built in.
+hanrel's own home files (drop-in, `daemon.json`) are hanrel's to edit, which
+is the Layer 1 limit above.
+
+- **`hanrel-egress.conf`** sets `DOCKERD` to the wrapper, pins the rootlesskit
+  network driver to `slirp4netns` (a missing package must not silently switch
+  drivers) and keeps host loopback disabled.
+- **`dockerd-egress`** runs in the rootlesskit child: it enters the
+  containers' network namespace (`$ROOTLESSKIT_STATE_DIR/netns` when
+  rootlesskit detaches it, else its own, which is the case with Docker 28),
+  loads `egress.nft`, then `exec`s dockerd.
+- **`daemon.json`** sets `"dns": ["10.0.2.3"]`: on clouds the host's real
+  resolver is the metadata address (GCP), WireServer (Azure) or a VPC private
+  address (AWS), all blocked; `10.0.2.3` is slirp4netns's own DNS forwarder,
+  which resolves through the host, and is the one hole in `10.0.0.0/8` (port
+  53 only). It sets the builder entitlements `network-host: false` and
+  `security-insecure: false`: hanrel never passes `--allow`, and the daemon
+  refuses `RUN --network=host` even if something did (with the entitlement a
+  build step would share dockerd's namespace, past Layer 1). It sets
+  `"userland-proxy": false` (published ports become DNAT flows, above). It also sets
+  BuildKit garbage collection (`defaultKeepStorage` 20GB), the containerd
+  image store and the crun runtime.
+
+- **`hanrel-egress.conf`** also sets
+  `DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false`. Docker 29 detaches the
+  network namespace by default, which leaves dockerd outside the namespace
+  the table is loaded into, so its own fetches would skip `egress_out`.
+  Docker 28 ignores the variable (it never detaches).
+
+**hanrel serve fails closed.** hanrel serve gets **no new capability** for
+this. To check the table and manage `@optin` it execs `nsenter` and
+`/usr/sbin/nft` (separate args, no shell, environment `PATH` only) as uid
+`hanrel` to enter its own rootless user and network namespaces, where it holds
+`CAP_NET_ADMIN` over that namespace only (`internal/egress`). It reads
+`$XDG_RUNTIME_DIR/dockerd-rootless/child_pid` (and `netns` when rootlesskit
+detaches it) and `$XDG_RUNTIME_DIR/docker.pid`, and stats the
+`/proc/<pid>/ns/net` of the rootlesskit child and of dockerd. On Linux with a
+rootless daemon it requires that dockerd is in the namespace that holds the
+table, and that `table inet hanrel_egress` there equals the ruleset
+`egress.nft` loads (its `nft -j` listing is embedded in the binary,
+`internal/egress/egress-table.json`), ignoring only handles, counter values
+and the members of `@optin`. A flushed table (chains still there, all policy
+accept, no rules), a dropped or changed rule, or a dropped set element fails
+the check like a missing table. It checks this once at startup and refuses to start
+without it, then again before every build and every container start
+(deploys, rollbacks, restoring live deploys after a restart). A missing table
+(a docker restart outside the wrapper, a flush) fails the build or deploy
+with `egress policy is not loaded`, starts nothing, and leaves the live
+deploy serving. Running containers keep running; `systemctl --user restart
+docker` reloads the table through the wrapper. On a rootful daemon
+(`--allow-rootful`, CI only) and on dev Macs serve does not check it and logs
+`INSECURE EGRESS`.
+
+**Private egress opt-in.** Right after each check (startup, every build,
+every container start, every opt-in toggle, and every 30 s, which refills
+`@optin` after a docker restart) hanrel serve syncs `@optin` to the bridges of the
+projects that opted in (`hanrel project set NAME --private-egress=true`):
+the interface of the project network `hanrel-<name>`, `br-` plus the first
+12 hex of its Docker network ID (each network inspect limited to 30 s; a
+project whose inspect fails is logged and left out, so its opt-in stays off
+while the sync goes on for the rest). It adds and removes only names matching
+`^br-[0-9a-f]{12}$`, one `nft add element` or `nft destroy element` per
+name (both idempotent; `destroy` needs nft 1.0.8 and Linux 6.3, which
+Ubuntu 24.04 has), with the same `nsenter` and `nft` exec as the check, and
+one sync at a time; it never touches
+any other set, chain or rule. The check refuses a table whose `@optin`
+holds anything else (`docker0`, a wildcard), so a member hanrel would never
+add fails closed. `docker0` could not open private ranges anyway: build
+steps on it are rejected before the `@optin` rule. A toggle syncs before
+the API answers, so an opt-out cuts the project's running containers off at
+once, including connections they opened while opted in (a connection pool
+to a private database): the next packet a container sends on one is
+refused, TCP with a reset. If that sync fails the API says the setting is saved but not applied,
+and it applies at the next successful sync.
+
 ## Outbound network
 
+- **Builds, user containers and the daemon's own build fetches** (`ADD
+  <url>`, git contexts, image pulls) reach the public internet and DNS
+  through slirp4netns (`10.0.2.3:53`). Blocked for all of them: cloud
+  metadata and all of `169.254.0.0/16`, Azure WireServer, loopback, the
+  host's own addresses, the slirp4netns subnet, every private, shared,
+  reserved, documentation, multicast and class E IPv4 range, and IPv6
+  outside global unicast (plus Teredo, 6to4 and documentation). Inside the
+  rootless namespace, containers and build steps cannot open connections
+  to the bridge gateways or other listeners there, and the daemon's fetches
+  cannot reach container IPs, bridge gateways or loopback listeners.
+  Allowed on purpose: container to container traffic, which Docker's own
+  network isolation governs (same project bridge only); a runtime project
+  in `@optin` reaching private ranges (never metadata, never the host); and
+  a daemon fetch to `127.0.0.1:<published port>`, which reaches the same
+  app as its public URL. See Egress policy above.
 - **Git hosts** over `https://` only in Phase 1 (`ssh` arrives with per-project
   deploy keys in Phase 3), to clone project repos. Hosts must resolve to
   public IPs: private, loopback, link-local and metadata addresses (such as
@@ -106,7 +387,7 @@ else on the host except what Docker itself stores for the `hanrel` user.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
   On-demand issuance is default deny: only hosts with a live deployment get one.
 - **Container registries** (Docker Hub and any registry a project's
-  Dockerfile pulls from), via the rootless Docker daemon.
+  Dockerfile pulls from) on public addresses, via the rootless Docker daemon.
 
 Inbound, hanrel listens on 80 and 443 for the proxy, and the API binds
 loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires

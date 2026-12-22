@@ -1,5 +1,5 @@
 // Package build fetches a validated git ref into a throwaway directory and
-// builds its Dockerfile with docker buildx.
+// builds it with docker buildx.
 package build
 
 import (
@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
@@ -15,18 +16,31 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
-// ErrNoDockerfile means the repo root has no regular file named Dockerfile.
-var ErrNoDockerfile = errors.New("no Dockerfile at repo root (framework detection arrives in phase 2)")
+var (
+	// dockerTagRe is the tag part of hanrel/<project>:<tag>.
+	dockerTagRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+	// cacheKeyRe is the per-project cache key, the only thing that names a cache mount.
+	cacheKeyRe = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+)
 
-// imageTagRe is hanrel/<project>:<deployID>: a project name (the same DNS
-// label as validate.ProjectName) and a docker tag.
-var imageTagRe = regexp.MustCompile(`^hanrel/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+// checkImageTag allows hanrel/<project>:<tag> where <project> passes
+// validate.ProjectName and <tag> is a docker tag.
+func checkImageTag(s string) error {
+	name, tag, ok := strings.Cut(strings.TrimPrefix(s, "hanrel/"), ":")
+	if !strings.HasPrefix(s, "hanrel/") || !ok || validate.ProjectName(name) != nil || !dockerTagRe.MatchString(tag) {
+		return fmt.Errorf("%w: image tag: must be hanrel/<project>:<tag>", validate.ErrInvalid)
+	}
+	return nil
+}
 
 // waitDelay bounds how long Wait waits for output pipes after the process
 // exits or is killed, so a grandchild holding them cannot block a build.
@@ -35,6 +49,9 @@ const waitDelay = 5 * time.Second
 // Request names what to build. ImageTag is set by the caller (hanrel/<project>:<deployID>).
 type Request struct {
 	RepoURL, Ref, ImageTag string
+	Env                    map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
+	CacheKey               string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
+	SecretsHash            string            // hex HMAC from deploy, changes when any env value changes
 	Log                    io.Writer
 }
 
@@ -45,13 +62,24 @@ type Result struct{ Image, Commit string }
 type Builder struct {
 	Resolve    validate.Resolver
 	AllowLocal bool
+	Runtime    *runtime.Runtime // nil: Railpack repos fail with ErrNoBuildPlan
+	// WorkDir holds each build's temp dir (serve: <data dir>/builds, 0700).
+	// It must be a path rootless dockerd sees too: the planner bind-mounts the
+	// checkout, so a PrivateTmp /tmp would not work. Empty: os.TempDir (tests).
+	WorkDir string
+
+	plannerMu sync.Mutex // one planner image build at a time
+	plannerID string     // image ID of this process's planner build, under plannerMu
 }
 
 // Build validates r, fetches r.Ref at depth 1 into a fresh temp dir, and runs
 // docker buildx build --load. The temp dir is removed on every path.
 func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
-	if !imageTagRe.MatchString(r.ImageTag) {
-		return Result{}, fmt.Errorf("%w: image tag: must be hanrel/<project>:<tag>", validate.ErrInvalid)
+	if err := checkImageTag(r.ImageTag); err != nil {
+		return Result{}, err
+	}
+	if !cacheKeyRe.MatchString(r.CacheKey) {
+		return Result{}, fmt.Errorf("%w: cache key: must match [a-z0-9_-]{1,64}", validate.ErrInvalid)
 	}
 	if err := validate.Ref(r.Ref); err != nil {
 		return Result{}, err
@@ -79,15 +107,16 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		log = io.Discard
 	}
 
-	tmp, err := os.MkdirTemp("", "hanrel-build-")
+	tmp, err := b.mkTemp("hanrel-build-")
 	if err != nil {
 		return Result{}, err
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 	// HOME is an empty sibling of the checkout, never the checkout itself:
 	// a repo shipping its own .gitconfig must not become git's global config.
-	home, src := filepath.Join(tmp, "home"), filepath.Join(tmp, "src")
-	for _, d := range []string{home, src} {
+	// secrets is outside src, so it is never part of the build context.
+	home, src, secretDir := filepath.Join(tmp, "home"), filepath.Join(tmp, "src"), filepath.Join(tmp, "secrets")
+	for _, d := range []string{home, src, secretDir} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			return Result{}, err
 		}
@@ -117,17 +146,123 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		}
 	}
 
-	if fi, err := os.Lstat(filepath.Join(src, "Dockerfile")); err != nil || !fi.Mode().IsRegular() {
-		return Result{}, ErrNoDockerfile
+	d, err := Detect(src)
+	if err != nil {
+		return Result{}, err
 	}
-	// Phase 1 never passes build args or secrets.
-	//nolint:gosec // G204: fixed binary, no shell; the only variable arg is ImageTag, checked against imageTagRe above.
-	cmd := exec.CommandContext(ctx, "docker", "buildx", "build", "--load", "-t", r.ImageTag, ".")
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = src, childEnv(false, ""), log, log, waitDelay
-	if err := cmd.Run(); err != nil {
-		return Result{}, fmt.Errorf("docker buildx build: %w", err)
+	if d.PM != "" {
+		_, _ = fmt.Fprintf(log, "hanrel: detected %s (%s)\n", d.Kind, d.PM)
+	} else {
+		_, _ = fmt.Fprintf(log, "hanrel: detected %s\n", d.Kind)
+	}
+	dockerfile, extra := filepath.Join(src, "Dockerfile"), []string(nil)
+	switch d.Kind {
+	case KindDockerfile:
+	case KindNext, KindStatic:
+		// gen sits outside src: the generated files are never in the build context.
+		gen := filepath.Join(tmp, "gen")
+		if err := os.Mkdir(gen, 0o700); err != nil {
+			return Result{}, err
+		}
+		if dockerfile, extra, err = writeGenerated(gen, src, d, r); err != nil {
+			return Result{}, err
+		}
+	case KindRailpack:
+		// ponytail: Railpack images run as root in the container (railpack#286),
+		// mapped to an unprivileged host uid by rootless Docker with all caps
+		// dropped. Upgrade path: a hand-written template for a language when it matters.
+		if b.Runtime == nil {
+			return Result{}, ErrNoBuildPlan
+		}
+		if dockerfile, extra, err = b.planRailpack(ctx, tmp, src, r, log); err != nil {
+			return Result{}, err
+		}
+	default:
+		return Result{}, ErrNoBuildPlan
+	}
+	files, err := writeSecrets(secretDir, buildEnv(d.Kind, r.Env, log))
+	if err != nil {
+		return Result{}, err
+	}
+	if err := buildx(ctx, log, buildxArgs(r.ImageTag, dockerfile, src, files, extra...)); err != nil {
+		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: strings.TrimSpace(head.String())}, nil
+}
+
+// buildEnv is the env a build gets as BuildKit secrets. Railpack builds get
+// none (owner ruling): its frontend would hand every secret to every step,
+// dependency install included. The skip is logged by key, never by value.
+func buildEnv(kind Kind, env map[string]string, log io.Writer) map[string]string {
+	if kind != KindRailpack {
+		return env
+	}
+	if len(env) > 0 {
+		_, _ = fmt.Fprintf(log, "hanrel: env vars %s are available to the running app, not during Railpack builds; use a Dockerfile, or a framework hanrel builds itself, if you need build-time env\n", strings.Join(slices.Sorted(maps.Keys(env)), ", "))
+	}
+	return nil
+}
+
+// mkTemp makes a fresh 0700 temp dir under WorkDir (created 0700 if missing).
+func (b *Builder) mkTemp(pattern string) (string, error) {
+	if b.WorkDir != "" {
+		if err := os.MkdirAll(b.WorkDir, 0o700); err != nil {
+			return "", err
+		}
+	}
+	return os.MkdirTemp(b.WorkDir, pattern)
+}
+
+// buildxArgs is the one docker argv every path uses. Env reaches the build
+// only as --secret files; never build args, --allow or --network.
+func buildxArgs(tag, dockerfile, ctxDir string, secretFiles map[string]string, extra ...string) []string {
+	args := []string{"buildx", "build", "--builder", "default", "--provenance=false", "--load", "-t", tag, "-f", dockerfile}
+	for _, k := range slices.Sorted(maps.Keys(secretFiles)) {
+		args = append(args, "--secret", "id="+k+",src="+secretFiles[k])
+	}
+	args = append(args, extra...)
+	return append(args, ctxDir)
+}
+
+// writeSecrets writes each value to dir/<KEY> (0600) and returns KEY -> path.
+// The paths land in a CSV --secret value, so dir must not contain ',' or '"'.
+func writeSecrets(dir string, env map[string]string) (map[string]string, error) {
+	if strings.ContainsAny(dir, ",\"") {
+		return nil, fmt.Errorf("%w: secret dir: must not contain ',' or '\"'", validate.ErrInvalid)
+	}
+	files := make(map[string]string, len(env))
+	for k, v := range env {
+		if err := validate.EnvKey(k); err != nil {
+			return nil, err
+		}
+		p := filepath.Join(dir, k)
+		// O_EXCL: two keys that collide on a case-insensitive filesystem fail
+		// instead of one silently replacing the other.
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: dir is hanrel's temp dir, k passed validate.EnvKey.
+		if err != nil {
+			return nil, fmt.Errorf("write secret %s: %w", k, err)
+		}
+		_, err = io.WriteString(f, v)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return nil, fmt.Errorf("write secret %s: %w", k, err)
+		}
+		files[k] = p
+	}
+	return files, nil
+}
+
+// buildx runs docker with args. On ctx cancel buildx gets SIGINT, which makes
+// it cancel the BuildKit solve itself instead of relying on the daemon to
+// notice a killed client; WaitDelay still bounds the wait and then kills it.
+func buildx(ctx context.Context, log io.Writer, args []string) error {
+	//nolint:gosec // G204: fixed binary, no shell; args come from buildxArgs with a checked tag, hanrel's own paths and validated env keys.
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = childEnv(false, ""), log, log, waitDelay
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("docker buildx build: %w", err)
+	}
+	return nil
 }
 
 // firstVerb returns the index of the git subcommand, skipping "-c k=v" pairs.

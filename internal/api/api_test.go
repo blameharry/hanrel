@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http/httptest"
@@ -144,6 +145,7 @@ func projectRoutes(p store.Project, dep store.Deploy) []route {
 		{"POST", "/api/projects/" + p.Name + "/deploys", `{}`},
 		{"GET", "/api/projects/" + p.Name + "/deploys", ""},
 		{"PUT", "/api/projects/" + p.Name + "/env/KEY", `{"value":"x"}`},
+		{"PATCH", "/api/projects/" + p.Name, `{"privateEgress":true}`},
 		{"GET", "/api/deploys/" + dep.ID, ""},
 		{"POST", "/api/deploys/" + dep.ID + "/rollback", ""},
 		{"GET", "/api/deploys/" + dep.ID + "/logs", ""},
@@ -615,5 +617,70 @@ func TestNoDeployAfterShutdown(t *testing.T) {
 		if d.Status == "building" || d.Status == "starting" {
 			t.Fatalf("deploy left %s: %+v", d.Status, d)
 		}
+	}
+}
+
+func TestPrivateEgressToggle(t *testing.T) {
+	f := setup(t)
+	w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":true}`)
+	var p store.Project
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || !p.PrivateEgress || p.Name != "alpha" {
+		t.Fatalf("patch: %d %s", w.Code, w.Body)
+	}
+	w = f.req(t, "GET", "/api/projects", f.tokA, "")
+	var ps []store.Project
+	if err := json.Unmarshal(w.Body.Bytes(), &ps); err != nil || len(ps) != 2 || !ps[0].PrivateEgress || ps[1].PrivateEgress {
+		t.Fatalf("list privateEgress: %s", w.Body)
+	}
+	if !strings.Contains(w.Body.String(), `"privateEgress":true`) {
+		t.Fatalf("list lacks privateEgress: %s", w.Body)
+	}
+	es, err := f.st.ListAudit(store.DefaultTeam, 10)
+	if err != nil || len(es) == 0 || es[0].Action != "projects:update" || es[0].Target != "alpha privateEgress=true" {
+		t.Fatalf("audit: %+v %v", es, err)
+	}
+	// The scoped token reaches its own project.
+	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokScop, `{"privateEgress":false}`); w.Code != 200 {
+		t.Fatalf("scoped own project: %d %s", w.Code, w.Body)
+	}
+
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"projects:read", "projects:create"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "PATCH", "/api/projects/alpha", plain, `{"privateEgress":true}`); w.Code != 403 {
+		t.Fatalf("without projects:update: %d", w.Code)
+	}
+	for _, body := range []string{`{}`, ``, `{"privateEgress":"yes"}`, `{"privateEgress":null}`, `{"privateEgress":true,"port":1}`, `{"privateEgress":true}{}`} {
+		if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, body); w.Code != 400 {
+			t.Errorf("body %q: %d %s", body, w.Code, w.Body)
+		}
+	}
+	if p, err := f.st.GetProject(store.DefaultTeam, "alpha"); err != nil || p.PrivateEgress {
+		t.Fatalf("rejected requests changed the project: %+v %v", p, err)
+	}
+}
+
+// A toggle is applied (an egress sync) before PATCH returns; a failed sync
+// answers 500 saying the setting is saved but not applied.
+func TestPrivateEgressSyncsNow(t *testing.T) {
+	f := setup(t)
+	var calls int
+	var fail error
+	f.d.Egress = func(context.Context) error { calls++; return fail }
+	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":true}`); w.Code != 200 || calls != 1 {
+		t.Fatalf("patch: %d %s, %d syncs", w.Code, w.Body, calls)
+	}
+	fail = errors.New("nft: boom")
+	w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":false}`)
+	if w.Code != 500 || calls != 2 || !strings.Contains(w.Body.String(), "saved but not yet applied") || strings.Contains(w.Body.String(), "boom") {
+		t.Fatalf("failed sync: %d %s, %d syncs", w.Code, w.Body, calls)
+	}
+	if p, err := f.st.GetProject(store.DefaultTeam, "alpha"); err != nil || p.PrivateEgress {
+		t.Fatalf("setting not saved: %+v %v", p, err)
+	}
+	// Refused requests never sync.
+	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokB, `{"privateEgress":true}`); w.Code != 404 || calls != 2 {
+		t.Fatalf("cross team: %d, %d syncs", w.Code, calls)
 	}
 }

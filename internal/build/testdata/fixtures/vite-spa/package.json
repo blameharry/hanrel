@@ -1,0 +1,12 @@
+{
+  "name": "fixture-vite-spa",
+  "private": true,
+  "type": "module",
+  "packageManager": "yarn@1.22.22",
+  "scripts": {
+    "build": "vite build && node check-secret.mjs"
+  },
+  "devDependencies": {
+    "vite": "8.4.2"
+  }
+}

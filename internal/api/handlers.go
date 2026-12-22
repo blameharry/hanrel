@@ -141,6 +141,44 @@ func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request, tok store.
 	writeJSON(w, http.StatusOK, out)
 }
 
+// updateProject sets the private egress opt-in and applies it to running
+// containers (an egress sync) before answering, so an opt-out never waits
+// for the next deploy. A failed sync answers 500: the setting is saved and
+// applies at the next successful sync.
+func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	var in struct {
+		PrivateEgress *bool `json:"privateEgress"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if in.PrivateEgress == nil {
+		writeErr(w, http.StatusBadRequest, "privateEgress: required")
+		return
+	}
+	if err := s.audit(r, tok, "projects:update", fmt.Sprintf("%s privateEgress=%t", p.Name, *in.PrivateEgress)); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	p, err := s.st.SetPrivateEgress(tok.TeamID, p.ID, *in.PrivateEgress)
+	if err != nil {
+		internal(w, "update project", err)
+		return
+	}
+	if s.d.Egress != nil {
+		if err := s.d.Egress(context.WithoutCancel(r.Context())); err != nil { // a client that goes away must not cut a sync short
+			slog.Error("api", "op", "egress sync", "project", p.Name, "privateEgress", p.PrivateEgress, "err", err)
+			writeErr(w, http.StatusInternalServerError, "privateEgress saved but not yet applied: the egress sync failed (see the hanrel serve log); it applies at the next successful sync (deploy, rollback or serve restart)")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
 // background runs a prepared deploy under the server lifetime context, so a
 // client disconnect never cancels a build or a swap, but Shutdown does. It
 // returns false, starting nothing, once Shutdown has begun.

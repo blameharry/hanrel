@@ -1,0 +1,29 @@
+{{- define "install" -}}
+{{- /* Shared by every node template. The install sees no secrets: dependency
+postinstall scripts never get the app's env. Only package manager files are
+copied, so a source edit keeps this layer cached. */ -}}
+COPY package.json package-lock.json* npm-shrinkwrap.json* pnpm-lock.yaml* pnpm-workspace.yaml* yarn.lock* bun.lock* bun.lockb* .npmrc* .yarnrc* ./
+{{- if .Bun}}
+COPY --from=bun /bun /usr/local/bin/bun
+{{- end}}
+RUN --mount=type=cache,id={{.CacheKey}}-{{.PM}},target={{.CacheTarget}},sharing=shared{{if .Corepack}} --mount=type=cache,id={{.CacheKey}}-corepack,target=/root/.cache/node/corepack,sharing=shared{{end}} \
+    {{.Install}}
+{{- end -}}
+
+{{define "bun" -}}
+{{- /* bun from its GitHub release, checked against the sha256 in pins.go.
+Nothing project specific: the same layer for every project. */ -}}
+FROM {{.Alpine}} AS bun
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) f=bun-linux-x64-baseline; sum={{.BunAMD64}} ;; \
+      arm64) f=bun-linux-aarch64; sum={{.BunARM64}} ;; \
+      *) echo "unsupported arch $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    wget -q -O /bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v{{.BunVersion}}/$f.zip"; \
+    echo "$sum  /bun.zip" | sha256sum -c -; \
+    unzip -q /bun.zip -d /dl; \
+    install -m 0755 "/dl/$f/bun" /bun
+
+{{end -}}

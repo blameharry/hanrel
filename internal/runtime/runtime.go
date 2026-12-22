@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
@@ -126,6 +129,20 @@ func (r *Runtime) EnsureNetwork(ctx context.Context, name string) error {
 		return fmt.Errorf("create network %s: %w", name, err)
 	}
 	return nil
+}
+
+// BridgeName returns the host interface of a bridge network: br- and the
+// first 12 hex of its ID (hanrel never sets a custom bridge name). A missing
+// network returns Docker's not found error.
+func (r *Runtime) BridgeName(ctx context.Context, network string) (string, error) {
+	res, err := r.cli.NetworkInspect(ctx, network, client.NetworkInspectOptions{})
+	if err != nil {
+		return "", err
+	}
+	if len(res.Network.ID) < 12 {
+		return "", fmt.Errorf("network %s has a short ID %q", network, res.Network.ID)
+	}
+	return "br-" + res.Network.ID[:12], nil
 }
 
 // checkBridge returns nil if the network exists and uses the bridge driver.
@@ -352,8 +369,20 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr string, timeout time.Dur
 }
 
 // Stop sends SIGTERM, waits up to 10s, then removes the container and its
-// anonymous volumes. A missing container is not an error.
+// anonymous volumes. A missing container is not an error; a container without
+// the label hanrel=1 is refused and left alone.
 func (r *Runtime) Stop(ctx context.Context, id string) error {
+	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("inspect container: %w", err)
+	}
+	if err == nil {
+		// A name can be taken by a container hanrel did not create; never remove it.
+		if res.Container.Config == nil || res.Container.Config.Labels["hanrel"] != "1" {
+			return fmt.Errorf("refusing to stop container %s: it lacks the label hanrel=1", id)
+		}
+		id = res.Container.ID
+	}
 	r.mu.Lock()
 	for a, cid := range r.addrs {
 		if cid == id || strings.HasPrefix(cid, id) {
@@ -361,8 +390,11 @@ func (r *Runtime) Stop(ctx context.Context, id string) error {
 		}
 	}
 	r.mu.Unlock()
+	if err != nil { // not found: nothing to stop
+		return nil
+	}
 	grace := 10
-	_, err := r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &grace})
+	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &grace})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
 	}
@@ -392,4 +424,127 @@ func (r *Runtime) RemoveImage(ctx context.Context, ref string) error {
 		return fmt.Errorf("remove image: %w", err)
 	}
 	return nil
+}
+
+// OnceSpec describes a one-shot container. Every field comes from hanrel
+// code, never from a user.
+type OnceSpec struct {
+	Image string
+	Cmd   []string
+	// Binds are "hostAbs:containerAbs:ro" or ":rw". Both paths are absolute
+	// and Clean, with no ',' or ':'. A missing host path is an error.
+	Binds []string
+	// Tmpfs maps an absolute container path to mount options, e.g.
+	// "/root": "size=64m,mode=0700".
+	Tmpfs map[string]string
+	// Env is fixed K=V pairs from hanrel code, never user env.
+	Env []string
+	// Network is "" (no network) or "bridge" (the default Docker bridge,
+	// for the Railpack planner, which resolves versions with mise).
+	Network string
+	// WritableRootfs drops ReadonlyRootfs, for the Railpack planner: railpack
+	// writes lock files and mise's cache, data and state dirs into
+	// /tmp/railpack/mise next to the baked, checked mise binary, so that dir
+	// must be writable and keep the image's contents (a tmpfs would hide the
+	// binary). The layer dies with the container.
+	WritableRootfs bool
+}
+
+// RunOnce runs s to completion with no network (unless s.Network is
+// "bridge"), CapDrop ALL, no-new-privileges, a read-only rootfs (unless
+// s.WritableRootfs), DefaultLimits, labels hanrel=1 and hanrel.role=once. It
+// copies the output to log, removes the container on every path, and returns
+// the exit code. When ctx ends the container is killed and removed.
+func (r *Runtime) RunOnce(ctx context.Context, s OnceSpec, log io.Writer) (exit int, err error) {
+	if s.Image == "" {
+		return 0, errors.New("once: no image")
+	}
+	netMode := "none"
+	switch s.Network {
+	case "":
+	case "bridge":
+		netMode = "bridge"
+	default:
+		return 0, fmt.Errorf("once: network %q is not allowed", s.Network)
+	}
+	mounts := make([]mount.Mount, 0, len(s.Binds))
+	for _, b := range s.Binds {
+		m, err := parseBind(b)
+		if err != nil {
+			return 0, err
+		}
+		mounts = append(mounts, m)
+	}
+	for p := range s.Tmpfs {
+		if !cleanAbs(p) {
+			return 0, fmt.Errorf("once: tmpfs path %q must be absolute and clean", p)
+		}
+	}
+
+	lim := DefaultLimits
+	pids := lim.PIDs
+	hc := &container.HostConfig{
+		NetworkMode:    container.NetworkMode(netMode),
+		CapDrop:        []string{"ALL"},
+		SecurityOpt:    []string{"no-new-privileges:true"}, // daemon default seccomp
+		ReadonlyRootfs: !s.WritableRootfs,
+		Mounts:         mounts,
+		Tmpfs:          s.Tmpfs,
+		Runtime:        r.OCIRuntime(),
+		Resources:      container.Resources{NanoCPUs: lim.NanoCPUs, Memory: lim.MemoryBytes, MemorySwap: lim.MemoryBytes, PidsLimit: &pids},
+	}
+	cfg := &container.Config{Image: s.Image, Cmd: s.Cmd, Env: s.Env, Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"}}
+	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Config: cfg, HostConfig: hc})
+	if err != nil {
+		return 0, fmt.Errorf("once: create container: %w", err)
+	}
+	defer r.discard(ctx, res.ID) // force remove on a fresh context also kills it
+	wait := r.cli.ContainerWait(ctx, res.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
+	if _, err := r.cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+		return 0, fmt.Errorf("once: start container: %w", err)
+	}
+	// Follow ends when the container exits or ctx ends.
+	if err := r.Logs(ctx, res.ID, true, log); err != nil && ctx.Err() == nil {
+		return 0, fmt.Errorf("once: %w", err)
+	}
+	select {
+	case w := <-wait.Result:
+		if w.Error != nil {
+			return 0, fmt.Errorf("once: wait: %s", w.Error.Message)
+		}
+		return int(w.StatusCode), nil
+	case err := <-wait.Error:
+		return 0, fmt.Errorf("once: wait: %w", err)
+	}
+}
+
+// parseBind turns "hostAbs:containerAbs:ro|rw" into a bind mount.
+func parseBind(b string) (mount.Mount, error) {
+	parts := strings.Split(b, ":")
+	if len(parts) != 3 || !cleanAbs(parts[0]) || !cleanAbs(parts[1]) || strings.Contains(b, ",") {
+		return mount.Mount{}, fmt.Errorf("once: bind %q must be hostAbs:containerAbs:ro|rw with clean paths and no ','", b)
+	}
+	if parts[2] != "ro" && parts[2] != "rw" {
+		return mount.Mount{}, fmt.Errorf("once: bind %q mode must be ro or rw", b)
+	}
+	// Mounts, not Binds: a missing source is an error instead of a root owned
+	// directory the daemon creates.
+	return mount.Mount{Type: mount.TypeBind, Source: parts[0], Target: parts[1], ReadOnly: parts[2] == "ro"}, nil
+}
+
+func cleanAbs(p string) bool { return filepath.IsAbs(p) && filepath.Clean(p) == p }
+
+// imageIDRe is an image ID as the daemon reports it.
+var imageIDRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// ImageID returns the ID of the image ref names now.
+func (r *Runtime) ImageID(ctx context.Context, ref string) (string, error) {
+	res, err := r.cli.ImageInspect(ctx, ref)
+	if err != nil {
+		return "", fmt.Errorf("inspect image: %w", err)
+	}
+	if !imageIDRe.MatchString(res.ID) {
+		return "", fmt.Errorf("inspect image %s: unexpected ID %q", ref, res.ID)
+	}
+	return res.ID, nil
 }

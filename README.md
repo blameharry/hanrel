@@ -41,6 +41,7 @@ The client commands live in the same binary. They read `HANREL_URL` (default `ht
 export HANREL_TOKEN=<admin token>
 hanrel project create myapp --repo https://github.com/you/myapp.git [--branch main] [--port 3000]
 hanrel project list
+hanrel project set myapp --private-egress=true|false
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
@@ -57,6 +58,19 @@ hanrel audit
 
 Deploys are immutable: each one keeps a sealed snapshot of the env at deploy time. Env changes apply to the next deploy only, and a rollback restores the old image together with its env.
 
+## Private network egress
+
+By default a project's containers and every build reach the public internet only: private ranges (your VPC, other hosts on your LAN), cloud metadata and the host itself are refused. A project that needs a private database or service can opt in:
+
+```sh
+hanrel project set myapp --private-egress=true
+# warning: myapp's containers can now reach private network ranges (your VPC and other hosts). Cloud metadata and this host stay blocked, and builds stay blocked.
+```
+
+- Only the project's running containers gain private ranges (RFC 1918, CGNAT and the other reserved IPv4 ranges). Cloud metadata (`169.254.0.0/16`, Azure WireServer), the host's own addresses and loopback stay blocked, and so does every build, including this project's: build steps run on `docker0`, which the policy never lets opt in.
+- The change applies to the project's running containers before the command returns, both ways. Opting out also cuts connections they opened while opted in (a connection pool to a private database): the next packet a container sends on one is refused. If hanrel cannot apply it (the egress sync fails), the request fails with `privateEgress saved but not yet applied`: the setting is stored and applies at the next successful sync (any deploy, rollback or `hanrel serve` start), and the reason is in the serve log.
+- The toggle is `PATCH /api/projects/{name}` with `{"privateEgress": true}`, needs `projects:update`, and is audited as `projects:update` with the target `<name> privateEgress=<bool>`.
+
 ## Tokens and scopes
 
 Every API request carries `Authorization: Bearer <token>`. A token belongs to one team, optionally to one project, and holds a list of actions:
@@ -65,6 +79,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 |---|---|
 | `projects:create` | create projects (team wide tokens only) |
 | `projects:read` | list projects |
+| `projects:update` | change project settings (private egress) |
 | `deploys:create` | deploy a project |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
@@ -73,23 +88,74 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |
 
+- Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), revoke every token (`hanrel token revoke ID`) and restart `hanrel serve`: with no valid token left it prints a new admin token holding every action. A general way to extend existing admin tokens comes with the Phase 9 auth work.
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
-- Project creation, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
+- Project creation and updates, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
+
+## Zero config builds
+
+A repo without a Dockerfile still deploys. hanrel picks the first path that fits, in this order:
+
+1. A `Dockerfile` at the repo root: built as is.
+2. Next.js (`next` in `package.json`): hanrel's cached Next.js template.
+3. A static site or SPA: hanrel's static template.
+4. Railpack, for everything else it can plan.
+5. Otherwise the build fails with a message saying to add a Dockerfile.
+
+The package manager comes from `packageManager` in `package.json`, else the lockfile (pnpm, yarn, bun, npm), else npm. With the lockfile present the install is frozen (`npm ci`, `--frozen-lockfile`, `--immutable`); without it, a plain install. bun is hanrel's pinned version from its GitHub release, checked against a recorded sha256; pnpm and yarn come through Node's corepack, which checks the npm registry signatures.
+
+Next.js notes:
+
+- The app is built with `output: "standalone"`. hanrel keeps your `next.config.*` (object, function or async function, ESM, CJS or TypeScript) and wraps it to set `output`; anything else you set still applies. `output: "export"` is built by the static template instead.
+- The image runs `node server.js` as the non-root `node` user, with only the standalone server, `.next/static` and `public`.
+- Project env vars are available to `next build` as BuildKit secrets, never as build args or image layers. The dependency install never sees them. Secrets stay out of the image only if the build does not copy them in: `NEXT_PUBLIC_*` values are inlined into the client bundle by design, and any env value a page reads while it is prerendered, or that `next.config` copies into `env`, ends up in the built output and so in the image. Read secrets at request time, never at build time.
+- Dependencies, the install layer and `.next/cache` are cached per project (never shared between projects), so a redeploy that only changes source skips the install.
+- Only apps at the repo root are supported for now; monorepos need a Dockerfile.
+
+Static site and SPA notes:
+
+- A repo is a static site when it is one of: Vite or Create React App (`vite` or `react-scripts` in `package.json`) with a `build` script; Next.js with `output: "export"` in `next.config.*`; or no `package.json` but an `index.html` at the root (and no marker of another language, such as `go.mod` or `requirements.txt`).
+- With a build, hanrel installs and runs `build` like the Next.js template (same per project caches, env only as BuildKit secrets, never seen by the install), then serves the first of `out`, `dist` or `build` that exists. If none exists the build fails. A plain `index.html` repo is served as is, with no build.
+- The image is `nginx-unprivileged` running as a non-root user, listening on `$PORT`. A path that is not a file falls back to `/index.html`, so client side routes work.
+- Project env vars the bundler inlines end up in the public files: Vite inlines `VITE_*` and Create React App `REACT_APP_*` (and any value your build config copies in), so anyone who loads the site can read them. Never give a static project a secret under those names.
+- Dotfiles and dot directories (`.env`, `.git`, anything starting with `.`) are never served (404) and symlinks are never followed. `.git` is left out of the image unless your own `.dockerignore` re-adds it (`!.git`); even then nginx never serves it.
+
+Railpack notes:
+
+- Everything else Railpack can plan builds through Railpack v0.46.1, pinned: Node servers (Express and friends, with a `start` script), Astro, Remix and React Router, SvelteKit, Nuxt, TanStack Start, Angular SSR, Python, Go, Ruby, PHP, Rust, Java (Maven, Gradle), Elixir, Deno, .NET, Gleam, Zig, C++, shell scripts and Procfiles.
+- `railpack prepare` runs in a locked down container (see `docs/privileges.md`), never on the host. Railpack's builder and runtime images are pinned by digest; a plan naming one hanrel has no digest for is refused.
+- Env vars are available to the running app, not during Railpack builds; use a Dockerfile, or a framework hanrel builds itself, if you need build-time env. The build log names the skipped keys (never the values). Caches and layers are per project, keyed by an unguessable per-project value derived from the master key (see `docs/privileges.md`).
+- Railpack images run as root inside the container (railpack#286). Under rootless Docker that is an unprivileged host uid with all capabilities dropped. Add a Dockerfile if you want a non-root image.
 
 ## Tests
 
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end test in test/e2e
+node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper (Node 24)
 ```
 
 The end-to-end test starts the real serve path in process (`serve.Run`, what `hanrel serve` calls, with the `--allow-rootful` semantics and test only local repo builds) on loopback listeners against the local Docker daemon. It deploys `test/e2e/testdata/app`, redeploys under load with no failed requests, checks log redaction, rolls back, restarts serve on the same data dir and checks the app is routed again at the rolled back version, and removes every container, image and network it created.
 
-## Known limitations (Phase 1)
+## Speed
+
+The target: a warm push of a typical Next.js app with unchanged dependencies is live in under 20 seconds, `next build` included (the first build of a project is excluded). `TestWarmNextDeploy` measures it on `test/e2e/testdata/next-bench` (Next 16 app router, 12 pages, a shared layout, a client component, a local font, 16 dependencies, `package-lock.json`): one cold deploy, then a one line change to `app/page.tsx`, timed from the deploy POST until `GET /` through the proxy returns the new text. It logs `cold=<d> warm=<d>` and a breakdown (clone and detect, build with per step BuildKit times, container start, health check, route switch), and fails if warm exceeds `HANREL_BENCH_BUDGET` (default `20s`).
+
+On the reference box (8 vCPU, 32 GB, NVMe, Ubuntu 24.04, rootless Docker as user `hanrel`):
+
+```sh
+go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
+cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run TestWarmNextDeploy
+```
+
+Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run TestWarmNextDeploy -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run TestWarmNextDeploy` with a `GOOS=linux` binary. The CI `bench` job runs it on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+
+## Known limitations
 
 - Repos must be public `https://` URLs. No credentials are supported, and URLs with userinfo are rejected.
 - On Linux, `DOCKER_HOST` must point at the rootless daemon's socket (for example `unix://$XDG_RUNTIME_DIR/docker.sock`).
-- Build steps and app containers can still reach cloud metadata (`169.254.169.254`) and private networks until the Phase 2 egress policy. Do not run hanrel on a cloud VM whose metadata service grants real credentials.
+- Build cache mounts in a repo `Dockerfile` are shared by every project on the box: a Dockerfile can name any cache mount id, and a mount without one uses its target path (`/root/.cache/go-build`, `/root/.cache/pip`), so one project can write into a cache another project's Dockerfile build reads. hanrel's own builds (Next.js, static, Railpack) are isolated by an unguessable per-project key. Use cache mounts in repo Dockerfiles only among projects that trust each other (see `docs/privileges.md`, Build cache isolation).
+- The egress policy (public internet only for builds and containers) needs Linux with rootless Docker and the files in `install/egress/`; there serve refuses to start without it. On a rootful daemon (`--allow-rootful`, CI only) and on dev Macs it is not enforced and serve logs `INSECURE EGRESS`: do not run hanrel that way on a cloud VM whose metadata service grants real credentials.
 - The bootstrap admin token is printed to stdout, so under systemd it is captured by journald, until the Phase 8 installer hands it over another way.

@@ -1,0 +1,10 @@
+{
+  "dns": ["10.0.2.3"],
+  "userland-proxy": false,
+  "builder": {
+    "entitlements": {"network-host": false, "security-insecure": false},
+    "gc": {"enabled": true, "defaultKeepStorage": "20GB"}
+  },
+  "features": {"containerd-snapshotter": true},
+  "runtimes": {"crun": {"path": "/usr/local/bin/crun"}}
+}

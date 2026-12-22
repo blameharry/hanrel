@@ -1,0 +1,1163 @@
+{
+    "nftables": [
+        {
+            "metainfo": {
+                "version": "1.0.9",
+                "release_name": "Old Doc Yak #3",
+                "json_schema_version": 1
+            }
+        },
+        {
+            "table": {
+                "family": "inet",
+                "name": "hanrel_egress",
+                "handle": 2
+            }
+        },
+        {
+            "set": {
+                "family": "inet",
+                "name": "optin",
+                "table": "hanrel_egress",
+                "type": "ifname",
+                "handle": 5
+            }
+        },
+        {
+            "set": {
+                "family": "inet",
+                "name": "never4",
+                "table": "hanrel_egress",
+                "type": "ipv4_addr",
+                "handle": 6,
+                "flags": [
+                    "interval"
+                ],
+                "elem": [
+                    {
+                        "prefix": {
+                            "addr": "0.0.0.0",
+                            "len": 8
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "10.0.2.0",
+                            "len": 24
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "127.0.0.0",
+                            "len": 8
+                        }
+                    },
+                    "168.63.129.16",
+                    {
+                        "prefix": {
+                            "addr": "169.254.0.0",
+                            "len": 16
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "set": {
+                "family": "inet",
+                "name": "private4",
+                "table": "hanrel_egress",
+                "type": "ipv4_addr",
+                "handle": 7,
+                "flags": [
+                    "interval"
+                ],
+                "elem": [
+                    {
+                        "prefix": {
+                            "addr": "10.0.0.0",
+                            "len": 8
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "100.64.0.0",
+                            "len": 10
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "172.16.0.0",
+                            "len": 12
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "192.0.0.0",
+                            "len": 24
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "192.0.2.0",
+                            "len": 24
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "192.88.99.0",
+                            "len": 24
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "192.168.0.0",
+                            "len": 16
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "198.18.0.0",
+                            "len": 15
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "198.51.100.0",
+                            "len": 24
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "203.0.113.0",
+                            "len": 24
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "224.0.0.0",
+                            "len": 3
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "set": {
+                "family": "inet",
+                "name": "never6",
+                "table": "hanrel_egress",
+                "type": "ipv6_addr",
+                "handle": 8,
+                "flags": [
+                    "interval"
+                ],
+                "elem": [
+                    {
+                        "prefix": {
+                            "addr": "2001::",
+                            "len": 32
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "2001:db8::",
+                            "len": 32
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "2002::",
+                            "len": 16
+                        }
+                    },
+                    {
+                        "prefix": {
+                            "addr": "3fff::",
+                            "len": 20
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "chain": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "name": "deny",
+                "handle": 1
+            }
+        },
+        {
+            "chain": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "name": "egress_fwd",
+                "handle": 2,
+                "type": "filter",
+                "hook": "forward",
+                "prio": -10,
+                "policy": "accept"
+            }
+        },
+        {
+            "chain": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "name": "egress_in",
+                "handle": 3,
+                "type": "filter",
+                "hook": "input",
+                "prio": -10,
+                "policy": "accept"
+            }
+        },
+        {
+            "chain": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "name": "egress_out",
+                "handle": 4,
+                "type": "filter",
+                "hook": "output",
+                "prio": -10,
+                "policy": "accept"
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "deny",
+                "handle": 9,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "l4proto"
+                                }
+                            },
+                            "right": "tcp"
+                        }
+                    },
+                    {
+                        "reject": {
+                            "type": "tcp reset"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "deny",
+                "handle": 10,
+                "expr": [
+                    {
+                        "reject": {
+                            "type": "icmpx",
+                            "expr": "admin-prohibited"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 11,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "oifname"
+                                }
+                            },
+                            "right": "docker0"
+                        }
+                    },
+                    {
+                        "return": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 12,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "oifname"
+                                }
+                            },
+                            "right": "br-*"
+                        }
+                    },
+                    {
+                        "return": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 13,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "in",
+                            "left": {
+                                "ct": {
+                                    "key": "state"
+                                }
+                            },
+                            "right": [
+                                "established",
+                                "related"
+                            ]
+                        }
+                    },
+                    {
+                        "accept": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 16,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "iifname"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "br-*",
+                                    "docker0"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "10.0.2.3"
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "l4proto"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "tcp",
+                                    "udp"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "th",
+                                    "field": "dport"
+                                }
+                            },
+                            "right": 53
+                        }
+                    },
+                    {
+                        "accept": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 18,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "iifname"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "br-*",
+                                    "docker0"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "@never4"
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 4,
+                            "bytes": 240
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 19,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "iifname"
+                                }
+                            },
+                            "right": "docker0"
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "@private4"
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 0,
+                            "bytes": 0
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 20,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "iifname"
+                                }
+                            },
+                            "right": "@optin"
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "@private4"
+                        }
+                    },
+                    {
+                        "accept": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 22,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "iifname"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "br-*",
+                                    "docker0"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "@private4"
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 3,
+                            "bytes": 153
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 24,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "iifname"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "br-*",
+                                    "docker0"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "!=",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip6",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": {
+                                "prefix": {
+                                    "addr": "2000::",
+                                    "len": 3
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 0,
+                            "bytes": 0
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_fwd",
+                "handle": 26,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "iifname"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "br-*",
+                                    "docker0"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip6",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "@never6"
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 0,
+                            "bytes": 0
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_in",
+                "handle": 29,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "iifname"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "br-*",
+                                    "docker0"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "in",
+                            "left": {
+                                "ct": {
+                                    "key": "state"
+                                }
+                            },
+                            "right": "new"
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "l4proto"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "tcp",
+                                    "udp"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 1,
+                            "bytes": 60
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 30,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "in",
+                            "left": {
+                                "ct": {
+                                    "key": "state"
+                                }
+                            },
+                            "right": [
+                                "established",
+                                "related"
+                            ]
+                        }
+                    },
+                    {
+                        "accept": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 31,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "in",
+                            "left": {
+                                "ct": {
+                                    "key": "status"
+                                }
+                            },
+                            "right": "dnat"
+                        }
+                    },
+                    {
+                        "accept": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 34,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "oifname"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "br-*",
+                                    "docker0",
+                                    "lo"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "l4proto"
+                                }
+                            },
+                            "right": "ipv6-icmp"
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip6",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    {
+                                        "prefix": {
+                                            "addr": "fe80::",
+                                            "len": 10
+                                        }
+                                    },
+                                    {
+                                        "prefix": {
+                                            "addr": "ff02::",
+                                            "len": 16
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "accept": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 36,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "oifname"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "br-*",
+                                    "docker0"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "l4proto"
+                                }
+                            },
+                            "right": "igmp"
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": {
+                                "prefix": {
+                                    "addr": "224.0.0.0",
+                                    "len": 24
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "accept": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 38,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "oifname"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "br-*",
+                                    "docker0",
+                                    "lo"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 0,
+                            "bytes": 0
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 40,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "10.0.2.3"
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "meta": {
+                                    "key": "l4proto"
+                                }
+                            },
+                            "right": {
+                                "set": [
+                                    "tcp",
+                                    "udp"
+                                ]
+                            }
+                        }
+                    },
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "th",
+                                    "field": "dport"
+                                }
+                            },
+                            "right": 53
+                        }
+                    },
+                    {
+                        "accept": null
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 41,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "@never4"
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 0,
+                            "bytes": 0
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 42,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "@private4"
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 0,
+                            "bytes": 0
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 43,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "!=",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip6",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": {
+                                "prefix": {
+                                    "addr": "2000::",
+                                    "len": 3
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 14,
+                            "bytes": 956
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        },
+        {
+            "rule": {
+                "family": "inet",
+                "table": "hanrel_egress",
+                "chain": "egress_out",
+                "handle": 44,
+                "expr": [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {
+                                "payload": {
+                                    "protocol": "ip6",
+                                    "field": "daddr"
+                                }
+                            },
+                            "right": "@never6"
+                        }
+                    },
+                    {
+                        "counter": {
+                            "packets": 0,
+                            "bytes": 0
+                        }
+                    },
+                    {
+                        "jump": {
+                            "target": "deny"
+                        }
+                    }
+                ]
+            }
+        }
+    ]
+}

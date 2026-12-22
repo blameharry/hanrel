@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,6 +32,7 @@ const usage = `usage:
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
   hanrel project list
+  hanrel project set NAME --private-egress=true|false
   hanrel deploy NAME [--ref R] [--wait]
   hanrel deploys NAME
   hanrel rollback DEPLOY_ID
@@ -286,6 +288,23 @@ func (c *client) command(args []string) error {
 		return c.show("POST", "/api/projects", map[string]any{"name": pos[0], "repoUrl": *repo, "branch": *branch, "port": *port})
 	case name == "project list":
 		return c.show("GET", "/api/projects", nil)
+	case name == "project set":
+		private := fs.String("private-egress", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		on, perr := strconv.ParseBool(*private)
+		if len(pos) != 1 || perr != nil {
+			return fmt.Errorf("%w: hanrel project set NAME --private-egress=true|false", errUsage)
+		}
+		if err := c.show("PATCH", "/api/projects/"+esc(pos[0]), map[string]bool{"privateEgress": on}); err != nil {
+			return err
+		}
+		if on {
+			_, _ = fmt.Fprintf(c.errOut, "warning: %s's containers can now reach private network ranges (your VPC and other hosts). Cloud metadata and this host stay blocked, and builds stay blocked.\n", pos[0])
+		}
+		return nil
 	case args[0] == "deploy":
 		ref := fs.String("ref", "", "")
 		wait := fs.Bool("wait", false, "")

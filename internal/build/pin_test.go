@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -86,7 +88,7 @@ func TestGitEnvIsMinimal(t *testing.T) {
 func TestBuildRejectsBadImageTag(t *testing.T) {
 	b := &Builder{AllowLocal: true}
 	for _, tag := range []string{"", "--push", "hanrel/x:-y", "evil/x:y", "hanrel/X:y", "hanrel/x:y z", "hanrel/x", "hanrel/x-:y", "hanrel/-x:y", "hanrel/" + strings.Repeat("a", 64) + ":y"} {
-		if _, err := b.Build(context.Background(), Request{RepoURL: "/nonexistent", Ref: "main", ImageTag: tag}); !errors.Is(err, validate.ErrInvalid) {
+		if _, err := b.Build(context.Background(), Request{RepoURL: "/nonexistent", Ref: "main", ImageTag: tag, CacheKey: "p_1"}); !errors.Is(err, validate.ErrInvalid) {
 			t.Errorf("%q: got %v, want ErrInvalid", tag, err)
 		}
 	}
@@ -101,7 +103,7 @@ func TestBuildRejectsSSH(t *testing.T) {
 		return []netip.Addr{netip.MustParseAddr("140.82.112.3")}, nil
 	}}
 	for _, u := range []string{"ssh://git@github.com/a/b", "git@github.com:a/b.git"} {
-		_, err := b.Build(context.Background(), Request{RepoURL: u, Ref: "main", ImageTag: "hanrel/x:y"})
+		_, err := b.Build(context.Background(), Request{RepoURL: u, Ref: "main", ImageTag: "hanrel/x:y", CacheKey: "p_1"})
 		if !errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), "ssh") {
 			t.Errorf("%s: got %v, want ErrInvalid naming ssh", u, err)
 		}
@@ -111,5 +113,88 @@ func TestBuildRejectsSSH(t *testing.T) {
 	}
 	if _, err := pinArgs(context.Background(), "ssh://git@github.com/a/b", resolver("140.82.112.3")); !errors.Is(err, validate.ErrInvalid) {
 		t.Errorf("pinArgs ssh: got %v, want ErrInvalid", err)
+	}
+}
+
+func TestBuildxArgs(t *testing.T) {
+	got := buildxArgs("hanrel/app:d1", "/w/Dockerfile", "/src", map[string]string{"B": "/w/B", "A": "/w/A"})
+	want := []string{"buildx", "build", "--builder", "default", "--provenance=false", "--load", "-t", "hanrel/app:d1", "-f", "/w/Dockerfile",
+		"--secret", "id=A,src=/w/A", "--secret", "id=B,src=/w/B", "/src"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	// Through writeSecrets: values stay in files, never in argv.
+	files, err := writeSecrets(t.TempDir(), map[string]string{"TOKEN": "s3cr3tvalue", "OTHER": "hunter2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range buildxArgs("hanrel/app:d1", "/w/Dockerfile", "/src", files, "--target", "x") {
+		if strings.Contains(a, "s3cr3tvalue") || strings.Contains(a, "hunter2") {
+			t.Errorf("argv element %q contains a secret value", a)
+		}
+		for _, bad := range []string{"--allow", "--network", "--build-arg"} {
+			if strings.HasPrefix(a, bad) {
+				t.Errorf("argv has %s", bad)
+			}
+		}
+	}
+}
+
+func TestWriteSecrets(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{"TOKEN": "s3cr3tvalue", "EMPTY": "", "MULTI": "a,b\n\"c\""}
+	files, err := writeSecrets(dir, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != len(env) {
+		t.Fatalf("got %d files, want %d", len(files), len(env))
+	}
+	for k, v := range env {
+		p := files[k]
+		if p != filepath.Join(dir, k) {
+			t.Errorf("%s: path %q", k, p)
+		}
+		fi, err := os.Stat(p)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("%s: mode %v, %v", k, fi, err)
+		}
+		if b, _ := os.ReadFile(p); string(b) != v { //nolint:gosec // G304: path under t.TempDir.
+			t.Errorf("%s: got %q, want %q", k, b, v)
+		}
+	}
+	for _, d := range []string{filepath.Join(t.TempDir(), "a,b"), filepath.Join(t.TempDir(), `a"b`)} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writeSecrets(d, map[string]string{"K": "v"}); err == nil {
+			t.Errorf("%q: want error", d)
+		}
+	}
+	if _, err := writeSecrets(t.TempDir(), map[string]string{"1BAD": "v"}); !errors.Is(err, validate.ErrInvalid) {
+		t.Errorf("1BAD: got %v, want ErrInvalid", err)
+	}
+}
+
+func TestBuildRejectsBadCacheKey(t *testing.T) {
+	b := &Builder{AllowLocal: true}
+	for _, k := range []string{"", "../x", "A", strings.Repeat("a", 65), "a,b", "a b"} {
+		_, err := b.Build(context.Background(), Request{RepoURL: "/nonexistent", Ref: "main", ImageTag: "hanrel/x:y", CacheKey: k})
+		if !errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), "cache key") {
+			t.Errorf("%q: got %v, want ErrInvalid naming cache key", k, err)
+		}
+	}
+}
+
+// An image tag's project part is validate.ProjectName, so a name that could
+// never be a project (trailing '-', "api") is not a valid tag either.
+func TestImageTagNoTrailingHyphen(t *testing.T) {
+	for _, tag := range []string{"hanrel/app-:x", "hanrel/api:x"} {
+		if err := checkImageTag(tag); !errors.Is(err, validate.ErrInvalid) {
+			t.Errorf("%q: got %v, want ErrInvalid", tag, err)
+		}
+	}
+	if err := checkImageTag("hanrel/app:d_1"); err != nil {
+		t.Errorf("valid tag rejected: %v", err)
 	}
 }

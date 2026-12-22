@@ -35,7 +35,7 @@ type LogSource interface {
 const maxBody = 1 << 20
 
 var allActions = []string{
-	"projects:create", "projects:read",
+	"projects:create", "projects:read", "projects:update",
 	"deploys:create", "deploys:read", "deploys:rollback",
 	"env:write", "logs:read", "tokens:create", "audit:read",
 }
@@ -75,6 +75,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	}
 	s.route("POST /api/projects", "projects:create", s.createProject)
 	s.route("GET /api/projects", "projects:read", s.listProjects)
+	s.route("PATCH /api/projects/{name}", "projects:update", s.updateProject)
 	s.route("POST /api/projects/{name}/deploys", "deploys:create", s.createDeploy)
 	s.route("GET /api/projects/{name}/deploys", "deploys:read", s.listDeploys)
 	s.route("GET /api/deploys/{id}", "deploys:read", s.getDeploy)

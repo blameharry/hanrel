@@ -1,13 +1,18 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -606,5 +611,214 @@ func TestRestoreHealthConcurrent(t *testing.T) {
 		if !e.d.Router.Has(fmt.Sprintf("app%d.example.test", i)) {
 			t.Fatalf("app%d not routed", i)
 		}
+	}
+}
+
+func TestSecretsHash(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	env := map[string]string{"A": "1", "B": "2", "C": "3"}
+	h := secretsHash(key, "p_1", env)
+	for range 20 { // map iteration order varies run to run
+		if got := secretsHash(key, "p_1", map[string]string{"C": "3", "A": "1", "B": "2"}); got != h {
+			t.Fatalf("unstable: %s != %s", got, h)
+		}
+	}
+	if b, err := hex.DecodeString(h); err != nil || len(b) != 32 {
+		t.Fatalf("not 64 hex: %q", h)
+	}
+	if secretsHash(key, "p_1", map[string]string{"A": "1", "B": "x", "C": "3"}) == h {
+		t.Error("hash did not change with a value")
+	}
+	if secretsHash(key, "p_2", env) == h {
+		t.Error("same hash for two projects")
+	}
+	if secretsHash([]byte("another key, another key, another"), "p_1", env) == h {
+		t.Error("same hash under two keys")
+	}
+	msg := "hanrel-secrets-hash\x00p_1A\x001\x00B\x002\x00C\x003\x00"
+	plain := sha256.Sum256([]byte(msg))
+	if h == hex.EncodeToString(plain[:]) {
+		t.Error("hash is a plain sha256, want an HMAC")
+	}
+	if h == hmacHex(key, msg) {
+		t.Error("hash is an HMAC under the master key itself, want an HKDF subkey")
+	}
+	if h != hmacHex(subkey(key, "hanrel secrets hash v1"), msg) {
+		t.Error("hash is not an HMAC under the secrets subkey")
+	}
+}
+
+func hmacHex(key []byte, msg string) string {
+	m := hmac.New(sha256.New, key)
+	_, _ = m.Write([]byte(msg))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// The two HMAC subkeys differ from each other and from the master key, which
+// stays the AES-GCM key.
+func TestSubkeys(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	c, s := subkey(key, "hanrel cache key v1"), subkey(key, "hanrel secrets hash v1")
+	if len(c) != 32 || len(s) != 32 || bytes.Equal(c, s) || bytes.Equal(c, key) || bytes.Equal(s, key) {
+		t.Fatalf("subkeys cache=%x secrets=%x master=%x", c, s, key)
+	}
+	if got := cacheKey(key, "proj-a"); got != hmacHex(c, "hanrel-cache-key\x00proj-a")[:32] || got == hmacHex(key, "hanrel-cache-key\x00proj-a")[:32] {
+		t.Fatalf("cache key %q is not an HMAC under the cache subkey", got)
+	}
+}
+
+func TestDeployPassesBuildEnv(t *testing.T) {
+	e := setup(t)
+	e.setEnv(t, "K", "v")
+	deployOK(t, e)
+	reqs := e.b.Requests()
+	r := reqs[len(reqs)-1]
+	if len(r.Env) != 1 || r.Env["K"] != "v" || r.CacheKey != cacheKey(e.d.Key, e.p.ID) {
+		t.Fatalf("request env %v, cache key %q (project %q)", r.Env, r.CacheKey, e.p.ID)
+	}
+	if b, err := hex.DecodeString(r.SecretsHash); err != nil || len(b) != 32 {
+		t.Fatalf("secrets hash %q is not 64 hex", r.SecretsHash)
+	}
+	if r.SecretsHash != secretsHash(e.d.Key, e.p.ID, map[string]string{"K": "v"}) {
+		t.Fatal("secrets hash does not match the env")
+	}
+}
+
+// The cache key is unguessable without the master key: not the project ID,
+// different per project, different per master key, and a valid build cache key.
+func TestCacheKeyIsUnguessable(t *testing.T) {
+	key := make([]byte, 32)
+	a, b := cacheKey(key, "proj-a"), cacheKey(key, "proj-b")
+	other := cacheKey(append([]byte{1}, key[1:]...), "proj-a")
+	valid := regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+	for _, k := range []string{a, b, other} {
+		if len(k) != 32 || !valid.MatchString(k) {
+			t.Fatalf("cache key %q: want 32 chars matching %s", k, valid)
+		}
+	}
+	if a == b || a == other || a == "proj-a" || strings.Contains(a, "proj") {
+		t.Fatalf("keys a=%q b=%q other=%q", a, b, other)
+	}
+	if a != cacheKey(key, "proj-a") {
+		t.Fatal("cache key is not stable")
+	}
+	e := setup(t)
+	deployOK(t, e)
+	reqs := e.b.Requests()
+	if got := reqs[len(reqs)-1].CacheKey; got == e.p.ID || got != cacheKey(e.d.Key, e.p.ID) {
+		t.Fatalf("deploy cache key %q (project %q)", got, e.p.ID)
+	}
+}
+
+var errNoEgress = errors.New("egress policy is not loaded: test")
+
+// A missing egress table refuses builds and container starts; the live
+// deploy keeps serving.
+func TestEgressRefusesBuildAndRun(t *testing.T) {
+	e := setup(t)
+	var calls int
+	e.d.Egress = func(context.Context) error { calls++; return nil }
+	d1 := deployOK(t, e)
+	if calls != 2 { // before the build and before the container start
+		t.Fatalf("egress checked %d times, want 2", calls)
+	}
+	builds, specs := len(e.b.Requests()), len(e.r.Specs())
+	e.d.Egress = func(context.Context) error { return errNoEgress }
+
+	d2, err := e.d.Deploy(context.Background(), e.p.ID, "main")
+	if err == nil || !strings.Contains(err.Error(), "egress") {
+		t.Fatalf("deploy err = %v", err)
+	}
+	if got := status(t, e, d2.ID); got.Status != "failed" || !strings.HasPrefix(got.Error, "egress: ") {
+		t.Fatalf("stored = %+v", got)
+	}
+	if n := len(e.b.Requests()); n != builds {
+		t.Fatalf("builder saw %d new requests", n-builds)
+	}
+	rb, err := e.d.Rollback(context.Background(), d1.ID)
+	if err == nil || !strings.Contains(err.Error(), "egress") {
+		t.Fatalf("rollback err = %v", err)
+	}
+	if got := status(t, e, rb.ID); got.Status != "failed" || got.ContainerID != "" {
+		t.Fatalf("rollback stored = %+v", got)
+	}
+	if n := len(e.r.Specs()); n != specs {
+		t.Fatalf("runner started %d new containers", n-specs)
+	}
+	if got := status(t, e, d1.ID); got.Status != "live" {
+		t.Fatalf("d1 = %+v", got)
+	}
+	if s := served(t, e.d.Router, e.host); s != containerName(d1) {
+		t.Fatalf("route serves %q", s)
+	}
+	if run := e.r.Running(); len(run) != 1 {
+		t.Fatalf("running = %v", run)
+	}
+}
+
+// orderRunner records EnsureNetwork and Run in one log with the egress checks.
+type orderRunner struct {
+	*deploytest.Runner
+	log *[]string
+}
+
+func (o orderRunner) EnsureNetwork(ctx context.Context, name string) error {
+	*o.log = append(*o.log, "network")
+	return o.Runner.EnsureNetwork(ctx, name)
+}
+
+func (o orderRunner) Run(ctx context.Context, s runtime.RunSpec) (runtime.Container, error) {
+	*o.log = append(*o.log, "run")
+	return o.Runner.Run(ctx, s)
+}
+
+// The start time check runs after EnsureNetwork (a new bridge exists by
+// then) and right before Run.
+func TestEgressCalledAfterNetwork(t *testing.T) {
+	e := setup(t)
+	var log []string
+	e.d.Runner = orderRunner{Runner: e.r, log: &log}
+	e.d.Egress = func(context.Context) error { log = append(log, "egress"); return nil }
+	deployOK(t, e)
+	if want := []string{"egress", "network", "egress", "run"}; !slices.Equal(log, want) {
+		t.Fatalf("order = %v, want %v", log, want)
+	}
+}
+
+// A rollback accepted (PrepareRollback) but still queued behind another
+// deploy keeps its image: that deploy's prune must not remove it.
+func TestPruneKeepsQueuedRollbackImage(t *testing.T) {
+	e := setup(t)
+	var ds []store.Deploy
+	for range 10 {
+		ds = append(ds, deployOK(t, e))
+	}
+	rb, err := e.d.PrepareRollback(ds[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployOK(t, e) // an eleventh live image: ds[0] falls out of the newest ten
+	if removed := e.r.RemovedImages(); slices.Contains(removed, ds[0].Image) {
+		t.Fatalf("queued rollback image pruned: removed = %v", removed)
+	}
+	if got := status(t, e, rb.ID).Image; got != ds[0].Image {
+		t.Fatalf("queued rollback image cleared: %q", got)
+	}
+	got, err := e.d.Execute(context.Background(), rb)
+	if err != nil || got.Status != "live" {
+		t.Fatalf("execute queued rollback: %+v %v", got, err)
+	}
+}
+
+// A deploy that finishes after WaitDrains (a slow shutdown) stops the old
+// container itself instead of scheduling a drain nobody waits for.
+func TestDrainAfterWaitDrains(t *testing.T) {
+	e := setup(t)
+	e.d.DrainDelay = 50 * time.Millisecond
+	deployOK(t, e)
+	e.d.WaitDrains()
+	d2 := deployOK(t, e)
+	if run := e.r.Running(); len(run) != 1 || run[0] != d2.ContainerID {
+		t.Fatalf("running = %v, want only %s", run, d2.ContainerID)
 	}
 }

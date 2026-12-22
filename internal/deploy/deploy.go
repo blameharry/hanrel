@@ -4,12 +4,18 @@ package deploy
 
 import (
 	"context"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,15 +65,27 @@ type Deployer struct {
 	BaseDomain, DataDir string
 	DrainDelay          time.Duration // 2s in serve; 0 in unit tests (old container stopped synchronously)
 	BuildTimeout        time.Duration // 0 means 30 minutes
+	// Egress checks the egress policy before every build and every
+	// container start (deploys, rollbacks, Restore); an error refuses them.
+	// nil skips it: dev Macs and --allow-rootful CI.
+	Egress func(ctx context.Context) error
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
 	drains sync.WaitGroup
+	closed bool // set by WaitDrains; later releases stop old containers at once
 }
 
 // WaitDrains waits for delayed stops of superseded containers. Call it after
-// every deploy has finished, before the process (or an in process test) moves on.
-func (d *Deployer) WaitDrains() { d.drains.Wait() }
+// every deploy has finished, before the process (or an in process test) moves
+// on. A deploy that still finishes later (a shutdown that timed out) stops its
+// superseded container synchronously instead of scheduling a drain.
+func (d *Deployer) WaitDrains() {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+	d.drains.Wait()
+}
 
 // Host is the hostname a project is served on.
 func Host(p store.Project, baseDomain string) string { return p.Name + "." + baseDomain }
@@ -77,7 +95,8 @@ func BuildLogPath(dataDir, deployID string) string {
 	return filepath.Join(dataDir, "logs", deployID+".build.log")
 }
 
-func network(p store.Project) string { return "hanrel-" + p.Name }
+// Network is the bridge network a project's containers run on.
+func Network(p store.Project) string { return "hanrel-" + p.Name }
 
 func containerFor(p store.Project, dep store.Deploy) string { return "hanrel-" + p.Name + "-" + dep.ID }
 
@@ -208,6 +227,7 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	}
 	// ponytail: a prune running between the read above and this insert can
 	// remove the image; Execute then fails the deploy at container start.
+	// Once inserted, the starting row keeps its image safe from prune.
 	// The target's env snapshot comes along: a rollback restores the whole deploy.
 	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
 }
@@ -225,6 +245,13 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		return d.fail(dep, "env", err, nil)
 	}
 	if dep.Status == "building" {
+		// ponytail: checked once before the build; a table flushed or deleted
+		// during a long build is not noticed by that build (run checks again
+		// before the container starts). Upgrade path: recheck after build and
+		// fail it, or watch the table while BuildKit runs.
+		if err := d.egress(ctx); err != nil {
+			return d.fail(dep, "egress", err, vals)
+		}
 		res, err := d.build(ctx, p, dep, vals)
 		if err != nil {
 			return d.fail(dep, "build", err, vals)
@@ -245,14 +272,55 @@ func (d *Deployer) build(ctx context.Context, p store.Project, dep store.Deploy,
 	if timeout <= 0 {
 		timeout = defaultBuildTimeout
 	}
+	env, err := d.open(dep.Env)
+	if err != nil {
+		return build.Result{}, errors.Join(err, f.Close())
+	}
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	w := secrets.Redactor(f, vals)
-	res, err := d.Builder.Build(bctx, build.Request{RepoURL: p.RepoURL, Ref: dep.Ref, ImageTag: "hanrel/" + p.Name + ":" + dep.ID, Log: w})
+	res, err := d.Builder.Build(bctx, build.Request{
+		RepoURL: p.RepoURL, Ref: dep.Ref, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
+		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env), Log: w,
+	})
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
 	}
 	return res, errors.Join(err, w.Close(), f.Close())
+}
+
+// subkey derives a 32-byte HMAC key from the master key with HKDF-SHA256, one
+// per use (info), so the AES-GCM master key is never used as an HMAC key and
+// the two HMACs never share a key.
+func subkey(key []byte, info string) []byte {
+	k, err := hkdf.Key(sha256.New, key, nil, info, 32)
+	if err != nil {
+		panic(err) // only for a keyLength past 255*32
+	}
+	return k
+}
+
+// cacheKey names a project's build caches and layers: the first 32 hex chars
+// of HMAC-SHA256(cache subkey, "hanrel-cache-key\x00" + project ID). Any repo
+// Dockerfile or railpack.json can name an arbitrary cache mount id or layer
+// variable, so cross-project cache isolation rests on this value being
+// unguessable to other tenants; a plain project ID is not.
+func cacheKey(key []byte, projectID string) string {
+	m := hmac.New(sha256.New, subkey(key, "hanrel cache key v1"))
+	_, _ = io.WriteString(m, "hanrel-cache-key\x00"+projectID) // hash writes never fail
+	return hex.EncodeToString(m.Sum(nil))[:32]
+}
+
+// secretsHash is the layer invalidation value for a build's env: hex
+// HMAC-SHA256 under a subkey of the master key, never a plain hash, so it
+// says nothing about the values to anyone without the master key.
+func secretsHash(key []byte, projectID string, env map[string]string) string {
+	m := hmac.New(sha256.New, subkey(key, "hanrel secrets hash v1"))
+	_, _ = io.WriteString(m, "hanrel-secrets-hash\x00"+projectID) // hash writes never fail
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		_, _ = io.WriteString(m, k+"\x00"+env[k]+"\x00")
+	}
+	return hex.EncodeToString(m.Sum(nil))
 }
 
 // fail marks dep failed with a redacted error and returns that error.
@@ -265,21 +333,32 @@ func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte)
 	return dep, errors.New(msg)
 }
 
-// run decrypts dep's env snapshot, ensures the project network, and starts dep's container.
+func (d *Deployer) egress(ctx context.Context) error {
+	if d.Egress == nil {
+		return nil
+	}
+	return d.Egress(ctx)
+}
+
+// run decrypts dep's env snapshot, ensures the project network, checks the
+// egress policy, and starts dep's container.
 func (d *Deployer) run(ctx context.Context, p store.Project, dep store.Deploy) (runtime.Container, error) {
 	env, err := d.open(dep.Env)
 	if err != nil {
 		return runtime.Container{}, err
 	}
 	env["PORT"] = strconv.Itoa(p.Port)
-	if err := d.Runner.EnsureNetwork(ctx, network(p)); err != nil {
+	if err := d.Runner.EnsureNetwork(ctx, Network(p)); err != nil {
 		return runtime.Container{}, err
+	}
+	if err := d.egress(ctx); err != nil {
+		return runtime.Container{}, fmt.Errorf("egress: %w", err)
 	}
 	// Limits and CapAdd stay unset: the runtime applies DefaultLimits and drops every capability.
 	return d.Runner.Run(ctx, runtime.RunSpec{
 		Name:    containerFor(p, dep),
 		Image:   dep.Image,
-		Network: network(p),
+		Network: Network(p),
 		Env:     env,
 		Port:    p.Port,
 		Labels:  map[string]string{"hanrel.deploy": dep.ID},
@@ -347,13 +426,19 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 				slog.Warn("stop superseded container", "deploy", prev.ID, "err", err)
 			}
 		}
-		if d.DrainDelay > 0 {
+		// drains.Go runs under mu, so it either happens before WaitDrains
+		// sets closed (and Wait sees it) or not at all.
+		d.mu.Lock()
+		drain := d.DrainDelay > 0 && !d.closed
+		if drain {
 			// ponytail: fixed drain; track open connections per upstream if long requests matter.
 			d.drains.Go(func() {
 				time.Sleep(d.DrainDelay)
 				stopOld()
 			})
-		} else {
+		}
+		d.mu.Unlock()
+		if !drain {
 			stopOld()
 		}
 	}
@@ -365,8 +450,9 @@ func (d *Deployer) release(ctx context.Context, p store.Project, dep store.Deplo
 // live (live or superseded deploys) plus the live one, removes every other
 // image (failed deploys' included), and clears Image on their deploys so
 // Rollback reports ErrImagePruned. Failed deploys and rollback rows that
-// reuse an image take no slot. The caller holds the project lock, so no other
-// deploy of the project is building or starting.
+// reuse an image take no slot. The caller holds the project lock, so other
+// building or starting deploys are queued (a rollback from PrepareRollback
+// carries its image already): their images are kept too.
 func (d *Deployer) prune(ctx context.Context, p store.Project, live store.Deploy) {
 	all, err := d.Store.ListDeploys(p.ID, -1) // SQLite: negative LIMIT means no limit
 	if err != nil {
@@ -382,6 +468,11 @@ func (d *Deployer) prune(ctx context.Context, p store.Project, live store.Deploy
 		}
 	}
 	keep[live.Image] = true
+	for _, x := range all {
+		if x.Image != "" && (x.Status == "building" || x.Status == "starting") {
+			keep[x.Image] = true
+		}
+	}
 	removed := map[string]bool{}
 	for _, x := range all {
 		if x.Image == "" || keep[x.Image] {

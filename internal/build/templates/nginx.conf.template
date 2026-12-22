@@ -1,0 +1,18 @@
+# hanrel static site. The nginx image's entrypoint renders ${PORT} at start.
+server {
+    listen ${PORT};
+    server_tokens off;
+    absolute_redirect off;
+    root /usr/share/nginx/html;
+    # A symlink in the site (say env.txt -> .env) must not serve a dotfile.
+    disable_symlinks on;
+
+    # Dotfiles and dot dirs (.env, .git, .hidden) are never served.
+    location ~ /\. {
+        return 404;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

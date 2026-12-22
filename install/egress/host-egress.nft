@@ -1,0 +1,29 @@
+#!/usr/sbin/nft -f
+# hanrel Layer 2 egress floor on the host, root owned 0644 at
+# /etc/hanrel/host-egress.nft, included from /etc/nftables.conf. It holds
+# even if the hanrel uid is compromised: every socket uid hanrel opens
+# (slirp4netns for all container and build traffic, dockerd, hanrel serve)
+# cannot reach metadata, Azure WireServer, or the host's own non-loopback
+# addresses. Private ranges stay open here (runtime opt-in passes Layer 1).
+# See docs/privileges.md.
+table inet hanrel_host_egress
+delete table inet hanrel_host_egress
+table inet hanrel_host_egress {
+	# TCP gets a reset: slirp4netns turns the ECONNREFUSED into a reset for
+	# the container, which fails at once. An ICMP error would surface in the
+	# container as a soft host unreachable and hang until its timeout.
+	chain deny {
+		meta l4proto tcp reject with tcp reset
+		reject with icmpx admin-prohibited
+	}
+
+	chain out {
+		type filter hook output priority -10; policy accept;
+		meta skuid "hanrel" ip daddr { 168.63.129.16, 169.254.0.0/16 } counter jump deny
+		meta skuid "hanrel" ip6 daddr { fd00:ec2::254, fe80::/10 } counter jump deny
+		# ct state new: replies from hanrel's listeners (80, 443) to a client on
+		# a host address still pass; only connections hanrel opens are refused.
+		meta skuid "hanrel" fib daddr type local ip daddr != 127.0.0.0/8 ct state new counter jump deny
+		meta skuid "hanrel" fib daddr type local ip6 daddr != ::1 ct state new counter jump deny
+	}
+}

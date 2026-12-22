@@ -129,3 +129,40 @@ func TestEnvSetRefusesEmpty(t *testing.T) {
 		t.Fatalf("--allow-empty: %v, sent %q", err, got)
 	}
 }
+
+// Turning private egress on warns on stderr; turning it off does not.
+func TestProjectSetPrivateEgressWarns(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = append(got, r.Method+" "+r.URL.Path+" "+string(b))
+		_, _ = io.WriteString(w, `{"name":"app"}`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	const warning = "warning: app's containers can now reach private network ranges (your VPC and other hosts). Cloud metadata and this host stay blocked, and builds stay blocked."
+	for _, c := range []struct {
+		flag, body string
+		warn       bool
+	}{
+		{"--private-egress=true", `{"privateEgress":true}`, true},
+		{"--private-egress=false", `{"privateEgress":false}`, false},
+	} {
+		got = nil
+		var out, errOut bytes.Buffer
+		if err := run([]string{"project", "set", "app", c.flag}, strings.NewReader(""), &out, &errOut); err != nil {
+			t.Fatalf("%s: %v", c.flag, err)
+		}
+		if len(got) != 1 || strings.TrimSpace(got[0]) != "PATCH /api/projects/app "+c.body {
+			t.Errorf("%s: sent %q", c.flag, got)
+		}
+		if strings.Contains(errOut.String(), warning) != c.warn {
+			t.Errorf("%s: stderr %q", c.flag, errOut.String())
+		}
+	}
+	// The flag is required.
+	if err := run([]string{"project", "set", "app"}, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+		t.Fatal("project set without --private-egress accepted")
+	}
+}

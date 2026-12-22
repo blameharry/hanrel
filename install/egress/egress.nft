@@ -1,0 +1,115 @@
+#!/usr/sbin/nft -f
+# hanrel Layer 1 egress policy. Loaded by /usr/local/libexec/hanrel/dockerd-egress
+# into the rootlesskit network namespace before dockerd starts, so every
+# runtime container and every BuildKit RUN step (both on docker0 or br-*)
+# passes it, and so does dockerd itself (ADD <url>, git contexts, pulls),
+# which Docker 28 runs in the same namespace. Root owned 0644 at /etc/hanrel/egress.nft. See docs/privileges.md.
+#
+# The first two lines make a reload idempotent: create the table if missing,
+# then delete it, then define it whole.
+table inet hanrel_egress
+delete table inet hanrel_egress
+table inet hanrel_egress {
+	comment "hanrel-egress v1"
+
+	# Bridges of runtime projects that opted in to private ranges. hanrel
+	# fills it; it starts empty after every docker restart (fails closed).
+	set optin {
+		type ifname
+	}
+
+	# Never reachable, opt-in or not: link-local and cloud metadata, Azure
+	# WireServer, loopback, "this network", and the slirp4netns subnet
+	# (gateway 10.0.2.2 is the host; 10.0.2.3:53 is allowed above it).
+	set never4 {
+		type ipv4_addr
+		flags interval
+		elements = { 0.0.0.0/8, 10.0.2.0/24, 127.0.0.0/8, 168.63.129.16, 169.254.0.0/16 }
+	}
+
+	# Private, shared, reserved, documentation, multicast and class E.
+	set private4 {
+		type ipv4_addr
+		flags interval
+		auto-merge
+		elements = { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24,
+			192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24,
+			224.0.0.0/4, 240.0.0.0/4 }
+	}
+
+	# Inside 2000::/3 but never global: Teredo, documentation (old and new),
+	# 6to4 (embeds IPv4, so it could reach anything above).
+	set never6 {
+		type ipv6_addr
+		flags interval
+		elements = { 2001::/32, 2001:db8::/32, 2002::/16, 3fff::/20 }
+	}
+
+	# Every refusal. TCP gets a reset so the caller fails at once (an ICMP
+	# error is a soft error to a connecting TCP socket, which retries the
+	# SYN); everything else gets admin-prohibited. Never drop.
+	chain deny {
+		meta l4proto tcp reject with tcp reset
+		reject with icmpx admin-prohibited
+	}
+
+	# Containers and build steps.
+	chain egress_fwd {
+		type filter hook forward priority -10; policy accept;
+		# Container to container: Docker's own isolation decides.
+		oifname "docker0" return
+		oifname "br-*" return
+		# Replies on flows the container did not open itself (from the
+		# outside in). A container's own flows are checked below on every
+		# packet, not only the first, so an opt-out also cuts the
+		# connections it opened while opted in (its next packet is refused).
+		ct direction reply accept
+		iifname { "docker0", "br-*" } ip daddr 10.0.2.3 meta l4proto { tcp, udp } th dport 53 accept
+		iifname { "docker0", "br-*" } ip daddr @never4 counter jump deny
+		# Build steps never opt in, even if docker0 lands in @optin.
+		iifname "docker0" ip daddr @private4 counter jump deny
+		iifname @optin ip daddr @private4 accept
+		iifname { "docker0", "br-*" } ip daddr @private4 counter jump deny
+		ct state established,related accept
+		# IPv6 is an allowlist: global unicast only.
+		iifname { "docker0", "br-*" } ip6 daddr != 2000::/3 counter jump deny
+		iifname { "docker0", "br-*" } ip6 daddr @never6 counter jump deny
+	}
+
+	# Listeners in the namespace itself (dockerd, the bridge gateways).
+	chain egress_in {
+		type filter hook input priority -10; policy accept;
+		iifname { "docker0", "br-*" } ct state new meta l4proto { tcp, udp } counter jump deny
+	}
+
+	# dockerd's own connections: image pulls, ADD <url>, git build contexts.
+	# Public internet and the slirp4netns DNS only; no opt-in. Inside the
+	# namespace only published ports pass: with "userland-proxy": false they
+	# are DNAT flows (the rootlesskit port driver dials 127.0.0.1:<port>,
+	# Docker's nat OUTPUT rule rewrites it to the container), which is the
+	# same reach as the app's public URL. Container IPs on any other flow,
+	# bridge gateways and every other listener in the namespace (local
+	# addresses all route through lo) are refused.
+	chain egress_out {
+		type filter hook output priority -10; policy accept;
+		ct state established,related accept
+		# Published ports. At this hook the packet is already rewritten to the
+		# container but oifname still says lo (the pre-DNAT route), so match the
+		# DNAT itself; only Docker's publish rules DNAT in this namespace.
+		ct status dnat accept
+		# Neighbour discovery and MLD on the bridges and lo: ICMPv6 only, so
+		# no connection to a container's link-local address.
+		oifname { "lo", "docker0", "br-*" } meta l4proto ipv6-icmp ip6 daddr { fe80::/10, ff02::/16 } accept
+		# IGMP membership reports on the bridges.
+		oifname { "docker0", "br-*" } meta l4proto igmp ip daddr 224.0.0.0/24 accept
+		# Everything else inside the namespace: container IPs, bridge
+		# gateways, loopback listeners (also caught by the sets below for
+		# IPv4; this covers IPv6 and any bridge subnet outside them).
+		oifname { "lo", "docker0", "br-*" } counter jump deny
+		ip daddr 10.0.2.3 meta l4proto { tcp, udp } th dport 53 accept
+		ip daddr @never4 counter jump deny
+		ip daddr @private4 counter jump deny
+		ip6 daddr != 2000::/3 counter jump deny
+		ip6 daddr @never6 counter jump deny
+	}
+}

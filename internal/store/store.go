@@ -31,13 +31,16 @@ const DefaultTeam = "default"
 const defaultTokenTTL = 90 * 24 * time.Hour
 
 type Project struct {
-	ID        string    `json:"id"`
-	TeamID    string    `json:"teamId"`
-	Name      string    `json:"name"`
-	RepoURL   string    `json:"repoUrl"`
-	Branch    string    `json:"branch"`
-	Port      int       `json:"port"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID      string `json:"id"`
+	TeamID  string `json:"teamId"`
+	Name    string `json:"name"`
+	RepoURL string `json:"repoUrl"`
+	Branch  string `json:"branch"`
+	Port    int    `json:"port"`
+	// PrivateEgress lets the project's runtime containers (never its builds)
+	// reach private network ranges; see egress.NS.SyncOptIn.
+	PrivateEgress bool      `json:"privateEgress"`
+	CreatedAt     time.Time `json:"createdAt"`
 }
 
 // Deploy.Status is one of "building", "starting", "live", "failed", "superseded".
@@ -98,11 +101,30 @@ func Open(path string) (*Store, error) {
 		_ = db.Close() // already failing; the original error is returned
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		_ = db.Close() // already failing; the original error is returned
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	if _, err := db.Exec(`INSERT OR IGNORE INTO teams (id, name, created_at) VALUES (?, ?, ?)`, DefaultTeam, DefaultTeam, now()); err != nil {
 		_ = db.Close() // already failing; the original error is returned
 		return nil, fmt.Errorf("create default team: %w", err)
 	}
 	return &Store{db: db}, nil
+}
+
+// migrate adds the columns later phases introduced to a database made by an
+// earlier one. schema.sql only creates missing tables.
+func migrate(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'private_egress'`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE projects ADD COLUMN private_egress INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -166,12 +188,12 @@ func (s *Store) CreateProject(p Project) (Project, error) {
 	return p, nil
 }
 
-const projectCols = `id, team_id, name, repo_url, branch, port, created_at`
+const projectCols = `id, team_id, name, repo_url, branch, port, private_egress, created_at`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
 	var at int64
-	err := row.Scan(&p.ID, &p.TeamID, &p.Name, &p.RepoURL, &p.Branch, &p.Port, &at)
+	err := row.Scan(&p.ID, &p.TeamID, &p.Name, &p.RepoURL, &p.Branch, &p.Port, &p.PrivateEgress, &at)
 	p.CreatedAt = time.Unix(0, at)
 	return p, err
 }
@@ -189,8 +211,32 @@ func (s *Store) ProjectByID(id string) (Project, error) {
 	return p, notFound(err)
 }
 
+// SetPrivateEgress turns a project's private network opt-in on or off,
+// inside teamID only, and returns the project.
+func (s *Store) SetPrivateEgress(teamID, idOrName string, on bool) (Project, error) {
+	p, err := s.GetProject(teamID, idOrName)
+	if err != nil {
+		return Project{}, err
+	}
+	if err := mustAffect(s.db.Exec(`UPDATE projects SET private_egress = ? WHERE id = ? AND team_id = ?`, on, p.ID, teamID)); err != nil {
+		return Project{}, err
+	}
+	p.PrivateEgress = on
+	return p, nil
+}
+
 func (s *Store) ListProjects(teamID string) ([]Project, error) {
-	rows, err := s.db.Query(`SELECT `+projectCols+` FROM projects WHERE team_id = ? ORDER BY name`, teamID)
+	return s.projects(`WHERE team_id = ? ORDER BY name`, teamID)
+}
+
+// PrivateEgressProjects returns the opted in projects of every team, for
+// the egress sync.
+func (s *Store) PrivateEgressProjects() ([]Project, error) {
+	return s.projects(`WHERE private_egress = 1 ORDER BY name`)
+}
+
+func (s *Store) projects(query string, args ...any) ([]Project, error) {
+	rows, err := s.db.Query(`SELECT `+projectCols+` FROM projects `+query, args...) //nolint:gosec // projectCols and every query passed here are constants; values are bound as args
 	if err != nil {
 		return nil, err
 	}
