@@ -12,9 +12,35 @@ CREATE TABLE IF NOT EXISTS projects (
   branch     TEXT NOT NULL,
   port       INTEGER NOT NULL,
   private_egress INTEGER NOT NULL DEFAULT 0, -- runtime opt-in to private ranges; migrate adds it to older databases
+  github_repo_id INTEGER NOT NULL DEFAULT 0,  -- the linked repo's immutable id; 0 is unlinked
+  github_repo    TEXT NOT NULL DEFAULT '',    -- owner/name, refreshed from events
+  installation_id INTEGER NOT NULL DEFAULT 0,
+  fork_preview_env INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS projects_team ON projects(team_id);
+-- projects_github_repo (one project per repo) is created by migrate, after
+-- the github columns exist on older databases.
+
+-- The box's one GitHub App. pem, webhook_secret and client_secret are sealed.
+CREATE TABLE IF NOT EXISTS github_app (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  app_id         INTEGER NOT NULL,
+  slug           TEXT NOT NULL,
+  client_id      TEXT NOT NULL,
+  pem            BLOB NOT NULL,
+  webhook_secret BLOB NOT NULL,
+  client_secret  BLOB NOT NULL,
+  created_at     INTEGER NOT NULL
+);
+
+-- An installation belongs to the team that linked a repo from it first.
+CREATE TABLE IF NOT EXISTS github_installations (
+  id        INTEGER PRIMARY KEY,
+  team_id   TEXT NOT NULL REFERENCES teams(id),
+  account   TEXT NOT NULL,
+  suspended INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS deploys (
   id           TEXT PRIMARY KEY,

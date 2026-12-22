@@ -39,8 +39,15 @@ type Project struct {
 	Port    int    `json:"port"`
 	// PrivateEgress lets the project's runtime containers (never its builds)
 	// reach private network ranges; see egress.NS.SyncOptIn.
-	PrivateEgress bool      `json:"privateEgress"`
-	CreatedAt     time.Time `json:"createdAt"`
+	PrivateEgress bool `json:"privateEgress"`
+	// GitHubRepoID is the linked repo's immutable id (0: not linked),
+	// GitHubRepo its owner/name, InstallationID the App installation.
+	GitHubRepoID   int64  `json:"githubRepoId"`
+	GitHubRepo     string `json:"githubRepo"`
+	InstallationID int64  `json:"installationId"`
+	// ForkPreviewEnv gives fork PR previews the preview env.
+	ForkPreviewEnv bool      `json:"forkPreviewEnv"`
+	CreatedAt      time.Time `json:"createdAt"`
 }
 
 // Deploy.Status is one of "building", "starting", "live", "failed", "superseded".
@@ -115,16 +122,25 @@ func Open(path string) (*Store, error) {
 // migrate adds the columns later phases introduced to a database made by an
 // earlier one. schema.sql only creates missing tables.
 func migrate(db *sql.DB) error {
-	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'private_egress'`).Scan(&n); err != nil {
-		return err
-	}
-	if n == 0 {
-		if _, err := db.Exec(`ALTER TABLE projects ADD COLUMN private_egress INTEGER NOT NULL DEFAULT 0`); err != nil {
+	for _, c := range []struct{ name, def string }{
+		{"private_egress", "INTEGER NOT NULL DEFAULT 0"},
+		{"github_repo_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"github_repo", "TEXT NOT NULL DEFAULT ''"},
+		{"installation_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"fork_preview_env", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = ?`, c.name).Scan(&n); err != nil {
 			return err
 		}
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE projects ADD COLUMN ` + c.name + ` ` + c.def); err != nil { //nolint:gosec // name and definition are constants above
+				return err
+			}
+		}
 	}
-	return nil
+	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0`)
+	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -188,12 +204,12 @@ func (s *Store) CreateProject(p Project) (Project, error) {
 	return p, nil
 }
 
-const projectCols = `id, team_id, name, repo_url, branch, port, private_egress, created_at`
+const projectCols = `id, team_id, name, repo_url, branch, port, private_egress, github_repo_id, github_repo, installation_id, fork_preview_env, created_at`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
 	var at int64
-	err := row.Scan(&p.ID, &p.TeamID, &p.Name, &p.RepoURL, &p.Branch, &p.Port, &p.PrivateEgress, &at)
+	err := row.Scan(&p.ID, &p.TeamID, &p.Name, &p.RepoURL, &p.Branch, &p.Port, &p.PrivateEgress, &p.GitHubRepoID, &p.GitHubRepo, &p.InstallationID, &p.ForkPreviewEnv, &at)
 	p.CreatedAt = time.Unix(0, at)
 	return p, err
 }
@@ -367,11 +383,11 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 	return s.deploys(`WHERE status IN ('superseded', 'failed') AND container_id != '' ORDER BY created_at, rowid`)
 }
 
-// HasSealedData reports whether any env value or any deploy env snapshot is
-// stored, so a missing master key would lose data.
+// HasSealedData reports whether any env value, deploy env snapshot or GitHub
+// App is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null'))`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app)`).Scan(&n)
 	return n == 1, err
 }
 

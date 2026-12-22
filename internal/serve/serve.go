@@ -25,6 +25,7 @@ import (
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/egress"
+	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/secrets"
@@ -39,11 +40,16 @@ type Options struct {
 	TLS                          bool
 	Email                        string
 	AllowRootful                 bool
+	// GitHubPoll polls GitHub instead of receiving webhooks.
+	GitHubPoll bool
 
 	// Test only; cmd/hanrel never sets these. AllowLocal lets builds use
 	// absolute local repo paths. A non nil listener replaces its address.
 	AllowLocal                bool
 	HTTPListener, APIListener net.Listener
+	// GitHubAPI replaces api.github.com (its BaseURL and HTTP client are
+	// used), for tests against githubtest.
+	GitHubAPI *github.Client
 }
 
 // Run serves until ctx ends or a server fails. The proxy listens before
@@ -148,6 +154,10 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	}
 
 	apiSrv := api.New(d, rt)
+	apiSrv.GitHub, apiSrv.GitHubPoll = o.GitHubAPI, o.GitHubPoll
+	if apiSrv.GitHub == nil {
+		apiSrv.GitHub = &github.Client{BaseURL: "https://api.github.com"}
+	}
 	apiLn := o.APIListener
 	if apiLn == nil {
 		if apiLn, err = net.Listen("tcp", o.APIAddr); err != nil {

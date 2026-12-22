@@ -27,7 +27,7 @@ import (
 )
 
 const usage = `usage:
-  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful]
+  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll]
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
@@ -41,6 +41,8 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel token create [--project NAME] --actions a,b [--ttl-days N]
   hanrel token revoke ID
   hanrel audit
+  hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
+  hanrel github link NAME OWNER/REPO
 `
 
 // errUsage makes main exit 2.
@@ -133,6 +135,7 @@ func serveCmd(args []string, out io.Writer) error {
 	useTLS := fs.Bool("tls", false, "obtain certificates on demand with ACME")
 	email := fs.String("email", "", "ACME account email")
 	allowRootful := fs.Bool("allow-rootful", false, "allow a rootful Docker daemon (CI only)")
+	githubPoll := fs.Bool("github-poll", false, "poll GitHub instead of receiving webhooks (no public API needed)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
 	} else if len(pos) > 0 {
@@ -155,7 +158,7 @@ func serveCmd(args []string, out io.Writer) error {
 	return serve.Run(ctx, serve.Options{
 		DataDir: *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
-		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful,
+		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
 	}, out)
 }
 
@@ -403,6 +406,8 @@ func (c *client) command(args []string) error {
 		return c.call("DELETE", "/api/tokens/"+esc(pos[0]), nil, nil)
 	case args[0] == "audit":
 		return c.show("GET", "/api/audit", nil)
+	case args[0] == "github" && len(args) > 1:
+		return c.githubCommand(args[1], args[2:])
 	}
 	return fmt.Errorf("%w: unknown command %q\n%s", errUsage, name, usage)
 }

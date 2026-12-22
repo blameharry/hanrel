@@ -23,6 +23,7 @@ import (
 
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -38,6 +39,7 @@ var allActions = []string{
 	"projects:create", "projects:read", "projects:update",
 	"deploys:create", "deploys:read", "deploys:rollback",
 	"env:write", "logs:read", "tokens:create", "audit:read",
+	"settings:admin", "previews:read", "previews:approve",
 }
 
 // AllActions returns every action a token can hold.
@@ -47,6 +49,12 @@ func AllActions() []string { return slices.Clone(allActions) }
 // background under a server lifetime context, not the request's; Shutdown
 // cancels them and waits for them to finish.
 type Server struct {
+	// GitHub is the base client for GitHub calls (BaseURL and HTTP); nil
+	// answers 503 on the GitHub routes. GitHubPoll means the box polls
+	// instead of receiving webhooks. Set both before serving.
+	GitHub     *github.Client
+	GitHubPoll bool
+
 	ctx        context.Context
 	cancel     context.CancelFunc
 	d          *deploy.Deployer
@@ -85,6 +93,9 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/tokens", "tokens:create", s.createToken)
 	s.route("DELETE /api/tokens/{id}", "tokens:create", s.revokeToken)
 	s.route("GET /api/audit", "audit:read", s.listAudit)
+	s.route("GET /api/github/manifest", "settings:admin", owner(s.githubManifest))
+	s.route("POST /api/github/app", "settings:admin", owner(s.createGitHubApp))
+	s.route("PUT /api/projects/{name}/github", "projects:update", s.linkGitHub)
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })

@@ -239,7 +239,7 @@ INSERT INTO projects VALUES ('p_old', 'default', 'old', 'https://github.com/a/b'
 	require(t, err == nil, "open: %v", err)
 	t.Cleanup(func() { _ = s.Close() })
 	p, err := s.GetProject(DefaultTeam, "old")
-	require(t, err == nil && !p.PrivateEgress, "migrated project: %+v %v", p, err)
+	require(t, err == nil && !p.PrivateEgress && p.GitHubRepoID == 0 && p.GitHubRepo == "" && !p.ForkPreviewEnv, "migrated project: %+v %v", p, err)
 	ps, err := s.PrivateEgressProjects()
 	require(t, err == nil && len(ps) == 0, "none opted in: %v %v", ps, err)
 

@@ -146,6 +146,7 @@ func projectRoutes(p store.Project, dep store.Deploy) []route {
 		{"GET", "/api/projects/" + p.Name + "/deploys", ""},
 		{"PUT", "/api/projects/" + p.Name + "/env/KEY", `{"value":"x"}`},
 		{"PATCH", "/api/projects/" + p.Name, `{"privateEgress":true}`},
+		{"PUT", "/api/projects/" + p.Name + "/github", `{"repo":"x/` + p.Name + `"}`},
 		{"GET", "/api/deploys/" + dep.ID, ""},
 		{"POST", "/api/deploys/" + dep.ID + "/rollback", ""},
 		{"GET", "/api/deploys/" + dep.ID + "/logs", ""},
@@ -175,6 +176,7 @@ func listNames(t *testing.T, f fixture, tok string) []string {
 func TestAuthzCrossTeam(t *testing.T) {
 	f := setup(t)
 	routes := append(projectRoutes(f.a, f.depA), route{"DELETE", "/api/tokens/" + f.tokAID, ""})
+	routes = append(routes, ownerRoutes()...)
 	for _, rt := range routes {
 		if w := f.req(t, rt.method, rt.path, f.tokB, rt.body); w.Code != 404 {
 			t.Errorf("%s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
@@ -199,6 +201,7 @@ func TestAuthzCrossProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	routes := append(projectRoutes(f.a2, depA2), route{"DELETE", "/api/tokens/" + f.tokAID, ""})
+	routes = append(routes, ownerRoutes()...)
 	for _, rt := range routes {
 		if w := f.req(t, rt.method, rt.path, f.tokScop, rt.body); w.Code != 404 {
 			t.Errorf("%s %s: %d %s", rt.method, rt.path, w.Code, w.Body)

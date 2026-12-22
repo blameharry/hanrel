@@ -271,7 +271,12 @@ func (s *Server) record(next http.Handler) http.Handler {
 				s.mu.Unlock()
 				// A 500 echoes the caller's credential across byte 200 so tests
 				// prove the client scrubs it (before truncating) from errors.
+				// Without a token it echoes the path, which holds the manifest
+				// code.
 				msg := "Server Error " + strings.Repeat("x", 180) + " " + tok
+				if tok == "" {
+					msg = "Server Error at " + r.URL.Path
+				}
 				if f.status == http.StatusForbidden {
 					w.Header().Set("Retry-After", "60")
 					msg = "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
