@@ -485,15 +485,17 @@ func TestWebhookRoute(t *testing.T) {
 		t.Fatalf("redelivery after queue full: %d, queued %d", w.Code, len(f.queued))
 	}
 
-	// 11 bad signatures from one IP, then a valid delivery is limited.
+	// GitHub shares source IPs between customers: 11 bad signatures from one
+	// IP never block a validly signed delivery from it, only further bad ones.
+	bad := hook{remote: "203.0.113.5:1", sig: "sha256=" + strings.Repeat("0", 64)}
 	for range 11 {
-		f.send(t, hook{remote: "203.0.113.5:1", sig: "sha256=" + strings.Repeat("0", 64)})
+		f.send(t, bad)
 	}
-	if w := f.send(t, hook{remote: "203.0.113.5:2"}); w.Code != 429 {
-		t.Fatalf("after 11 bad signatures: %d", w.Code)
+	if w := f.send(t, hook{remote: "203.0.113.5:2"}); w.Code != 202 || len(f.queued) != 4 {
+		t.Fatalf("valid delivery after 11 bad signatures: %d, queued %d", w.Code, len(f.queued))
 	}
-	if len(f.queued) != 3 {
-		t.Fatalf("queued %d", len(f.queued))
+	if w := f.send(t, bad); w.Code != 429 {
+		t.Fatalf("12th bad signature: %d", w.Code)
 	}
 }
 
@@ -562,12 +564,28 @@ func TestWebhookInstallationState(t *testing.T) {
 	if p, err := f.st.ProjectByRepo(100); err != nil || p.InstallationID != 43 {
 		t.Fatalf("installation not refreshed: %+v %v", p, err)
 	}
-	// Another team's installation never takes the link.
+	// Another team's installation, or an unbound one, never takes the link,
+	// and its repo events are dropped, so none queued carries it.
 	if _, _, err := f.st.AssignInstallation(44, f.teamB, "evil"); err != nil {
 		t.Fatal(err)
 	}
-	f.send(t, hook{body: pushBody(44, strings.Repeat("c", 40))})
+	n := len(f.queued)
+	for _, other := range []int64{44, 45} {
+		if w := f.send(t, hook{body: pushBody(other, strings.Repeat("c", 40))}); w.Code != 202 || len(f.queued) != n {
+			t.Fatalf("push from installation %d: %d, queued %d", other, w.Code, len(f.queued))
+		}
+	}
 	if p, err := f.st.ProjectByRepo(100); err != nil || p.InstallationID != 43 {
-		t.Fatalf("other team's installation took the link: %+v %v", p, err)
+		t.Fatalf("foreign installation took the link: %+v %v", p, err)
+	}
+	// A repo no project links is dropped too.
+	unlinked := []byte(`{"ref":"refs/heads/main","after":"x","repository":{"id":555,"full_name":"octo/other"},"installation":{"id":43}}`)
+	if w := f.send(t, hook{body: unlinked}); w.Code != 202 || len(f.queued) != n {
+		t.Fatalf("unlinked repo push: %d, queued %d", w.Code, len(f.queued))
+	}
+	for _, ev := range f.queued {
+		if ev.RepoScoped() && ev.InstallationID != 42 && ev.InstallationID != 43 {
+			t.Fatalf("queued a foreign installation: %+v", ev)
+		}
 	}
 }

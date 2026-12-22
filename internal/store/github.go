@@ -181,24 +181,44 @@ func (s *Store) PruneDeliveries(before time.Time) error {
 	return err
 }
 
-// RefreshRepoInstallation applies an event's installation id and owner/name
-// to the project linked to repoID (a repo can move between installations or
-// be renamed). The installation id moves only to an installation bound to
-// the project's own team; any other installation leaves the link alone, so
-// its tokens never reach another team's project. It reports whether
-// installation is recorded suspended.
-func (s *Store) RefreshRepoInstallation(repoID, installation int64, repo string) (suspended bool, err error) {
+// RefreshRepoInstallation checks a repo event's installation against the
+// project linked to repoID and, when it may act, applies the installation id
+// and owner/name to the link (a repo can move between installations or be
+// renamed). ok is true only when a project is linked to repoID, installation
+// is bound to that project's team, and installation is not suspended. Any
+// other installation leaves the link alone, so its tokens never reach
+// another team's project.
+func (s *Store) RefreshRepoInstallation(repoID, installation int64, repo string) (ok bool, err error) {
 	if repoID <= 0 || installation <= 0 {
 		return false, errors.New("refresh repo installation: repo and installation ids are required")
+	}
+	var suspended bool
+	err = s.db.QueryRow(`SELECT i.suspended FROM projects p JOIN github_installations i ON i.team_id = p.team_id
+		WHERE p.github_repo_id = ? AND i.id = ?`, repoID, installation).Scan(&suspended)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	if _, err := s.db.Exec(`UPDATE projects SET installation_id = ?, github_repo = ?
 		WHERE github_repo_id = ? AND team_id = (SELECT team_id FROM github_installations WHERE id = ?)`,
 		installation, repo, repoID, installation); err != nil {
 		return false, err
 	}
-	err = s.db.QueryRow(`SELECT suspended FROM github_installations WHERE id = ?`, installation).Scan(&suspended)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+	return !suspended, nil
+}
+
+// GitHubWebhook returns only the App id and the opened webhook secret, for
+// the unauthenticated webhook route: the private key is never opened there.
+// No App is ErrNotFound.
+func (s *Store) GitHubWebhook(key []byte) (appID int64, secret []byte, err error) {
+	var hook []byte
+	if err := s.db.QueryRow(`SELECT app_id, webhook_secret FROM github_app WHERE id = 1`).Scan(&appID, &hook); err != nil {
+		return 0, nil, notFound(err)
 	}
-	return suspended, err
+	if secret, err = secrets.Open(key, hook); err != nil {
+		return 0, nil, fmt.Errorf("open github webhook secret: %w", err)
+	}
+	return appID, secret, nil
 }

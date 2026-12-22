@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/store"
@@ -301,16 +302,19 @@ const webhookPath = "/api/github/webhook"
 
 var deliveryID = regexp.MustCompile(`^[0-9a-f-]{36}$`)
 
+// webhookReadTimeout bounds the body read, so slow senders cannot pin 5 MiB
+// buffers.
+const webhookReadTimeout = 30 * time.Second
+
 // webhook receives GitHub's deliveries. It authenticates by HMAC over the raw
 // body before parsing anything, drops duplicate delivery ids, applies
 // installation state (suspension, a repo's current installation) and queues
-// the event. Bad signatures count against the per-IP auth limiter.
+// the event. Bad signatures count against the per-IP auth limiter, which
+// only ever refuses further bad signatures: GitHub sends every customer's
+// webhooks from a shared IP pool, so a validly signed delivery is never
+// limited.
 func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	ip := remoteIP(r)
-	if s.limits.blocked(ip) {
-		writeErr(w, http.StatusTooManyRequests, "too many failed auth attempts; retry later")
-		return
-	}
 	if r.ContentLength > github.MaxWebhookBody {
 		writeErr(w, http.StatusRequestEntityTooLarge, "webhook body over 5 MiB")
 		return
@@ -319,7 +323,7 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "webhooks are not enabled on this server")
 		return
 	}
-	app, secret, _, err := s.st.GitHubApp(s.d.Key)
+	appID, secret, err := s.st.GitHubWebhook(s.d.Key)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusServiceUnavailable, "no GitHub App on this server")
 		return
@@ -328,6 +332,8 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		internal(w, "github app", err)
 		return
 	}
+	// httptest's recorder cannot set deadlines; a real connection can.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(webhookReadTimeout))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, github.MaxWebhookBody))
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		writeErr(w, http.StatusRequestEntityTooLarge, "webhook body over 5 MiB")
@@ -338,6 +344,10 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if github.VerifySignature(secret, body, r.Header.Get("X-Hub-Signature-256")) != nil {
+		if s.limits.blocked(ip) {
+			writeErr(w, http.StatusTooManyRequests, "too many failed auth attempts; retry later")
+			return
+		}
 		s.limits.fail(ip)
 		writeErr(w, http.StatusUnauthorized, "webhook signature missing or invalid")
 		return
@@ -345,7 +355,7 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	// ponytail: GitHub documents these headers for App webhooks, but their
 	// exact values are unverified against real GitHub (Task 17 checks them).
 	if r.Header.Get("X-GitHub-Hook-Installation-Target-Type") != "integration" ||
-		r.Header.Get("X-GitHub-Hook-Installation-Target-ID") != strconv.FormatInt(app.ID, 10) {
+		r.Header.Get("X-GitHub-Hook-Installation-Target-ID") != strconv.FormatInt(appID, 10) {
 		writeErr(w, http.StatusUnauthorized, "webhook is not for this App")
 		return
 	}
@@ -368,6 +378,9 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		internal(w, "record delivery", err)
 		return
 	}
+	// ponytail: two concurrent copies of one delivery race: one answers 200
+	// duplicate while the other may fail to enqueue and forget the id, so
+	// the event is dropped until reconcile (Task 13) picks the state up.
 	if !fresh {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "duplicate"})
 		return
@@ -384,7 +397,7 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !queue {
-		writeJSON(w, http.StatusAccepted, map[string]string{"status": "installation suspended"})
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "not acted on"})
 		return
 	}
 	if !s.Enqueue(ev) {
@@ -399,7 +412,9 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 
 // applyInstallation records an installation's suspension and refreshes the
 // linked repo's installation from repo events. It reports false for a repo
-// event from a suspended installation, which is dropped. Both writes are
+// event that must be dropped: the repo is unlinked, or the installation is
+// unbound, bound to another team than the linked project's, or suspended. So
+// no queued repo event carries a foreign installation id. Both writes are
 // idempotent.
 func (s *Server) applyInstallation(ev github.Event) (queue bool, err error) {
 	switch {
@@ -410,8 +425,7 @@ func (s *Server) applyInstallation(ev github.Event) (queue bool, err error) {
 		}
 		return true, err
 	case ev.RepoScoped():
-		suspended, err := s.st.RefreshRepoInstallation(ev.RepoID, ev.InstallationID, ev.Repo)
-		return !suspended, err
+		return s.st.RefreshRepoInstallation(ev.RepoID, ev.InstallationID, ev.Repo)
 	}
 	return true, nil
 }

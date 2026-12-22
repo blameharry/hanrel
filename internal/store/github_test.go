@@ -150,20 +150,38 @@ func TestRefreshRepoInstallation(t *testing.T) {
 	}
 
 	// Moved to another installation of the same team: follow it, and the rename.
-	sus, err := s.RefreshRepoInstallation(42, 8, "acme2/web")
-	require(t, err == nil && !sus, "refresh: %v %v", sus, err)
+	ok, err := s.RefreshRepoInstallation(42, 8, "acme2/web")
+	require(t, err == nil && ok, "refresh: %v %v", ok, err)
 	id, name := inst()
 	require(t, id == 8 && name == "acme2/web", "after move: %d %s", id, name)
 
-	// Another team's installation or an unbound one never takes the link.
+	// Another team's installation or an unbound one never takes the link,
+	// and the event may not be acted on.
 	for _, other := range []int64{9, 10} {
-		_, err = s.RefreshRepoInstallation(42, other, "evil/web")
-		require(t, err == nil, "refresh %d: %v", other, err)
+		ok, err = s.RefreshRepoInstallation(42, other, "evil/web")
+		require(t, err == nil && !ok, "refresh %d: %v %v", other, ok, err)
 		id, name = inst()
 		require(t, id == 8 && name == "acme2/web", "installation %d took the link: %d %s", other, id, name)
 	}
+	// An unlinked repo is not acted on.
+	ok, err = s.RefreshRepoInstallation(77, 8, "acme2/other")
+	require(t, err == nil && !ok, "unlinked repo: %v %v", ok, err)
 
 	require(t, s.SetInstallationSuspended(8, true) == nil, "suspend")
-	sus, err = s.RefreshRepoInstallation(42, 8, "acme2/web")
-	require(t, err == nil && sus, "suspended must be reported: %v %v", sus, err)
+	ok, err = s.RefreshRepoInstallation(42, 8, "acme2/web")
+	require(t, err == nil && !ok, "suspended must not be acted on: %v %v", ok, err)
+}
+
+func TestGitHubWebhookSecretOnly(t *testing.T) {
+	s, _ := open(t)
+	key := bytes.Repeat([]byte{7}, 32)
+	_, _, err := s.GitHubWebhook(key)
+	require(t, errors.Is(err, ErrNotFound), "no app: %v", err)
+	// A PEM that does not parse proves the key is never opened or parsed here.
+	c := github.Conversion{ID: 1001, Slug: "x", ClientID: "c", WebhookSecret: "hook", ClientSecret: "cs", PEM: "not a key"}
+	require(t, s.SaveGitHubApp(key, c) == nil, "save")
+	id, secret, err := s.GitHubWebhook(key)
+	require(t, err == nil && id == 1001 && string(secret) == "hook", "webhook: %d %q %v", id, secret, err)
+	_, _, err = s.GitHubWebhook(bytes.Repeat([]byte{8}, 32))
+	require(t, err != nil, "wrong key must fail")
 }
