@@ -121,3 +121,25 @@ func TestGitHubSetupBadOrg(t *testing.T) {
 		}
 	}
 }
+
+func TestGitHubAssign(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = append(got, r.Method+" "+r.URL.Path+" "+string(b))
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := &client{base: srv.URL, token: "tok", out: io.Discard, errOut: io.Discard, hc: srv.Client()}
+	if err := c.command([]string{"github", "assign", "7", "tm_b"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]string{{"github", "assign", "x", "tm_b"}, {"github", "assign", "0", "tm_b"}, {"github", "assign", "7"}} {
+		if err := c.command(bad); err == nil {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+	if len(got) != 1 || got[0] != `PUT /api/github/installations/7/team {"team":"tm_b"}` {
+		t.Fatalf("requests %q", got)
+	}
+}

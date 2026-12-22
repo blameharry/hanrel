@@ -17,6 +17,7 @@ func ownerRoutes() []route {
 	return []route{
 		{"GET", "/api/github/manifest?redirect=" + url.QueryEscape(goodRedirect), ""},
 		{"POST", "/api/github/app", `{"code":"abc"}`},
+		{"PUT", "/api/github/installations/7/team", `{"team":"default"}`},
 	}
 }
 
@@ -191,19 +192,109 @@ func TestLinkRepoURLMismatch(t *testing.T) {
 		t.Fatalf("audit = %+v, %v", es, err)
 	}
 
+	// The owner's link bound installation 7 to the default team.
+	if team, err := f.st.InstallationTeam(7); err != nil || team != store.DefaultTeam {
+		t.Fatalf("installation 7 bound to %q, %v", team, err)
+	}
+
 	// The project's repoUrl may carry .git.
-	if _, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "ghb", RepoURL: "https://github.com/a/c.git"}); err != nil {
+	if _, err := f.st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "ghc", RepoURL: "https://github.com/a/c.git"}); err != nil {
 		t.Fatal(err)
 	}
-	// Installation 7 is bound to the default team now: team B gets 404.
-	if w := f.req(t, "PUT", "/api/projects/ghb/github", f.tokB, `{"repo":"a/c"}`); w.Code != 404 {
-		t.Fatalf("team B on a bound installation: %d %s", w.Code, w.Body)
+	if w := f.req(t, "PUT", "/api/projects/ghc/github", f.tokA, `{"repo":"a/c"}`); w.Code != 200 {
+		t.Fatalf("link with .git: %d %s", w.Code, w.Body)
 	}
-	// An App not installed on the repo is a 400.
+
+	// An App not installed on the repo is a 404.
 	if _, err := f.st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "ghz", RepoURL: "https://github.com/a/zzz"}); err != nil {
 		t.Fatal(err)
 	}
-	if w := f.req(t, "PUT", "/api/projects/ghz/github", f.tokA, `{"repo":"a/zzz"}`); w.Code != 400 {
+	if w := f.req(t, "PUT", "/api/projects/ghz/github", f.tokA, `{"repo":"a/zzz"}`); w.Code != 404 {
 		t.Fatalf("uninstalled repo: %d %s", w.Code, w.Body)
+	}
+}
+
+// Installations are bound to teams by the box owner only. Team B cannot
+// link a repo under an installation bound to team A, nor under an unbound
+// one, and cannot tell those apart from an App not installed at all.
+func TestInstallationAssign(t *testing.T) {
+	f := setup(t)
+	gh := githubtest.New(t)
+	f.s.GitHub = gh.Client()
+	gh.AddRepo("a", "b", 42, 7) // bound to team A below
+	gh.AddRepo("u", "v", 50, 8) // installed, never bound
+	if w := f.req(t, "POST", "/api/github/app", f.tokA, `{"code":"c"}`); w.Code != 201 {
+		t.Fatalf("create app: %d %s", w.Code, w.Body)
+	}
+	if _, err := f.st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "gha", RepoURL: "https://github.com/a/b"}); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "PUT", "/api/projects/gha/github", f.tokA, `{"repo":"a/b"}`); w.Code != 200 {
+		t.Fatalf("owner link: %d %s", w.Code, w.Body)
+	}
+	before, err := f.st.ListAudit(f.teamB, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each team B project points at a repo named like its own label, so the
+	// bodies differ only by the repo; replace it to compare.
+	try := func(name, repo string) (int, string) {
+		if _, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: name, RepoURL: "https://github.com/" + repo}); err != nil {
+			t.Fatal(err)
+		}
+		w := f.req(t, "PUT", "/api/projects/"+name+"/github", f.tokB, `{"repo":"`+repo+`"}`)
+		return w.Code, strings.ReplaceAll(w.Body.String(), repo, "REPO")
+	}
+	cBound, bBound := try("bb", "a/b")
+	cFree, bFree := try("bu", "u/v")
+	cNone, bNone := try("bn", "n/o")
+	if cBound != 404 || cFree != 404 || cNone != 404 || bBound != bFree || bFree != bNone {
+		t.Fatalf("team B links: bound %d %s, unbound %d %s, uninstalled %d %s", cBound, bBound, cFree, bFree, cNone, bNone)
+	}
+	if _, err := f.st.InstallationTeam(8); err == nil {
+		t.Fatal("team B bound installation 8")
+	}
+	if after, _ := f.st.ListAudit(f.teamB, 100); len(after) != len(before) {
+		t.Fatalf("refused links wrote team B audit rows (repo ids would leak): %+v", after)
+	}
+
+	// Bad assigns.
+	for path, body := range map[string]string{
+		"/api/github/installations/0/team":   `{"team":"default"}`,
+		"/api/github/installations/abc/team": `{"team":"default"}`,
+		"/api/github/installations/7/team":   `{"team":""}`,
+	} {
+		if w := f.req(t, "PUT", path, f.tokA, body); w.Code != 400 {
+			t.Errorf("%s %s: %d", path, body, w.Code)
+		}
+	}
+	if w := f.req(t, "PUT", "/api/github/installations/7/team", f.tokA, `{"team":"tm_nope"}`); w.Code != 400 {
+		t.Fatalf("unknown team: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "PUT", "/api/github/installations/99/team", f.tokA, `{"team":"`+f.teamB+`"}`); w.Code != 404 {
+		t.Fatalf("unknown installation: %d %s", w.Code, w.Body)
+	}
+
+	// The owner assigns: team B can link, team A's link is cut, all audited.
+	for _, inst := range []string{"7", "8"} {
+		w := f.req(t, "PUT", "/api/github/installations/"+inst+"/team", f.tokA, `{"team":"`+f.teamB+`"}`)
+		if w.Code != 200 {
+			t.Fatalf("assign %s: %d %s", inst, w.Code, w.Body)
+		}
+	}
+	for _, rt := range []route{{"PUT", "/api/projects/bb/github", `{"repo":"a/b"}`}, {"PUT", "/api/projects/bu/github", `{"repo":"u/v"}`}} {
+		if w := f.req(t, rt.method, rt.path, f.tokB, rt.body); w.Code != 200 {
+			t.Fatalf("team B after assign %s: %d %s", rt.path, w.Code, w.Body)
+		}
+	}
+	if p, err := f.st.GetProject(store.DefaultTeam, "gha"); err != nil || p.GitHubRepoID != 0 {
+		t.Fatalf("team A still linked after reassign: %+v %v", p, err)
+	}
+	es, err := f.st.ListAudit(store.DefaultTeam, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if es[1].Action != "github:assign" || es[1].Target != "installation=7 account=a team="+f.teamB+" previous=default" || es[1].Actor != f.tokAID {
+		t.Fatalf("assign audit = %+v", es[1])
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -124,7 +125,7 @@ func (c *client) githubSetup(ln net.Listener, org string, timeout time.Duration)
 	return err
 }
 
-// githubCommand runs hanrel github setup|link.
+// githubCommand runs hanrel github setup|link|assign.
 func (c *client) githubCommand(sub string, args []string) error {
 	fs := newFlagSet("github " + sub)
 	switch sub {
@@ -151,6 +152,18 @@ func (c *client) githubCommand(sub string, args []string) error {
 			return fmt.Errorf("%w: hanrel github link PROJECT OWNER/REPO", errUsage)
 		}
 		return c.show("PUT", "/api/projects/"+esc(pos[0])+"/github", map[string]string{"repo": pos[1]})
+	case "assign":
+		pos, err := parseArgs(fs, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 2 {
+			return fmt.Errorf("%w: hanrel github assign INSTALLATION_ID TEAM", errUsage)
+		}
+		if id, err := strconv.ParseInt(pos[0], 10, 64); err != nil || id <= 0 {
+			return fmt.Errorf("%w: INSTALLATION_ID must be a positive number", errUsage)
+		}
+		return c.show("PUT", "/api/github/installations/"+esc(pos[0])+"/team", map[string]string{"team": pos[1]})
 	}
-	return fmt.Errorf("%w: hanrel github setup|link", errUsage)
+	return fmt.Errorf("%w: hanrel github setup|link|assign", errUsage)
 }

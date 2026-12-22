@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -53,10 +54,12 @@ func (s *Store) GitHubApp(key []byte) (app github.App, webhookSecret []byte, slu
 }
 
 // LinkRepo links project (id or name, inside teamID) to r. r's installation
-// is bound to teamID the first time any of its repos is linked; a project or
-// installation of another team is ErrNotFound. A repo already linked to
-// another project fails on the unique index.
-func (s *Store) LinkRepo(teamID, project string, r github.Repo) (Project, error) {
+// must be bound to teamID (AssignInstallation); with bindUnbound (the box
+// owner linking) an unbound installation is bound to teamID in the same
+// transaction. A project of another team, or an installation unbound or
+// bound to another team, is ErrNotFound. A repo already linked to another
+// project is ErrExists.
+func (s *Store) LinkRepo(teamID, project string, r github.Repo, bindUnbound bool) (Project, error) {
 	if r.ID <= 0 || r.Installation <= 0 {
 		return Project{}, errors.New("link repo: repo and installation ids are required")
 	}
@@ -69,22 +72,73 @@ func (s *Store) LinkRepo(teamID, project string, r github.Repo) (Project, error)
 	if err != nil {
 		return Project{}, notFound(err)
 	}
-	if _, err := tx.Exec(`INSERT INTO github_installations (id, team_id, account) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING`, r.Installation, teamID, r.Owner); err != nil {
-		return Project{}, err
+	if bindUnbound {
+		if _, err := tx.Exec(`INSERT INTO github_installations (id, team_id, account) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING`, r.Installation, teamID, r.Owner); err != nil {
+			return Project{}, err
+		}
 	}
 	var owner string
 	if err := tx.QueryRow(`SELECT team_id FROM github_installations WHERE id = ?`, r.Installation).Scan(&owner); err != nil {
-		return Project{}, err
+		return Project{}, notFound(err)
 	}
 	if owner != teamID {
 		return Project{}, ErrNotFound
 	}
+	var taken int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM projects WHERE github_repo_id = ? AND id != ?`, r.ID, p.ID).Scan(&taken); err != nil {
+		return Project{}, err
+	}
+	if taken > 0 {
+		return Project{}, ErrExists
+	}
 	p.GitHubRepoID, p.GitHubRepo, p.InstallationID = r.ID, r.Owner+"/"+r.Name, r.Installation
 	if err := mustAffect(tx.Exec(`UPDATE projects SET github_repo_id = ?, github_repo = ?, installation_id = ? WHERE id = ? AND team_id = ?`,
 		p.GitHubRepoID, p.GitHubRepo, p.InstallationID, p.ID, teamID)); err != nil {
-		return Project{}, fmt.Errorf("link repo: %w", err)
+		return Project{}, fmt.Errorf("link repo: %w", err) // the unique index still guards a concurrent link
 	}
 	return p, tx.Commit()
+}
+
+// InstallationTeam returns the team an installation is bound to; unbound is
+// ErrNotFound.
+func (s *Store) InstallationTeam(id int64) (string, error) {
+	var team string
+	err := s.db.QueryRow(`SELECT team_id FROM github_installations WHERE id = ?`, id).Scan(&team)
+	return team, notFound(err)
+}
+
+// AssignInstallation binds installation id to teamID (the box owner's call),
+// replacing any earlier binding. Projects of other teams linked to repos of
+// that installation are unlinked, so the previous team loses access; their
+// number is returned with the previous team ("" if unbound). An unknown team
+// is ErrNotFound.
+func (s *Store) AssignInstallation(id int64, teamID, account string) (prevTeam string, unlinked int64, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM teams WHERE id = ?`, teamID).Scan(&n); err != nil {
+		return "", 0, err
+	}
+	if n == 0 {
+		return "", 0, ErrNotFound
+	}
+	if err := tx.QueryRow(`SELECT team_id FROM github_installations WHERE id = ?`, id).Scan(&prevTeam); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", 0, err
+	}
+	if _, err := tx.Exec(`INSERT INTO github_installations (id, team_id, account) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET team_id = excluded.team_id, account = excluded.account`, id, teamID, account); err != nil {
+		return "", 0, err
+	}
+	res, err := tx.Exec(`UPDATE projects SET github_repo_id = 0, github_repo = '', installation_id = 0 WHERE installation_id = ? AND team_id != ?`, id, teamID)
+	if err != nil {
+		return "", 0, err
+	}
+	if unlinked, err = res.RowsAffected(); err != nil {
+		return "", 0, err
+	}
+	return prevTeam, unlinked, tx.Commit()
 }
 
 // ProjectByRepo finds the project linked to a repo id, in any team. Callers

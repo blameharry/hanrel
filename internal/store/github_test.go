@@ -56,29 +56,48 @@ func TestLinkRepoTeamBinding(t *testing.T) {
 	a1, a2, b1 := mk(DefaultTeam, "a1"), mk(DefaultTeam, "a2"), mk(teamB, "b1")
 	repo := github.Repo{ID: 42, Owner: "acme", Name: "web", Installation: 7}
 
-	p, err := s.LinkRepo(DefaultTeam, "a1", repo)
+	// The owner's link binds an unbound installation to its team.
+	p, err := s.LinkRepo(DefaultTeam, "a1", repo, true)
 	require(t, err == nil && p.GitHubRepoID == 42 && p.GitHubRepo == "acme/web" && p.InstallationID == 7, "link: %+v %v", p, err)
+	team, err := s.InstallationTeam(7)
+	require(t, err == nil && team == DefaultTeam, "bound to %q, %v", team, err)
 	got, err := s.ProjectByRepo(42)
 	require(t, err == nil && got.ID == a1.ID && got.InstallationID == 7, "by repo: %+v %v", got, err)
 	_, err = s.ProjectByRepo(0)
 	require(t, errors.Is(err, ErrNotFound), "repo 0 must match nothing: %v", err)
 
 	// Team B cannot use installation 7, for any repo.
-	_, err = s.LinkRepo(teamB, "b1", repo)
+	_, err = s.LinkRepo(teamB, "b1", repo, false)
 	require(t, errors.Is(err, ErrNotFound), "team B same repo: %v", err)
-	_, err = s.LinkRepo(teamB, "b1", github.Repo{ID: 43, Owner: "acme", Name: "api", Installation: 7})
+	_, err = s.LinkRepo(teamB, "b1", github.Repo{ID: 43, Owner: "acme", Name: "api", Installation: 7}, false)
 	require(t, errors.Is(err, ErrNotFound), "team B other repo: %v", err)
+	// Nor an unbound installation, which stays unbound.
+	_, err = s.LinkRepo(teamB, "b1", github.Repo{ID: 45, Owner: "b", Name: "y", Installation: 8}, false)
+	require(t, errors.Is(err, ErrNotFound), "team B unbound installation: %v", err)
+	_, err = s.InstallationTeam(8)
+	require(t, errors.Is(err, ErrNotFound), "installation 8 got bound: %v", err)
 	// Nor link another team's project.
-	_, err = s.LinkRepo(teamB, a2.ID, github.Repo{ID: 44, Owner: "b", Name: "x", Installation: 8})
+	_, err = s.LinkRepo(teamB, a2.ID, github.Repo{ID: 44, Owner: "b", Name: "x", Installation: 8}, true)
 	require(t, errors.Is(err, ErrNotFound), "team B, team A project: %v", err)
 	got, err = s.GetProject(teamB, b1.ID)
 	require(t, err == nil && got.GitHubRepoID == 0 && got.InstallationID == 0, "b1 changed: %+v %v", got, err)
 
 	// One repo, one project.
-	_, err = s.LinkRepo(DefaultTeam, "a2", repo)
-	require(t, err != nil && !errors.Is(err, ErrNotFound), "repo 42 linked twice: %v", err)
+	_, err = s.LinkRepo(DefaultTeam, "a2", repo, true)
+	require(t, errors.Is(err, ErrExists), "repo 42 linked twice: %v", err)
 	got, err = s.GetProject(DefaultTeam, a2.ID)
 	require(t, err == nil && got.GitHubRepoID == 0, "a2 changed: %+v %v", got, err)
+
+	// The owner reassigns installation 7 to team B: team A's link is cut and
+	// team B can link.
+	prev, unlinked, err := s.AssignInstallation(7, teamB, "acme")
+	require(t, err == nil && prev == DefaultTeam && unlinked == 1, "assign: %q %d %v", prev, unlinked, err)
+	got, err = s.GetProject(DefaultTeam, a1.ID)
+	require(t, err == nil && got.GitHubRepoID == 0 && got.InstallationID == 0, "a1 still linked: %+v %v", got, err)
+	p, err = s.LinkRepo(teamB, "b1", repo, false)
+	require(t, err == nil && p.GitHubRepoID == 42, "team B after assign: %+v %v", p, err)
+	_, _, err = s.AssignInstallation(9, "tm_nope", "x")
+	require(t, errors.Is(err, ErrNotFound), "unknown team: %v", err)
 
 	require(t, s.SetInstallationSuspended(7, true) == nil, "suspend")
 	var susp bool

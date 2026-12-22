@@ -95,6 +95,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("GET /api/audit", "audit:read", s.listAudit)
 	s.route("GET /api/github/manifest", "settings:admin", owner(s.githubManifest))
 	s.route("POST /api/github/app", "settings:admin", owner(s.createGitHubApp))
+	s.route("PUT /api/github/installations/{id}/team", "settings:admin", owner(s.assignInstallation))
 	s.route("PUT /api/projects/{name}/github", "projects:update", s.linkGitHub)
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.

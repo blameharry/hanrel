@@ -104,13 +104,15 @@ hanrel talks to GitHub as one GitHub App per box, created from a manifest, so th
 ```sh
 hanrel github setup [--org ORG]   # box owner (settings:admin, default team)
 hanrel github link myapp you/myapp
+hanrel github assign INSTALLATION_ID TEAM   # box owner: let another team link repos of an installation
 ```
 
 1. `hanrel github setup` runs on your machine. It listens on `127.0.0.1` and prints a local URL; open it in a browser on the same machine. The page sends the App manifest to GitHub (`--org` creates the App under an organization). Click "Create GitHub App". GitHub redirects back to the local listener with a one time code, which the CLI checks against a random `state` and passes to `hanrel serve`. The server exchanges it for the App's private key and secrets and stores them sealed with the master key; they never touch your machine, and the code is never printed or logged. The command waits up to 10 minutes and prints the install URL.
 2. Install the App on the repos you want (`https://github.com/apps/<slug>/installations/new`). It asks for read access to contents and metadata and write access to checks and pull requests, and listens for `push` and `pull_request`.
-3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link. The first team to link a repo from an installation owns that installation: other teams cannot link its repos. One repo links to one project.
+3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link. One repo links to one project.
+4. Installations belong to teams, and only the box owner decides which: a team can link only repos of an installation assigned to it. When the box owner (an unscoped default team token) links a repo whose installation has no team yet, it is assigned to the default team. For any other team, the box owner runs `hanrel github assign INSTALLATION_ID TEAM` first (the id is in the installation's GitHub settings URL). Reassigning an installation unlinks the previous team's projects from its repos. A team linking a repo it has no installation for gets the same 404 as a repo the App is not installed on, so it cannot probe which repos the App covers.
 
-Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub. Start `hanrel serve --github-poll` before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead. App creation and every link are audited (`github:app`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
+Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub. Start `hanrel serve --github-poll` before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead. App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
 
 ## Zero config builds
 

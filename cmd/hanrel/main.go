@@ -43,6 +43,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel audit
   hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
   hanrel github link NAME OWNER/REPO
+  hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
 `
 
 // errUsage makes main exit 2.

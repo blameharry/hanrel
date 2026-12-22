@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -93,6 +94,9 @@ func (s *Server) createGitHubApp(w http.ResponseWriter, r *http.Request, tok sto
 		writeErr(w, http.StatusServiceUnavailable, "GitHub is not configured on this server")
 		return
 	}
+	// ponytail: check then save is racy: two concurrent setups both redeem
+	// a code and the loser's App exists on GitHub unstored (409 here; delete
+	// it on GitHub). Owner only and rare; a setup lock if that ever matters.
 	_, _, _, err := s.st.GitHubApp(s.d.Key)
 	if err == nil {
 		writeErr(w, http.StatusConflict, "a GitHub App already exists on this box")
@@ -169,40 +173,125 @@ func (s *Server) linkGitHub(w http.ResponseWriter, r *http.Request, tok store.To
 		writeErr(w, http.StatusBadRequest, "repo: the project's repoUrl is "+p.RepoURL+", not "+want)
 		return
 	}
-	if s.GitHub == nil {
-		writeErr(w, http.StatusServiceUnavailable, "GitHub is not configured on this server")
+	gh, ok := s.appClient(w)
+	if !ok {
 		return
 	}
-	app, _, _, err := s.st.GitHubApp(s.d.Key)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusConflict, "no GitHub App yet; the box owner runs hanrel github setup first")
-		return
+	// Not installed, installed but unbound (for a non owner), and bound to
+	// another team all get this one answer, so no team can probe which
+	// repos the App covers.
+	notCovered := func() {
+		writeErr(w, http.StatusNotFound, "repo: the hanrel GitHub App is not installed on "+in.Repo+" for this team; install it, then ask the box owner to run hanrel github assign")
 	}
-	if err != nil {
-		internal(w, "github app", err)
-		return
-	}
-	// ponytail: a fresh client per link (one JWT, no token cache); linking is rare.
-	gh := &github.Client{BaseURL: s.GitHub.BaseURL, HTTP: s.GitHub.HTTP, App: app}
 	repo, err := gh.RepoInstallation(r.Context(), m[1], m[2])
 	if err != nil {
 		slog.Warn("api", "op", "repo installation", "repo", in.Repo, "err", err)
-		writeErr(w, http.StatusBadRequest, "repo: the hanrel GitHub App is not installed on "+in.Repo+" (or GitHub failed); install it, then link again")
+		notCovered()
+		return
+	}
+	// Installations are bound to teams by the box owner (assignInstallation).
+	// The owner's own link binds an unbound installation to the default team.
+	isOwner := tok.TeamID == store.DefaultTeam && tok.ProjectID == ""
+	team, err := s.st.InstallationTeam(repo.Installation)
+	switch {
+	case errors.Is(err, store.ErrNotFound) && isOwner:
+	case errors.Is(err, store.ErrNotFound) || (err == nil && team != tok.TeamID):
+		notCovered()
+		return
+	case err != nil:
+		internal(w, "installation team", err)
 		return
 	}
 	if err := s.audit(r, tok, "projects:github", fmt.Sprintf("%s repo=%s/%s id=%d installation=%d", p.Name, repo.Owner, repo.Name, repo.ID, repo.Installation)); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	p, err = s.st.LinkRepo(tok.TeamID, p.ID, repo)
+	p, err = s.st.LinkRepo(tok.TeamID, p.ID, repo, isOwner)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		writeErr(w, http.StatusNotFound, "project or installation not found")
-	case err != nil && strings.Contains(err.Error(), "UNIQUE"):
+		notCovered()
+	case errors.Is(err, store.ErrExists) || (err != nil && strings.Contains(err.Error(), "UNIQUE")): // UNIQUE: a concurrent link won
 		writeErr(w, http.StatusConflict, "repo: already linked to another project")
 	case err != nil:
 		internal(w, "link repo", err)
 	default:
 		writeJSON(w, http.StatusOK, p)
 	}
+}
+
+// appClient returns a client for the stored App. It writes 503 (no GitHub
+// configured), 409 (no App yet) or 500 and returns false otherwise.
+// ponytail: a fresh client per call (one JWT, no token cache); these routes are rare.
+func (s *Server) appClient(w http.ResponseWriter) (*github.Client, bool) {
+	if s.GitHub == nil {
+		writeErr(w, http.StatusServiceUnavailable, "GitHub is not configured on this server")
+		return nil, false
+	}
+	app, _, _, err := s.st.GitHubApp(s.d.Key)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusConflict, "no GitHub App yet; the box owner runs hanrel github setup first")
+		return nil, false
+	}
+	if err != nil {
+		internal(w, "github app", err)
+		return nil, false
+	}
+	return &github.Client{BaseURL: s.GitHub.BaseURL, HTTP: s.GitHub.HTTP, App: app}, true
+}
+
+// assignInstallation binds an installation of the App to a team (box owner
+// only), replacing any earlier binding and unlinking the previous team's
+// projects from its repos.
+func (s *Server) assignInstallation(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "id: must be a positive installation id")
+		return
+	}
+	var in struct {
+		Team string `json:"team"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if !printable(in.Team, 64) {
+		writeErr(w, http.StatusBadRequest, "team: required, a team id")
+		return
+	}
+	gh, ok := s.appClient(w)
+	if !ok {
+		return
+	}
+	insts, err := gh.Installations(r.Context())
+	if err != nil {
+		slog.Error("api", "op", "list installations", "err", err)
+		writeErr(w, http.StatusBadGateway, "could not list the App's installations on GitHub")
+		return
+	}
+	i := slices.IndexFunc(insts, func(x github.Installation) bool { return x.ID == id })
+	if i < 0 {
+		writeErr(w, http.StatusNotFound, "installation not found: install the App first (see hanrel github setup's install URL)")
+		return
+	}
+	prev, err := s.st.InstallationTeam(id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		internal(w, "installation team", err)
+		return
+	}
+	if err := s.audit(r, tok, "github:assign", fmt.Sprintf("installation=%d account=%s team=%s previous=%s", id, insts[i].Account, in.Team, prev)); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	prev, unlinked, err := s.st.AssignInstallation(id, in.Team, insts[i].Account)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusBadRequest, "team: not found")
+		return
+	}
+	if err != nil {
+		internal(w, "assign installation", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"installation": id, "account": insts[i].Account, "team": in.Team, "previousTeam": prev, "unlinkedProjects": unlinked,
+	})
 }
