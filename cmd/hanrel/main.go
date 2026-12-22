@@ -46,6 +46,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel github link NAME OWNER/REPO
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
   hanrel previews list NAME
+  hanrel previews approve NAME PR [--sha SHA]  (build a fork PR's commit, default its current head)
 `
 
 // errUsage makes main exit 2.
@@ -446,6 +447,20 @@ func (c *client) command(args []string) error {
 			return err
 		}
 		return c.show("GET", "/api/projects/"+esc(pos[0])+"/previews", nil)
+	case name == "previews approve":
+		sha := fs.String("sha", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(2, pos, "previews approve NAME PR [--sha SHA]"); err != nil {
+			return err
+		}
+		in := map[string]string{}
+		if *sha != "" {
+			in["sha"] = *sha
+		}
+		return c.show("POST", "/api/projects/"+esc(pos[0])+"/previews/"+esc(pos[1])+"/approve", in)
 	}
 	return fmt.Errorf("%w: unknown command %q\n%s", errUsage, name, usage)
 }

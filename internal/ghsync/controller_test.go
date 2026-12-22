@@ -29,6 +29,12 @@ type fixture struct {
 
 func setup(t *testing.T) fixture {
 	t.Helper()
+	return setupURL(t, func(*githubtest.Server) string { return "https://github.com/acme/web" })
+}
+
+// setupURL is setup with the project's repo URL taken from the fake.
+func setupURL(t *testing.T, repoURL func(*githubtest.Server) string) fixture {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "hanrel.db"))
 	if err != nil {
@@ -37,7 +43,7 @@ func setup(t *testing.T) fixture {
 	t.Cleanup(func() { _ = st.Close() })
 	gh := githubtest.New(t)
 	r := gh.AddRepo("acme", "web", 42, 7)
-	p, err := st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "web", RepoURL: "https://github.com/acme/web", Branch: "main", Port: 3000})
+	p, err := st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "web", RepoURL: repoURL(gh), Branch: "main", Port: 3000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +198,9 @@ func TestPROpenCommentOnce(t *testing.T) {
 	}
 }
 
-func TestForkPRNotBuilt(t *testing.T) {
+// A fork PR event GitHub does not confirm (PR gone, or head moved on) is
+// a replay: nothing is recorded.
+func TestForkPRUnconfirmedIgnored(t *testing.T) {
 	f := setup(t)
 	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 6, Branch: "main", HeadRef: "feat", SHA: sha("a"), Fork: true})
 	f.c.wg.Wait()
@@ -208,13 +216,11 @@ func TestCommentEscapesBranch(t *testing.T) {
 	if n := len(f.gh.Calls("POST", "/repos/acme/web/issues")); n != 0 {
 		t.Fatalf("%d comments for a refused branch", n)
 	}
-	// Were such text ever to reach Markdown, it is inert.
-	body := f.c.commentBody(f.p, store.Preview{ID: "pv_x", Branch: "x](https://evil) @everyone <b>|#!*_`\n", Label: "web-git-x"})
-	if strings.Contains(body, "](") || strings.Contains(strings.ReplaceAll(body, `\@`, ""), "@") || strings.Contains(body, "<b>") {
+	// Were such text ever to reach Markdown, it is one inert code span.
+	branch := "x](https://evil) @everyone <b>|#!*_`\n"
+	body := f.c.commentBody(f.p, store.Preview{ID: "pv_x", Branch: branch, Label: "web-git-x"})
+	if !strings.Contains(body, "branch ``"+` x](https://evil) @everyone <b>|#!*_`+"` ``") {
 		t.Fatalf("unescaped:\n%s", body)
-	}
-	if got := mdEscape("a\x00b\nc@d"); got != `abc\@d` {
-		t.Fatalf("mdEscape = %q", got)
 	}
 	if got := fence("x ```` y"); !strings.HasPrefix(got, "`````\n") {
 		t.Fatalf("fence = %q", got)

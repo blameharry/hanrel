@@ -15,6 +15,9 @@ import (
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
+	"github.com/blameharry/hanrel/internal/ghsync"
+	"github.com/blameharry/hanrel/internal/github"
+	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -150,6 +153,7 @@ func projectRoutes(p store.Project, dep store.Deploy) []route {
 		{"PUT", "/api/projects/" + p.Name + "/env/KEY?environment=preview", `{"value":"x"}`},
 		{"PUT", "/api/projects/" + p.Name + "/github", `{"repo":"x/` + p.Name + `"}`},
 		{"GET", "/api/projects/" + p.Name + "/previews", ""},
+		{"POST", "/api/projects/" + p.Name + "/previews/6/approve", `{}`},
 		{"GET", "/api/deploys/" + dep.ID, ""},
 		{"POST", "/api/deploys/" + dep.ID + "/rollback", ""},
 		{"GET", "/api/deploys/" + dep.ID + "/logs", ""},
@@ -784,5 +788,79 @@ func TestPreviewsListAuthz(t *testing.T) {
 	}
 	if w := f.req(t, "GET", "/api/projects/alpha/previews", plain, ""); w.Code != 403 {
 		t.Fatalf("without previews:read: %d", w.Code)
+	}
+}
+
+func TestApproveAPI(t *testing.T) {
+	f := setup(t)
+	gh := githubtest.New(t)
+	repo := gh.AddRepo("acme", "alpha", 42, 7)
+	p, err := f.st.LinkRepo(store.DefaultTeam, f.a.ID, repo, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := &ghsync.Controller{Store: f.st, Deployer: f.d, GitHub: gh.Client(), PreviewDomain: "example.test"}
+	f.d.Tokens = ctrl.Token
+	f.s.Approve = ctrl.Approve
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	gh.OpenPR(repo, github.Pull{Number: 6, HeadSHA: a, HeadRef: "feat", HeadRepoID: 99, BaseRepoID: 42, Fork: true, User: "outsider"})
+	path := "/api/projects/alpha/previews/6/approve"
+
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"previews:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "POST", path, plain, `{}`); w.Code != 403 {
+		t.Fatalf("without previews:approve: %d", w.Code)
+	}
+	for _, pr := range []string{"0", "abc", "-1", "06", "1e3"} {
+		if w := f.req(t, "POST", "/api/projects/alpha/previews/"+pr+"/approve", f.tokA, `{}`); w.Code != 400 {
+			t.Fatalf("pr=%s: %d %s", pr, w.Code, w.Body)
+		}
+	}
+	if w := f.req(t, "POST", path, f.tokA, `{"sha":"ABC"}`); w.Code != 400 {
+		t.Fatalf("bad sha: %d", w.Code)
+	}
+	if w := f.req(t, "POST", path, f.tokA, `{"sha":"`+b+`"}`); w.Code != 409 {
+		t.Fatalf("wrong sha: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "POST", "/api/projects/alpha/previews/7/approve", f.tokA, `{}`); w.Code != 404 {
+		t.Fatalf("no such PR: %d %s", w.Code, w.Body)
+	}
+	w := f.req(t, "POST", path, f.tokA, "")
+	var out struct {
+		PR         int
+		SHA        string
+		ApprovedBy string
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.SHA != a || out.PR != 6 || out.ApprovedBy != "token:"+f.tokAID {
+		t.Fatalf("approve: %d %s", w.Code, w.Body)
+	}
+	es, err := f.st.ListAudit(store.DefaultTeam, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := es[0]; e.Action != "previews:approve" || e.Actor != "token:"+f.tokAID || e.Target != "alpha pr=6 sha="+a+" by=token:"+f.tokAID || e.IP != "192.0.2.1" {
+		t.Fatalf("audit = %+v", e)
+	}
+	if !strings.Contains(es[2].Target, "sha="+b) || !strings.Contains(es[2].Target, "refused: not the head commit") || !strings.Contains(es[1].Target, "pr=7 sha= by=") {
+		t.Fatalf("refusal audits = %+v", es[1:])
+	}
+	pv, err := f.st.PreviewByPR(p.ID, 6, true)
+	if err != nil || pv.ApprovedSHA != a {
+		t.Fatalf("preview = %+v %v", pv, err)
+	}
+	// Wait for the build the approval queued before the store closes.
+	waitDeploy := func() bool {
+		d, _ := f.st.ListSlotDeploys(p.ID, pv.ID)
+		return len(d) == 1 && d[0].Status != "building"
+	}
+	for deadline := time.Now().Add(10 * time.Second); !waitDeploy(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("approved build never finished")
+		}
+	}
+	if d, _ := f.st.ListSlotDeploys(p.ID, pv.ID); d[0].Status != "live" || d[0].Commit != a {
+		t.Fatalf("deploy = %+v", d[0])
 	}
 }

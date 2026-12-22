@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -24,22 +25,38 @@ const (
 )
 
 // mdEscape makes attacker controlled text (branch names, PR titles, fork
-// owners) inert in GitHub Markdown: every character that starts a link,
-// image, emphasis, code, heading, table, HTML or mention is backslash
-// escaped, and control characters (newlines included) are dropped.
+// owners) inert in GitHub Markdown by putting it in one inline code span:
+// inside it GitHub renders no links, autolinks (www., http://, emails),
+// mentions, issue refs, entities, emphasis or HTML. The fence is one backtick
+// longer than any backtick run in the text, and a space pads each side when
+// the text starts or ends with a backtick or both ends are spaces (CommonMark
+// strips that padding), so the text can neither close the span nor merge with
+// the fence. Control characters and line or paragraph separators are dropped,
+// so the span stays on one line.
 func mdEscape(s string) string {
-	var b strings.Builder
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(s, "?"))
+	switch {
+	case strings.Trim(s, " ") == "":
+		s = strings.Repeat(" ", max(1, len(s))) // CommonMark keeps an all space span as is
+	case s[0] == '`' || s[len(s)-1] == '`' || (s[0] == ' ' && s[len(s)-1] == ' '):
+		s = " " + s + " " // CommonMark strips exactly this padding
+	}
+	longest, run := 0, 0
 	for _, r := range s {
-		switch {
-		case unicode.IsControl(r):
-		case strings.ContainsRune("\\`*_[]<>()#|!@", r):
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		default:
-			b.WriteRune(r)
+		if r == '`' {
+			run++
+			longest = max(longest, run)
+		} else {
+			run = 0
 		}
 	}
-	return b.String()
+	f := strings.Repeat("`", longest+1)
+	return f + s + f
 }
 
 // fence puts text in a code block whose fence is longer than any backtick run
@@ -80,7 +97,7 @@ func (c *Controller) checkRun(p store.Project, pv store.Preview, dep store.Deplo
 		return cr
 	}
 	cr.Conclusion, cr.Title = "failure", "Preview failed"
-	cr.Summary = c.failureSummary(dep)
+	cr.Summary = c.failureSummary(dep, pv.Fork && len(dep.Env) > 0)
 	return cr
 }
 
@@ -94,11 +111,16 @@ func (c *Controller) pushURL(p store.Project, dep store.Deploy) string {
 
 // failureSummary is dep's error and the last 50 lines of its build log, both
 // redacted again with dep's own secret values (preview snapshot only, see
-// deploy.SecretValues) and fenced.
-func (c *Controller) failureSummary(dep store.Deploy) string {
+// deploy.SecretValues) and fenced. noLog leaves the log out: a fork build
+// that had env could print a value transformed past the redactor, and its
+// check run is public.
+func (c *Controller) failureSummary(dep store.Deploy, noLog bool) string {
 	vals, err := c.Deployer.SecretValues(dep)
 	if err != nil {
 		return "The build failed; its log could not be redacted, so it is not shown here. Read it with hanrel logs " + dep.ID + " --build.\n"
+	}
+	if noLog {
+		return "Error:\n" + fence(redact(clip(dep.Error, maxError), vals)) + "\nThis fork build had the preview env, so its log is not shown here. Read it with hanrel logs " + dep.ID + " --build.\n"
 	}
 	tail := lastLines(deploy.BuildLogPath(c.Deployer.DataDir, dep.ID), logLines)
 	head := "Error:\n" + fence(redact(clip(dep.Error, maxError), vals)) + "\nLast build log lines:\n"
@@ -169,6 +191,9 @@ func (c *Controller) commentBody(p store.Project, pv store.Preview) string {
 		default:
 			status = "Building"
 		}
+	}
+	if pv.Fork && pv.ApprovedSHA != pv.HeadSHA {
+		status = "Waiting for a maintainer to approve " + mdEscape(pv.HeadSHA) + " (hanrel previews approve " + p.Name + " " + strconv.Itoa(pv.PR) + ")"
 	}
 	return fmt.Sprintf("**hanrel preview** of %s, branch %s\n\n- Status: %s\n- Branch URL: %s\n- This push: %s\n- Commit: %s\n",
 		mdEscape(p.Name), mdEscape(pv.Branch), status, c.url(pv.Label), push, mdEscape(commit))

@@ -57,6 +57,9 @@ type Server struct {
 	// Enqueue hands a verified webhook event to the event controller; false
 	// means its queue is full. nil answers 503 on the webhook route.
 	Enqueue func(github.Event) bool
+	// Approve approves a fork PR's commit (ghsync.Controller.Approve); nil
+	// answers 503 on the approve route.
+	Approve func(ctx context.Context, p store.Project, pr int, sha, by string) (string, error)
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -101,6 +104,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("PUT /api/github/installations/{id}/team", "settings:admin", owner(s.assignInstallation))
 	s.route("PUT /api/projects/{name}/github", "projects:update", s.linkGitHub)
 	s.route("GET /api/projects/{name}/previews", "previews:read", s.listPreviews)
+	s.route("POST /api/projects/{name}/previews/{pr}/approve", "previews:approve", s.approvePreview)
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })

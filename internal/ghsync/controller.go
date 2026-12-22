@@ -51,6 +51,8 @@ type Controller struct {
 	pending map[string]*job          // the queued, not yet started job of a slot key
 
 	commentMu sync.Mutex
+	forkMu    sync.Mutex      // fork preview approval state, see Approve
+	runCtx    context.Context // Run's context, under mu
 	wg        sync.WaitGroup
 }
 
@@ -98,6 +100,9 @@ func (c *Controller) Enqueue(ev github.Event) bool {
 // worker per repo if that ever matters.
 func (c *Controller) Run(ctx context.Context) {
 	c.init()
+	c.mu.Lock()
+	c.runCtx = ctx
+	c.mu.Unlock()
 	defer c.wg.Wait()
 	for {
 		select {
@@ -144,8 +149,12 @@ func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 		return c.prOpen(ctx, p, ev)
 	case github.EventPRClosed:
 		return c.prClosed(p, ev)
+	case github.EventApprove:
+		return c.approveEvent(ctx, p, ev)
+	case github.EventRerun:
+		return c.rerun(ctx, p, ev)
 	}
-	return nil // branch_deleted and preview teardown: Task 12; approve, rerun: Task 11
+	return nil // branch_deleted and preview teardown: Task 12
 }
 
 // Token is Deployer.Tokens: a contents:read token for p's repo, minted from
@@ -272,11 +281,10 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 
 // prOpen records a same repo PR on its branch preview: the PR comment, and
 // the check run of its head if that is missing. The build comes from the
-// push. Fork PRs never build here (Task 11 adds the approval gate).
+// push. A fork PR goes to the approval gate (forkOpen) and never builds here.
 func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Event) error {
 	if ev.Fork {
-		slog.Info("github fork PR not built: fork previews need approval", "project", p.Name, "pr", ev.PR)
-		return nil
+		return c.forkOpen(ctx, p, ev)
 	}
 	if ev.HeadRef == p.Branch {
 		return nil // the production branch has no preview
@@ -309,13 +317,16 @@ func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Even
 	return c.comment(ctx, gh, p, pv.ID, ev.PR)
 }
 
-// prClosed marks a same repo PR closed on its branch preview, so builds stop
-// editing its comment (a reopen resumes it). Teardown comes with Task 12.
+// prClosed marks a PR closed on its preview, so builds stop editing its
+// comment (a reopen resumes it). Teardown comes with Task 12.
 func (c *Controller) prClosed(p store.Project, ev github.Event) error {
-	if ev.Fork || ev.PR <= 0 {
+	if ev.PR <= 0 {
 		return nil
 	}
 	pv, err := c.Store.PreviewByBranch(p.ID, ev.HeadRef)
+	if ev.Fork {
+		pv, err = c.Store.PreviewByPR(p.ID, ev.PR, true)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
@@ -347,10 +358,7 @@ func (c *Controller) ensureCheck(ctx context.Context, gh *github.Client, p store
 func (c *Controller) start(ctx context.Context, j *job) {
 	j.cancel = make(chan struct{})
 	c.mu.Lock()
-	if old := c.pending[j.key]; old != nil {
-		old.by = j.sha
-		close(old.cancel)
-	}
+	c.supersede(j.key, j.sha)
 	c.pending[j.key] = j
 	lock := c.locks[j.key]
 	if lock == nil {
@@ -359,6 +367,16 @@ func (c *Controller) start(ctx context.Context, j *job) {
 	}
 	c.mu.Unlock()
 	c.wg.Go(func() { c.run(ctx, j, lock) })
+}
+
+// supersede cancels the queued job of key, if any, in favour of commit by.
+// c.mu must be held.
+func (c *Controller) supersede(key, by string) {
+	if old := c.pending[key]; old != nil {
+		old.by = by
+		close(old.cancel)
+		delete(c.pending, key)
+	}
 }
 
 // acquire takes one place in sem, unless j is superseded or ctx ends first.

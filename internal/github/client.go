@@ -653,6 +653,13 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("github: %s %s: %d %s", e.method, e.path, e.status, e.msg)
 }
 
+// ErrNotFound matches (errors.Is) any 404 answer.
+var ErrNotFound = errors.New("github: not found")
+
+func (e *statusError) Is(target error) bool {
+	return target == ErrNotFound && e.status == http.StatusNotFound
+}
+
 // send makes one request. auth (JWT or token) goes only in the Authorization
 // header and is scrubbed from anything echoed back in an error. A 304 is a
 // success only when etag was sent.

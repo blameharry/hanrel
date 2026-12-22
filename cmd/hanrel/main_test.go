@@ -206,3 +206,22 @@ func TestEnvSetPreview(t *testing.T) {
 		t.Fatalf("default: %v, sent %q", err, got)
 	}
 }
+
+func TestPreviewsApprove(t *testing.T) {
+	var path, body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		path, body = r.Method+" "+r.URL.RequestURI(), string(b)
+		_, _ = io.WriteString(w, `{"pr":6,"sha":"x"}`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	sha := strings.Repeat("a", 40)
+	if err := run([]string{"previews", "approve", "web", "6", "--sha", sha}, strings.NewReader(""), io.Discard, io.Discard); err != nil || path != "POST /api/projects/web/previews/6/approve" || body != `{"sha":"`+sha+`"}` {
+		t.Fatalf("%v: sent %q %q", err, path, body)
+	}
+	if err := run([]string{"previews", "approve", "web", "6"}, strings.NewReader(""), io.Discard, io.Discard); err != nil || body != "{}" {
+		t.Fatalf("%v: sent %q", err, body)
+	}
+}

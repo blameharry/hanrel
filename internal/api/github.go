@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/ghsync"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/store"
+	"github.com/blameharry/hanrel/internal/validate"
 )
 
 // ghRepo is GitHub's owner/name form: owners are 1 to 39 letters, digits
@@ -473,4 +475,55 @@ func (s *Server) listPreviews(w http.ResponseWriter, r *http.Request, tok store.
 		out = append(out, previewView{v.ID, v.Branch, v.Label, deploy.PreviewHost(v.Label, s.d.PreviewDomainName()), v.State, v.PR, open, v.Fork, v.HeadSHA, v.LastPushAt})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+var hexSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// approvePreview approves a fork PR's commit for a preview build: sha, or
+// the PR's current head when sha is empty. The controller audits the
+// approval or refusal as token:<id>, with the caller's IP.
+func (s *Server) approvePreview(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	raw := r.PathValue("pr")
+	pr, err := strconv.Atoi(raw)
+	if err != nil || pr <= 0 || strconv.Itoa(pr) != raw {
+		writeErr(w, http.StatusBadRequest, "pr: must be a positive pull request number")
+		return
+	}
+	var in struct {
+		SHA string `json:"sha"`
+	}
+	if !decode(w, r, &in, true) {
+		return
+	}
+	if in.SHA != "" && !hexSHA.MatchString(in.SHA) {
+		writeErr(w, http.StatusBadRequest, "sha: must be 40 lowercase hex chars")
+		return
+	}
+	if p.GitHubRepoID == 0 {
+		writeErr(w, http.StatusConflict, "project is not linked to a GitHub repo")
+		return
+	}
+	if s.Approve == nil {
+		writeErr(w, http.StatusServiceUnavailable, "GitHub previews are not enabled on this server")
+		return
+	}
+	by := "token:" + tok.ID
+	sha, err := s.Approve(ghsync.WithIP(r.Context(), remoteIP(r)), p, pr, in.SHA, by)
+	switch {
+	case errors.Is(err, ghsync.ErrNotHead):
+		writeErr(w, http.StatusConflict, "sha: not the pull request's current head commit; a newer push needs its own approval")
+	case errors.Is(err, ghsync.ErrNotFork):
+		writeErr(w, http.StatusNotFound, "pull request not found, closed, or not from a fork (same repo branches build on push)")
+	case errors.Is(err, validate.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	case err != nil:
+		slog.Error("api", "op", "approve preview", "project", p.Name, "pr", pr, "err", err)
+		writeErr(w, http.StatusBadGateway, "approval failed (GitHub or the store); see the server log")
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"pr": pr, "sha": sha, "approvedBy": by})
+	}
 }

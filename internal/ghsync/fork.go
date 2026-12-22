@@ -1,0 +1,320 @@
+package ghsync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/github"
+	"github.com/blameharry/hanrel/internal/store"
+	"github.com/blameharry/hanrel/internal/validate"
+)
+
+// Approval refusals callers can tell apart.
+var (
+	ErrNotHead = errors.New("not the pull request's current head commit")
+	ErrNotFork = errors.New("not an open fork pull request")
+)
+
+type ipKey struct{}
+
+// WithIP records the client IP an approval came from, for its audit entry.
+func WithIP(ctx context.Context, ip string) context.Context {
+	return context.WithValue(ctx, ipKey{}, ip)
+}
+
+// gateRun is the action_required check run that asks a maintainer to approve
+// sha. lead (Markdown, already escaped) opens the summary.
+func gateRun(p store.Project, pr int, sha, lead string) github.CheckRun {
+	return github.CheckRun{
+		Name: checkName(p), HeadSHA: sha, Status: "completed", Conclusion: "action_required", Title: "Approval needed",
+		Summary: fmt.Sprintf("%s A maintainer must approve before hanrel builds it. Click \"Approve and build\" or run: hanrel previews approve %s %d\n",
+			lead, p.Name, pr),
+		Actions: []github.CheckAction{{Label: "Approve and build", Description: "Build this commit as a preview", Identifier: "approve"}},
+	}
+}
+
+// forkPreview returns the fork preview of PR pr, creating it. It is found by
+// PR number, never branch, so a renamed fork branch keeps its one preview.
+// The branch is only a note; a name the ref allowlist refuses is stored as
+// pr-<n>.
+func (c *Controller) forkPreview(p store.Project, pr int, headRef string) (store.Preview, error) {
+	pv, err := c.Store.PreviewByPR(p.ID, pr, true)
+	if !errors.Is(err, store.ErrNotFound) {
+		return pv, err
+	}
+	branch := headRef
+	if validate.Ref(branch) != nil {
+		branch = "pr-" + strconv.Itoa(pr)
+	}
+	label, err := deploy.PRLabel(p.Name, pr)
+	if err != nil {
+		return store.Preview{}, err
+	}
+	return c.Store.EnsurePreview(store.Preview{ProjectID: p.ID, Branch: branch, PR: pr, Fork: true, Label: label})
+}
+
+// forkHead fetches fork PR pr. A PR that is gone or not from a fork is
+// ErrNotFork.
+func forkHead(ctx context.Context, gh *github.Client, p store.Project, pr int) (github.Pull, error) {
+	pull, err := gh.Pull(ctx, repoOf(p), pr)
+	if errors.Is(err, github.ErrNotFound) || (err == nil && (!pull.Fork || pull.HeadRepoID == 0)) {
+		return pull, ErrNotFork
+	}
+	return pull, err
+}
+
+// forkOpen handles a fork PR's opened, reopened or synchronize event: the PR
+// comment, and for a new head a reset approval and a fresh approval check
+// run. Nothing builds until Approve.
+func (c *Controller) forkOpen(ctx context.Context, p store.Project, ev github.Event) error {
+	if ev.PR <= 0 || !shaRe.MatchString(ev.SHA) {
+		slog.Info("github fork PR skipped: bad number or commit", "project", p.Name, "pr", ev.PR)
+		return nil
+	}
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	c.forkMu.Lock()
+	defer c.forkMu.Unlock()
+	// A replayed older delivery must not reset the approval of a newer head.
+	pull, err := forkHead(ctx, gh, p, ev.PR)
+	if errors.Is(err, ErrNotFork) || (err == nil && pull.HeadSHA != ev.SHA) {
+		slog.Info("github fork PR skipped: not the PR's current head", "project", p.Name, "pr", ev.PR, "sha", ev.SHA)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	pv, err := c.forkPreview(p, ev.PR, pull.HeadRef)
+	if err != nil {
+		return err
+	}
+	if _, err := c.Store.OpenPreviewPR(pv.ID, ev.PR); err != nil {
+		return err
+	}
+	if pv.HeadSHA != ev.SHA {
+		if err := c.gate(ctx, gh, p, &pv, ev.SHA, pull.User); err != nil {
+			return err
+		}
+	}
+	return c.comment(ctx, gh, p, pv.ID, ev.PR)
+}
+
+// gate makes sha pv's unapproved head: a queued build is cancelled, the
+// approval cleared, and an action_required check run asks for approval.
+// Callers hold forkMu.
+func (c *Controller) gate(ctx context.Context, gh *github.Client, p store.Project, pv *store.Preview, sha, user string) error {
+	c.mu.Lock()
+	c.supersede(pv.ID, sha)
+	c.mu.Unlock()
+	id, err := gh.CreateCheckRun(ctx, repoOf(p), gateRun(p, pv.PR, sha, "Fork PR from "+mdEscape(user)+"."))
+	if err != nil {
+		slog.Warn("github check run", "project", p.Name, "pr", pv.PR, "err", err) // the gate holds; the CLI still approves
+	}
+	pv.HeadSHA, pv.ApprovedSHA, pv.ApprovedBy, pv.CheckRunID, pv.LastPushAt = sha, "", "", id, time.Now()
+	return c.Store.UpdatePreview(*pv)
+}
+
+// findFork returns the fork preview a check run event is about: its PR when
+// GitHub names one (it usually does not for forks), else the fork preview
+// whose current head is the run's commit.
+func (c *Controller) findFork(p store.Project, ev github.Event) (store.Preview, bool, error) {
+	if ev.PR > 0 {
+		pv, err := c.Store.PreviewByPR(p.ID, ev.PR, true)
+		if errors.Is(err, store.ErrNotFound) {
+			return pv, false, nil
+		}
+		return pv, err == nil, err
+	}
+	pvs, err := c.Store.ListPreviews(p.ID)
+	if err != nil {
+		return store.Preview{}, false, err
+	}
+	// ponytail: a scan of the project's previews per button click; a
+	// head_sha index if projects ever hold thousands.
+	for _, pv := range pvs {
+		if pv.Fork && pv.HeadSHA == ev.SHA {
+			return pv, true, nil
+		}
+	}
+	return store.Preview{}, false, nil
+}
+
+// approveEvent handles a click on "Approve and build". Only a collaborator
+// GitHub reports with admin, maintain or write may approve; author
+// association and sender are never trusted. The run must be on the PR's
+// current head.
+func (c *Controller) approveEvent(ctx context.Context, p store.Project, ev github.Event) error {
+	by := "github:" + ev.Sender
+	sha := ev.SHA
+	if !shaRe.MatchString(sha) {
+		sha = "invalid"
+	}
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	perm, err := gh.Permission(ctx, repoOf(p), ev.Sender)
+	if err != nil {
+		return errors.Join(err, c.audit(ctx, p, ev.PR, sha, by, "permission check failed"))
+	}
+	if perm != "admin" && perm != "maintain" && perm != "write" {
+		pr := ev.PR
+		if pv, ok, _ := c.findFork(p, ev); ok {
+			pr = pv.PR
+		}
+		if err := c.audit(ctx, p, pr, sha, by, "needs write access"); err != nil {
+			return err
+		}
+		cr := gateRun(p, pr, sha, "Approval by "+mdEscape(ev.Sender)+" refused: approving needs write access to the repository.")
+		cr.ID = ev.CheckRunID
+		if err := gh.UpdateCheckRun(ctx, repoOf(p), cr); err != nil {
+			slog.Warn("github check run", "project", p.Name, "err", err)
+		}
+		return nil
+	}
+	pv, ok, err := c.findFork(p, ev)
+	if err != nil {
+		return err
+	}
+	if !ok || sha != pv.HeadSHA {
+		return c.audit(ctx, p, ev.PR, sha, by, "not the head commit's check run")
+	}
+	_, err = c.Approve(ctx, p, pv.PR, sha, by)
+	if errors.Is(err, ErrNotHead) || errors.Is(err, ErrNotFork) {
+		return nil // audited by Approve
+	}
+	return err
+}
+
+// Approve records approval of exactly sha (the PR's current head when sha is
+// "") for fork PR pr and queues its build, returning the approved SHA. by is
+// "github:<login>" (button) or "token:<token id>" (CLI); the caller has
+// checked by may approve. It fails with ErrNotHead if sha is not the PR's
+// current head, ErrNotFork if pr is not an open fork PR. Every approval and
+// refusal is audited. The build fetches refs/pull/<n>/head from the base repo
+// and must find sha there, in a throwaway fork builder, with no env unless
+// the project opted in.
+func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, by string) (string, error) {
+	c.init() // the API may approve before Run or any event
+	if pr <= 0 {
+		return "", fmt.Errorf("%w: pr: must be a positive number", validate.ErrInvalid)
+	}
+	if sha != "" && !shaRe.MatchString(sha) {
+		return "", fmt.Errorf("%w: sha: must be 40 lowercase hex chars", validate.ErrInvalid)
+	}
+	gh, err := c.client()
+	if err != nil {
+		return "", err
+	}
+	// ponytail: one lock for every fork state change, held across GitHub
+	// calls, so an approval and a push to the fork never interleave. Per
+	// preview locks if fork traffic ever makes this a bottleneck.
+	c.forkMu.Lock()
+	defer c.forkMu.Unlock()
+	pull, err := forkHead(ctx, gh, p, pr)
+	if errors.Is(err, ErrNotFork) {
+		return "", errors.Join(err, c.audit(ctx, p, pr, sha, by, "not an open fork pull request"))
+	}
+	if err != nil {
+		return "", err
+	}
+	if sha == "" {
+		sha = pull.HeadSHA
+	}
+	if sha != pull.HeadSHA {
+		return "", errors.Join(ErrNotHead, c.audit(ctx, p, pr, sha, by, "not the head commit"))
+	}
+	pv, err := c.forkPreview(p, pr, pull.HeadRef)
+	if err != nil {
+		return "", err
+	}
+	if pv.ApprovedSHA == sha {
+		deps, err := c.Store.ListSlotDeploys(p.ID, pv.ID)
+		if err != nil {
+			return "", err
+		}
+		if len(deps) > 0 && deps[0].Commit == sha && deps[0].Status != "failed" {
+			return sha, nil // approved and building or live already
+		}
+	}
+	if err := c.audit(ctx, p, pr, sha, by, ""); err != nil {
+		return "", err
+	}
+	dep, err := c.Deployer.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: pv, SHA: sha, FetchRef: "refs/pull/" + strconv.Itoa(pr) + "/head"})
+	if err != nil {
+		return "", err
+	}
+	j := &job{key: pv.ID, sha: sha, dep: dep, p: p, preview: true}
+	j.check, err = gh.CreateCheckRun(ctx, repoOf(p), github.CheckRun{Name: checkName(p), HeadSHA: sha, Status: "in_progress", Title: "Building preview", Summary: "Building " + sha + ", approved by " + mdEscape(by) + "."})
+	if err != nil {
+		slog.Warn("github check run", "project", p.Name, "pr", pr, "err", err) // build anyway
+	}
+	pv.HeadSHA, pv.ApprovedSHA, pv.ApprovedBy, pv.CheckRunID, pv.LastPushAt = sha, sha, by, j.check, time.Now()
+	if err := c.Store.UpdatePreview(pv); err != nil {
+		c.abandon(j, err)
+		return "", err
+	}
+	if _, err := c.Store.OpenPreviewPR(pv.ID, pr); err != nil {
+		slog.Warn("github fork PR", "project", p.Name, "pr", pr, "err", err)
+	}
+	c.start(c.lifetime(ctx), j)
+	if err := c.comment(ctx, gh, p, pv.ID, pr); err != nil {
+		slog.Warn("github comment", "project", p.Name, "pr", pr, "err", err)
+	}
+	return sha, nil
+}
+
+// rerun handles a re-requested check run on an unapproved fork head: it
+// asks for approval again. Approved and same repo runs are left alone.
+func (c *Controller) rerun(ctx context.Context, p store.Project, ev github.Event) error {
+	pv, ok, err := c.findFork(p, ev)
+	if err != nil || !ok || pv.HeadSHA != ev.SHA || pv.ApprovedSHA == ev.SHA {
+		return err
+	}
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	c.forkMu.Lock()
+	defer c.forkMu.Unlock()
+	pull, err := forkHead(ctx, gh, p, pv.PR)
+	if errors.Is(err, ErrNotFork) || (err == nil && pull.HeadSHA != ev.SHA) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if pv, err = c.Store.PreviewByPR(p.ID, pv.PR, true); err != nil || pv.ApprovedSHA == ev.SHA {
+		return err
+	}
+	return c.gate(ctx, gh, p, &pv, ev.SHA, pull.User)
+}
+
+// audit appends one previews:approve entry: an approval, or with refusal set
+// a refusal and why.
+func (c *Controller) audit(ctx context.Context, p store.Project, pr int, sha, by, refusal string) error {
+	target := fmt.Sprintf("%s pr=%d sha=%s by=%s", p.Name, pr, sha, by)
+	if refusal != "" {
+		target += " refused: " + refusal
+	}
+	ip, _ := ctx.Value(ipKey{}).(string)
+	return c.Store.Audit(store.AuditEntry{TeamID: p.TeamID, Actor: by, Action: "previews:approve", Target: target, IP: ip})
+}
+
+// lifetime is Run's context, so a build an API approval starts outlives the
+// request; before Run, ctx without its cancellation.
+func (c *Controller) lifetime(ctx context.Context) context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.runCtx != nil {
+		return c.runCtx
+	}
+	return context.WithoutCancel(ctx)
+}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
@@ -106,4 +107,127 @@ func TestGitHubPreviewFlow(t *testing.T) {
 	if len(gh.Calls("POST", "/app/installations/7/access_tokens")) == 0 {
 		t.Fatal("no installation token minted")
 	}
+}
+
+// sendHook delivers a signed webhook of kind event to serve.
+func sendHook(t *testing.T, h harness, gh *githubtest.Server, event, delivery string, payload any) {
+	t.Helper()
+	body, _ := json.Marshal(payload)
+	req, _ := http.NewRequest("POST", h.api+"/api/github/webhook", bytes.NewReader(body))
+	req.Header.Set("X-GitHub-Event", event)
+	req.Header.Set("X-GitHub-Delivery", delivery)
+	req.Header.Set("X-Hub-Signature-256", gh.Sign(body))
+	req.Header.Set("X-GitHub-Hook-Installation-Target-Type", "integration")
+	req.Header.Set("X-GitHub-Hook-Installation-Target-ID", strconv.FormatInt(gh.AppID, 10))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("webhook: %s", resp.Status)
+	}
+}
+
+// A fork PR webhook builds nothing until a maintainer approves its head
+// through the API; then the PR host serves the fork's code (fetched as
+// refs/pull/9/head from the base repo) without the project's preview env.
+func TestForkPreviewFlow(t *testing.T) {
+	gh := githubtest.New(t)
+	r := gh.AddRepo("acme", project, 42, 7)
+	src := repo(t, "app")
+	head := featBranch(t, src)
+	bare := filepath.Join(t.TempDir(), project+".git")
+	git(t, "", "clone", "-q", "--bare", src, bare)
+	// The fork's commit lives only under the PR ref, on no branch of the base.
+	git(t, bare, "update-ref", "refs/pull/9/head", head)
+	git(t, bare, "update-ref", "-d", "refs/heads/feat")
+	gh.ServeGit(r, bare)
+	gh.OpenPR(r, github.Pull{Number: 9, HeadSHA: head, HeadRef: "main", HeadRepoID: 99, BaseRepoID: 42, Fork: true, User: "outsider"})
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gh.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	var d *deploy.Deployer
+	h, out, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
+		o.GitHubAPI, o.GitCAFile = gh.Client(), ca
+	}, func(x *deploy.Deployer) { d = x })
+	t.Cleanup(func() { _ = stopServe() })
+	h.token = strings.Split(out.String(), "\n")[1]
+	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
+	p, err := d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: project, RepoURL: gh.URL + "/acme/" + project + ".git", Branch: "main", Port: 3000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanup(t, dir, p.ID) })
+	t.Cleanup(func() { _ = stopServe() })
+	if _, err := d.Store.LinkRepo(store.DefaultTeam, p.ID, r, true); err != nil {
+		t.Fatal(err)
+	}
+	h.call(t, "PUT", "/api/projects/"+project+"/env/VERSION?environment=preview", map[string]string{"value": "previewleak42"}, nil)
+
+	sendHook(t, h, gh, "pull_request", "0b5c2f9e-2222-4222-8333-444455556666", map[string]any{
+		"action": "opened", "number": 9,
+		"pull_request": map[string]any{
+			"head": map[string]any{"ref": "main", "sha": head, "repo": map[string]any{"id": 99, "full_name": "outsider/" + project}},
+			"base": map[string]any{"ref": "main", "repo": map[string]any{"id": 42, "full_name": "acme/" + project}},
+		},
+		"installation": map[string]any{"id": 7},
+		"repository":   map[string]any{"id": 42, "full_name": "acme/" + project},
+		"sender":       map[string]any{"login": "outsider"},
+	})
+	deadline := time.Now().Add(time.Minute)
+	for runs := gh.CheckRuns(r); len(runs) == 0 || runs[0].Conclusion != "action_required"; runs = gh.CheckRuns(r) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no approval check run: %+v", runs)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if deps, _ := d.Store.ListDeploys(p.ID, 10); len(deps) != 0 {
+		t.Fatalf("fork PR deployed before approval: %+v", deps)
+	}
+
+	var approved struct{ SHA string }
+	h.call(t, "POST", "/api/projects/"+project+"/previews/9/approve", map[string]string{}, &approved)
+	if approved.SHA != head {
+		t.Fatalf("approved %q, want %s", approved.SHA, head)
+	}
+	label, err := deploy.PRLabel(project, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prHost := deploy.PreviewHost(label, "localtest")
+	deadline = time.Now().Add(5 * time.Minute)
+	for {
+		runs := gh.CheckRuns(r)
+		if len(runs) == 2 && runs[1].Status == "completed" {
+			last := runs[1]
+			if last.Conclusion != "success" || last.DetailsURL != "https://"+prHost || last.HeadSHA != head {
+				t.Fatalf("check run = %+v", last)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no completed build check run: %+v", runs)
+		}
+		time.Sleep(time.Second)
+	}
+	// The fork's code, and VERSION from the preview env is not set in it.
+	if code, got := h.getHost(t, prHost); code != 200 || got != "feat version=undefined" {
+		t.Fatalf("PR host = %d %q", code, got)
+	}
+	if code, _ := h.getHost(t, deploy.PreviewHost(mustLabel(t, "main"), "localtest")); code == 200 {
+		t.Fatal("fork PR from main claimed the main branch host")
+	}
+}
+
+func mustLabel(t *testing.T, branch string) string {
+	t.Helper()
+	l, err := deploy.PreviewLabel(project, branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
 }

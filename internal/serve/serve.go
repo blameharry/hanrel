@@ -178,7 +178,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		close(ctrlDone)
 	}()
 	apiSrv := api.New(d, rt)
-	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue = gh, o.GitHubPoll, ctrl.Enqueue
+	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve
 	apiLn := o.APIListener
 	if apiLn == nil {
 		if apiLn, err = net.Listen("tcp", o.APIAddr); err != nil {

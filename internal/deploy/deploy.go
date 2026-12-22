@@ -317,8 +317,12 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	case p.GitHubRepoID != 0 && shaRe.MatchString(dep.Ref):
 		want = dep.Ref // a deploy from GitHub names its commit; build exactly that
 	}
+	fetch := ""
+	if s.pv.Fork {
+		fetch = dep.Ref // refs/pull/<n>/head of the base repo, from PreparePreview
+	}
 	res, err := d.Builder.Build(bctx, build.Request{
-		RepoURL: p.RepoURL, Ref: dep.Ref, GitToken: tok, WantCommit: want, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
+		RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
 		Scope: s.scope(dep), Log: w,
 	})
