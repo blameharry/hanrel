@@ -20,6 +20,34 @@ func stages(df string) []string {
 	return out
 }
 
+// cutBunStage checks the bun stage (present only for bun: the release zip
+// checked against both recorded sha256 values, copied into every node stage
+// that runs bun) and returns df without it.
+func cutBunStage(t *testing.T, df string, pm PM) string {
+	t.Helper()
+	st := stages(df)
+	has := len(st) > 1 && strings.HasPrefix(st[1], "FROM "+alpineImage+" AS bun\n")
+	if has != (pm == PMBun) {
+		t.Fatalf("bun stage present = %v for %s:\n%s", has, pm, df)
+	}
+	if !has {
+		if strings.Contains(df, "bun@") || strings.Contains(df, "--from=bun") {
+			t.Errorf("%s render installs bun:\n%s", pm, df)
+		}
+		return df
+	}
+	for _, want := range []string{"sha256sum -c", bunSHA256["amd64"], bunSHA256["arm64"], "releases/download/bun-v" + bunVersion + "/"} {
+		if !strings.Contains(st[1], want) {
+			t.Errorf("bun stage lacks %q:\n%s", want, st[1])
+		}
+	}
+	rest := st[0] + strings.Join(st[2:], "")
+	if strings.Contains(rest, "npm install -g") || !strings.Contains(rest, "COPY --from=bun /bun /usr/local/bin/bun\n") {
+		t.Errorf("bun not copied from the checked stage:\n%s", rest)
+	}
+	return rest
+}
+
 // runs joins backslash continued lines and returns every RUN instruction.
 func runs(df string) []string {
 	var out []string
@@ -40,7 +68,10 @@ func TestNextTemplateRender(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			df := string(b)
+			df := cutBunStage(t, string(b), pm)
+			if pm == PMBun && strings.Count(df, "COPY --from=bun ") != 2 {
+				t.Errorf("bun not copied into both the deps and build stages:\n%s", df)
+			}
 			froms := 0
 			for _, l := range strings.Split(df, "\n") {
 				if f, ok := strings.CutPrefix(l, "FROM "); ok {
@@ -243,7 +274,7 @@ func TestStaticTemplateRender(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			df := string(b)
+			df := cutBunStage(t, string(b), pm)
 			st := stages(df)
 			if len(st) != 3 || !strings.HasPrefix(st[1], "FROM "+nodeImage+" AS build\n") {
 				t.Fatalf("want a node build stage then nginx:\n%s", df)

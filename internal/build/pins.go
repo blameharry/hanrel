@@ -27,6 +27,17 @@ const nginxImage = "nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b768
 // (1.5.0 was three days old), the same age floor railpack's mise uses.
 const bunVersion = "1.4.5"
 
+// bunSHA256 is bun's SHASUMS256.txt for bunVersion, by TARGETARCH: the glibc
+// release zips the templates download (x64 baseline also runs on CPUs
+// without AVX2). Bump with bunVersion.
+var bunSHA256 = map[string]string{
+	"amd64": "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463", // bun-linux-x64-baseline.zip
+	"arm64": "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84", // bun-linux-aarch64.zip
+}
+
+// alpineImage fetches and checks the bun binary (wget, unzip, sha256sum).
+const alpineImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+
 // plannerDockerfile builds the image railpack prepare runs in.
 //
 //go:embed planner/Dockerfile

@@ -49,7 +49,10 @@ var pmPlans = map[PM]pmPlan{
 	// node_modules linker: the run stage copies node_modules, and PnP keeps
 	// packages in the global cache, which is a cache mount, not a layer.
 	PMYarnBerry: {cacheTarget: "/root/.yarn/berry/cache", corepack: true, env: " YARN_NODE_LINKER=node-modules YARN_ENABLE_GLOBAL_CACHE=true", setup: "corepack enable", install: [2]string{"corepack enable && yarn install --immutable", "corepack enable && yarn install"}},
-	PMBun:       {cacheTarget: "/root/.bun/install/cache", setup: "npm install -g bun@" + bunVersion, install: [2]string{"npm install -g bun@" + bunVersion + " && bun install --frozen-lockfile", "npm install -g bun@" + bunVersion + " && bun install"}},
+	// bun comes from its GitHub release zip, checked against bunSHA256 in a
+	// separate stage (the "bun" template); pnpm and yarn come through
+	// corepack, which verifies the npm registry signatures itself.
+	PMBun: {cacheTarget: "/root/.bun/install/cache", install: [2]string{"bun install --frozen-lockfile", "bun install"}},
 }
 
 // renderDockerfile renders the template for d. secretKeys are sorted env keys (validated).
@@ -97,6 +100,7 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 		"Image": nodeImage, "CacheKey": cacheKey, "PM": d.PM, "CacheTarget": p.cacheTarget,
 		"Corepack": p.corepack, "PMEnv": p.env, "Install": install, "Setup": p.setup,
 		"BuildCmd": buildCmd, "Secrets": secretKeys, "Build": d.Build, "Nginx": nginxImage,
+		"Bun": d.PM == PMBun, "Alpine": alpineImage, "BunVersion": bunVersion, "BunAMD64": bunSHA256["amd64"], "BunARM64": bunSHA256["arm64"],
 	})
 	return buf.Bytes(), err
 }

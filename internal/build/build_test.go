@@ -699,3 +699,23 @@ func TestRailpackCacheKeyIsolatesInstallLayer(t *testing.T) {
 		t.Errorf("a second cache key reused the first key's install layer:\n%s", log)
 	}
 }
+
+// TestDetectBuildBun: a bun project gets bun from its GitHub release,
+// checked against the sha256 in pins.go, and builds with it.
+func TestDetectBuildBun(t *testing.T) {
+	dir, _ := repo(t, map[string][]byte{
+		"package.json": []byte(`{"name":"fixture-bun","private":true,"type":"module","packageManager":"bun@1.4.5","scripts":{"build":"vite build"},"devDependencies":{"vite":"8.4.2"}}`),
+		"index.html":   []byte("<!doctype html><title>bun</title><p>hello bun</p>\n"),
+	})
+	img := tag(t)
+	log, err := buildStatic(t, dir, img, "t-"+randHex(t), nil)
+	if err != nil {
+		t.Fatalf("Build: %v\n%s", err, log)
+	}
+	if !strings.Contains(log, "hanrel: detected static (bun)") {
+		t.Errorf("not detected as a bun static build:\n%s", log)
+	}
+	if code, body := serveStatic(t, img)("/"); code != 200 || !strings.Contains(body, "hello bun") {
+		t.Fatalf("GET /: %d %s", code, body)
+	}
+}

@@ -27,6 +27,14 @@ func TestPinsAreDigests(t *testing.T) {
 	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(bunVersion) {
 		t.Errorf("bunVersion = %q, want x.y.z", bunVersion)
 	}
+	if !digest.MatchString(alpineImage) {
+		t.Errorf("alpineImage = %q, want a ref pinned by digest", alpineImage)
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(bunSHA256[arch]) {
+			t.Errorf("bunSHA256[%s] = %q, want a sha256", arch, bunSHA256[arch])
+		}
+	}
 	if !strings.HasPrefix(railpackFrontend, "ghcr.io/railwayapp/railpack-frontend:"+RailpackVersion+"@") {
 		t.Errorf("frontend %q does not match RailpackVersion %s", railpackFrontend, RailpackVersion)
 	}

@@ -104,7 +104,7 @@ A repo without a Dockerfile still deploys. hanrel picks the first path that fits
 4. Railpack, for everything else it can plan.
 5. Otherwise the build fails with a message saying to add a Dockerfile.
 
-The package manager comes from `packageManager` in `package.json`, else the lockfile (pnpm, yarn, bun, npm), else npm. With the lockfile present the install is frozen (`npm ci`, `--frozen-lockfile`, `--immutable`); without it, a plain install.
+The package manager comes from `packageManager` in `package.json`, else the lockfile (pnpm, yarn, bun, npm), else npm. With the lockfile present the install is frozen (`npm ci`, `--frozen-lockfile`, `--immutable`); without it, a plain install. bun is hanrel's pinned version from its GitHub release, checked against a recorded sha256; pnpm and yarn come through Node's corepack, which checks the npm registry signatures.
 
 Next.js notes:
 
