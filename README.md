@@ -198,6 +198,15 @@ Once a project is linked to its GitHub repo (`hanrel github link`), pushes deplo
 
 Preview hosts live under `--preview-domain` (default: the base domain). `hanrel previews list NAME` (`GET /api/projects/{name}/previews`, `previews:read`) shows each preview's label, host, state, open pull requests, head commit and last push; never env.
 
+### Teardown and limits
+
+- Deleting a branch tears its preview down: the branch and per-push URLs stop answering (404), its containers are stopped and its images removed. The preview's state becomes `closed`; pushing the branch again (even at the same commit) builds it as an active preview.
+- Closing a pull request tears its preview down and edits its comment to `Preview removed (PR closed).` For a same repo PR that is the branch preview, unless another open PR still comes from the branch; the next push to the branch rebuilds it. A fork PR's preview is always torn down.
+- A build running when its preview is torn down is cancelled; if it finishes anyway its result is discarded (no route, no container, image removed) and the deploy fails with `preview closed`.
+- Uninstalling the GitHub App, or removing a repo from the installation, tears down every preview of the affected projects and unlinks them (production keeps running). Suspending the installation stops builds and token use for its projects until it is unsuspended.
+- At most 10 previews per project are live. When a preview goes live and the project has more, the one with the oldest push is stopped (state `stopped`: containers and routes gone, images and the row kept). An hourly pass also stops previews with no push for 7 days. A push to a stopped preview rebuilds it; a rollback does not revive it.
+- A branch or PR host stays claimed by its preview after teardown, so no other branch can take it over.
+
 ## Fork pull requests
 
 Anyone on GitHub can open a pull request from a fork, so hanrel never builds fork code on its own:

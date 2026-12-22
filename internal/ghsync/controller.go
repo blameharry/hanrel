@@ -38,8 +38,8 @@ type Controller struct {
 	// comments; it must equal Deployer.PreviewDomainName().
 	PreviewDomain string
 	MaxBuilds     int           // concurrent preview builds box wide; 0 means 2
-	MaxLive       int           // live previews per project (Task 12)
-	IdleStop      time.Duration // idle preview stop (Task 12)
+	MaxLive       int           // live previews per project; 0 means 10
+	IdleStop      time.Duration // previews with no push for this long are stopped; 0 means 7 days
 
 	initOnce sync.Once
 	queue    chan github.Event
@@ -51,6 +51,7 @@ type Controller struct {
 	pending map[string]*job          // the queued, not yet started job of a slot key
 
 	commentMu sync.Mutex
+	limitMu   sync.Mutex      // MaxLive enforcement
 	forkMu    sync.Mutex      // fork preview approval state, see Approve
 	runCtx    context.Context // Run's context, under mu
 	wg        sync.WaitGroup
@@ -104,10 +105,14 @@ func (c *Controller) Run(ctx context.Context) {
 	c.runCtx = ctx
 	c.mu.Unlock()
 	defer c.wg.Wait()
+	idle := time.NewTicker(idleEvery)
+	defer idle.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-idle.C:
+			c.stopIdle(ctx)
 		case ev := <-c.queue:
 			if err := c.Handle(ctx, ev); err != nil {
 				slog.Warn("github event", "kind", ev.Kind, "delivery", ev.Delivery, "repo", ev.Repo, "err", err)
@@ -126,7 +131,7 @@ func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 		} else if err != nil {
 			return err
 		}
-		return nil // teardown and suspension come with Task 12
+		return c.installation(ctx, ev)
 	}
 	// The receiver checked this already; Handle checks again for events that
 	// come from elsewhere (reconcile). A repo whose installation is unbound,
@@ -148,19 +153,24 @@ func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 	case github.EventPROpen:
 		return c.prOpen(ctx, p, ev)
 	case github.EventPRClosed:
-		return c.prClosed(p, ev)
+		return c.prClosed(ctx, p, ev)
+	case github.EventBranchDeleted:
+		return c.branchDeleted(ctx, p, ev)
 	case github.EventApprove:
 		return c.approveEvent(ctx, p, ev)
 	case github.EventRerun:
 		return c.rerun(ctx, p, ev)
 	}
-	return nil // branch_deleted and preview teardown: Task 12
+	return nil
 }
 
 // Token is Deployer.Tokens: a contents:read token for p's repo, minted from
 // the installation stored on the project (never one named by an event). Its
 // errors never contain a token.
 func (c *Controller) Token(ctx context.Context, p store.Project) (string, error) {
+	if off, err := c.Store.InstallationSuspended(p.InstallationID); err != nil || off {
+		return "", errors.Join(errors.New("installation token: installation suspended or unbound"), err)
+	}
 	gh, err := c.client()
 	if err != nil {
 		return "", err
@@ -317,25 +327,6 @@ func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Even
 	return c.comment(ctx, gh, p, pv.ID, ev.PR)
 }
 
-// prClosed marks a PR closed on its preview, so builds stop editing its
-// comment (a reopen resumes it). Teardown comes with Task 12.
-func (c *Controller) prClosed(p store.Project, ev github.Event) error {
-	if ev.PR <= 0 {
-		return nil
-	}
-	pv, err := c.Store.PreviewByBranch(p.ID, ev.HeadRef)
-	if ev.Fork {
-		pv, err = c.Store.PreviewByPR(p.ID, ev.PR, true)
-	}
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return c.Store.ClosePreviewPR(pv.ID, ev.PR)
-}
-
 // ensureCheck creates the missing check run of pv's head from its newest
 // deploy's state.
 func (c *Controller) ensureCheck(ctx context.Context, gh *github.Client, p store.Project, pv store.Preview) error {
@@ -419,6 +410,10 @@ func (c *Controller) run(ctx context.Context, j *job, lock chan struct{}) {
 	dep, err := c.Deployer.Execute(ctx, j.dep)
 	if err != nil {
 		slog.Warn("github deploy failed", "project", j.p.Name, "deploy", dep.ID, "err", err)
+	} else if j.preview {
+		if err := c.limit(ctx, j.p); err != nil {
+			slog.Warn("live preview limit", "project", j.p.Name, "err", err)
+		}
 	}
 	if j.preview {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportWithin)

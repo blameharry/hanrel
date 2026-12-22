@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -294,5 +295,150 @@ func TestPreviewHostTakenFails(t *testing.T) {
 	}
 	if _, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "x"}, SHA: "main"}); err == nil {
 		t.Fatal("a preview needs a commit SHA")
+	}
+}
+
+// Stopping a preview unroutes it and stops its containers, keeping its
+// images; a rollback cannot revive it, a push does. Teardown then removes
+// the images. Production and the other preview are untouched throughout.
+func TestStopAndTeardownPreview(t *testing.T) {
+	e := setup(t)
+	prod := deployOK(t, e)
+	other := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "other"}, SHA: sha("c")})
+	pd := PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")}
+	d1 := previewOK(t, e, pd)
+	pd.SHA = sha("b")
+	d2 := previewOK(t, e, pd)
+	branch := PreviewHost(must(PreviewLabel("app", "feat")), "example.test")
+	push1 := PreviewHost(must(DeployLabel("app", d1.ID)), "example.test")
+	push2 := PreviewHost(must(DeployLabel("app", d2.ID)), "example.test")
+	untouched := func() {
+		t.Helper()
+		if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+			t.Fatalf("production host serves %q", got)
+		}
+		if got := served(t, e.d.Router, PreviewHost(must(PreviewLabel("app", "other")), "example.test")); got != containerName(other) {
+			t.Fatalf("other preview serves %q", got)
+		}
+	}
+	gone := func() {
+		t.Helper()
+		for _, h := range []string{branch, push1, push2} {
+			if code, _ := fetch(e.d.Router, h); code != http.StatusNotFound {
+				t.Fatalf("%s answers %d", h, code)
+			}
+			if e.d.Router.Has(h) {
+				t.Fatalf("%s still routed", h)
+			}
+		}
+		for _, id := range e.r.Running() {
+			if id == d1.ContainerID || id == d2.ContainerID {
+				t.Fatalf("container %s still running", id)
+			}
+		}
+		if _, err := e.d.Store.Route(must(DeployLabel("app", d2.ID))); err == nil {
+			t.Fatal("per-push claim kept")
+		}
+	}
+
+	if err := e.d.StopPreview(context.Background(), d2.PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	gone()
+	untouched()
+	pv, _ := e.d.Store.PreviewByID(d2.PreviewID)
+	if pv.State != "stopped" || len(e.r.RemovedImages()) != 0 {
+		t.Fatalf("state %q, removed %v", pv.State, e.r.RemovedImages())
+	}
+	if status(t, e, d2.ID).Image == "" {
+		t.Fatal("stop dropped the image")
+	}
+	if _, err := e.d.Rollback(context.Background(), d2.ID); err == nil || !strings.Contains(err.Error(), "preview stopped") {
+		t.Fatalf("rollback of a stopped preview: %v", err)
+	}
+	gone()
+
+	pd.SHA = sha("d")
+	d3 := previewOK(t, e, pd)
+	if got := served(t, e.d.Router, branch); got != containerName(d3) {
+		t.Fatalf("pushed stopped preview serves %q", got)
+	}
+
+	if err := e.d.TeardownPreview(context.Background(), d3.PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	gone()
+	untouched()
+	if code, _ := fetch(e.d.Router, PreviewHost(must(DeployLabel("app", d3.ID)), "example.test")); code != http.StatusNotFound {
+		t.Fatalf("newest per-push host answers %d", code)
+	}
+	pv, _ = e.d.Store.PreviewByID(d3.PreviewID)
+	removed := e.r.RemovedImages()
+	if pv.State != "closed" || !slices.Contains(removed, d3.Image) || !slices.Contains(removed, d2.Image) || slices.Contains(removed, other.Image) || slices.Contains(removed, prod.Image) {
+		t.Fatalf("state %q, removed %v", pv.State, removed)
+	}
+	if _, err := e.d.Store.Route(pv.Label); err != nil {
+		t.Fatalf("branch host claim dropped: %v", err)
+	}
+}
+
+// Review focus 5, deploy side: a teardown cancels the running build; the
+// deploy fails with "preview closed" and nothing is left behind.
+func TestTeardownCancelsBuild(t *testing.T) {
+	e := setup(t)
+	e.b.Block = make(chan struct{})
+	dep, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errc := make(chan error, 1)
+	go func() { _, err := e.d.Execute(context.Background(), dep); errc <- err }()
+	for deadline := time.Now().Add(5 * time.Second); len(e.b.Requests()) == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("build never started")
+		}
+	}
+	if err := e.d.TeardownPreview(context.Background(), dep.PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errc; err == nil || !strings.Contains(err.Error(), "preview closed") {
+		t.Fatalf("execute: %v", err)
+	}
+	if got := status(t, e, dep.ID); got.Status != "failed" || !strings.Contains(got.Error, "preview closed") || got.Image != "" {
+		t.Fatalf("deploy = %+v", got)
+	}
+	if len(e.r.Specs()) != 0 || e.d.Router.Has(PreviewHost(must(PreviewLabel("app", "feat")), "example.test")) {
+		t.Fatal("a container ran or a host was routed")
+	}
+}
+
+// A crash after a teardown's state change but before its cleanup (and a
+// release that went live just before it): Restore never routes the closed
+// preview and finishes the cleanup.
+func TestRestoreSkipsClosedPreview(t *testing.T) {
+	e := setup(t)
+	prod := deployOK(t, e)
+	d1 := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
+	if err := e.d.Store.RetirePreview(d1.PreviewID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Store.PromoteDeploy(d1.ID, ""); err != nil { // the racing release
+		t.Fatal(err)
+	}
+	e.d.Router = proxy.NewRouter()
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if code, _ := fetch(e.d.Router, PreviewHost(must(PreviewLabel("app", "feat")), "example.test")); code != http.StatusNotFound {
+		t.Fatalf("closed preview answers %d", code)
+	}
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production host serves %q", got)
+	}
+	if running := e.r.Running(); len(running) != 1 || running[0] != prod.ContainerID {
+		t.Fatalf("running = %v", running)
+	}
+	if got := status(t, e, d1.ID); got.Status != "superseded" || got.Image != "" || !slices.Contains(e.r.RemovedImages(), d1.Image) {
+		t.Fatalf("deploy = %+v, removed %v", got, e.r.RemovedImages())
 	}
 }

@@ -79,6 +79,7 @@ type Deployer struct {
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
+	builds map[string]context.CancelFunc // by preview ID: the deploy holding its slot
 	drains sync.WaitGroup
 	closed bool // set by WaitDrains; later releases stop old containers at once
 }
@@ -261,6 +262,16 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	}
 	p := s.p
 	defer d.lock(s.lockKey())()
+	if s.pv.ID != "" {
+		// Registered before the state is read, so a stop or teardown either
+		// sees this deploy to cancel it or this deploy sees its state.
+		var done func()
+		ctx, done = d.track(ctx, s.pv.ID)
+		defer done()
+		if err := d.active(s); err != nil {
+			return d.fail(dep, "deploy", err, nil)
+		}
+	}
 	vals, err := d.SecretValues(dep)
 	if err != nil {
 		return d.fail(dep, "env", err, nil)
@@ -283,6 +294,13 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 			vals = append(slices.Clip(vals), []byte(tok), []byte(base64.StdEncoding.EncodeToString([]byte("x-access-token:"+tok))))
 		}
 		res, err := d.build(ctx, s, dep, tok, vals)
+		if aerr := d.active(s); aerr != nil {
+			// Stopped or torn down during the build: the result is discarded.
+			// The image stays recorded on the failed deploy, so the teardown
+			// waiting for this slot removes it.
+			dep.Image = res.Image
+			return d.fail(dep, "deploy", aerr, vals)
+		}
 		if err != nil {
 			return d.fail(dep, "build", err, vals)
 		}
@@ -669,6 +687,11 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 		return err
 	}
 	defer d.lock(s.lockKey())()
+	if s.pv.ID != "" && s.pv.State != "active" {
+		// A crash between a stop or teardown and its cleanup: finish it,
+		// never route the preview again.
+		return d.shutdown(ctx, s)
+	}
 	vals, err := d.SecretValues(x)
 	if err != nil {
 		return err

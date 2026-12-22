@@ -80,7 +80,7 @@ func TestPreviewCRUD(t *testing.T) {
 	pv.HeadSHA, pv.State, pv.CheckRunID = "abc", "stopped", 9
 	require(t, s.UpdatePreview(pv) == nil, "update")
 	got, _ = s.PreviewByBranch(p.ID, "feat")
-	require(t, got.HeadSHA == "abc" && got.State == "stopped" && got.CheckRunID == 9, "updated: %+v", got)
+	require(t, got.HeadSHA == "abc" && got.State == "active" && got.CheckRunID == 9, "updated (state untouched): %+v", got)
 
 	// Production and the preview have separate live deploys.
 	prod, _ := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main"})
@@ -159,4 +159,49 @@ func TestPreviewPRs(t *testing.T) {
 	require(t, err == nil && x == PreviewPR{5, 900, true}, "reopen keeps the comment: %+v %v", x, err)
 	_, err = s.OpenPreviewPR(pv.ID, 0)
 	require(t, err != nil, "PR 0 must fail")
+}
+
+// RetirePreview retires the live deploy and the per-push claims of one
+// preview only; the branch host claim stays, closed is never downgraded.
+func TestRetirePreview(t *testing.T) {
+	s, _ := open(t)
+	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
+	a, _ := s.EnsurePreview(Preview{ProjectID: p.ID, Branch: "a", Label: "web-git-a"})
+	b, _ := s.EnsurePreview(Preview{ProjectID: p.ID, Branch: "b", Label: "web-git-b"})
+	prod, _ := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main"})
+	da, _ := s.CreateDeploy(Deploy{ProjectID: p.ID, PreviewID: a.ID, Ref: "a"})
+	db, _ := s.CreateDeploy(Deploy{ProjectID: p.ID, PreviewID: b.ID, Ref: "b"})
+	for _, d := range []Deploy{prod, da, db} {
+		require(t, s.PromoteDeploy(d.ID, "") == nil, "promote")
+	}
+	require(t, s.ClaimRoute(Route{Host: "web-dpl-a", ProjectID: p.ID, PreviewID: a.ID, DeployID: da.ID}) == nil, "claim a")
+	require(t, s.ClaimRoute(Route{Host: "web-dpl-b", ProjectID: p.ID, PreviewID: b.ID, DeployID: db.ID}) == nil, "claim b")
+
+	require(t, s.RetirePreview(a.ID, "closed") == nil, "retire")
+	got, _ := s.PreviewByID(a.ID)
+	require(t, got.State == "closed", "state %q", got.State)
+	_, err := s.LivePreviewDeploy(a.ID)
+	require(t, errors.Is(err, ErrNotFound), "a still live: %v", err)
+	_, err = s.Route("web-dpl-a")
+	require(t, errors.Is(err, ErrNotFound), "a per-push claim kept: %v", err)
+	r, err := s.Route("web-git-a")
+	require(t, err == nil && r.PreviewID == a.ID, "branch claim dropped: %+v %v", r, err)
+	_, err = s.EnsurePreview(Preview{ProjectID: p.ID, Branch: "other", Label: "web-git-a"})
+	require(t, errors.Is(err, ErrHostTaken), "closed preview's host taken by another: %v", err)
+	if _, err := s.LivePreviewDeploy(b.ID); err != nil {
+		t.Fatalf("other preview touched: %v", err)
+	}
+	if _, err := s.LiveDeploy(p.ID); err != nil {
+		t.Fatalf("production touched: %v", err)
+	}
+	_, err = s.Route("web-dpl-b")
+	require(t, err == nil, "other preview's claim dropped: %v", err)
+
+	require(t, s.RetirePreview(a.ID, "stopped") == nil, "stop closed")
+	got, _ = s.PreviewByID(a.ID)
+	require(t, got.State == "closed", "closed downgraded to %q", got.State)
+	require(t, s.ActivatePreview(a.ID) == nil, "activate")
+	got, _ = s.PreviewByID(a.ID)
+	require(t, got.State == "active", "activated: %q", got.State)
+	require(t, s.RetirePreview(a.ID, "gone") != nil, "bad state accepted")
 }

@@ -192,6 +192,12 @@ func (c *Controller) commentBody(p store.Project, pv store.Preview) string {
 			status = "Building"
 		}
 	}
+	switch pv.State {
+	case "stopped":
+		status = "Stopped (idle or over the live preview limit); a push rebuilds it"
+	case "closed":
+		status = "Removed; a push rebuilds it"
+	}
 	if pv.Fork && pv.ApprovedSHA != pv.HeadSHA {
 		status = "Waiting for a maintainer to approve " + mdEscape(pv.HeadSHA) + " (hanrel previews approve " + p.Name + " " + strconv.Itoa(pv.PR) + ")"
 	}

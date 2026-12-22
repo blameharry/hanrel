@@ -152,6 +152,25 @@ func (s *Store) ProjectByRepo(repoID int64) (Project, error) {
 	return p, notFound(err)
 }
 
+// InstallationProjects returns the projects linked through installation id
+// that belong to the team it is bound to (an unbound installation has none).
+func (s *Store) InstallationProjects(id int64) ([]Project, error) {
+	return s.projects(`WHERE installation_id = ? AND team_id = (SELECT team_id FROM github_installations WHERE id = ?) ORDER BY name`, id, id)
+}
+
+// UnlinkProject drops project id's link to its GitHub repo.
+func (s *Store) UnlinkProject(id string) error {
+	return mustAffect(s.db.Exec(`UPDATE projects SET github_repo_id = 0, github_repo = '', installation_id = 0 WHERE id = ?`, id))
+}
+
+// InstallationSuspended reports whether installation id is suspended; an
+// unknown installation is ErrNotFound.
+func (s *Store) InstallationSuspended(id int64) (bool, error) {
+	var on bool
+	err := s.db.QueryRow(`SELECT suspended FROM github_installations WHERE id = ?`, id).Scan(&on)
+	return on, notFound(err)
+}
+
 // SetInstallationSuspended records an installation suspended or not.
 func (s *Store) SetInstallationSuspended(id int64, on bool) error {
 	return mustAffect(s.db.Exec(`UPDATE github_installations SET suspended = ? WHERE id = ?`, on, id))

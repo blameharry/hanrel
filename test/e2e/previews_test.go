@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -237,4 +238,92 @@ func mustLabel(t *testing.T, branch string) string {
 		t.Fatal(err)
 	}
 	return l
+}
+
+// A live branch preview, then a signed push with deleted: true: the branch
+// host answers 404 from the proxy and no container of the deploy exists.
+func TestTeardownFlow(t *testing.T) {
+	gh := githubtest.New(t)
+	r := gh.AddRepo("acme", project, 42, 7)
+	src := repo(t, "app")
+	head := featBranch(t, src)
+	bare := filepath.Join(t.TempDir(), project+".git")
+	git(t, "", "clone", "-q", "--bare", src, bare)
+	gh.ServeGit(r, bare)
+	gh.SetBranch(r, "feat", head)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gh.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	var d *deploy.Deployer
+	h, out, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
+		o.GitHubAPI, o.GitCAFile = gh.Client(), ca
+	}, func(x *deploy.Deployer) { d = x })
+	t.Cleanup(func() { _ = stopServe() })
+	h.token = strings.Split(out.String(), "\n")[1]
+	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
+	p, err := d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: project, RepoURL: gh.URL + "/acme/" + project + ".git", Branch: "main", Port: 3000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanup(t, dir, p.ID) })
+	t.Cleanup(func() { _ = stopServe() })
+	if _, err := d.Store.LinkRepo(store.DefaultTeam, p.ID, r, true); err != nil {
+		t.Fatal(err)
+	}
+	hook := func(delivery string, extra map[string]any) {
+		payload := map[string]any{
+			"ref": "refs/heads/feat", "after": head,
+			"installation": map[string]any{"id": 7},
+			"repository":   map[string]any{"id": 42, "full_name": "acme/" + project},
+			"sender":       map[string]any{"login": "dev"},
+		}
+		for k, v := range extra {
+			payload[k] = v
+		}
+		sendHook(t, h, gh, "push", delivery, payload)
+	}
+	hook("0b5c2f9e-3333-4222-8333-444455556666", nil)
+
+	branchHost := deploy.PreviewHost(mustLabel(t, "feat"), "localtest")
+	deadline := time.Now().Add(5 * time.Minute)
+	for code, _ := h.getHost(t, branchHost); code != 200; code, _ = h.getHost(t, branchHost) {
+		if time.Now().After(deadline) {
+			t.Fatalf("branch host never served: %+v", gh.CheckRuns(r))
+		}
+		time.Sleep(time.Second)
+	}
+	pv, err := d.Store.PreviewByBranch(p.ID, "feat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := d.Store.LivePreviewDeploy(pv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gh.DeleteBranch(r, "feat")
+	hook("0b5c2f9e-4444-4222-8333-444455556666", map[string]any{"deleted": true, "after": strings.Repeat("0", 40)})
+	deadline = time.Now().Add(time.Minute)
+	for code, _ := h.getHost(t, branchHost); code != http.StatusNotFound; code, _ = h.getHost(t, branchHost) {
+		if time.Now().After(deadline) {
+			t.Fatalf("branch host still answers %d", code)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	// The host is unrouted first; the container stop (up to its 10 s grace) follows.
+	for {
+		ids, err := exec.Command("docker", "ps", "-aq", "--filter", "label=hanrel=1", "--filter", "label=hanrel.deploy="+live.ID).Output() //nolint:gosec // G204: fixed docker binary, no shell, store generated deploy ID
+		if err == nil && strings.TrimSpace(string(ids)) == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("containers of the torn down deploy: %q %v", ids, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if got, _ := d.Store.PreviewByID(pv.ID); got.State != "closed" {
+		t.Fatalf("state %q", got.State)
+	}
 }

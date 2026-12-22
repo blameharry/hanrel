@@ -172,10 +172,49 @@ func (s *Store) ListPreviews(projectID string) ([]Preview, error) {
 }
 
 // UpdatePreview overwrites the mutable fields of preview p.ID. Its project,
-// branch, PR, fork and label never change.
+// branch, PR, fork and label never change, and neither does its state: a
+// stale copy written back must never revive a stopped or closed preview
+// (ActivatePreview and RetirePreview change it).
 func (s *Store) UpdatePreview(p Preview) error {
-	return mustAffect(s.db.Exec(`UPDATE previews SET head_sha = ?, approved_sha = ?, approved_by = ?, check_run_id = ?, comment_id = ?, state = ?, last_push_at = ? WHERE id = ?`,
-		p.HeadSHA, p.ApprovedSHA, p.ApprovedBy, p.CheckRunID, p.CommentID, p.State, p.LastPushAt.UnixNano(), p.ID))
+	return mustAffect(s.db.Exec(`UPDATE previews SET head_sha = ?, approved_sha = ?, approved_by = ?, check_run_id = ?, comment_id = ?, last_push_at = ? WHERE id = ?`,
+		p.HeadSHA, p.ApprovedSHA, p.ApprovedBy, p.CheckRunID, p.CommentID, p.LastPushAt.UnixNano(), p.ID))
+}
+
+// PreviewByID returns a preview in any team. Callers act for the box (the
+// deployer, GitHub events), never for a token.
+func (s *Store) PreviewByID(id string) (Preview, error) {
+	return scanPreview(s.db.QueryRow(`SELECT `+previewCols+` FROM previews v WHERE v.id = ?`, id))
+}
+
+// ActivatePreview makes a preview active again, for a new push.
+func (s *Store) ActivatePreview(id string) error {
+	return mustAffect(s.db.Exec(`UPDATE previews SET state = 'active' WHERE id = ?`, id))
+}
+
+// RetirePreview makes preview id state ("stopped" or "closed"; closed is
+// never downgraded to stopped), retires its live deploy and drops the claims
+// of its per-push hosts, in one transaction. The claim of its branch or PR
+// host stays, so no other preview can ever take that host; production's and
+// other previews' routes are never touched.
+func (s *Store) RetirePreview(id, state string) error {
+	if state != "stopped" && state != "closed" {
+		return fmt.Errorf("retire preview: bad state %q", state)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if _, err := tx.Exec(`UPDATE previews SET state = ? WHERE id = ? AND (state = 'active' OR ? = 'closed')`, state, id, state); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE deploys SET status = 'superseded' WHERE preview_id = ? AND status = 'live'`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM routes WHERE preview_id = ? AND deploy_id != ''`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // LivePreviewDeploy returns the newest live deploy of a preview.
