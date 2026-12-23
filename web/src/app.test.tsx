@@ -1308,3 +1308,29 @@ test('an owner of the box in another team is told where the repair is', async ()
   await screen.findByText(/Switch to the team Acme to see how/)
   expect(screen.queryByText(/ask an owner/)).toBeNull()
 })
+
+test('the first deploy of a new project is shown while the project list does not have it yet', async () => {
+  routes['GET /overview'] = [project]
+  routes['GET /deploys/d_new'] = deploy('d_new', { projectId: 'p_new', status: 'building', builtAt: null, finishedAt: null, ref: 'first' })
+  const seen = new Set<string>()
+  const watch = new MutationObserver(() => document.querySelectorAll('h1').forEach((h) => seen.add(h.textContent!)))
+  watch.observe(document.body, { childList: true, subtree: true })
+  open('/projects/brand-new/deploys/d_new')
+  await screen.findByText('Building the image')
+  watch.disconnect()
+  expect([...seen].join()).not.toContain('not found')
+})
+
+test('losing the last team, and getting one, does not break an open page', async () => {
+  const none = { ...me, teams: [] }
+  const client = makeClient()
+  history.replaceState(null, '', '/projects/web')
+  render(<QueryClientProvider client={client}><App /></QueryClientProvider>)
+  await screen.findByRole('heading', { name: 'web' })
+  for (const [who, heading] of [[none, 'You are not in a team'], [me, 'web']] as const) {
+    routes['GET /me'] = who
+    await act(() => client.invalidateQueries({ queryKey: ['me'] }))
+    await screen.findByRole('heading', { name: heading })
+  }
+  expect(screen.queryByText(/This page broke/)).toBeNull()
+})

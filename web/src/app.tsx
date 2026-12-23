@@ -78,13 +78,13 @@ function Frame({ me }: { me: Me }) {
     scrollTo(0, 0)
     main.current?.focus({ preventScroll: true })
   }, [path])
+  useLeaveGuard()
 
   if (!team) {
     return (
-      <main><Empty title="You are not in a team"><p>Ask an owner to invite {me.user.email}, then open the link they send you.</p><SignOut /></Empty></main>
+      <main><Empty page title="You are not in a team"><p>Ask an owner to invite {me.user.email}, then open the link they send you.</p><SignOut /></Empty></main>
     )
   }
-  useLeaveGuard()
   const choose = (t: Team) => { if (!goOn()) return; setTeam(t.id); redraw((n) => n + 1); go('/') }
   return (
     <>

@@ -3,7 +3,7 @@ import { Link, useLocation } from 'wouter'
 import { call, enc } from '../api.ts'
 import { duration, when } from '../format.ts'
 import { Logs } from '../logs.tsx'
-import { useAction, useOnChange, usePreviews, useOverview, useProject, useRun, useRuns } from '../queries.ts'
+import { useAction, useOnChange, usePreviews, useElsewhere, useProject, useRun, useRuns } from '../queries.ts'
 import { useReachable } from '../reach.ts'
 import type { Environment, Overview, Run, Service } from '../types.ts'
 import { Ago, Button, Empty, Loaded, Problem, Section, Status, useNow, useTitle } from '../ui.tsx'
@@ -64,12 +64,12 @@ export function Runs({ project, service: s }: { project: Overview; service: Serv
 export function RunPage({ name, id }: { name: string; id: string }) {
   const q = useRun(id)
   const { data: project } = useProject(name)
-  const { data: all } = useOverview()
+  const elsewhere = useElsewhere(name, q.data?.projectId)
   useOnChange(q.data?.status, 'runs')
   const s = project?.services.find((x) => x.id === q.data?.serviceId)
   useTitle(`${s?.name ?? 'Run'} · ${name}`)
   // The address names a project, and the run has to be one of its own.
-  if (all && q.data && q.data.projectId !== project?.id) return <Empty page title="Run not found"><p>{name} has no such run.</p><Link className="button" href="/">Go to projects</Link></Empty>
+  if (elsewhere) return <Empty page title="Run not found"><p>{name} has no such run.</p><Link className="button" href="/">Go to projects</Link></Empty>
   return (
     <Loaded q={q}>{(r) => (
       <>

@@ -3,7 +3,7 @@ import { Link } from 'wouter'
 import { enc } from '../api.ts'
 import { commitUrl, duration, running, shortSha, spans } from '../format.ts'
 import { Logs } from '../logs.tsx'
-import { useDeploy, useOnChange, useOverview, useProject } from '../queries.ts'
+import { useDeploy, useOnChange, useElsewhere, useProject } from '../queries.ts'
 import { useReachable } from '../reach.ts'
 import type { Deploy, ServiceType } from '../types.ts'
 import { Ago, Empty, External, Loaded, Problem, Ruler, Section, Status, Tape, useNow, useTitle } from '../ui.tsx'
@@ -13,10 +13,10 @@ import { FunctionList, Napping } from './sleep.tsx'
 export function DeployPage({ name, id }: { name: string; id: string }) {
   const q = useDeploy(id, name)
   const { data: project } = useProject(name)
-  const { data: all } = useOverview()
+  const elsewhere = useElsewhere(name, q.data?.projectId)
   useOnChange(q.data?.status, 'overview', 'deploys')
   useTitle(`${q.data?.ref ?? 'Deploy'} · ${name}`)
-  if (all && q.data && q.data.projectId !== project?.id) return <Empty page title="Deploy not found"><p>{name} has no such deploy.</p><Link className="button" href="/">Go to projects</Link></Empty>
+  if (elsewhere) return <Empty page title="Deploy not found"><p>{name} has no such deploy.</p><Link className="button" href="/">Go to projects</Link></Empty>
   return (
     <Loaded q={q}>{(d) => {
       const commit = project && commitUrl(project, d.commit)

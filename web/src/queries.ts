@@ -33,6 +33,15 @@ export function useProject(name: string) {
   return { ...q, data: q.data?.find((p) => p.name === name) }
 }
 
+/**
+ * Whether projectId is known to be another project than the one called name.
+ * One that is not in the list, as after its first deploy, is not judged.
+ */
+export function useElsewhere(name: string, projectId: string | undefined) {
+  const home = useOverview().data?.find((p) => p.id === projectId)
+  return !!home && home.name !== name
+}
+
 const deploys = (name: string) => ({ queryKey: key('deploys', name), queryFn: get<Deploy[]>(`/projects/${enc(name)}/deploys`) })
 export const useDeploys = (name: string) => useQuery({
   ...deploys(name), refetchInterval: (q) => (q.state.data?.some(running) ? 1_500 : 15_000),
