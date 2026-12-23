@@ -982,15 +982,51 @@ test('a deletion whose last backup failed says so, and only then offers to go on
   await waitFor(() => expect(urls[0]).toContain('confirm=main&skipFinalBackup=true'))
 })
 
-test.each([
-  [{ status: 'failed', error: 'its volume is gone' }, /Its volume is gone\./, 'Try Again'],
-  [{ status: 'available', error: 'could not pull the new image' }, /It runs on as before\./, 'Save and Restart'],
-] as const)('a database with %o says whether it still works', async (state, words, button) => {
-  routes['GET /projects/web/databases'] = [{ ...main, ...state }]
+test.each(['', 'blueprint'])('a failed database can be tried again, also one of hanrel.yaml (%s)', async (managedBy) => {
+  const bodies: unknown[] = []
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'failed', error: 'its volume is gone', managedBy }]
+  routes['PATCH /projects/web/databases/main'] = (b: unknown) => { bodies.push(b); return { ...main, status: 'creating', managedBy } }
   open('/projects/web/databases/main')
-  await screen.findByText(words)
-  expect(screen.getByRole('button', { name: button })).toHaveProperty('disabled', button !== 'Try Again')
+  await screen.findByText('Its volume is gone.')
   await accessible()
+  await userEvent.click(screen.getByRole('button', { name: 'Try Again' }))
+  await waitFor(() => expect(bodies).toEqual([{}])) // changes nothing
+})
+
+test.each([
+  'it was created from backup bk_1, but loading that failed, so it does not have its contents: exit status 1',
+  'not changed, still running as before: could not pull the image',
+])('an available database with a notice says exactly that: %s', async (error) => {
+  routes['GET /projects/web/databases'] = [{ ...main, error }]
+  const page = open('/projects/web/databases')
+  await screen.findByText(/there is something to know about it/)
+  page.unmount()
+  open('/projects/web/databases/main')
+  expect((await screen.findByText(/exit status 1\.|the image\./)).textContent).toBe(`${error.charAt(0).toUpperCase()}${error.slice(1)}.`)
+})
+
+test('a new size sends only what was edited, so a change made meanwhile stays', async () => {
+  let now = main
+  const bodies: unknown[] = []
+  routes['GET /projects/web/databases'] = () => [now]
+  routes['PATCH /projects/web/databases/main'] = (b: unknown) => { bodies.push(b); now = { ...now, config: { ...now.config, ...(b as object) } }; return now }
+  open('/projects/web/databases/main')
+  await userEvent.click(await screen.findByRole('button', { name: 'Custom' }))
+  now = { ...main, config: { ...main.config, memoryMB: 3000 } } // a colleague, in another window
+  fireEvent.change(screen.getByLabelText('CPU'), { target: { value: '2' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save and Restart' }))
+  await screen.findByText('Saved. The database restarts with its new size.')
+  expect(bodies).toEqual([{ cpuMillis: 2000 }])
+  expect(now.config).toMatchObject({ cpuMillis: 2000, memoryMB: 3000 })
+  await waitFor(() => expect(screen.getByLabelText('Memory')).toHaveProperty('value', '3000'))
+})
+
+test('the delete dialog says when it cannot tell who uses the database', async () => {
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/services/web/links'] = () => Response.json({ error: 'no' }, { status: 500 })
+  open('/projects/web/databases/main')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete main' }))
+  expect(within(screen.getByRole('dialog')).getByText(/could not tell yet which services use it/)).toBeTruthy()
 })
 
 test('a database from hanrel.yaml is neither changed nor deleted here', async () => {
@@ -1014,5 +1050,6 @@ test('a deletion that stopped after its backup does not claim that the data is s
   await screen.findByText(/could not finish deleting it/)
   expect(screen.queryByText(/still there/)).toBeNull()
   await userEvent.click(screen.getByRole('button', { name: 'Delete main' }))
-  expect(within(screen.getByRole('dialog')).queryByRole('checkbox')).toBeNull()
+  // Not knowing which volume is current stops every try before the backup.
+  expect(within(screen.getByRole('dialog')).getByRole('checkbox', { name: /Go on without a last backup/ })).toBeTruthy()
 })

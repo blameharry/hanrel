@@ -143,6 +143,7 @@ export function useAction<A = void, R = unknown>(run: (arg: A) => Promise<R>, o:
   const action = useMutation<R, Error, A>({
     mutationFn: async (a) => { try { return await run(a) } finally { busy.current = false } },
     networkMode: 'always',
+    gcTime: 0, // an answer can be a secret: it goes with the page that asked
     // After a failure too: part of it may have happened.
     onSettled: () => {
       for (const name of o.refresh ?? []) void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === name || q.queryKey[1] === name })
