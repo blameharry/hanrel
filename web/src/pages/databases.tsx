@@ -21,7 +21,7 @@ const statuses: Record<DatabaseStatus, [look: string, word: string]> = {
 }
 export function DatabaseState({ db }: { db: Database }) {
   const { down } = useReachable()
-  const [look, word] = db.status === 'deleting' && db.error ? ['failed', 'Not deleted'] : statuses[db.status]
+  const [look, word] = db.status === 'deleting' && db.error ? ['failed', 'Could not be deleted'] : statuses[db.status]
   return <span className={`status ${down ? 'stale' : look}`}><i aria-hidden="true" />{down ? `Was ${word.toLowerCase()}` : word}</span>
 }
 
@@ -242,6 +242,8 @@ function DeleteDatabase({ project, db }: { project: Overview; db: Database }) {
   const [skip, setSkip] = useState(false)
   const used = useAllLinks(project.name, project.services)?.filter((l) => l.database.id === db.id) ?? []
   const stuck = db.status === 'deleting' && !!db.error
+  // Any later step can fail too, and then some of the data may be gone.
+  const noBackup = stuck && db.error.includes('final backup')
   const close = () => { setOpen(false); setTyped(''); setSkip(false); remove.reset() }
   const remove = useAction(() => call('DELETE', `${at(project.name, db.name)}?confirm=${enc(db.name)}${skip ? '&skipFinalBackup=true' : ''}`), {
     inline: true, refresh: ['databases', 'links', 'backups'], done: skip ? `Deleting ${db.name}, without a last backup.` : `Backing up ${db.name}, then deleting it.`, onDone: close,
@@ -249,14 +251,14 @@ function DeleteDatabase({ project, db }: { project: Overview; db: Database }) {
   if (db.status === 'deleting' && !stuck) return <p className="muted">hanrel takes a last backup, then deletes it. If the backup fails, nothing is deleted.</p>
   if (db.managedBy) return <Section title="Delete this database"><p className="muted"><code>hanrel.yaml</code> declares it. Take it out of the file first: that deletes nothing, and then you can delete it here.</p></Section>
   return (
-    <Section title={stuck ? 'It was not deleted' : 'Delete this database'}>
-      <p style={{ marginBottom: 12 }}>{stuck ? 'The last backup failed, so the data is still there, but its links to services are gone. Try again, or go on without a backup.' : 'Its data goes for good. hanrel takes a last backup first, and keeps that until you delete it.'}</p>
+    <Section title={stuck ? 'Not finished' : 'Delete this database'}>
+      <p style={{ marginBottom: 12 }}>{noBackup ? 'The last backup failed, so the data is still there, but its links to services are gone. hanrel tries again when it restarts. Try again now, or go on without a backup.' : stuck ? 'hanrel could not finish deleting it, and tries again when it restarts. You can also try again now.' : 'Its data goes for good. hanrel takes a last backup first, and keeps that until you delete it.'}</p>
       <OwnerOnly>{(owner) => <Button kind="danger" disabled={!owner} onClick={() => setOpen(true)}>Delete {db.name}</Button>}</OwnerOnly>
       <Dialog title={`Delete ${db.name}?`} open={open} onClose={close}>
         <form onSubmit={(e) => { e.preventDefault(); remove.mutate() }}>
           <p>This deletes everything in <strong translate="no">{db.name}</strong>, and the old volumes it set aside. It cannot be undone.</p>
           {used.length > 0 && <p><strong translate="no">{names([...new Set(used.map((l) => l.service))])}</strong> {new Set(used.map((l) => l.service)).size === 1 ? 'uses' : 'use'} it. What is running loses its connection, and {names([...new Set(used.map((l) => l.key))])} at the next deploy.</p>}
-          {stuck && <label className="check"><input type="checkbox" checked={skip} onChange={(e) => setSkip(e.target.checked)} /><span>Go on without a last backup<br /><span className="muted">Only the backups you already have are left then.</span></span></label>}
+          {noBackup && <label className="check"><input type="checkbox" checked={skip} onChange={(e) => setSkip(e.target.checked)} /><span>Go on without a last backup<br /><span className="muted">Only the backups you already have are left then.</span></span></label>}
           <Problem>{problem(remove.error)}</Problem>
           <Field label={`Type ${db.name} to confirm`} name="confirm" autoComplete="off" spellCheck={false} autoFocus required value={typed} onChange={(e) => setTyped(e.target.value)} />
           <div className="actions"><Button onClick={close}>Cancel</Button><Button kind="danger" type="submit" busy={remove.isPending} disabled={typed !== db.name}>{skip ? 'Delete Without a Backup' : 'Back Up and Delete'}</Button></div>

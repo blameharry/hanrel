@@ -967,12 +967,13 @@ test('only an owner can delete a database, after typing its name; an empty 202 i
 
 test('a deletion whose last backup failed says so, and only then offers to go on without one', async () => {
   const urls: string[] = []
-  routes['GET /projects/web/databases'] = [{ ...main, status: 'deleting', error: 'final backup: pg_dump failed' }]
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'deleting', error: 'deletion stopped: final backup: pg_dump failed' }]
   const base = globalThis.fetch
   vi.stubGlobal('fetch', (url: string, init: RequestInit) => (init.method === 'DELETE' ? (urls.push(url), Promise.resolve(new Response('', { status: 202 }))) : base(url, init)))
   open('/projects/web/databases/main')
-  await screen.findByText('Final backup: pg_dump failed.')
-  expect(screen.getByText('Not deleted')).toBeTruthy()
+  await screen.findByText('Deletion stopped: final backup: pg_dump failed.')
+  expect(screen.getByText('Could not be deleted')).toBeTruthy()
+  expect(screen.getByText(/the data is still there/)).toBeTruthy()
   await userEvent.click(screen.getByRole('button', { name: 'Delete main' }))
   const dialog = within(screen.getByRole('dialog'))
   await userEvent.click(dialog.getByRole('checkbox', { name: /Go on without a last backup/ }))
@@ -1005,4 +1006,13 @@ test('the variables of a service show what it gets from databases', async () => 
   await screen.findByRole('heading', { name: 'From databases' })
   expect(screen.getByRole('link', { name: 'Connection URL of main' }).getAttribute('href')).toBe('/projects/web/databases/main')
   await accessible()
+})
+
+test('a deletion that stopped after its backup does not claim that the data is still there', async () => {
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'deleting', error: 'deletion stopped: remove volume: busy' }]
+  open('/projects/web/databases/main')
+  await screen.findByText(/could not finish deleting it/)
+  expect(screen.queryByText(/still there/)).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: 'Delete main' }))
+  expect(within(screen.getByRole('dialog')).queryByRole('checkbox')).toBeNull()
 })
