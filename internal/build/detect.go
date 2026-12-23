@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -134,6 +135,46 @@ func Detect(dir string) (Detected, error) {
 		d.Kind, d.Build, d.HasBuildScript = KindStatic, true, true
 	}
 	return d, nil
+}
+
+// detect is Detect, unless dockerfile names one: then that file must exist and
+// is what builds dir.
+func detect(dir, dockerfile string) (Detected, error) {
+	if dockerfile == "" {
+		return Detect(dir)
+	}
+	if _, err := inRepo(dir, dockerfile, false); err != nil {
+		return Detected{}, err
+	}
+	// The docker CLI reads these too, and would follow a symlink to a host file.
+	for _, name := range []string{".dockerignore", dockerfile + ".dockerignore"} {
+		if fi, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(name))); err == nil && !fi.Mode().IsRegular() {
+			return Detected{}, fmt.Errorf("%w: %s: must be a regular file, not a symlink", validate.ErrInvalid, name)
+		}
+	}
+	return Detected{Kind: KindDockerfile}, nil
+}
+
+// inRepo joins rel (checked by validate.RepoPath) to the checkout at dir and
+// requires a directory, or a regular file, with no symlink on the way: the
+// repo is attacker controlled, and a link would lead to the host's files.
+func inRepo(dir, rel string, wantDir bool) (string, error) {
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		dir = filepath.Join(dir, part)
+		fi, err := os.Lstat(dir)
+		switch last := i == len(parts)-1; {
+		case errors.Is(err, fs.ErrNotExist):
+			return "", fmt.Errorf("%w: %s: not in the repo", validate.ErrInvalid, rel)
+		case err != nil:
+			return "", err
+		case last && !wantDir && !fi.Mode().IsRegular():
+			return "", fmt.Errorf("%w: %s: must be a regular file, not a symlink or a directory", validate.ErrInvalid, rel)
+		case (!last || wantDir) && !fi.IsDir():
+			return "", fmt.Errorf("%w: %s: must be a directory, with no symlink in the path", validate.ErrInvalid, rel)
+		}
+	}
+	return dir, nil
 }
 
 // packageManager picks the PM from the packageManager field, else from

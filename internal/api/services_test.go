@@ -86,7 +86,8 @@ func TestServiceAPI(t *testing.T) {
 	}
 	for body, code := range map[string]int{
 		`{"name":"api","type":"web"}`:                               409, // the name
-		`{"name":"x","type":"worker"}`:                              400, // not yet
+		`{"name":"x","type":"cron"}`:                                400, // not yet
+		`{"name":"x","type":"worker","config":{"port":80}}`:         400, // it listens on nothing
 		`{"name":"X","type":"web"}`:                                 400,
 		`{"name":"git-x","type":"web"}`:                             400, // a preview host of alpha
 		`{"name":"x","type":"web","config":{"port":-1}}`:            400,
@@ -174,5 +175,38 @@ func TestManagedServiceReadOnly(t *testing.T) {
 	}
 	if _, err := f.d.Deploy(context.Background(), f.a.ID, "main"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Deleting a service with a disk needs an explicit deleteDisk=true.
+func TestDeleteServiceWithDisk(t *testing.T) {
+	f := setup(t)
+	runner := f.d.Runner.(*deploytest.Runner)
+	const path = "/api/projects/alpha/services/jobs"
+	w := f.req(t, "POST", "/api/projects/alpha/services", f.tokA, `{"name":"jobs","type":"worker","config":{"diskPath":"/data"}}`)
+	if w.Code != 201 {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "POST", path+"/deploys", f.tokA, `{}`); w.Code != 202 {
+		t.Fatalf("deploy: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	specs := runner.Specs()
+	vol := specs[len(specs)-1].Volume
+	// Dropping the path from the settings does not make the data disposable.
+	if w := f.req(t, "PATCH", path, f.tokA, `{"diskPath":""}`); w.Code != 200 {
+		t.Fatalf("patch: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "DELETE", path, f.tokA, ""); w.Code != 409 || !strings.Contains(w.Body.String(), "deleteDisk") {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if has, _ := runner.VolumeExists(context.Background(), vol.Name); !has || len(runner.Running()) != 2 {
+		t.Fatal("a refused delete touched the service")
+	}
+	if w := f.req(t, "DELETE", path+"?deleteDisk=true", f.tokA, ""); w.Code != 204 {
+		t.Fatalf("delete with its disk: %d %s", w.Code, w.Body)
+	}
+	if has, _ := runner.VolumeExists(context.Background(), vol.Name); has {
+		t.Fatal("the disk survived")
 	}
 }

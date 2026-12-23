@@ -71,6 +71,15 @@ func (s slot) network() string {
 	return PreviewNetwork(s.p)
 }
 
+// disk is the volume of the slot's service. A preview has its own: preview
+// code never sees production's data.
+func (s slot) disk() string {
+	if s.pv.ID == "" {
+		return "hanrel-disk-" + s.svc.ID
+	}
+	return "hanrel-disk-" + s.svc.ID + "-" + s.pv.ID
+}
+
 // scope is the builder of dep: the team's for production, the project's
 // preview builder for previews, a throwaway one per fork deploy. Never the
 // team's for a preview.
@@ -350,6 +359,9 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 				errs = append(errs, err)
 			}
 		}
+	}
+	if s.pv.State == "closed" && len(errs) == 0 {
+		errs = append(errs, d.Runner.RemoveVolume(ctx, s.disk()))
 	}
 	return errors.Join(errs...)
 }

@@ -43,6 +43,9 @@ const (
 	healthTimeout       = 60 * time.Second
 	defaultBuildTimeout = 30 * time.Minute
 	restoreParallel     = 8
+	defaultDrain        = 30 * time.Second // open requests of a replaced container
+	workerUp            = 5 * time.Second  // a worker is healthy after running this long
+	shutdownDrain       = 15 * time.Second // each old container, once hanrel shuts down
 )
 
 // Builder is satisfied by *build.Builder.
@@ -56,6 +59,10 @@ type Runner interface {
 	Run(ctx context.Context, s runtime.RunSpec) (runtime.Container, error)
 	Inspect(ctx context.Context, id string) (runtime.Container, bool, error)
 	WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error
+	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
+	WaitUp(ctx context.Context, id string, d time.Duration) error
+	VolumeExists(ctx context.Context, name string) (bool, error)
+	RemoveVolume(ctx context.Context, name string) error
 	Stop(ctx context.Context, id string) error
 	RemoveImage(ctx context.Context, ref string) error
 }
@@ -69,9 +76,12 @@ type Deployer struct {
 	Router              *proxy.Router
 	Key                 []byte
 	BaseDomain, DataDir string
-	PreviewDomain       string        // preview hosts live under it; "" means BaseDomain
-	DrainDelay          time.Duration // 2s in serve; 0 in unit tests (old container stopped synchronously)
-	BuildTimeout        time.Duration // 0 means 30 minutes
+	PreviewDomain       string // preview hosts live under it; "" means BaseDomain
+	// DrainDelay is how long a replaced container always keeps running before
+	// hanrel waits for its open requests: 2 s in serve. 0 (unit tests) stops
+	// it synchronously without waiting.
+	DrainDelay   time.Duration
+	BuildTimeout time.Duration // 0 means 30 minutes
 	// Egress checks the egress policy before every build and every
 	// container start (deploys, rollbacks, Restore); an error refuses them.
 	// nil skips it: dev Macs and --allow-rootful CI.
@@ -80,19 +90,33 @@ type Deployer struct {
 	// (GitHubRepoID != 0). nil: builds fetch without one.
 	Tokens func(ctx context.Context, p store.Project) (string, error)
 
-	mu     sync.Mutex
-	locks  map[string]*sync.Mutex
-	builds map[string]context.CancelFunc // by slot.trackKey: the deploy holding its slot
-	drains sync.WaitGroup
-	closed bool // set by WaitDrains; later releases stop old containers at once
+	mu      sync.Mutex
+	locks   map[string]*sync.Mutex
+	builds  map[string]context.CancelFunc // by slot.trackKey: the deploy holding its slot
+	drains  sync.WaitGroup
+	closing chan struct{} // closed by WaitDrains; see closingLocked
+	closed  bool          // set by WaitDrains; later releases stop old containers at once
 }
 
-// WaitDrains waits for delayed stops of superseded containers. Call it after
+// closingLocked returns the channel WaitDrains closes. d.mu must be held.
+func (d *Deployer) closingLocked() chan struct{} {
+	if d.closing == nil {
+		d.closing = make(chan struct{})
+	}
+	return d.closing
+}
+
+// WaitDrains ends the waits of delayed stops of superseded containers and
+// waits for the stops (at most shutdownDrain; Restore stops what is left).
+// Call it after
 // every deploy has finished, before the process (or an in process test) moves
 // on. A deploy that still finishes later (a shutdown that timed out) stops its
 // superseded container synchronously instead of scheduling a drain.
 func (d *Deployer) WaitDrains() {
 	d.mu.Lock()
+	if !d.closed {
+		close(d.closingLocked())
+	}
 	d.closed = true
 	d.mu.Unlock()
 	d.drains.Wait()
@@ -351,7 +375,7 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 		fetch = dep.Ref // refs/pull/<n>/head of the base repo, from PreparePreview
 	}
 	res, err := d.Builder.Build(bctx, build.Request{
-		RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
+		RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, RootDir: dep.Config.RootDir, Dockerfile: dep.Config.Dockerfile, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
 		Scope: s.scope(dep), Log: w,
 	})
@@ -432,7 +456,9 @@ func (d *Deployer) run(ctx context.Context, s slot, dep store.Deploy) (runtime.C
 		return runtime.Container{}, err
 	}
 	c := dep.Config
-	env["PORT"] = strconv.Itoa(c.Port)
+	if c.Port != 0 {
+		env["PORT"] = strconv.Itoa(c.Port)
+	}
 	if err := d.Runner.EnsureNetwork(ctx, s.network()); err != nil {
 		return runtime.Container{}, err
 	}
@@ -440,16 +466,42 @@ func (d *Deployer) run(ctx context.Context, s slot, dep store.Deploy) (runtime.C
 		return runtime.Container{}, fmt.Errorf("egress: %w", err)
 	}
 	// CapAdd stays unset: the runtime drops every capability.
-	return d.Runner.Run(ctx, runtime.RunSpec{
+	spec := runtime.RunSpec{
 		Name:       containerFor(p, dep),
 		Image:      dep.Image,
 		Network:    s.network(),
 		Entrypoint: c.Command,
 		Env:        env,
-		Port:       c.Port,
 		Labels:     map[string]string{"hanrel.deploy": dep.ID, "hanrel.service": s.svc.ID},
 		Limits:     limits(c),
-	})
+		StopGrace:  time.Duration(c.DrainSeconds) * time.Second,
+	}
+	if store.Public(s.svc.Type) {
+		spec.Port = c.Port // published on loopback for the proxy; nothing else is
+	}
+	// The name on the project network. Both containers of a deploy's overlap
+	// carry it: a connection to the one that is not listening is refused at
+	// once, and clients try the next address.
+	// ponytail: previews share one network, so they get no names until each
+	// preview has its own.
+	if s.pv.ID == "" && s.svc.Type != store.TypeWorker {
+		spec.Aliases = []string{s.svc.Name}
+	}
+	if c.DiskPath != "" {
+		spec.Volume = &runtime.Volume{Name: s.disk(), Path: c.DiskPath}
+	}
+	return d.Runner.Run(ctx, spec)
+}
+
+// waitHealthy waits until dep's container c serves (or, for a worker, stays up).
+func (d *Deployer) waitHealthy(ctx context.Context, s slot, dep store.Deploy, c runtime.Container) error {
+	switch s.svc.Type {
+	case store.TypeWorker:
+		return d.Runner.WaitUp(ctx, c.ID, workerUp)
+	case store.TypePrivate:
+		return d.Runner.WaitPort(ctx, c.ID, s.network(), dep.Config.Port, dep.Config.HealthPath, healthTimeout)
+	}
+	return d.Runner.WaitHealthy(ctx, c.Addr, dep.Config.HealthPath, healthTimeout)
 }
 
 // limits are the runtime's defaults with c's overrides.
@@ -486,29 +538,56 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 			return d.fail(dep, "route", err, vals)
 		}
 	}
+	prev, err := d.live(s)
+	hasPrev := err == nil
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return d.fail(dep, "record", err, vals)
+	}
+	// Two containers must never write one disk: the old one stops first, and
+	// comes back if the new one fails.
+	revive := func() {}
+	if hasPrev && prev.ContainerID != "" && prev.Config.DiskPath != "" && dep.Config.DiskPath != "" {
+		for _, h := range d.hosts(s, prev) {
+			d.Router.SetDown(h)
+		}
+		revive = func() {
+			if ctx.Err() != nil {
+				return // shutting down (Restore brings it back) or the service or preview is going away
+			}
+			if err := d.bringUp(ctx, s, prev); err != nil {
+				slog.Error("bring back the live deploy after a failed one", "deploy", prev.ID, "err", err)
+			}
+		}
+		if err := d.Runner.Stop(ctx, prev.ContainerID); err != nil {
+			revive()
+			return d.fail(dep, "stop the old container", err, vals)
+		}
+		prev.ContainerID, prev.Addr = "", ""
+		if err := d.Store.UpdateDeploy(prev); err != nil {
+			revive()
+			return d.fail(dep, "record", err, vals)
+		}
+	}
 	c, err := d.run(ctx, s, dep) // Run removes its own container on error
 	if err != nil {
+		revive()
 		return d.fail(dep, "start", err, vals)
 	}
 	stopNew := func() {
 		if err := d.Runner.Stop(context.WithoutCancel(ctx), c.ID); err != nil {
 			slog.Warn("stop failed deploy container", "deploy", dep.ID, "err", err)
+			return // it may still hold the disk: never start a second writer
 		}
+		revive()
 	}
 	dep.ContainerID, dep.Addr = c.ID, c.Addr
 	if err := d.Store.UpdateDeploy(dep); err != nil {
 		stopNew()
 		return d.fail(dep, "record", err, vals)
 	}
-	if err := d.Runner.WaitHealthy(ctx, c.Addr, dep.Config.HealthPath, healthTimeout); err != nil {
+	if err := d.waitHealthy(ctx, s, dep, c); err != nil {
 		stopNew()
 		return d.fail(dep, "health check", err, vals)
-	}
-	prev, err := d.live(s)
-	hasPrev := err == nil
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		stopNew()
-		return d.fail(dep, "record", err, vals)
 	}
 
 	hosts := d.hosts(s, dep)
@@ -544,8 +623,8 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	// The old container is stopped only once the store agrees the new one is
 	// live, so a failure above never leaves the project with nothing running.
 	if hasPrev && prev.ContainerID != "" && prev.ContainerID != c.ID {
-		stopOld := func() {
-			if err := d.Runner.Stop(context.WithoutCancel(ctx), prev.ContainerID); err != nil {
+		stopOld := func(ctx context.Context) {
+			if err := d.Runner.Stop(ctx, prev.ContainerID); err != nil {
 				slog.Warn("stop superseded container", "deploy", prev.ID, "err", err)
 			}
 		}
@@ -554,19 +633,53 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 		d.mu.Lock()
 		drain := d.DrainDelay > 0 && !d.closed
 		if drain {
-			// ponytail: fixed drain; track open connections per upstream if long requests matter.
-			d.drains.Go(func() {
-				time.Sleep(d.DrainDelay)
-				stopOld()
-			})
+			closing := d.closingLocked()
+			d.drains.Go(func() { d.drain(closing, prev, stopOld) })
 		}
 		d.mu.Unlock()
 		if !drain {
-			stopOld()
+			stopOld(context.WithoutCancel(ctx))
 		}
 	}
 	d.prune(ctx, s, dep)
 	return dep, nil
+}
+
+// drain lets a replaced container finish: DrainDelay, then its open requests
+// for up to its DrainSeconds, then stop (SIGTERM with its grace). closing cuts
+// the waits short.
+func (d *Deployer) drain(closing <-chan struct{}, prev store.Deploy, stop func(context.Context)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-closing:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	select {
+	case <-time.After(d.DrainDelay):
+	case <-ctx.Done():
+	}
+	if prev.Addr != "" {
+		limit := time.Duration(prev.Config.DrainSeconds) * time.Second
+		if limit == 0 {
+			limit = defaultDrain
+		}
+		wctx, done := context.WithTimeout(ctx, limit)
+		if err := d.Router.WaitIdle(wctx, prev.Addr); err != nil && ctx.Err() == nil {
+			slog.Info("replaced container still has open requests, stopping it anyway", "deploy", prev.ID, "after", limit)
+		}
+		done()
+	}
+	if ctx.Err() == nil {
+		stop(context.Background()) // bounded by the container's own grace
+		return
+	}
+	sctx, done := context.WithTimeout(context.Background(), shutdownDrain)
+	defer done()
+	stop(sctx)
 }
 
 // prune keeps the images of the newest keepImages (keepPreviewImages for a
@@ -721,6 +834,12 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 		// never route the preview again.
 		return d.shutdown(ctx, s)
 	}
+	return d.bringUp(ctx, s, x)
+}
+
+// bringUp makes the live deploy x serve again: its container is rerun if it
+// is not running, then routed. The caller holds the slot lock.
+func (d *Deployer) bringUp(ctx context.Context, s slot, x store.Deploy) error {
 	vals, err := d.SecretValues(x)
 	if err != nil {
 		return err
@@ -732,7 +851,7 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 			return err
 		}
 	}
-	if !running || c.Addr == "" {
+	if !running || (c.Addr == "" && store.Public(s.svc.Type)) {
 		if x.ContainerID != "" {
 			if err := d.Runner.Stop(ctx, x.ContainerID); err != nil { // frees the container name
 				return err
@@ -744,7 +863,7 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 	}
 	// The live version is routed even if not healthy yet: it may be slow to
 	// warm, and a running live container must never be left unrouted.
-	if err := d.Runner.WaitHealthy(ctx, c.Addr, x.Config.HealthPath, healthTimeout); err != nil {
+	if err := d.waitHealthy(ctx, s, x, c); err != nil {
 		slog.Warn("restored deploy not healthy, routing anyway", "deploy", x.ID, "err", redact(err.Error(), vals))
 	}
 	for _, h := range d.hosts(s, x) {

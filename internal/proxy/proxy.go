@@ -34,16 +34,17 @@ var clientIPHeaders = map[string]bool{"Forwarded": true, "X-Real-Ip": true, "Tru
 const RetiredBody = "This deploy was replaced. The branch URL serves the latest one."
 
 // Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>"),
-// or marks them retired.
+// or marks them retired. A route to "" is down: its service is restarting.
 type Router struct {
 	mu      sync.RWMutex
 	routes  map[string]string
+	active  map[string]int // requests in flight by upstream address
 	retired map[string]bool
 	rp      *httputil.ReverseProxy
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}, retired: map[string]bool{}}
+	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
@@ -52,11 +53,7 @@ func NewRouter() *Router {
 					pr.Out.Header.Del(k)
 				}
 			}
-			r.mu.RLock()
-			up := r.routes[normalize(pr.In.Host)]
-			r.mu.RUnlock()
-			// If the host was deleted since ServeHTTP checked, up is empty and
-			// the transport fails, which yields a 502.
+			up, _ := pr.In.Context().Value(upstreamKey{}).(string)
 			pr.SetURL(&url.URL{Scheme: "http", Host: up})
 			pr.Out.Host = pr.In.Host
 			pr.SetXForwarded()
@@ -76,6 +73,52 @@ func NewRouter() *Router {
 	}
 	return r
 }
+
+type upstreamKey struct{}
+
+// begin picks host's upstream and counts the request on it until end is
+// called, both under one lock, so WaitIdle never misses a request that was
+// sent to an address just before its route changed.
+func (r *Router) begin(host string) (up string, end func(), ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	up, ok = r.routes[normalize(host)]
+	if !ok || up == "" {
+		return up, func() {}, ok
+	}
+	r.active[up]++
+	return up, func() {
+		r.mu.Lock()
+		if r.active[up]--; r.active[up] <= 0 {
+			delete(r.active, up)
+		}
+		r.mu.Unlock()
+	}, true
+}
+
+// WaitIdle waits until no request is in flight to upstreamAddr, or ctx ends.
+// Upgraded connections (WebSockets) count until they close.
+func (r *Router) WaitIdle(ctx context.Context, upstreamAddr string) error {
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
+	for {
+		r.mu.RLock()
+		n := r.active[upstreamAddr]
+		r.mu.RUnlock()
+		if n == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// SetDown makes host answer 503 until the next Set: its container is stopped
+// and the address may already belong to another one.
+func (r *Router) SetDown(host string) { r.Set(host, "") }
 
 // normalize lowercases host and strips any port.
 func normalize(host string) string {
@@ -132,7 +175,17 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.WriteString(w, RetiredBody) // client went away; nothing to do
 		return
 	}
-	if !r.Has(req.Host) {
+	up, end, ok := r.begin(req.Host)
+	defer end()
+	if ok && up == "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, "This service is restarting.") // client went away; nothing to do
+		return
+	}
+	if !ok {
 		host := normalize(req.Host)
 		if len(host) > 253 {
 			host = host[:253]
@@ -143,7 +196,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		_, _ = fmt.Fprintf(w, "no deployment for %s\n", html.EscapeString(host)) // client went away; nothing to do
 		return
 	}
-	r.rp.ServeHTTP(w, req)
+	r.rp.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), upstreamKey{}, up)))
 }
 
 // Config configures Serve and NewCerts. A non nil listener is used instead

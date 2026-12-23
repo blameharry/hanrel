@@ -60,12 +60,15 @@ type Request struct {
 	FetchRef string
 	// WantCommit (40 hex), when set, must equal the fetched HEAD, or Build
 	// fails before anything is detected or built.
-	WantCommit  string
-	Env         map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
-	CacheKey    string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
-	SecretsHash string            // hex HMAC from deploy, changes when any env value changes
-	Scope       Scope             // whose builder runs the build (used when Builder.Builders is set)
-	Log         io.Writer
+	WantCommit string
+	// RootDir is the build context, a directory of the repo ("" is its root),
+	// and Dockerfile a path below it ("" detects how to build).
+	RootDir, Dockerfile string
+	Env                 map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
+	CacheKey            string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
+	SecretsHash         string            // hex HMAC from deploy, changes when any env value changes
+	Scope               Scope             // whose builder runs the build (used when Builder.Builders is set)
+	Log                 io.Writer
 }
 
 // Result is the built image tag and the commit it was built from.
@@ -118,6 +121,14 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	if r.FetchRef != "" && r.WantCommit == "" {
 		// A fetch ref (a fork PR head) is never trusted to name the commit.
 		return Result{}, fmt.Errorf("%w: a fetch ref needs the expected commit", validate.ErrInvalid)
+	}
+	for _, p := range []string{r.RootDir, r.Dockerfile} {
+		if p == "" {
+			continue
+		}
+		if err := validate.RepoPath(p); err != nil {
+			return Result{}, err
+		}
 	}
 	// Tests only: AllowLocal also lets a local path or the fake GitHub on a
 	// loopback IP past the public address check and the pin.
@@ -205,7 +216,12 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		return Result{}, fmt.Errorf("fetched commit %s is not the expected %s", commit, r.WantCommit)
 	}
 
-	d, err := Detect(src)
+	if r.RootDir != "" {
+		if src, err = inRepo(src, r.RootDir, true); err != nil {
+			return Result{}, err
+		}
+	}
+	d, err := detect(src, r.Dockerfile)
 	if err != nil {
 		return Result{}, err
 	}
@@ -217,6 +233,9 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	dockerfile, extra := filepath.Join(src, "Dockerfile"), []string(nil)
 	switch d.Kind {
 	case KindDockerfile:
+		if r.Dockerfile != "" {
+			dockerfile = filepath.Join(src, filepath.FromSlash(r.Dockerfile))
+		}
 	case KindNext, KindStatic:
 		// gen sits outside src: the generated files are never in the build context.
 		gen := filepath.Join(tmp, "gen")

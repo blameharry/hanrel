@@ -113,3 +113,35 @@ func TestDetectSymlinks(t *testing.T) {
 		t.Fatalf("300 KiB next.config.js: got %v, want ErrInvalid", err)
 	}
 }
+
+// A service's rootDir and dockerfile never lead out of the checkout.
+func TestInRepoRefusesSymlinks(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.MkdirAll(filepath.Join(dir, "apps", "api"), 0o750))
+	must(os.WriteFile(filepath.Join(dir, "apps", "api", "Dockerfile.prod"), []byte("FROM scratch\n"), 0o600))
+	must(os.WriteFile(filepath.Join(outside, "Dockerfile"), []byte("secret"), 0o600))
+	must(os.Symlink(outside, filepath.Join(dir, "link")))
+	must(os.Symlink(filepath.Join(outside, "Dockerfile"), filepath.Join(dir, "apps", "Dockerfile")))
+
+	if got, err := inRepo(dir, "apps/api", true); err != nil || got != filepath.Join(dir, "apps", "api") {
+		t.Fatalf("apps/api: %q %v", got, err)
+	}
+	if d, err := detect(dir, "apps/api/Dockerfile.prod"); err != nil || d.Kind != KindDockerfile {
+		t.Fatalf("dockerfile: %+v %v", d, err)
+	}
+	for rel, wantDir := range map[string]bool{"link": true, "link/x": true, "missing": true, "apps/api/Dockerfile.prod": true, "apps/Dockerfile": false, "link/Dockerfile": false, "apps": false} {
+		if got, err := inRepo(dir, rel, wantDir); !errors.Is(err, validate.ErrInvalid) {
+			t.Errorf("%s: %q %v", rel, got, err)
+		}
+	}
+	must(os.Symlink(filepath.Join(outside, "Dockerfile"), filepath.Join(dir, "apps", "api", "Dockerfile.prod.dockerignore")))
+	if _, err := detect(dir, "apps/api/Dockerfile.prod"); !errors.Is(err, validate.ErrInvalid) {
+		t.Errorf("symlinked .dockerignore: %v", err)
+	}
+}

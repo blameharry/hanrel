@@ -3,6 +3,8 @@ package deploy
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -14,7 +16,12 @@ import (
 
 func (e env) service(t *testing.T, name string, c store.ServiceConfig) store.Service {
 	t.Helper()
-	svc, err := e.d.Store.CreateService(store.Service{ProjectID: e.p.ID, Name: name, Type: store.TypeWeb, Config: c})
+	return e.typed(t, name, store.TypeWeb, c)
+}
+
+func (e env) typed(t *testing.T, name, typ string, c store.ServiceConfig) store.Service {
+	t.Helper()
+	svc, err := e.d.Store.CreateService(store.Service{ProjectID: e.p.ID, Name: name, Type: typ, Config: c})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +86,7 @@ func TestDeployKeepsItsConfig(t *testing.T) {
 		}
 	}
 	check("deploy")
-	if err := e.d.Store.SetServiceConfig(api.ID, store.ServiceConfig{Port: 5000}); err != nil {
+	if err := e.d.Store.SetServiceConfig(api, store.ServiceConfig{Port: 5000}); err != nil {
 		t.Fatal(err)
 	}
 	e.r.Kill(e.r.Running()[0])
@@ -107,7 +114,7 @@ func TestDeleteService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.d.DeleteService(context.Background(), api); err != nil {
+	if err := e.d.DeleteService(context.Background(), api, false); err != nil {
 		t.Fatal(err)
 	}
 	if served(t, e.d.Router, "app-api.example.test") != "" || len(e.r.Running()) != 1 || !slices.Contains(e.r.RemovedImages(), dep.Image) {
@@ -141,7 +148,7 @@ func TestDeleteServiceDuringBuild(t *testing.T) {
 	for len(e.b.Requests()) == 0 {
 		time.Sleep(time.Millisecond)
 	}
-	if err := e.d.DeleteService(context.Background(), api); err != nil {
+	if err := e.d.DeleteService(context.Background(), api, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err == nil || !strings.Contains(err.Error(), ErrServiceDeleted.Error()) {
@@ -149,5 +156,172 @@ func TestDeleteServiceDuringBuild(t *testing.T) {
 	}
 	if got := status(t, e, dep.ID); got.Status != "failed" || len(e.r.Running()) != 0 {
 		t.Fatalf("deploy = %+v", got)
+	}
+}
+
+// Private services and workers publish no port and get no host; everything
+// but a worker has its name on the project network.
+func TestPrivateAndWorker(t *testing.T) {
+	e := setup(t)
+	deployOK(t, e)
+	last := func() runtime.RunSpec { s := e.r.Specs(); return s[len(s)-1] }
+	if s := last(); !slices.Equal(s.Aliases, []string{"web"}) || s.Port != 3000 {
+		t.Fatalf("web spec = %+v", s)
+	}
+	api := e.typed(t, "api", store.TypePrivate, store.ServiceConfig{Port: 4000})
+	a1 := e.deployService(t, api)
+	if s := last(); s.Port != 0 || s.Env["PORT"] != "4000" || !slices.Equal(s.Aliases, []string{"api"}) || s.Network != "hanrel-app" || a1.Addr != "" {
+		t.Fatalf("private spec = %+v", s)
+	}
+	jobs := e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	e.deployService(t, jobs)
+	if s := last(); s.Port != 0 || len(s.Aliases) != 0 || s.Env["PORT"] != "" {
+		t.Fatalf("worker spec = %+v", s)
+	}
+	for _, h := range []string{"app-api.example.test", "app-jobs.example.test"} {
+		if e.d.Router.Has(h) {
+			t.Fatalf("%s is routed", h)
+		}
+	}
+	// A restart leaves running ones alone, and a failed deploy keeps the old one.
+	n := len(e.r.Specs())
+	if err := e.d.Restore(context.Background()); err != nil || len(e.r.Specs()) != n {
+		t.Fatalf("restore: %v, %d new containers", err, len(e.r.Specs())-n)
+	}
+	e.r.SetHealthErr(errors.New("nothing listens"))
+	dep, _ := e.d.PrepareService(api, "main")
+	if _, err := e.d.Execute(context.Background(), dep); err == nil {
+		t.Fatal("an unhealthy private service went live")
+	}
+	if status(t, e, a1.ID).Status != "live" || len(e.r.Running()) != 3 {
+		t.Fatalf("a1 %s, %d running", status(t, e, a1.ID).Status, len(e.r.Running()))
+	}
+}
+
+// Two containers never share a disk: the old one stops first and comes back,
+// routed, when the new one fails.
+func TestDiskDeploy(t *testing.T) {
+	e := setup(t)
+	const host = "app-files.example.test"
+	svc := e.service(t, "files", store.ServiceConfig{DiskPath: "/data"})
+	d1 := e.deployService(t, svc)
+	d2 := e.deployService(t, svc)
+	if e.r.SharedDisk() || served(t, e.d.Router, host) != containerName(d2) || len(e.r.Running()) != 1 {
+		t.Fatalf("shared %v, serves %q", e.r.SharedDisk(), served(t, e.d.Router, host))
+	}
+	spec := e.r.Specs()[0]
+	if spec.Volume == nil || spec.Volume.Path != "/data" || spec.Volume.Name != "hanrel-disk-"+svc.ID {
+		t.Fatalf("volume = %+v", spec.Volume)
+	}
+
+	e.r.SetHealthErr(errors.New("boom"))
+	dep, _ := e.d.PrepareService(svc, "main")
+	if _, err := e.d.Execute(context.Background(), dep); err == nil {
+		t.Fatal("unhealthy deploy went live")
+	}
+	if e.r.SharedDisk() || served(t, e.d.Router, host) != containerName(d2) || status(t, e, d2.ID).Status != "live" {
+		t.Fatalf("after a failed health check: shared %v, serves %q", e.r.SharedDisk(), served(t, e.d.Router, host))
+	}
+	e.r.SetHealthErr(nil)
+	if _, err := e.d.Rollback(context.Background(), d1.ID); err != nil || e.r.SharedDisk() {
+		t.Fatalf("rollback: %v, shared %v", err, e.r.SharedDisk())
+	}
+
+	// If the old one cannot come back either, its address is not served: it may
+	// belong to another container by now.
+	e.r.SetRunErr(errors.New("no space"))
+	dep, _ = e.d.PrepareService(svc, "main")
+	if _, err := e.d.Execute(context.Background(), dep); err == nil {
+		t.Fatal("deploy with a failing daemon went live")
+	}
+	w := httptest.NewRecorder()
+	e.d.Router.ServeHTTP(w, httptest.NewRequest("GET", "http://"+host+"/", nil))
+	if w.Code != 503 {
+		t.Fatalf("a down service answers %d, want 503", w.Code)
+	}
+	e.r.SetRunErr(nil)
+	if err := e.d.Restore(context.Background()); err != nil || served(t, e.d.Router, host) == "" {
+		t.Fatalf("restore after the outage: %v", err)
+	}
+}
+
+// A preview gets its own disk, deleted when it closes.
+func TestPreviewDisk(t *testing.T) {
+	e := setup(t)
+	web, _ := e.d.Store.PrimaryService(e.p.ID)
+	if err := e.d.Store.SetServiceConfig(web, store.ServiceConfig{DiskPath: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	deployOK(t, e)
+	dep, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	if err == nil {
+		dep, err = e.d.Execute(context.Background(), dep)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := e.r.Specs()
+	prod, pv := specs[0].Volume.Name, specs[1].Volume.Name
+	if prod == pv || e.r.SharedDisk() || len(specs[1].Aliases) != 0 {
+		t.Fatalf("volumes %s and %s, preview aliases %v", prod, pv, specs[1].Aliases)
+	}
+	if err := e.d.TeardownPreview(context.Background(), dep.PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	hasProd, _ := e.r.VolumeExists(context.Background(), prod)
+	if hasPv, _ := e.r.VolumeExists(context.Background(), pv); hasPv || !hasProd {
+		t.Fatalf("after teardown: preview disk %v, production disk %v", hasPv, hasProd)
+	}
+}
+
+// A replaced container is stopped only once its open requests have ended, or
+// after its drain limit, or at once when hanrel shuts down.
+func TestGracefulDrain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		drainSeconds int
+		finish       func(e env, release chan struct{})
+	}{
+		"request ends": {0, func(_ env, release chan struct{}) { close(release) }},
+		"limit":        {1, func(env, chan struct{}) {}},
+		"shutdown":     {0, func(e env, _ chan struct{}) { e.d.WaitDrains() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			e.d.DrainDelay = time.Millisecond
+			web, _ := e.d.Store.PrimaryService(e.p.ID)
+			if err := e.d.Store.SetServiceConfig(web, store.ServiceConfig{DrainSeconds: tc.drainSeconds}); err != nil {
+				t.Fatal(err)
+			}
+			d1 := deployOK(t, e)
+			release, started := make(chan struct{}), make(chan struct{})
+			slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(started); <-release }))
+			t.Cleanup(slow.Close)
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			})
+			// The live container's address becomes a slow server's.
+			d1.Addr = slow.Listener.Addr().String()
+			if err := e.d.Store.UpdateDeploy(d1); err != nil {
+				t.Fatal(err)
+			}
+			e.d.Router.Set(e.host, d1.Addr)
+			go served(t, e.d.Router, e.host)
+			<-started
+			d2 := deployOK(t, e)
+			time.Sleep(150 * time.Millisecond)
+			if len(e.r.Running()) != 2 || served(t, e.d.Router, e.host) != containerName(d2) {
+				t.Fatalf("%d running while a request is open on the old one", len(e.r.Running()))
+			}
+			tc.finish(e, release)
+			for deadline := time.Now().Add(5 * time.Second); len(e.r.Running()) != 1; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the old container never stopped")
+				}
+			}
+		})
 	}
 }

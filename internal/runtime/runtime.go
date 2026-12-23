@@ -1,8 +1,8 @@
 // Package runtime is the only package that talks to Docker. Every user
 // container it starts is hardened: all capabilities dropped (with a small
 // allowlist that can be added back), no-new-privileges, the daemon's default
-// seccomp profile, CPU, memory and PID limits, a bridge network, no mounts,
-// and a port published on loopback only. The
+// seccomp profile, CPU, memory and PID limits, a bridge network, no mounts
+// but its service's own named volume, and a port published on loopback only. The
 // per-team BuildKit containers (builder.go) are the one documented exception.
 package runtime
 
@@ -29,6 +29,8 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/api/types/system"
 	"github.com/moby/moby/client"
+
+	"github.com/blameharry/hanrel/internal/validate"
 )
 
 // Limits are per container resource limits. Every field must be positive.
@@ -48,6 +50,12 @@ type RunSpec struct {
 	Labels     map[string]string
 	Limits     *Limits
 	CapAdd     []string
+	// Aliases are extra DNS names of the container on Network.
+	Aliases []string
+	// StopGrace is how long Stop waits after SIGTERM; 0 is 10 s.
+	StopGrace time.Duration
+	// Volume, when set, is created if missing and mounted read write.
+	Volume *Volume
 }
 
 // Container is a started container. Addr is "127.0.0.1:<host port>", or ""
@@ -179,6 +187,11 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 	if s.Port < 0 || s.Port > 65535 {
 		return Container{}, fmt.Errorf("port %d out of range", s.Port)
 	}
+	if s.Volume != nil {
+		if err := validate.MountPath(s.Volume.Path); err != nil {
+			return Container{}, err
+		}
+	}
 	netName := s.Network
 	if netName == "" {
 		netName = "bridge"
@@ -186,6 +199,11 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 	// Refuses host, none and container:<id> modes: only bridge networks pass.
 	if err := r.checkBridge(ctx, netName); err != nil {
 		return Container{}, fmt.Errorf("network: %w", err)
+	}
+	if s.Volume != nil {
+		if err := r.ensureVolume(ctx, s.Volume.Name); err != nil {
+			return Container{}, err
+		}
 	}
 
 	labels := map[string]string{}
@@ -203,6 +221,10 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 		s.Entrypoint = nil // an empty, non nil one makes Docker drop the image's entrypoint
 	}
 	cfg := &container.Config{Image: s.Image, Entrypoint: s.Entrypoint, Cmd: s.Cmd, Env: env, Labels: labels}
+	if s.StopGrace > 0 {
+		secs := int(s.StopGrace.Seconds())
+		cfg.StopTimeout = &secs
+	}
 	pids := lim.PIDs
 	hc := &container.HostConfig{
 		NetworkMode:    container.NetworkMode(netName),
@@ -215,6 +237,14 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 		Runtime:        r.OCIRuntime(),
 		// MemorySwap equal to Memory makes the memory cap hard (no extra swap).
 		Resources: container.Resources{NanoCPUs: lim.NanoCPUs, Memory: lim.MemoryBytes, MemorySwap: lim.MemoryBytes, PidsLimit: &pids},
+	}
+	if s.Volume != nil {
+		// NoCopy: a disk starts empty, whatever the image has at that path.
+		hc.Mounts = []mount.Mount{{Type: mount.TypeVolume, Source: s.Volume.Name, Target: s.Volume.Path, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}}
+	}
+	var nc *network.NetworkingConfig
+	if len(s.Aliases) > 0 {
+		nc = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{netName: {Aliases: s.Aliases}}}
 	}
 	var port network.Port
 	if s.Port > 0 {
@@ -240,7 +270,7 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 			}
 			hc.PortBindings = network.PortMap{port: {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: strconv.Itoa(hp)}}}
 		}
-		res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc})
+		res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc, NetworkingConfig: nc})
 		if err != nil {
 			return Container{}, fmt.Errorf("create container: %w", err)
 		}
@@ -378,8 +408,8 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 	}
 }
 
-// Stop sends SIGTERM, waits up to 10s, then removes the container and its
-// anonymous volumes. A missing container is not an error; a container without
+// Stop sends SIGTERM, waits up to the container's StopGrace (10 s by default),
+// then removes the container and its anonymous volumes. A missing container is not an error; a container without
 // the label hanrel=1 is refused and left alone.
 func (r *Runtime) Stop(ctx context.Context, id string) error {
 	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
@@ -403,8 +433,7 @@ func (r *Runtime) Stop(ctx context.Context, id string) error {
 	if err != nil { // not found: nothing to stop
 		return nil
 	}
-	grace := 10
-	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &grace})
+	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{}) // the container's own StopTimeout, else Docker's 10 s
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
 	}

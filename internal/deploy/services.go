@@ -8,19 +8,30 @@ import (
 	"github.com/blameharry/hanrel/internal/store"
 )
 
+// ErrHasDisk means a service's disk would be deleted with it.
+var ErrHasDisk = errors.New("the service has a disk, and deleting it deletes the disk's data")
+
 // DeleteService deletes a non primary service: its row and env first, so no
 // deploy of it can go live from here on, then its route, containers and
 // images. A deploy in flight is cancelled and waited for. Containers a failed
-// stop leaves behind are stopped by the next Restore.
-func (d *Deployer) DeleteService(ctx context.Context, svc store.Service) error {
+// stop leaves behind are stopped by the next Restore. A service with a disk is
+// refused with ErrHasDisk unless deleteDisk, which deletes the disk too.
+func (d *Deployer) DeleteService(ctx context.Context, svc store.Service, deleteDisk bool) error {
 	p, err := d.Store.ProjectByID(svc.ProjectID)
 	if err != nil {
 		return err
 	}
+	s := slot{p: p, svc: svc}
+	if !deleteDisk {
+		if has, err := d.Runner.VolumeExists(ctx, s.disk()); err != nil {
+			return err
+		} else if has || svc.Config.DiskPath != "" {
+			return ErrHasDisk
+		}
+	}
 	if err := d.Store.DeleteService(svc.ID); err != nil {
 		return err
 	}
-	s := slot{p: p, svc: svc}
 	d.mu.Lock()
 	if cancel := d.builds[s.trackKey()]; cancel != nil {
 		cancel()
@@ -58,6 +69,9 @@ func (d *Deployer) DeleteService(ctx context.Context, svc store.Service) error {
 			x.Image = ""
 		}
 		errs = append(errs, d.Store.UpdateDeploy(x))
+	}
+	if deleteDisk {
+		errs = append(errs, d.Runner.RemoveVolume(ctx, s.disk()))
 	}
 	return errors.Join(errs...)
 }

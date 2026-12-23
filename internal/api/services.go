@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -102,11 +103,13 @@ func (s *Server) createService(w http.ResponseWriter, r *http.Request, tok store
 		writeErr(w, http.StatusBadRequest, "name: "+err.Error())
 		return
 	}
-	if in.Type != store.TypeWeb {
-		writeErr(w, http.StatusBadRequest, "type: must be web")
+	switch in.Type {
+	case store.TypeWeb, store.TypePrivate, store.TypeWorker:
+	default:
+		writeErr(w, http.StatusBadRequest, "type: must be web, private or worker")
 		return
 	}
-	if err := in.Config.Validate(); err != nil {
+	if err := in.Config.Validate(in.Type); err != nil {
 		writeErr(w, http.StatusBadRequest, "config: "+err.Error())
 		return
 	}
@@ -139,7 +142,7 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, tok store
 	if !decode(w, r, &svc.Config, false) { // into the current config: absent fields stay
 		return
 	}
-	if err := svc.Config.Validate(); err != nil {
+	if err := svc.Config.Validate(svc.Type); err != nil {
 		writeErr(w, http.StatusBadRequest, "config: "+err.Error())
 		return
 	}
@@ -147,7 +150,7 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, tok store
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetServiceConfig(svc.ID, svc.Config); err != nil {
+	if err := s.st.SetServiceConfig(svc, svc.Config); err != nil {
 		internal(w, "update service", err)
 		return
 	}
@@ -168,12 +171,21 @@ func (s *Server) deleteService(w http.ResponseWriter, r *http.Request, tok store
 		writeErr(w, http.StatusConflict, store.ErrPrimary.Error())
 		return
 	}
-	if err := s.audit(r, tok, "services:delete", auditName(p, svc)); err != nil {
+	deleteDisk := r.URL.Query().Get("deleteDisk") == "true"
+	target := auditName(p, svc)
+	if deleteDisk {
+		target += " deleteDisk=true"
+	}
+	if err := s.audit(r, tok, "services:delete", target); err != nil {
 		internal(w, "audit", err)
 		return
 	}
 	// A client that goes away must not leave the cleanup half done.
-	err := s.d.DeleteService(context.WithoutCancel(r.Context()), svc)
+	err := s.d.DeleteService(context.WithoutCancel(r.Context()), svc, deleteDisk)
+	if errors.Is(err, deploy.ErrHasDisk) {
+		writeErr(w, http.StatusConflict, err.Error()+"; repeat with deleteDisk=true")
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) { // deleted by another request meanwhile
 		writeErr(w, http.StatusNotFound, "service not found")
 		return

@@ -356,7 +356,7 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 		}
 		d.ServiceID, d.Config = svc.ID, svc.Config
 	}
-	d.Config = d.Config.withDefaults()
+	d.Config = d.Config.normalize()
 	cfg, err := json.Marshal(d.Config)
 	if err != nil {
 		return Deploy{}, err
@@ -422,7 +422,7 @@ func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	if err := json.Unmarshal([]byte(cfg), &d.Config); err != nil {
 		return d, fmt.Errorf("deploy config: %w", err)
 	}
-	d.Config = d.Config.withDefaults()
+	d.Config = d.Config.normalize()
 	return d, nil
 }
 

@@ -9,8 +9,8 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - Projects from **https** git repos (no ssh). A repo with a `Dockerfile` at the root is built as is; Next.js, static sites and anything Railpack can plan build with zero config (see [Zero config builds](#zero-config-builds)). Git URLs are validated and pinned to public addresses.
 - Builds run in rootless BuildKit containers scoped per team (production), per project (branch previews) and per fork pull request (throwaway), so builds never share a cache across those lines (see [Build containers](#build-containers)).
 - Every app container runs rootless, with all capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others, published on loopback only.
-- Several web services per project, each with its own host, deploys, env, command and limits (see [Services](#services)).
-- Zero downtime deploys: the new container must pass a health check before traffic moves; the old one is drained for 2 seconds, then stopped.
+- Several services per project: web services with their own hosts, private services reachable only by name inside the project, and background workers, each with its own deploys, env, command, limits and optional persistent disk (see [Services](#services)).
+- Zero downtime deploys: the new container must pass a health check before traffic moves; the old one finishes its open requests, then gets SIGTERM.
 - Rollback to any of the newest 10 images, without rebuilding.
 - GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
 - Push to deploy and previews: the production branch deploys on push, every other branch and pull request gets a preview with a branch URL and per push URLs, a check run and a PR comment (see [Previews](#previews)). Fork pull requests build only after a maintainer approves the exact commit.
@@ -71,11 +71,21 @@ Deploys are immutable: each one keeps a sealed snapshot of the env, and the serv
 
 ## Services
 
-A project runs one or more services. It is created with one, the **primary** service `web`, served at `<project>.<base-domain>`; `hanrel deploy NAME` and `hanrel env set NAME KEY` without `--service` act on it. Only the type `web` exists so far.
+A project runs one or more services. It is created with one, the **primary** service `web`, served at `<project>.<base-domain>`; `hanrel deploy NAME` and `hanrel env set NAME KEY` without `--service` act on it.
+
+| Type | Public host | Port | Healthy when |
+|---|---|---|---|
+| `web` | `<project>-<service>.<base-domain>` | yes | `healthPath` answers under 400, or `/` under 500 without one |
+| `private` | none | yes, on the project network only | `healthPath` answers with success, or the port accepts a TCP connection without one |
+| `worker` | none | none | it has run for 5 seconds without exiting |
+
+Web and private services reach each other at `http://<service>:<port>` on the project's own network. A private service publishes no port on the host. A running container gets its name at its next deploy after the upgrade that added this.
 
 ```sh
 hanrel service list myapp
 hanrel service create myapp api --port 4000 --health-path /healthz -- node api.js
+hanrel service create myapp internal --type private --port 4000 --root-dir apps/internal --disk-path /data
+hanrel service create myapp jobs --type worker --drain-seconds 120 -- node worker.js
 hanrel service set myapp api --memory-mb 512 --cpu-millis 500
 hanrel deploy myapp --service api
 printf '%s' "$KEY" | hanrel env set myapp API_KEY --service api
@@ -90,12 +100,20 @@ hanrel service delete myapp api
 | `--cpu-millis`, `cpuMillis` | CPU limit, 1000 is one CPU (50 to 256000) | 1000 |
 | `--memory-mb`, `memoryMB` | memory limit, no extra swap (16 to 1048576) | 1024 |
 | `--pids`, `pids` | process limit (8 to 32768) | 512 |
+| `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build | the repo root |
+| `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
+| `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
+| `--disk-path`, `diskPath` | mounts the service's persistent disk there | no disk |
+
+**Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
+
+**Disks.** A disk is a Docker volume that belongs to one service and starts empty. Two containers must never write it at once, so a service with a disk is **down for a few seconds on each deploy and rollback**: the old container stops, then the new one starts, and its host answers 503 meanwhile. If the new one does not become healthy, the old one is started again. Rolling back never rolls back the disk. Clearing `diskPath` keeps the data; `service delete` is refused until you pass `--delete-disk` (`?deleteDisk=true`), which deletes it for good. A preview gets its own empty disk, deleted when the preview closes. Disks have no size limit and are not backed up yet.
 
 - Another web service is served at `<project>-<service>.<base-domain>`. Project names and service hosts are one namespace: a host that is already taken is refused with 409. The combined label is at most 48 characters and follows the project name rules.
 - Env belongs to one service. A service never sees another's.
 - A push to the production branch deploys every service of the project. Previews run the primary service only for now.
 - `service set` changes only what it names, and applies at the next deploy. `service delete` stops the service and removes its route, env and images; its deploys stay listed. The primary service cannot be deleted.
-- API: `GET` and `POST /api/projects/{name}/services`, `GET`, `PATCH` and `DELETE /api/projects/{name}/services/{service}`, and under the latter `deploys` (`GET`, `POST`) and `env/{key}` (`PUT`), with the same actions as the project's own routes. Changes are audited as `services:create`, `services:update` and `services:delete`.
+- API: `GET` and `POST /api/projects/{name}/services`, `GET`, `PATCH` and `DELETE /api/projects/{name}/services/{service}`, and under the latter `deploys` (`GET`, `POST`) and `env/{key}` (`PUT`), with the same actions as the project's own routes. The body of `POST` is `{"name", "type", "config"}`, and of `PATCH` the settings to change. Changes are audited as `services:create`, `services:update` and `services:delete`.
 - Upgrading: each existing project becomes one primary service with the same port, host, env and deploys the first time the new version starts. Running containers are not restarted. The database cannot be opened by an older hanrel afterwards, so back it up first.
 
 ## Private network egress

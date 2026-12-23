@@ -1,0 +1,69 @@
+//go:build integration
+
+package e2e
+
+import (
+	"os/exec"
+	"strings"
+	"testing"
+
+	"github.com/blameharry/hanrel/internal/store"
+)
+
+// A web service reaches a private one by name through the egress policy, the
+// private one has no public host or published port, and its disk outlives
+// each deploy.
+func TestServiceTypes(t *testing.T) {
+	dir := t.TempDir()
+	h, out, stopServe := startServe(t, dir)
+	t.Cleanup(func() {
+		if err := stopServe(); err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	h.token = strings.Split(out.String(), "\n")[1]
+
+	var p store.Project
+	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "services")}, &p)
+	t.Cleanup(func() { cleanup(t, dir, p.ID) })
+	t.Cleanup(func() { _ = stopServe() })
+	base := "/api/projects/" + project + "/services"
+	h.call(t, "PATCH", base+"/web", map[string]any{"dockerfile": "Dockerfile.web"}, nil)
+	var api store.Service
+	h.call(t, "POST", base, map[string]any{"name": "api", "type": "private", "config": map[string]any{
+		"port": 4000, "healthPath": "/", "rootDir": "apps/api", "diskPath": "/data", "memoryMB": 256,
+	}}, &api)
+	deleted := false
+	t.Cleanup(func() {
+		if !deleted { // the test failed before its own delete: do not leave the volume
+			h.call(t, "DELETE", base+"/api?deleteDisk=true", nil, nil)
+		}
+	})
+	if api.Host != "" {
+		t.Fatalf("private service has the host %q", api.Host)
+	}
+
+	h.deploy(t, base+"/api/deploys", map[string]any{})
+	h.deploy(t, base+"/web/deploys", map[string]any{})
+	expectVersion(t, h, "web got: starts=1")
+	h.deploy(t, base+"/api/deploys", map[string]any{})
+	expectVersion(t, h, "web got: starts=2")
+
+	if ports := dockerOut(t, "ps", "--filter", "label=hanrel.service="+api.ID, "--format", "{{.Ports}}"); strings.Contains(ports, "->") {
+		t.Fatalf("the private service publishes %s", ports)
+	}
+	h.call(t, "DELETE", base+"/api?deleteDisk=true", nil, nil)
+	deleted = true
+	if left := dockerOut(t, "volume", "ls", "-q", "--filter", "name=hanrel-disk-"+api.ID); left != "" {
+		t.Fatalf("disk left behind: %s", left)
+	}
+}
+
+func dockerOut(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("docker", args...).Output() //nolint:gosec // G204: fixed docker binary, no shell, test literals plus store generated IDs
+	if err != nil {
+		t.Fatalf("docker %v: %v", args, err)
+	}
+	return strings.TrimSpace(string(out))
+}
