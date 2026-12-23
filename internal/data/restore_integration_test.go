@@ -138,6 +138,10 @@ func TestBackupRestore(t *testing.T) {
 				}
 				f.settings(t, undo) // they come with the dump, too
 
+				if left, _ := docker("volume", "ls", "-q", "--filter", "name="+db.ID); engine == store.Redis && len(strings.Fields(left)) > 2 {
+					t.Errorf("volumes after the restores: %s", left)
+				}
+
 				// Deleting leaves a final backup that brings the data back.
 				if err := f.m.Delete(f.tok, db, false); err != nil {
 					t.Fatal(err)
@@ -230,6 +234,67 @@ func TestNoRowsFromEngine(t *testing.T) {
 	db = f.restore(t, db, f.backup(t, db))
 	if !strings.Contains(db.Error, "23514") || strings.Contains(db.Error, "customer") || f.all(t, db) != "alice@customer.example" {
 		t.Fatalf("%s %q", db.Status, db.Error)
+	}
+}
+
+// The app's role writes what a dump holds and what its settings are. Neither
+// ever runs as a command or as the superuser.
+func TestDumpRunsNothing(t *testing.T) {
+	t.Parallel()
+	f := live(t)
+	db := f.mk(t, "main", store.Postgres, "", "")
+	c, err := deploy.ProductionConn(f.m.Key, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const shell = `\! touch /tmp/pwned; psql -U postgres -c "ALTER ROLE app SUPERUSER"`
+	evil := `"it's` + "\n" + strings.ReplaceAll(shell, `"`, `""`) + `"` // a schema's name may hold anything
+	run := func(q string) {
+		t.Helper()
+		if out, err := client(db, deploy.Network(f.p), nil, "psql", "-Xw", "-v", "ON_ERROR_STOP=1", c.URL(), "-c", q); err != nil {
+			t.Fatal(out)
+		}
+	}
+	nothingRan := func(x store.Database) {
+		t.Helper()
+		if out, err := docker("exec", Container(x.ID), "ls", "/tmp/pwned"); err == nil {
+			t.Fatalf("%s: a command ran: %s", x.Name, out)
+		}
+		out, err := docker("exec", Container(x.ID), "psql", "-XAtq", "-U", "postgres", "-c", "SELECT rolsuper FROM pg_roles WHERE rolname = 'app'")
+		if err != nil || out != "f" {
+			t.Fatalf("%s: the app's role is a superuser: %s %v", x.Name, out, err)
+		}
+	}
+
+	// Two rounds: the quote the second leaves open would hide the first from a
+	// script that picks lines out of a dump.
+	run("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $f$\n/*\nALTER DATABASE app SET timezone = 'UTC' " + shell + "\n" + shell + "\n*/ SELECT 1 $f$")
+	run("CREATE TABLE t (v text); INSERT INTO t VALUES (E'\\\\.\n" + strings.ReplaceAll(strings.ReplaceAll(shell, `\`, `\\`), "'", "''") + "')")
+	if db = f.restore(t, db, f.backup(t, db)); db.Error != "" {
+		t.Fatal(db.Error)
+	}
+	nothingRan(db)
+
+	run("ALTER DATABASE app SET search_path = public, " + evil)
+	before, err := client(db, deploy.Network(f.p), nil, "psql", "-XAtw", c.URL(), "-c", "SHOW search_path")
+	if err != nil || !strings.Contains(before, "touch /tmp/pwned") {
+		t.Fatalf("search_path: %q %v", before, err)
+	}
+	b := f.backup(t, db)
+	copied := f.mk(t, "copy", store.Postgres, "", b.ID) // its settings come from the backup
+	if db = f.restore(t, db, b); db.Error != "" {
+		t.Fatal(db.Error)
+	}
+	for _, x := range []store.Database{db, copied} {
+		nothingRan(x)
+		c, err := deploy.ProductionConn(f.m.Key, x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := client(x, deploy.Network(f.p), nil, "psql", "-XAtw", c.URL(), "-c", "SHOW search_path", "-c", "SELECT count(*) FROM t")
+		if err != nil || out != before+"\n1" {
+			t.Fatalf("%s: %q, want %q (%v)", x.Name, out, before, err)
+		}
 	}
 }
 

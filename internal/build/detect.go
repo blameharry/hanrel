@@ -23,6 +23,7 @@ const (
 	KindDockerfile Kind = "dockerfile"
 	KindNext       Kind = "next"
 	KindStatic     Kind = "static"
+	KindFunctions  Kind = "functions"
 	KindRailpack   Kind = "railpack"
 )
 
@@ -43,8 +44,8 @@ type Detected struct {
 	Kind           Kind
 	PM             PM     // set whenever package.json is used
 	Lockfile       bool   // the chosen PM's lockfile exists; false means npm install, not npm ci
-	Build          bool   // static only: run the build script
-	HasBuildScript bool   // next and static Build: scripts.build exists
+	Build          bool   // static and functions: run the build script
+	HasBuildScript bool   // next, static and functions: scripts.build exists
 	Publish        string // static only: the directory to serve; "" is found
 }
 
@@ -142,7 +143,11 @@ func Detect(dir string) (Detected, error) {
 // is what builds dir.
 func detect(dir, dockerfile string) (Detected, error) {
 	if dockerfile == "" {
-		return Detect(dir)
+		d, err := Detect(dir)
+		if err != nil {
+			return d, err
+		}
+		return withFunctions(dir, d)
 	}
 	if _, err := inRepo(dir, dockerfile, false); err != nil {
 		return Detected{}, err

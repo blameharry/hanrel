@@ -23,6 +23,12 @@ const (
 	TypeStatic  = "static"
 )
 
+// Values of ServiceConfig.Sleep besides "".
+const (
+	SleepOn  = "on"
+	SleepOff = "off"
+)
+
 // ServiceTypes are all of them.
 var ServiceTypes = []string{TypeWeb, TypePrivate, TypeWorker, TypeCron, TypeStatic}
 
@@ -100,6 +106,9 @@ type ServiceConfig struct {
 	// with its env, before the service first starts there: migrations and
 	// sample data. It is an argv, and runs only if the preview has a database.
 	PreviewSeed []string `json:"previewSeed" yaml:"previewSeed,omitempty"`
+	// Sleep is when the service sleeps while nobody requests it: "" in
+	// previews only, "on" in production too, "off" never.
+	Sleep string `json:"sleep" yaml:"sleep,omitempty"`
 }
 
 // Public reports whether services of type typ are served on a host.
@@ -143,6 +152,12 @@ func (c ServiceConfig) Validate(typ string) error {
 		}
 	case c.Schedule != "" || c.TimeoutSeconds != 0 || c.Previews:
 		return bad("schedule", "only a cron service takes a schedule, timeoutSeconds and previews")
+	}
+	switch {
+	case c.Sleep != "" && c.Sleep != SleepOn && c.Sleep != SleepOff:
+		return bad("sleep", `must be "on", "off" or empty`)
+	case c.Sleep != "" && !listens(typ):
+		return bad("sleep", "a "+typ+" never sleeps")
 	}
 	if c.TimeoutSeconds < 0 || c.TimeoutSeconds > 24*60*60 {
 		return bad("timeoutSeconds", "must be 1 to 86400, or 0 for the default")
@@ -332,6 +347,33 @@ func queryServices(q interface {
 	return out, rows.Err()
 }
 
+// ChangeServiceConfig applies change to the config svc has now, in the same
+// transaction: a request that took its time cannot bring back what another one
+// changed meanwhile. ErrManaged if hanrel.yaml declares the service by now.
+func (s *Store) ChangeServiceConfig(by Actor, svc Service, change func(*ServiceConfig) error) error {
+	return s.write(by, svc.ProjectID, func(tx *sql.Tx) error {
+		cur, err := scanService(tx.QueryRow(`SELECT `+serviceCols+` FROM services s WHERE s.id = ? AND s.project_id = ? AND s.deleting = 0`, svc.ID, svc.ProjectID))
+		if err != nil {
+			return err
+		}
+		if cur.ManagedBy != "" {
+			return ErrManaged
+		}
+		c := cur.Config
+		if err := change(&c); err != nil {
+			return err
+		}
+		if err := c.Validate(cur.Type); err != nil {
+			return err
+		}
+		b, err := json.Marshal(c.withDefaults(cur.Type))
+		if err != nil {
+			return err
+		}
+		return mustAffect(tx.Exec(`UPDATE services SET config = ? WHERE id = ?`, string(b), svc.ID))
+	})
+}
+
 // SetServiceConfig replaces svc's config with c; it applies to later deploys.
 func (s *Store) SetServiceConfig(svc Service, c ServiceConfig) error {
 	if err := c.Validate(svc.Type); err != nil {
@@ -452,6 +494,25 @@ func (s *Store) LiveDeploy(serviceID string) (Deploy, error) { return s.LiveSlot
 // production when previewID is "".
 func (s *Store) LiveSlotDeploy(serviceID, previewID string) (Deploy, error) {
 	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE service_id = ? AND preview_id = ? AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`, serviceID, previewID))
+	return d, notFound(err)
+}
+
+// LiveGroup returns the live deploys of a project in one preview, or in
+// production when previewID is "".
+func (s *Store) LiveGroup(projectID, previewID string) ([]Deploy, error) {
+	return s.deploys(`WHERE project_id = ? AND preview_id = ? AND status = 'live' ORDER BY created_at, rowid`, projectID, previewID)
+}
+
+// SetContainer records the container a deploy runs in, and nothing else:
+// unlike UpdateDeploy it cannot bring back a status that changed meanwhile.
+func (s *Store) SetContainer(deployID, containerID, addr string) error {
+	return mustAffect(s.db.Exec(`UPDATE deploys SET container_id = ?, addr = ? WHERE id = ?`, containerID, addr, deployID))
+}
+
+// LatestDeploy returns a service's newest production deploy, whatever became
+// of it.
+func (s *Store) LatestDeploy(serviceID string) (Deploy, error) {
+	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE service_id = ? AND preview_id = '' ORDER BY created_at DESC, rowid DESC LIMIT 1`, serviceID))
 	return d, notFound(err)
 }
 

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -119,6 +120,17 @@ func TestBlueprintPrimary(t *testing.T) {
 		"a disk": {func(s *Store, _ Project, web Service) error {
 			return s.SetServiceConfig(web, ServiceConfig{DiskPath: "/data"})
 		}, docs, false},
+		"a domain, not verified yet": {func(s *Store, p Project, _ Service) error {
+			_, err := s.AddDomain(p.ID, "www.shop.org", ChallengeHTTP)
+			return err
+		}, docs, false},
+		"another project's domain": {func(s *Store, _ Project, _ Service) error {
+			o, err := s.CreateProject(Project{TeamID: DefaultTeam, Name: "other", RepoURL: "https://github.com/a/c"})
+			if err == nil {
+				_, err = s.AddDomain(o.ID, "www.shop.org", ChallengeHTTP)
+			}
+			return err
+		}, docs, true},
 		"managed already": {func(s *Store, p Project, _ Service) error {
 			_, _, err := s.ApplyBlueprint(p.ID, "c0", []Declared{{Name: "web", Type: TypeWeb}}, nil)
 			return err
@@ -257,6 +269,8 @@ func TestApplyBlueprintDatabases(t *testing.T) {
 	service := func(links map[string]DeclaredLink) []Declared {
 		return []Declared{{Name: "web", Type: TypeWeb, Links: links}}
 	}
+	owner := tok
+	owner.Role = RoleOwner
 	apply := func(links map[string]DeclaredLink, dbs ...DeclaredDatabase) error {
 		_, _, err := s.ApplyBlueprint(p.ID, "c1", service(links), nil, dbs...)
 		return err
@@ -275,11 +289,30 @@ func TestApplyBlueprintDatabases(t *testing.T) {
 	require(t, errors.Is(s.SetEnv(web.ID, EnvProduction, "DATABASE_URL", []byte("x")), ErrManaged), "a production value over a file's link")
 	require(t, s.SetEnv(web.ID, EnvPreview, "DATABASE_URL", []byte("x")) == nil, "a preview value of its own")
 
+	require(t, errors.Is(setConfig(s, owner, got, DatabaseConfig{MemoryMB: 2048}), ErrManaged), "the API changed what the file declares")
+	had := func(c DatabaseConfig) error { // what it had before a file declared it
+		raw, _ := json.Marshal(c)
+		return mustAffect(s.db.Exec(`UPDATE databases SET config = ? WHERE id = ?`, string(raw), got.ID))
+	}
 	// A file that only names a database leaves its settings alone.
-	require(t, s.SetDatabaseConfig(tok, got, DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil, "own settings")
+	require(t, had(DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil, "own settings")
 	require(t, apply(map[string]DeclaredLink{"DATABASE_URL": {"main", "url"}, "REDIS_HOST": {"cache", "host"}}, main, cache) == nil, "apply again")
 	got, _ = s.GetDatabase(p.ID, "main")
 	require(t, got.Config == DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true} && got.Status == DBAvailable, "a file that names no setting reset them: %+v", got)
+
+	// A file keeps previewCopy on, and never turns it on.
+	copies := func(name string) DeclaredDatabase {
+		on := true
+		return DeclaredDatabase{Name: name, Engine: Postgres, Config: DatabaseChange{PreviewCopy: &on}}
+	}
+	all := map[string]DeclaredLink{"DATABASE_URL": {"main", "url"}, "REDIS_HOST": {"cache", "host"}}
+	require(t, apply(all, copies("main"), cache) == nil, "it is on already")
+	require(t, had(DatabaseConfig{MemoryMB: 2048, Backups: 30}) == nil, "off")
+	for _, name := range []string{"main", "fresh"} {
+		err := apply(nil, copies(name))
+		require(t, errors.Is(err, validate.ErrInvalid) && strings.Contains(err.Error(), "an owner has to turn it on first"), "a file turned it on for %s: %v", name, err)
+	}
+	require(t, had(DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil, "on")
 
 	// Retention goes up by the file, never down, the default included.
 	keep := func(n int64) DeclaredDatabase { x := main; x.Config.Backups = &n; return x }
@@ -291,7 +324,7 @@ func TestApplyBlueprintDatabases(t *testing.T) {
 	require(t, apply(same, keep(30), cache) == nil && apply(same, keep(40), cache) == nil, "the same, and raised")
 	got, _ = s.GetDatabase(p.ID, "main")
 	require(t, got.Config.Backups == 40, "raised: %+v", got)
-	require(t, s.SetDatabaseConfig(tok, got, DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil && apply(same, keep(30), cache) == nil, "an owner lowered it first")
+	require(t, setConfig(s, owner, got, DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil && apply(same, keep(30), cache) == nil, "an owner lowered it first")
 	require(t, s.SetDatabaseStatus(mine.ID, DBAvailable, "") == nil, "status")
 
 	// A line that repeats the API's link can be changed in the file alone, there

@@ -46,18 +46,86 @@ func BootstrapToken(dataDir string, force bool) (string, store.Token, error) {
 	return plain, saved, nil
 }
 
+// SetDNS stores the DNS provider token in the database under dataDir, which
+// it creates if needed. It needs no API: a box in internal mode serves no
+// HTTPS, its API included, until it has a provider, and again when a dead
+// token let the wildcard expire. serve reads it at its next start.
+func SetDNS(dataDir, provider, token string) error {
+	v, err := api.DNSSetting(provider, token)
+	if err != nil {
+		return err
+	}
+	st, err := openOwned(dataDir)
+	if errors.Is(err, os.ErrNotExist) {
+		// Whatever is created here must belong to the user serve runs as.
+		if err := checkCreator(dataDir, os.Geteuid()); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return err
+		}
+		st, err = store.Open(filepath.Join(dataDir, "hanrel.db"))
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }() // every write below has committed
+	key, err := loadKey(st, filepath.Join(dataDir, "master.key"))
+	if err != nil {
+		return err
+	}
+	if err := st.Audit(store.AuditEntry{TeamID: store.DefaultTeam, Actor: "local", Action: "settings:dns", Target: provider, IP: "local"}); err != nil {
+		return err
+	}
+	return st.SetSetting(key, store.SettingDNS, v)
+}
+
+// Snapshot copies the database under dataDir to the new file path, for
+// hanrel update. See store.Snapshot.
+func Snapshot(dataDir, path string) error {
+	st, err := openOwned(dataDir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(st.Snapshot(path), st.Close())
+}
+
 // openOwned opens the existing database under dataDir, only as its owner.
 func openOwned(dataDir string) (*store.Store, error) {
 	path := filepath.Join(dataDir, "hanrel.db")
 	fi, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("no hanrel database at %s: start hanrel serve once first", path)
+		return nil, fmt.Errorf("no hanrel database at %s: start hanrel serve once first (%w)", path, os.ErrNotExist)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if s, ok := fi.Sys().(*syscall.Stat_t); ok && int(s.Uid) != os.Geteuid() {
-		return nil, fmt.Errorf("%s belongs to uid %d: run this as that user (sudo -u hanrel hanrel ...)", path, s.Uid)
+	if err := checkOwner(path, fi, os.Geteuid()); err != nil {
+		return nil, err
 	}
 	return store.Open(path)
+}
+
+func checkOwner(path string, fi os.FileInfo, euid int) error {
+	if s, ok := fi.Sys().(*syscall.Stat_t); ok && int(s.Uid) != euid {
+		return fmt.Errorf("%s belongs to uid %d: run this as that user (sudo -u hanrel hanrel ...)", path, s.Uid)
+	}
+	return nil
+}
+
+// checkCreator reports whether euid may create the database in dataDir: only
+// the directory's owner, and never root in a directory that does not exist
+// yet. serve would be locked out of root's files.
+func checkCreator(dataDir string, euid int) error {
+	fi, err := os.Stat(dataDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if euid == 0 {
+			return fmt.Errorf("%s does not exist, and root would own it: run this as the user hanrel serve runs as", dataDir)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return checkOwner(dataDir, fi, euid)
 }

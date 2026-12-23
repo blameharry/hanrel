@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -101,7 +104,7 @@ func TestDatabaseAuthz(t *testing.T) {
 			need = "backups:target" // whoever sets it receives all data
 		}
 		var others []string
-		for _, a := range AllActions() {
+		for _, a := range allActions {
 			if a != need {
 				others = append(others, a)
 			}
@@ -274,7 +277,7 @@ func TestDatabaseTokenRevokedDuringBody(t *testing.T) {
 			}
 		}}
 		f.s.Data.HTTP = &http.Client{Transport: okTransport{}}
-		if code := f.reqBody(t, rt.method, rt.path, plain, body); code != 404 {
+		if code := f.reqBody(t, rt.method, rt.path, plain, body); code != 401 { // authorized again once the body is in
 			t.Errorf("%s %s: %d", rt.method, rt.path, code)
 		}
 	}
@@ -360,8 +363,198 @@ func TestBackupAPI(t *testing.T) {
 }
 
 func volumes(r *datatest.Runner) []string {
-	names, _ := r.Volumes(context.Background()) // the fake never fails
+	names, _ := r.VolumeNames(context.Background()) // the fake never fails
 	return names
+}
+
+// Signed in users: a member manages databases but never deletes one, and an
+// owner has to have confirmed it is them. Who is demoted or removed while a
+// request's body is on its way changes nothing any more.
+func TestDatabaseSessions(t *testing.T) {
+	f := setup(t)
+	withData(t, f)
+	db := mkDatabase(t, f, f.a)
+	const base = "/api/projects/alpha/databases"
+	owner := f.setupOwner(t)
+	member := f.user(t, "member@example.test", store.DefaultTeam, store.RoleMember)
+	member.want(t, 200, "GET", base, "")
+	member.want(t, 202, "PATCH", base+"/main", `{"memoryMB":512}`)
+	f.s.Data.Wait()
+	member.want(t, 403, "DELETE", base+"/main?confirm=main", "")
+
+	if _, err := rawExec(f, `UPDATE sessions SET reauth_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	const p = "/api/projects/alpha"
+	target := `{"endpoint":"https://s3.example.com","region":"r","bucket":"bucket","accessKey":"AK","secretKey":"not-a-secret"}`
+	for _, rt := range []route{
+		{"DELETE", base + "/main?confirm=main", ""},
+		{"POST", base + "/main/restore", `{"backup":"bk_x","confirm":"main"}`},
+		{"DELETE", p + "/backups/bk_x", ""},
+		{"PUT", p + "/backup-target", target},
+		{"DELETE", p + "/backup-target", ""},
+	} {
+		member.want(t, 403, rt.method, rt.path, rt.body)
+		if w := owner.want(t, 403, rt.method, rt.path, rt.body); !strings.Contains(w.Body.String(), "reauth") {
+			t.Fatalf("%s %s: not asked to confirm: %s", rt.method, rt.path, w.Body)
+		}
+	}
+	if got, err := f.st.GetDatabase(f.a.ID, "main"); err != nil || got.Status == store.DBDeleting {
+		t.Fatalf("%+v %v", got, err)
+	}
+
+	members, err := f.st.Members(store.DefaultTeam)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ""
+	for _, m := range members {
+		if m.Email == "member@example.test" {
+			id = m.ID
+		}
+	}
+	write := func(a store.Actor) error {
+		_, err := f.st.ChangeDatabaseConfig(a, db, func(c *store.DatabaseConfig) error { c.MemoryMB = 1024; return nil })
+		return err
+	}
+	a := store.Actor{Session: member.cookie, UserID: id, TeamID: store.DefaultTeam, Role: store.RoleMember}
+	if err := write(a); err != nil {
+		t.Fatalf("a member's session: %v", err)
+	}
+	other := a
+	other.TeamID = f.teamB
+	asOwner := a
+	asOwner.Role = store.RoleOwner
+	for what, x := range map[string]store.Actor{"in another team": other, "as an owner": asOwner} {
+		if err := write(x); !errors.Is(err, store.ErrActor) {
+			t.Errorf("a member wrote %s: %v", what, err)
+		}
+	}
+	member.want(t, 204, "POST", "/api/auth/logout", "")
+	if err := write(a); !errors.Is(err, store.ErrActor) {
+		t.Errorf("wrote after signing out: %v", err)
+	}
+
+	owner.reauth(t)
+	owner.want(t, 202, "DELETE", base+"/main?confirm=main", "")
+	f.s.Data.Wait()
+}
+
+func rawExec(f fixture, query string) (sql.Result, error) {
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(f.d.DataDir, "hanrel.db"))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = raw.Close() }()
+	return raw.Exec(query)
+}
+
+// Only an owner who confirmed it is them shows production's data to previews,
+// and a request that was held undoes nothing another one changed meanwhile.
+func TestPreviewCopyIsTheOwners(t *testing.T) {
+	f := setup(t)
+	withData(t, f)
+	db := mkDatabase(t, f, f.a)
+	const base = "/api/projects/alpha/databases"
+	owner := f.setupOwner(t)
+	member := f.user(t, "member@example.test", store.DefaultTeam, store.RoleMember)
+	const create = `{"name":"copy","engine":"postgres","services":[],"config":{"previewCopy":true}}`
+	member.want(t, 403, "PATCH", base+"/main", `{"previewCopy":true}`)
+	member.want(t, 403, "POST", base, create)
+	if _, err := rawExec(f, `UPDATE sessions SET reauth_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []route{{"PATCH", base + "/main", `{"previewCopy":true}`}, {"POST", base, create}} {
+		if w := owner.want(t, 403, rt.method, rt.path, rt.body); !strings.Contains(w.Body.String(), "reauth") {
+			t.Fatalf("%s: not asked to confirm: %s", rt.method, w.Body)
+		}
+	}
+	owner.reauth(t)
+	owner.want(t, 202, "PATCH", base+"/main", `{"previewCopy":true}`)
+	owner.want(t, 202, "POST", base, create)
+	member.want(t, 202, "PATCH", base+"/main", `{"memoryMB":512,"previewCopy":true}`) // it is on already
+	member.want(t, 202, "PATCH", base+"/main", `{"previewCopy":false}`)
+
+	// Others changed it between the request's read and its write.
+	meanwhile(t, f, "databases:update", `UPDATE databases SET config = '{"backups":30}'`)
+	member.want(t, 202, "PATCH", base+"/main", `{"memoryMB":600}`)
+	if now, err := f.st.GetDatabase(f.a.ID, db.ID); err != nil || now.Config != (store.DatabaseConfig{MemoryMB: 600, Backups: 30}) {
+		t.Fatalf("%+v %v", now.Config, err)
+	}
+	owner.want(t, 202, "PATCH", base+"/main", `{"previewCopy":true}`)
+	member.want(t, 403, "PATCH", base+"/main", `{"previewCopy":true}`) // the owner turned it off since
+	if now, err := f.st.GetDatabase(f.a.ID, db.ID); err != nil || now.Config.PreviewCopy {
+		t.Fatalf("a member turned it back on: %+v %v", now.Config, err)
+	}
+	f.s.Data.Wait()
+}
+
+// A PATCH writes the fields it names into what is there when it writes.
+func TestPatchKeepsWhatOthersChanged(t *testing.T) {
+	f := setup(t)
+	withData(t, f)
+	db := mkDatabase(t, f, f.a)
+	patch := func(tok, path, body string, want int) {
+		t.Helper()
+		if w := f.req(t, "PATCH", "/api/projects/alpha"+path, tok, body); w.Code != want {
+			t.Fatalf("%s %s: %d %s, want %d", path, body, w.Code, w.Body, want)
+		}
+	}
+	member, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"databases:read", "databases:write"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The retention goes up to 30 while a request without the right to lower it
+	// asks for 20, which was more than it read.
+	meanwhile(t, f, "databases:update", `UPDATE databases SET config = '{"backups":30}'`)
+	patch(member, "/databases/main", `{"backups":20}`, 403)
+	patch(member, "/databases/main", `{"memoryMB":512}`, 202)
+	if now, err := f.st.GetDatabase(f.a.ID, db.ID); err != nil || now.Config != (store.DatabaseConfig{Backups: 30, MemoryMB: 512}) {
+		t.Fatalf("database: %+v %v", now.Config, err)
+	}
+	f.s.Data.Wait()
+
+	web, err := f.st.PrimaryService(f.a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawExec(f, `DROP TRIGGER meanwhile`); err != nil {
+		t.Fatal(err)
+	}
+	meanwhile(t, f, "services:update", `UPDATE services SET config = json_set(config, '$.memoryMB', 2048, '$.command', json('["a","b"]'))`)
+	patch(f.tokA, "/services/"+web.Name, `{"cpuMillis":500}`, 200)
+	if now, err := f.st.GetService(f.a.ID, web.ID); err != nil || now.Config.CPUMillis != 500 || now.Config.MemoryMB != 2048 || len(now.Config.Command) != 2 {
+		t.Fatalf("service: %+v %v", now.Config, err)
+	}
+	if _, err := rawExec(f, `DROP TRIGGER meanwhile`); err != nil {
+		t.Fatal(err)
+	}
+	meanwhile(t, f, "services:update", `UPDATE services SET managed_by = 'blueprint'`)
+	patch(f.tokA, "/services/"+web.Name, `{"cpuMillis":700}`, 409)
+
+	if _, err := rawExec(f, `DROP TRIGGER meanwhile`); err != nil {
+		t.Fatal(err)
+	}
+	meanwhile(t, f, "projects:update", `UPDATE projects SET fork_preview_env = 1`)
+	patch(f.tokA, "", `{"privateEgress":true}`, 200)
+	if now, err := f.st.ProjectByID(f.a.ID); err != nil || !now.PrivateEgress || !now.ForkPreviewEnv {
+		t.Fatalf("project: %+v %v", now, err)
+	}
+	if _, err := rawExec(f, `DROP TRIGGER meanwhile`); err != nil {
+		t.Fatal(err)
+	}
+	meanwhile(t, f, "projects:update", `UPDATE tokens SET revoked_at = 1`)
+	patch(f.tokA, "", `{"forkPreviewEnv":false}`, 403)
+}
+
+// meanwhile has change happen once a request that action audits has read what
+// it changes, and before it writes.
+func meanwhile(t *testing.T, f fixture, action, change string) {
+	t.Helper()
+	if _, err := rawExec(f, "CREATE TRIGGER meanwhile AFTER INSERT ON audit WHEN NEW.action = '"+action+"' BEGIN "+change+"; END"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = rawExec(f, "DROP TRIGGER meanwhile") })
 }
 
 // Keeping fewer backups deletes some, so it needs the action for that, also for

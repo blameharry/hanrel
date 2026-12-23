@@ -33,6 +33,21 @@ var (
 	redisWordRe = regexp.MustCompile(`(?m)^(?:\(error\) )?(NOAUTH|WRONGPASS|NOPERM|OOM|MISCONF|LOADING|READONLY|BUSY|ERR)\b`)
 )
 
+// pg_restore has no option to print an error's code, so the sentence Postgres
+// words it with stands for it. Only the code is ever shown.
+var phrases = []struct {
+	re   *regexp.Regexp
+	code string
+}{
+	{regexp.MustCompile(`ERROR:\s+duplicate key value violates unique constraint`), "23505"},
+	{regexp.MustCompile(`ERROR:\s+(new row for|check constraint).* (violates check constraint|is violated by some row)`), "23514"},
+	{regexp.MustCompile(`ERROR:\s+insert or update on table .* violates foreign key constraint`), "23503"},
+	{regexp.MustCompile(`ERROR:\s+null value in column .* violates not-null constraint`), "23502"},
+	{regexp.MustCompile(`ERROR:\s+permission denied`), "42501"},
+	{regexp.MustCompile(`ERROR:\s+(extension|type|function|schema|relation) .* (does not exist|is not available)`), "42704"},
+	{regexp.MustCompile(`could not (extend|write to) file .*No space left on device`), "53100"},
+}
+
 // exec is Runner.Exec with a failed command turned into an EngineError.
 func (m *Manager) exec(ctx context.Context, container string, s runtime.ExecSpec) error {
 	err := m.Runner.Exec(ctx, container, s)
@@ -44,6 +59,12 @@ func (m *Manager) exec(ctx context.Context, container string, s runtime.ExecSpec
 	for _, re := range []*regexp.Regexp{sqlstateRe, redisWordRe} {
 		if g := re.FindStringSubmatch(x.Stderr); g != nil {
 			e.Code = g[1]
+			return e
+		}
+	}
+	for _, p := range phrases {
+		if p.re.MatchString(x.Stderr) {
+			e.Code = p.code
 			break
 		}
 	}
@@ -54,20 +75,27 @@ const defaultStall = 5 * time.Minute
 
 var errStalled = errors.New("it made no progress for too long and was stopped")
 
-// watch bounds work that has no useful total limit: the context it returns
-// ends with errStalled once no byte has passed through the reader or writer
-// wrapped with moved for m.Stall. A slow large dump goes on; one stuck on a
-// locked table or a dead bucket does not hold its slot.
-func (m *Manager) watch(ctx context.Context, limit time.Duration) (_ context.Context, moved func(), stop func()) {
+// progress is told what moves through a transfer that watch bounds.
+type progress struct{ last atomic.Int64 }
+
+func (p *progress) moved() { p.last.Store(time.Now().UnixNano()) }
+
+// inputDone ends the wait for progress: the rest, such as the index builds of a
+// restore, is work that shows none, and only the total limit holds for it.
+func (p *progress) inputDone() { p.last.Store(-1) }
+
+// watch bounds a transfer by a total limit, and by m.Stall without progress: a
+// slow large dump goes on, and one stuck on a locked table or a dead bucket does
+// not hold its slot. The context it returns ends with the reason.
+func (m *Manager) watch(ctx context.Context, limit time.Duration) (_ context.Context, p *progress, stop func()) {
 	stall := m.Stall
 	if stall == 0 {
 		stall = defaultStall
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	ctx, stopLimit := context.WithTimeoutCause(ctx, limit, fmt.Errorf("it took longer than %v and was stopped", limit))
-	var last atomic.Int64
-	moved = func() { last.Store(time.Now().UnixNano()) }
-	moved()
+	p = &progress{}
+	p.moved()
 	done := make(chan struct{})
 	go func() {
 		t := time.NewTicker(max(stall/10, time.Millisecond))
@@ -77,14 +105,14 @@ func (m *Manager) watch(ctx context.Context, limit time.Duration) (_ context.Con
 			case <-done:
 				return
 			case <-t.C:
-				if time.Since(time.Unix(0, last.Load())) > stall {
+				if last := p.last.Load(); last >= 0 && time.Since(time.Unix(0, last)) > stall {
 					cancel(errStalled)
 					return
 				}
 			}
 		}
 	}()
-	return ctx, moved, func() {
+	return ctx, p, func() {
 		close(done)
 		stopLimit()
 		cancel(nil)
@@ -101,32 +129,38 @@ func cause(ctx context.Context, err error) error {
 
 type movingReader struct {
 	io.Reader
-	moved func()
+	p *progress
 }
 
-func (r movingReader) Read(p []byte) (int, error) {
-	r.moved()
-	return r.Reader.Read(p)
+func (r movingReader) Read(b []byte) (int, error) {
+	r.p.moved()
+	return r.Reader.Read(b)
 }
 
-type movingReadSeeker struct {
-	io.ReadSeeker
-	moved func()
+// restoreInput is the dump a restore reads: once it is all read, the server's
+// own work begins.
+type restoreInput struct {
+	io.Reader
+	p *progress
 }
 
-func (r movingReadSeeker) Read(p []byte) (int, error) {
-	r.moved()
-	return r.ReadSeeker.Read(p)
+func (r restoreInput) Read(b []byte) (int, error) {
+	r.p.moved()
+	n, err := r.Reader.Read(b)
+	if err != nil {
+		r.p.inputDone()
+	}
+	return n, err
 }
 
 type movingWriter struct {
 	io.Writer
-	moved func()
+	p *progress
 }
 
-func (w movingWriter) Write(p []byte) (int, error) {
-	w.moved()
-	return w.Writer.Write(p)
+func (w movingWriter) Write(b []byte) (int, error) {
+	w.p.moved()
+	return w.Writer.Write(b)
 }
 
 // reserve is what backups and restores leave free for everything else on the

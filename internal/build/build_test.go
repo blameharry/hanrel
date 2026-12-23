@@ -489,8 +489,14 @@ func buildStatic(t *testing.T, dir, img, key string, env map[string]string) (str
 	return log.String(), err
 }
 
-// serveStatic runs img with PORT=3000, as deploy does, and returns a GET helper.
+// serveStatic is serveImage for a static site, which must be served by nginx.
 func serveStatic(t *testing.T, img string) func(path string) (int, string) {
+	return serveImage(t, img, "nginx")
+}
+
+// serveImage runs img with PORT=3000, as deploy does, and returns a GET helper
+// that checks the Server header.
+func serveImage(t *testing.T, img, server string) func(path string) (int, string) {
 	t.Helper()
 	rt, err := runtime.New(t.Context())
 	if err != nil {
@@ -513,8 +519,8 @@ func serveStatic(t *testing.T, img string) func(path string) (int, string) {
 		}
 		defer func() { _ = resp.Body.Close() }()
 		body, _ := io.ReadAll(resp.Body)
-		if v := resp.Header.Get("Server"); v != "nginx" {
-			t.Errorf("GET %s: Server %q, want bare nginx (server_tokens off)", path, v)
+		if v := resp.Header.Get("Server"); v != server {
+			t.Errorf("GET %s: Server %q, want %q", path, v, server)
 		}
 		return resp.StatusCode, string(body)
 	}

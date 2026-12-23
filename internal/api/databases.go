@@ -1,10 +1,10 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 
 	"github.com/blameharry/hanrel/internal/data"
 	"github.com/blameharry/hanrel/internal/store"
@@ -17,11 +17,22 @@ func (s *Server) databaseRoutes() {
 	s.route("POST "+base+"/databases", "databases:write", s.createDatabase)
 	s.route("GET "+base+"/databases/{db}", "databases:read", s.getDatabase)
 	s.route("PATCH "+base+"/databases/{db}", "databases:write", s.updateDatabase)
-	s.route("DELETE "+base+"/databases/{db}", "databases:delete", s.deleteDatabase)
+	s.route("DELETE "+base+"/databases/{db}", "databases:delete", fresh(s.deleteDatabase))
 	s.backupRoutes()
 	s.route("GET "+base+"/services/{service}/links", "databases:read", s.listLinks)
 	s.route("PUT "+base+"/services/{service}/links/{key}", "databases:write", s.setLink)
 	s.route("DELETE "+base+"/services/{service}/links/{key}", "databases:write", s.deleteLink)
+}
+
+// fresh is h for what cannot be undone or gives data away: someone signed in
+// has to have confirmed it is them a moment ago. A token has its own action.
+func fresh(h handler) handler {
+	return func(w http.ResponseWriter, r *http.Request, tok store.Token) {
+		if x, ok := sessionOf(r); ok && !freshSession(w, x) {
+			return
+		}
+		h(w, r, tok)
+	}
 }
 
 // database resolves the {db} path value (a name or ID) inside the project
@@ -70,20 +81,22 @@ func databaseEditable(w http.ResponseWriter, db store.Database) bool {
 	return false
 }
 
-// writeFailed answers for a refused or failed store write. ErrNotFound is what
-// the write's own permission check reports: the token was revoked, or the
-// object went away, after the request began.
+// writeFailed answers for a refused or failed store write. ErrActor and
+// ErrNotFound are what the write's own check reports: the caller lost access, or
+// the object went away, after the request began.
 func writeFailed(w http.ResponseWriter, what string, err error) {
 	switch {
+	case errors.Is(err, store.ErrActor):
+		accessChanged(w)
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not found")
 	case errors.Is(err, validate.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, store.ErrManaged):
-		writeErr(w, http.StatusConflict, "hanrel.yaml sets this env var; change it there")
+		writeErr(w, http.StatusConflict, "hanrel.yaml sets this; change it there")
 	case errors.Is(err, store.ErrBusy):
 		writeErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, store.ErrTooMany):
+	case errors.Is(err, store.ErrTooManyDatabases):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "name: the project already has a service or database with this name")
@@ -168,11 +181,17 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 			ids = append(ids, svc.ID)
 		}
 	}
-	if err := s.audit(r, tok, "databases:create", p.Name+"/"+in.Name+" engine="+in.Engine+" version="+version); err != nil {
+	empty := in.Config // keeping few backups takes nothing from a new database
+	empty.PreviewCopy = false
+	role, note, ok := configRole(w, r, tok, empty, in.Config)
+	if !ok {
+		return
+	}
+	if err := s.audit(r, tok, "databases:create", p.Name+"/"+in.Name+" engine="+in.Engine+" version="+version+note); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	db, err := m.Create(tok, store.Database{ProjectID: p.ID, Name: in.Name, Engine: in.Engine, Version: version, Config: in.Config, RestoreFrom: in.RestoreFrom}, ids)
+	db, err := m.Create(actor(r, tok, role), store.Database{ProjectID: p.ID, Name: in.Name, Engine: in.Engine, Version: version, Config: in.Config, RestoreFrom: in.RestoreFrom}, ids)
 	if errors.Is(err, data.ErrVersion) {
 		writeErr(w, http.StatusBadRequest, "restoreFrom: "+err.Error())
 		return
@@ -227,10 +246,32 @@ func (s *Server) notLinked(projectID, serviceID, key, dbID string) (string, erro
 	return "", nil
 }
 
+// configRole is the role a change of a database's config from was to next
+// needs, and what the audit log says of it. If only an owner may make it, it
+// checks the caller like fresh does and answers a refusal.
+func configRole(w http.ResponseWriter, r *http.Request, tok store.Token, was, next store.DatabaseConfig) (role, note string, ok bool) {
+	if !was.NeedsOwner(next) {
+		return store.RoleMember, "", true
+	}
+	if lacks(w, tok, "databases:delete") {
+		return "", "", false
+	}
+	if x, session := sessionOf(r); session && !freshSession(w, x) {
+		return "", "", false
+	}
+	if next.PreviewCopy && !was.PreviewCopy {
+		note = " previewCopy=true"
+	}
+	if next.Kept() < was.Kept() {
+		note += fmt.Sprintf(" backups=%d was=%d", next.Kept(), was.Kept())
+	}
+	return store.RoleOwner, note, true
+}
+
 // updateDatabase changes the settings the body names and keeps the rest. The
 // database restarts with a changed limit. Of one hanrel.yaml declares only the
 // retention can change here, since a file may raise but never lower it. Lowering
-// it deletes backups, so that needs the action for deleting.
+// it deletes backups, so only an owner may.
 func (s *Server) updateDatabase(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, db, ok := s.database(w, r, tok)
 	if !ok {
@@ -240,32 +281,36 @@ func (s *Server) updateDatabase(w http.ResponseWriter, r *http.Request, tok stor
 	if !ok {
 		return
 	}
-	was := db.Config
-	if !decode(w, r, &db.Config, false) { // into the current config: absent fields stay
+	var patch json.RawMessage
+	if !decode(w, r, &patch, false) {
 		return
 	}
-	others := db.Config
-	others.Backups = was.Backups
-	if (db.ManagedBy == "" || others != was || db.Status == store.DBDeleting) && !databaseEditable(w, db) {
+	// Into the config it has when it is written: absent fields stay.
+	change := func(c *store.DatabaseConfig) error { return unmarshal(patch, c) }
+	next := db.Config
+	if err := change(&next); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := db.Config.Validate(); err != nil {
+	others := next
+	others.Backups = db.Config.Backups
+	if (db.ManagedBy == "" || others != db.Config || db.Status == store.DBDeleting) && !databaseEditable(w, db) {
+		return
+	}
+	if err := next.Validate(); err != nil {
 		writeErr(w, http.StatusBadRequest, "config: "+err.Error())
 		return
 	}
-	target := p.Name + "/" + db.Name
-	if db.Config.Kept() < was.Kept() {
-		if !slices.Contains(tok.Actions, "databases:delete") {
-			writeErr(w, http.StatusForbidden, "token lacks databases:delete: keeping fewer backups deletes the oldest")
-			return
-		}
-		target += fmt.Sprintf(" backups=%d was=%d", db.Config.Kept(), was.Kept())
+	role, note, ok := configRole(w, r, tok, db.Config, next)
+	if !ok {
+		return
 	}
-	if err := s.audit(r, tok, "databases:update", target); err != nil {
+	if err := s.audit(r, tok, "databases:update", p.Name+"/"+db.Name+note); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	if err := m.Configure(tok, db, db.Config); err != nil {
+	var err error
+	if db.Config, err = m.Configure(actor(r, tok, role), db, change); err != nil {
 		writeFailed(w, "update database", err)
 		return
 	}
@@ -295,7 +340,7 @@ func (s *Server) deleteDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		internal(w, "audit", err)
 		return
 	}
-	if err := m.Delete(tok, db, skip); err != nil {
+	if err := m.Delete(actor(r, tok, store.RoleOwner), db, skip); err != nil {
 		writeFailed(w, "delete database", err)
 		return
 	}
@@ -344,7 +389,7 @@ func (s *Server) setLink(w http.ResponseWriter, r *http.Request, tok store.Token
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetLink(tok, svc, db, key, in.Property); err != nil {
+	if err := s.st.SetLink(actor(r, tok, store.RoleMember), svc, db, key, in.Property); err != nil {
 		writeFailed(w, "link database", err)
 		return
 	}
@@ -365,7 +410,7 @@ func (s *Server) deleteLink(w http.ResponseWriter, r *http.Request, tok store.To
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.DeleteLink(tok, svc, key); err != nil {
+	if err := s.st.DeleteLink(actor(r, tok, store.RoleMember), svc, key); err != nil {
 		writeFailed(w, "unlink database", err)
 		return
 	}

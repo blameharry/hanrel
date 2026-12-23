@@ -76,10 +76,11 @@ func randomProject(t *testing.T, e env, r *rand.Rand) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, tok, err := e.d.Store.CreateToken(store.Token{TeamID: e.p.TeamID})
+	_, made, err := e.d.Store.CreateToken(store.Token{TeamID: e.p.TeamID})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tok := store.Actor{TokenID: made.ID, TeamID: made.TeamID, Role: store.RoleOwner}
 	for i := range r.IntN(3) {
 		engine := []string{store.Postgres, store.Redis}[r.IntN(2)]
 		version, _ := store.DatabaseVersion(engine, "")

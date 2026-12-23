@@ -71,6 +71,9 @@ func TestDatabaseRecovery(t *testing.T) {
 				t.Fatal(out)
 			}
 			volume := db.Volume
+			older := db
+			older.Volume = Container(db.ID) // even one from before the move, which names the volume set aside
+			f.forget(t, older)
 			f.restart(t)
 			if db = f.get(t, db.ID); db.Status != store.DBAvailable || !db.Initialized || db.Volume != volume || f.all(t, db) != "kept" {
 				t.Fatalf("with an older row: %+v", db)

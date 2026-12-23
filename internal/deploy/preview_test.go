@@ -90,7 +90,12 @@ func TestPreviewGetsPreviewEnv(t *testing.T) {
 		t.Fatalf("NoEnv build env = %v", req.Env)
 	}
 
-	if _, err := e.d.Store.SetForkPreviewEnv(store.DefaultTeam, e.p.ID, true); err != nil {
+	_, tok, err := e.d.Store.CreateToken(store.Token{TeamID: store.DefaultTeam})
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := true
+	if _, err := e.d.Store.ChangeProject(store.Actor{TokenID: tok.ID, TeamID: tok.TeamID}, e.p.ID, store.ProjectChange{ForkPreviewEnv: &on}); err != nil {
 		t.Fatal(err)
 	}
 	fork.SHA = sha("d")
@@ -118,8 +123,8 @@ func TestPreviewDeployRoutes(t *testing.T) {
 	if got := served(t, e.d.Router, push2); got != containerName(d2) {
 		t.Fatalf("second per-push host serves %q", got)
 	}
-	if code, body := fetch(e.d.Router, push1); code != http.StatusGone || body != proxy.RetiredBody {
-		t.Fatalf("first per-push host: %d %q", code, body)
+	if got := served(t, e.d.Router, push1); got != containerName(d1) {
+		t.Fatalf("first per-push host serves %q", got)
 	}
 	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
 		t.Fatalf("production host serves %q", got)
@@ -130,8 +135,8 @@ func TestPreviewDeployRoutes(t *testing.T) {
 	if live, err := e.d.Store.LiveDeploy(primary(t, e.d.Store, e.p.ID)); err != nil || live.ID != prod.ID {
 		t.Fatalf("production live = %+v %v", live, err)
 	}
-	if run := e.r.Running(); len(run) != 2 {
-		t.Fatalf("running = %v, want production and d2", run)
+	if run := e.r.Running(); len(run) != 3 {
+		t.Fatalf("running = %v, want production, d2 and d1, just requested", run)
 	}
 	want := build.Scope{Kind: build.ScopePreview, ID: e.p.ID}
 	for _, req := range e.b.Requests()[1:] {
@@ -268,8 +273,8 @@ func TestRestorePreviews(t *testing.T) {
 	if got := served(t, e.d.Router, push2); got != containerName(d2) {
 		t.Fatalf("per-push host serves %q", got)
 	}
-	if code, _ := fetch(e.d.Router, push1); code != http.StatusGone {
-		t.Fatalf("replaced per-push host: %d", code)
+	if got := served(t, e.d.Router, push1); got != containerName(d1) {
+		t.Fatalf("replaced per-push host serves %q", got)
 	}
 	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
 		t.Fatalf("production host serves %q", got)

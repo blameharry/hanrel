@@ -12,19 +12,74 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - Several services per project: web services with their own hosts, private services reachable only by name inside the project, background workers, cron jobs and static sites, each with its own deploys, env, command, limits and optional persistent disk (see [Services](#services)).
 - Zero downtime deploys: the new container must pass a health check before traffic moves; the old one finishes its open requests, then gets SIGTERM.
 - Rollback to any of the newest 10 images, without rebuilding.
+- Vercel style functions: files under `api/` in a repo that is not a Next.js app, served next to its static site (see [Functions](#functions)).
+- Scale to zero: previews, and production services that ask for it, are paused after 5 minutes without requests, stopped after 30, and wake on the next request (see [Sleep](#sleep)).
 - GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
 - Push to deploy and previews: the production branch deploys on push, every other branch and pull request gets a preview with a branch URL and per push URLs, a check run and a PR comment (see [Previews](#previews)). Fork pull requests build only after a maintainer approves the exact commit.
+- Custom domains with a DNS ownership check and automatic certificates (see [Custom domains](#custom-domains)).
 - Webhooks, or polling for a box GitHub cannot reach, with a reconcile pass that catches up missed deliveries.
 - Env values per environment (production and preview), sealed with AES-256-GCM under a 0600 key file, never returned by the API, and redacted from build and runtime logs.
 - Scoped, expiring API tokens (only SHA-256 hashes stored) and an append-only audit log.
 - A host routing proxy on ports 80 and 443. Production hosts get Let's Encrypt certificates on demand, only for hosts with a live deploy; previews are served from a DNS-01 wildcard certificate (Cloudflare), optionally on a separate preview domain.
 - Egress policy: builds and containers reach the public internet only (see [Private network egress](#private-network-egress)).
 
+## Install
+
+On a fresh Ubuntu 24.04 VM (x86_64 or arm64), with `*.apps.example.com` pointing at it:
+
+```sh
+curl -fsSL https://github.com/blameharry/hanrel/releases/latest/download/install.sh |
+  sudo sh -s -- --domain apps.example.com --email you@example.com
+```
+
+> There is no published release yet, so this command has nothing to download until the first one.
+
+It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed for preview certificates and in internal mode), finds out whether the internet can reach the box (see [Public and internal mode](#public-and-internal-mode)), sets up rootless Docker, crun, the egress policy and the `hanrel` systemd service, and ends with the dashboard's URL and an admin token, printed once: the dashboard asks for it on the first visit and creates the owner. An unattended install (output not a terminal, such as cloud-init) prints the command that creates the token instead, so that no log holds it. `install.sh --help` lists the options: a DNS token file, a separate preview domain, a fixed mode or version.
+
+If the install is interrupted, run the same command again.
+
+Nothing from a release runs before it is verified: cosign is pinned by sha256, `checksums.txt` must be signed by this repository's release workflow for that exact version, and the archive must match it. To check the script itself before running it:
+
+```sh
+v=v1.2.3; for f in install.sh checksums.txt checksums.txt.sigstore.json; do curl -fsSLO https://github.com/blameharry/hanrel/releases/download/$v/$f; done
+cosign verify-blob --bundle checksums.txt.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/blameharry/hanrel/.github/workflows/release.yml@refs/tags/$v checksums.txt
+sha256sum -c --ignore-missing checksums.txt
+```
+
+Settings live in `/etc/hanrel/serve.env`, data in `/var/lib/hanrel`, logs in `journalctl -u hanrel`. For your own builds, `scripts/build-release.sh` makes the release files and `--from DIR --version V --trust-key KEY.pub` installs them. What the installer does as root is in [docs/privileges.md](docs/privileges.md).
+
+## Update
+
+```sh
+sudo hanrel update                    # the latest release
+sudo hanrel update --version v1.3.0   # or a particular newer one
+```
+
+The new release is verified like a first install, before hanrel is touched. Then hanrel stops, its database is copied, and the new version starts. It must report ready (runtime and egress checks passed, live apps restored, proxy and API answering) within 15 minutes (waiting for apps that do not answer takes most of that) and still be running 10 seconds later. If not, the old version and the database copy go back and the command fails. Going back needs no network and no disk space; an update that has too little free space for the copy is refused before anything changes.
+
+- Apps keep running, but nothing is served while hanrel restarts. If a release changes the Docker setup, Docker restarts too, and the apps with it.
+- After a revert, the failed version's database stays as `/var/lib/hanrel/hanrel.db.failed-<version>.<time>`. After a good update, the copy from before it stays as `hanrel.db.before-<version>.<time>`. Old releases stay in `/usr/local/lib/hanrel/`. Remove them by hand when you need the space.
+- hanrel does not downgrade, because an older version may not read a newer database.
+- A power cut in the middle of the switch is not reverted: the new version starts at boot.
+
+## Releasing
+
+Pushing a tag such as `v1.2.3` on a commit of `main` runs `.github/workflows/release.yml`:
+
+1. **build** builds the dashboard, then archives for Linux and macOS (amd64 and arm64) with it embedded, CycloneDX SBOMs for each and for the dashboard's npm packages, `install.sh` and `checksums.txt`. It does so twice and fails if the archives differ or the dashboard is missing.
+2. **sign** signs `checksums.txt` with cosign, keyless. It is the only job that can sign as hanrel, and it runs none of the code it signs.
+3. **try** installs those files with `install.sh` on clean amd64 and arm64 runners, with the trust a user gets, and deploys an app.
+4. **publish** creates the GitHub release once all of that passed. A tag with a suffix (`v1.2.3-rc.1`) becomes a pre-release, which `latest` skips.
+
+A tag publishes, so pushing one is the decision to release. If a run fails after **sign**, fix the cause and use a new version number, never the same tag again: the failed one is already signed and in Sigstore's public log. The same goes for a bad release: replace it with a new version. A repository ruleset on `refs/tags/v*` blocks moving and deleting release tags, for everyone. A manual run, or a pull request that changes the release files, does the same with a throwaway key and publishes nothing.
+
 ## Running serve locally
 
 Needs Go, git, and Docker with buildx. On Linux, Docker must run in rootless mode with a seccomp profile; `serve` refuses to start otherwise (`--allow-rootful` exists for CI only). On macOS it warns and continues, for development.
 
 ```sh
+(cd web && npm ci --ignore-scripts && npm run build)   # the dashboard, embedded by the next line; needs Node 24
 go build ./cmd/hanrel
 ./hanrel serve --data "$PWD/data" --base-domain localtest \
   --http 127.0.0.1:8080 --https 127.0.0.1:8443 --api 127.0.0.1:7070
@@ -32,12 +87,58 @@ go build ./cmd/hanrel
 
 - `--data` must be an absolute path. It is created with mode 0700 and holds the SQLite database, the master key, certificates and build logs.
 - Back up `master.key` together with `hanrel.db`: the database's env values are sealed under that key and cannot be recovered without it. `serve` creates a key only while the database holds no sealed values; if the key is missing later it refuses to start until you restore it.
-- The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard when there is one, otherwise its own, obtained on demand). With `--tls` the API speaks only HTTPS, on a loopback address too, so point the CLI at `HANREL_URL=https://api.<base-domain>`; the default `http://127.0.0.1:7070` then fails.
+- The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard when there is one, otherwise its own, obtained on demand). With `--tls` the API speaks only HTTPS, on a loopback address too, and the proxy also serves it on `https://api.<base-domain>` (port 443), for the CLI on other machines and for GitHub webhooks. Point the CLI there with `HANREL_URL=https://api.<base-domain>`; the default `http://127.0.0.1:7070` then fails.
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
+- `--internal` is for a box the internet cannot reach; see [Public and internal mode](#public-and-internal-mode).
 - `--preview-domain D` serves previews under another domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain).
-- `serve` never prints a token (under systemd its output is kept by journald). Create the admin token yourself, once `serve` has started for the first time: `hanrel token bootstrap --data DIR`, run as the user `serve` runs as (`sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel`). It prints a token for the default team with every action and a 90 day expiry, once, stores only its hash, and is audited as `tokens:bootstrap`. While a valid token exists it refuses; if you lost yours, `--force` creates another. After every token expired or was revoked it works again, without a restart.
+- An admin token holds every action, including ones later releases add. Tokens you create list their actions and never gain any; the API refuses to grant "every action". Bootstrap tokens from older releases are upgraded the first time this release opens the database.
+- `serve` never prints a token (under systemd its output is kept by journald). Create the admin token yourself, once `serve` has started for the first time: `hanrel token bootstrap --data DIR`, run as the user `serve` runs as (`sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel`). It prints a token for the default team with every action and a 90 day expiry, once, stores only its hash, and is audited as `tokens:bootstrap`. While a valid token exists it refuses; if you lost yours, `--force` creates another. After every token expired or was revoked it works again, without a restart. After replacing the binary, restart `serve` before running it: the command migrates the database, and the old `serve` still running may not cope with the new schema.
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
+
+## Dashboard
+
+The API address also serves the dashboard: `https://api.<base-domain>`, or `http://localhost:7070` without TLS (use Chrome or Firefox there: Safari can refuse `Secure` cookies on plain http). The first visit asks for the admin token and creates the owner.
+
+It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, previews, variables, team, tokens, audit log and account security. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
+
+The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
+
+A GitHub App created before this release needs one change to return you to the dashboard after you install it: set its Setup URL to `https://api.<base-domain>/new`.
+
+## Users and sign in
+
+The first user is the box's owner. The dashboard creates it on the first visit, or do it here with a valid admin token, once:
+
+```sh
+printf %s "$PASSWORD" | hanrel owner create you@example.com --name "Your Name"
+```
+
+Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or on loopback without TLS) and get a session cookie.
+
+- **Passwords** are at least 12 characters, hashed with argon2id (64 MiB, 3 passes).
+- **Sessions** live in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Only a hash is stored. A session ends after 24 hours without use, or 14 days after login, and gets a new id at every login and re-auth. Changing the password ends every other session.
+- **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them.
+- **Re-auth**: revealing a secret, creating a token, changing the password, and anything about members, invites or teams needs the password again within the last 5 minutes. A login does not count.
+- **TOTP**: an authenticator app can be added as a second step after a password or GitHub login. Each code works once. The secret is sealed with the master key and shown once, at setup. 10 codes per 15 minutes per user.
+- **Passkeys** sign in on their own, with no password or code: they must verify the user (fingerprint, face or PIN). A passkey belongs to the host it was made on, and needs a host name: use `http://localhost:7070`, not `127.0.0.1`, without TLS.
+- **GitHub**: a signed in user links their GitHub account in settings, then can sign in with it. GitHub login never creates a user and never matches by email. hanrel uses the box's GitHub App for it and keeps no GitHub user token. An App created before this release needs its callback URL added by hand: in the App's settings on GitHub, add `https://api.<base-domain>/auth/github` under Callback URL.
+- **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account, and 10 re-auths a minute per user.
+- **Late requests**: a request is authorized after its whole body arrived (30 seconds at most), and the riskiest changes check their caller again as they are written, so nobody keeps rights by holding a request open.
+- **Roles**: an `owner` can do everything in the team; a `member` everything but the audit log, box settings, deleting databases and giving previews production's data. A token made by a user never exceeds that user's current role and stops working when the user leaves the team.
+- Someone in several teams names one per request in the `X-Hanrel-Team` header.
+
+**Invites.** An owner invites an address with a role (`POST /api/invites`) and gets a one-time link, good for 7 days. hanrel sends no email: hand the link over yourself. A new user picks a name and password; someone who already has an account signs in first. Demoting or removing an owner cancels the invites they made. A team always keeps at least one owner.
+
+**Locked out.** The box owner makes a one-time link, good for 24 hours, that sets a new password, ends every session of that user, and removes their TOTP, passkeys and GitHub link. The admin token can do it too, which is the owner's own way back in: Changing the password some other way cancels the link.
+
+```sh
+hanrel user reset you@example.com
+```
+
+**Secrets.** Env values belong to one service and are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
+
+Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in, or of the default team for a user in none. Failed logins to addresses without an account are recorded there too, without the address. `GET /api/audit?before=ID` pages back through it.
 
 ## CLI
 
@@ -50,12 +151,15 @@ hanrel project list
 hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false]
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
 printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # the preview environment
+hanrel env list myapp                          # keys only
+hanrel env rm myapp DATABASE_URL [--preview]
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
 hanrel service create myapp api --port 4000 -- node api.js   # a second web service, at myapp-api.<base-domain>
 hanrel logs DEPLOY_ID [--build] [-f]
 hanrel rollback DEPLOY_ID
-hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30]
+hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30] [--name ci]
+hanrel token list
 hanrel token revoke TOKEN_ID
 hanrel audit
 hanrel previews list myapp
@@ -107,15 +211,30 @@ hanrel service delete myapp api
 | `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build | the repo root |
 | `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
 | `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
+| `--sleep auto\|on\|off`, `sleep` (`""`, `"on"`, `"off"`) | when a web, static or private service [sleeps](#sleep): in previews only, in production too, or never | previews only |
 | `--disk-path`, `diskPath` | mounts the service's persistent disk there | no disk |
 | `--schedule`, `schedule` | cron only, required: minute, hour, day of month, month, day of week, in **UTC** | |
 | `--timeout-seconds`, `timeoutSeconds` | cron only: ends a run (1 to 86400) | 3600 |
 | `--previews`, `previews` | cron only: run it in previews too | false |
 | `--publish-path`, `publishPath` | static only: the directory to serve, as a path inside `rootDir` | `out`, `dist` or `build` after a build, else `rootDir` if it is a plain site |
 
-**Cron jobs.** Each run is a fresh container of the live deploy, with its env, settings and disk, on the project network. A schedule field is `*`, `n`, `a-b` or a list of these, each with an optional `/step`; names and `@daily` are not supported. A run still going when the next is due makes hanrel skip that one, and minutes missed while hanrel is down are not made up. At most 5 production runs go at a time on the box, and apart from them 2 of previews; the others wait, listed as running, and their timeout starts when they do. A run is not retried, and restarting hanrel ends it. `hanrel run NAME SERVICE` starts one now, `hanrel runs NAME SERVICE` lists them with exit codes, and `hanrel logs RUN_ID [-f]` shows the output, redacted. The newest 100 runs of a service are kept, with up to 10 MiB of output each. API: `POST` (`deploys:create`) and `GET` (`deploys:read`) `/api/projects/{name}/services/{service}/runs`, `GET /api/runs/{id}` and `GET /api/runs/{id}/logs?follow=1` (`logs:read`).
+**Cron jobs.** Each run is a fresh container of the live deploy, with its env, settings and disk, on the project network. A schedule field is `*`, `n`, `a-b` or a list of these, each with an optional `/step`; names and `@daily` are not supported. A run still going when the next is due makes hanrel skip that one, and minutes missed while hanrel is down are not made up. At most 5 production runs go at a time on the box, and apart from them 2 of previews; the others wait, listed as running, and their timeout starts when they do. A run is not retried, and restarting hanrel ends it. `hanrel run NAME SERVICE` starts one now, `hanrel runs NAME SERVICE` lists them with exit codes, and `hanrel logs RUN_ID [-f]` shows the output, redacted. The newest 100 production runs of a service are kept, and apart from them the newest 100 of its previews (`hanrel runs NAME SERVICE --preview`, `?environment=preview`), with up to 10 MiB of output each. API: `POST` (`deploys:create`) and `GET` (`deploys:read`) `/api/projects/{name}/services/{service}/runs`, `GET /api/runs/{id}` and `GET /api/runs/{id}/logs?follow=1` (`logs:read`).
 
 **Static sites.** hanrel runs the `build` script of `package.json` if there is one, then serves the result as described in [Zero config builds](#zero-config-builds). Without one, set `publishPath`: hanrel serves `rootDir` itself only if it has an `index.html` and no `package.json`, `Dockerfile` or other language's files, and otherwise fails the deploy, so source code is never published by accident. Custom headers and redirects are not supported yet.
+
+### Sleep
+
+A service that sleeps is **paused** once none of its hosts has had a request for 5 minutes: it uses no CPU and keeps its memory. After 30 minutes it is **stopped**, which frees the memory. The next request wakes it and is held until it is up. Previews sleep unless a service says `--sleep off`; production sleeps only with `--sleep on`. Workers and cron jobs never sleep.
+
+- An open request keeps a service awake for as long as it lasts, WebSockets and streams included.
+- The services of one preview (or of one project's production) that sleep do so together, and wake together. Private services sleep with them only if *everything* there can sleep: a worker, a cron job or a service with `--sleep off` may call them at any time, so any of those keeps them awake.
+- **Only requests through the public host wake a service.** A worker that calls a sleeping web service at `http://web:3000` gets no answer. Set `--sleep off` on that web service, or move what the worker needs to a private one.
+- Background work in a web service (timers, queues, in-memory schedules) stops while it is paused. Put it in a worker or a cron job.
+- What a paused service holds in memory survives; what a stopped one holds does not. Its log, filesystem and disk do. Stopping sends SIGTERM and waits 5 seconds, whatever `drainSeconds` says.
+- A request waits at most 30 seconds (then `504`, while the wake goes on). If the service does not start, requests get `503` and hanrel tries again after 10 seconds. At most 100 requests wait for one wake, and 1000 on the box; more get `503` at once.
+- At most 8 stopped containers start at a time, and none while less than a tenth of the box's memory is free: hanrel first stops paused services, the longest idle first, then answers `503`. A flood of requests to sleeping previews cannot push production out of memory.
+- A preview's own Redis sleeps with the preview under the same rule as a private service, and is up before any service of the preview is. It is not persistent: paused it keeps its data, stopped after 30 minutes it **starts empty**. The Postgres the project's previews share sleeps when none of them is awake, and keeps its data. Production databases never sleep.
+- After hanrel or the box restarts, services that slept, or did not come back by themselves, wait for their next request.
 
 **Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
 
@@ -132,7 +251,7 @@ hanrel service delete myapp api
 
 ## Blueprint
 
-A `hanrel.yaml` at the root of the repo declares the project's services. A push to the production branch applies it and deploys everything in it; so does `hanrel deploy NAME --all [--ref R]` (`POST /api/projects/{name}/releases`, needs `deploys:create` and `projects:update`).
+A `hanrel.yaml` at the root of the repo declares the project's services. A push to the production branch applies it and deploys everything in it; so does `hanrel deploy NAME --all [--ref R]` (`POST /api/projects/{name}/releases`, needs `deploys:create` and `projects:update`). Importing a repo in the dashboard applies it too. The dashboard marks the variables it sets as read only.
 
 ```yaml
 databases:
@@ -174,7 +293,7 @@ services:
 - `hanrel blueprint export NAME` (`GET /api/projects/{name}/blueprint`, `projects:read`) prints the file for the project as it is. It lists env keys as `sync: false`, never values, and marks the ones only previews have with `previewOnly: true`. Committing it changes nothing about the project.
 - **The file wins.** Services and env values it declares are read only through the API (409). A key that already has a value set through the API cannot also get one in the file: the deploy fails and names the key, and the API's value is never touched. Mark the key `sync: false` to use it. Env vars it does not mention, and `sync: false` and generated ones, are still set through the API. Services made through the API stay editable and deploy along with the declared ones.
 - **A file manages only what it names.** A service of the same name and type made through the API is adopted: it keeps its host and variables and takes its settings from the file. The same name with another type is refused, and nothing of the file is applied.
-- **The project's own host** (`<project>.<base-domain>`) is the primary service's, called `web`, so name your main service `web`. Under another name it gets that host only if the primary was never used (never deployed, no variables or disk set) or is in the file already, and only if it is the file's one new `web` or `static` service. Otherwise it is a service of its own, at `<project>-<service>.<base-domain>`.
+- **The project's own host** (`<project>.<base-domain>`) is the primary service's, called `web`, so name your main service `web`. Under another name it gets that host only if the primary was never used (never deployed, no variables, disk or custom domain set) or is in the file already, and only if it is the file's one new `web` or `static` service. Otherwise it is a service of its own, at `<project>-<service>.<base-domain>`.
 - **Removing a service from the file does not touch it.** It is not deployed or deleted by that commit: it runs on as it is, becomes editable, and keeps the file's last values as its own variables. The release lists it under `left`, and the service says which commit dropped it in `leftBlueprint`. Later pushes deploy it like any service made through the API; `hanrel service delete` removes it.
 - A file cannot give a service more than the box has room for: every CPU, three quarters of the memory, 8192 processes. A service that already has more, set through the API, keeps it.
 - A file that is wrong, or that cannot be read, changes nothing. It shows up as a failed deploy of the primary service, or as a failed check run on a branch.
@@ -198,7 +317,7 @@ hanrel db delete myapp main                               # asks for the name; t
 - Redis keeps an append only file. Its data may use half the memory limit; past that it evicts keys that have a TTL, never others.
 - Defaults are 1 CPU, 1024 MB and 512 processes (`--cpu-millis`, `--memory-mb`, `--pids`).
 - `status` is `creating`, `available`, `restoring`, `failed` (with `error`) or `deleting`. Changing a limit or restarting hanrel tries a failed one again. An `available` one with an `error` could not be changed (its new image could not be pulled, for example) and runs on as before.
-- A database whose volume is gone becomes `failed`; restore a backup into it. hanrel never starts an empty one in its place, and never removes a database's volume except when you delete the database. If the very first start was cut off, it begins again in a new volume and `error` names the old one.
+- A database whose volume is gone becomes `failed`; restore a backup into it. hanrel never starts an empty one in its place, and never removes a database's volume except when you delete the database. A volume that holds a database carries a mark, so the right one is found even if `hanrel.db` is older than it. If the very first start was cut off, it begins again in a new volume and `error` names the old one; after three such volumes it stops trying.
 - A project has at most 10 databases. When hanrel starts, databases and apps come back side by side, so an app may have to retry its first connection.
 - API: `GET` and `POST /api/projects/{name}/databases`, `GET`, `PATCH` and `DELETE /api/projects/{name}/databases/{db}` (`DELETE` needs `?confirm=<name>`), `GET /api/projects/{name}/services/{service}/links`, and `PUT` (`{"database", "property"}`) and `DELETE` on `links/{key}`. Create, change and delete answer 202 and finish in the background. Audited as `databases:create`, `databases:update`, `databases:delete`, `databases:link` and `databases:unlink`.
 
@@ -208,16 +327,17 @@ hanrel db delete myapp main                               # asks for the name; t
 - A file can raise how many backups are kept (`backups`), never lower it for a database that exists: that deletes the oldest. The push is refused until an owner lowers it with `hanrel db set myapp main --backups N`, which needs `databases:delete` and works for a database the file declares too.
 - Taking a database out of the file **never deletes it**: it keeps running and becomes editable.
 - A file cannot take a key from a database if that key already has a production value or another link set through the API: the push is refused and says so.
-- A branch that adds a database cannot be previewed until the database runs, since previews use the project's own server: merge that part first, or make the database with `hanrel db create`.
+- A branch that adds a database gets it in its preview only, like any other preview database; production gets it when the file is merged.
+- `previewCopy: true` in a file is refused until an owner has turned it on through the API (`hanrel db set --preview-copy=true`): whoever can push must not decide that previews see production's data.
 
 ### Previews
 
-- A preview gets **its own Postgres database and role** on the project's server, under the same env vars its services have in production. The role can connect to that database only, not to production's or another preview's. It exists from the preview's first deploy until the preview closes; stopping a preview keeps it.
-- It starts empty. `hanrel service set myapp web --preview-seed -- npm run db:seed` (`previewSeed`) runs a command once in each new preview, in the service's image and with its env, before the service first starts: use it for migrations and sample data. Its output is in the build log. If it fails, the deploy fails, and the next push starts over with a new database. Migrations a later push adds are for the app to run when it starts.
-- `hanrel db set myapp main --preview-copy=true` fills new previews from the newest backup instead. Preview code then sees **production's data**, so it is off by default.
-- Fork pull requests get no database unless the project gives them the preview env (`--fork-preview-env`), and then always an empty one. A fork never gets production's data.
-- Previews share the production server's CPU, memory and connections (20 per preview).
-- **Redis: previews get none yet**, and no `REDIS_URL` from a link. Set one in the preview env if the app needs it.
+- A preview never touches a database server of production's. The previews of a project share **one small Postgres of their own** (one per Postgres version in use): 1 CPU, 768 MB, its own volume and passwords. Each preview has a database and a role there that can connect to nothing else, under the same env vars its services have in production. It exists from the preview's first deploy until the preview closes; stopping a preview keeps it.
+- That server starts when the first preview needs it, is paused 5 minutes after the last awake preview used it, stopped after 30, and removed with the last preview. A request that wakes a preview wakes it first. Previews share its 210 connections, 20 each.
+- A preview database starts empty. `hanrel service set myapp web --preview-seed -- npm run db:seed` (`previewSeed`) runs a command once in each new preview, in the service's image and with its env, before the service first starts: use it for migrations and sample data. Its output is in the build log. If it fails, the deploy fails, and the next push starts over with a new database. Migrations a later push adds are for the app to run when it starts.
+- `hanrel db set myapp main --preview-copy=true` fills new previews from the newest backup instead, without touching production. Preview code then sees **production's data**, so it is off by default and only an owner can turn it on (`databases:delete` for a token). It needs a backup to exist.
+- A preview's **Redis is a container of its own**: 128 MB, nothing on disk, any key may be evicted when it is full. `REDIS_PREFIX` is set beside it, for apps written to share one Redis; you need not use it.
+- Fork pull requests get a Redis like that too, but no Postgres unless the project gives them the preview env (`--fork-preview-env`), and then always an empty one. A fork never gets production's data.
 
 ### Backups
 
@@ -237,7 +357,8 @@ hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region
 - If the file on the box is lost or damaged, the copy in the bucket is used. Size and SHA-256 are checked either way.
 - A backup restores into the same engine at the same or a newer major version. That is also how you upgrade: back up, create a database of the new version `--from-backup`, link it, deploy.
 - **Delete** takes a final backup first. If that fails nothing is deleted; repeat the delete, with `--skip-final-backup` to go on without one.
-- A Redis restore leaves the volume it replaced on the disk, as every volume that held a database's data stays until that database is deleted.
+- A Redis restore leaves the volume it replaced on the disk, until the next restore or the deletion of the database.
+- A restore into a database whose volume is lost checks the backup first. If it fails, the database stays `failed` and waits for its volume as before: nothing empty takes its place.
 
 #### Moving to a new box
 
@@ -274,7 +395,8 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `deploys:create` | deploy a project's services |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
-| `env:write` | set env values (values are write only) |
+| `env:read` | list env keys (never values) |
+| `env:write` | set and remove env values (values are write only) |
 | `logs:read` | stream build and runtime logs, redacted |
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |
@@ -282,11 +404,11 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `previews:read` | list a project's previews |
 | `previews:approve` | approve a fork pull request's preview build |
 | `databases:read` | list databases and links (never credentials) |
-| `databases:write` | create databases, change their limits, link them to services, take backups. Lowering how many are kept needs `databases:delete` too |
-| `databases:delete` | delete databases and backups, and restore over a database |
-| `backups:target` | set or remove the bucket a project's backups are copied to; its holder can send all of the data anywhere |
+| `databases:write` | create databases, change their limits, link them to services, take backups. Showing previews production's data and keeping fewer backups need `databases:delete` too |
+| `databases:delete` | delete databases and backups, and restore over a database; owners only, and someone signed in confirms their password first |
+| `backups:target` | set or remove the bucket a project's backups are copied to; its holder can send all of the data anywhere. Owners only, with the same confirmation |
 
-- Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), create a new admin token holding every action with `hanrel token bootstrap --data DIR --force`, then revoke the old one (`hanrel token revoke ID`). A general way to extend existing admin tokens comes with the Phase 9 auth work.
+- A token made with `hanrel token create` holds the actions it was given and never grants itself more: after an upgrade that adds an action (such as `projects:update`), create a new token for it. Admin tokens hold new actions at once (see [Running serve locally](#running-serve-locally)).
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
@@ -307,7 +429,7 @@ hanrel github assign INSTALLATION_ID TEAM   # box owner: let another team link r
 3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link: the project's `repoUrl` follows at the next event from the repo, or within 10 minutes. One repo links to one project.
 4. Installations belong to teams, and only the box owner decides which: a team can link only repos of an installation assigned to it. When the box owner (an unscoped default team token with `settings:admin`) links a repo whose installation has no team yet, it is assigned to the default team. For any other team, the box owner runs `hanrel github assign INSTALLATION_ID TEAM` first (the id is in the installation's GitHub settings URL). Reassigning an installation unlinks the previous team's projects from its repos and tears down their previews; their production keeps running. A team linking a repo it has no installation for gets the same 404 as a repo the App is not installed on, so it cannot probe which repos the App covers.
 
-Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub. Start `hanrel serve --github-poll` before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead (see [Polling and reconcile](#polling-and-reconcile)). App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
+Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub: with `--tls` the proxy serves the API on `https://api.<base-domain>`. Start `hanrel serve --internal` (or `--github-poll`) before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead (see [Polling and reconcile](#polling-and-reconcile)). App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
 
 ## Zero config builds
 
@@ -315,9 +437,10 @@ A repo without a Dockerfile still deploys. hanrel picks the first path that fits
 
 1. A `Dockerfile` at the repo root: built as is.
 2. Next.js (`next` in `package.json`): hanrel's cached Next.js template.
-3. A static site or SPA: hanrel's static template.
-4. Railpack, for everything else it can plan.
-5. Otherwise the build fails with a message saying to add a Dockerfile.
+3. Files under `api/`, in a static site, an SPA or a repo with no server of its own: [functions](#functions).
+4. A static site or SPA: hanrel's static template.
+5. Railpack, for everything else it can plan.
+6. Otherwise the build fails with a message saying to add a Dockerfile.
 
 The package manager comes from `packageManager` in `package.json`, else the lockfile (pnpm, yarn, bun, npm), else npm. With the lockfile present the install is frozen (`npm ci`, `--frozen-lockfile`, `--immutable`); without it, a plain install. bun is hanrel's pinned version from its GitHub release, checked against a recorded sha256; pnpm and yarn come through Node's corepack, which checks the npm registry signatures.
 
@@ -332,10 +455,46 @@ Next.js notes:
 Static site and SPA notes:
 
 - A repo is a static site when it is one of: Vite or Create React App (`vite` or `react-scripts` in `package.json`) with a `build` script; Next.js with `output: "export"` in `next.config.*`; or no `package.json` but an `index.html` at the root (and no marker of another language, such as `go.mod` or `requirements.txt`).
-- With a build, hanrel installs and runs `build` like the Next.js template (same per project caches, env only as BuildKit secrets, never seen by the install), then serves the first of `out`, `dist` or `build` that exists. If none exists the build fails. A plain `index.html` repo is served as is, with no build.
+- With a build, hanrel installs and runs `build` like the Next.js template (same per project caches, env only as BuildKit secrets, never seen by the install), then serves the first of `out`, `dist` or `build` that has an `index.html`. If none does, the build fails. A plain `index.html` repo is served as is, with no build.
 - The image is `nginx-unprivileged` running as a non-root user, listening on `$PORT`. A path that is not a file falls back to `/index.html`, so client side routes work.
 - Project env vars the bundler inlines end up in the public files: Vite inlines `VITE_*` and Create React App `REACT_APP_*` (and any value your build config copies in), so anyone who loads the site can read them. Never give a static project a secret under those names.
 - Dotfiles and dot directories (`.env`, `.git`, anything starting with `.`) are never served (404) and symlinks are never followed. `.git` is left out of the image unless your own `.dockerignore` re-adds it (`!.git`); even then nginx never serves it.
+
+### Functions
+
+A web service whose repo has function files under `api/` runs them, and serves the static site next to them, in one container per deploy. It [sleeps](#sleep) like any web service, so previews scale to zero by default and production does with `--sleep on`.
+
+| File | URL |
+|---|---|
+| `api/index.ts` | `/api` |
+| `api/users/me.ts` | `/api/users/me` |
+| `api/users/[id].ts` | `/api/users/42` |
+| `api/docs/[...path].ts` | `/api/docs/a/b` |
+
+```ts
+// api/users/[id].ts: a method per export, Request in, Response out
+export function GET(request: Request, { params }: { params: { id: string } }) {
+  return Response.json({ id: params.id });
+}
+
+// or Node's (req, res), with Vercel's helpers
+import type { VercelRequest, VercelResponse } from "@vercel/node";
+export default function handler(req: VercelRequest, res: VercelResponse) {
+  res.status(200).json({ id: req.query.id, body: req.body });
+}
+```
+
+- `export default { fetch(request) {} }` and `export const config = { runtime: "edge" }` work too; an edge function runs on Node like the others.
+- It applies when nothing else would serve `api/`. A `Dockerfile`, Next.js, another server framework, a `start` script, a root `index.js` or `server.js`, or another language's marker file all win over it. The service type must be `web`: a `static` service ignores `api/`.
+- Function files are `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.jsx` and `.tsx`. Files and directories starting with `_` or `.`, `*.d.ts`, `*.test.*` and `*.spec.*`, and symlinks are not functions. A literal path beats `[param]`, which beats `[...rest]`. Two files for one path fail the build.
+- **Only files under `api/` can run.** The routes are a table made while the image builds, and a request is only looked up in it. Code a function imports from elsewhere in the repo is part of that function, not a route.
+- The build installs dependencies, runs the `build` script if there is one, and bundles each function with esbuild (pinned and checked against a recorded sha256; packages stay in `node_modules`). Types are not checked.
+- The static part is the first of `out`, `dist` or `build` that has an `index.html` after a build, else `public`, without dotfiles. **The repo root is never published**, since it holds the functions' source: an `index.html` there fails the build and asks you to move the site to `public`, and so does a `build` script that makes none of these directories. A repo with functions only needs no site.
+- **Known difference from Vercel:** Vercel serves a plain site from the repo root next to `api/`. Here, move `index.html` and its assets to `public/`; `api/` stays where it is.
+- A path with a `..` segment, encoded or not, gets `400` before any function runs.
+- Env vars are in `process.env` at run time. The build step sees them as BuildKit secrets, as for static sites.
+- All functions of a deploy share one Node process: one that blocks the CPU slows the others, and an uncaught exception restarts them all. There is no time limit per request. A `(req, res)` function gets bodies up to 4.5 MB.
+- Not supported yet: `vercel.json` (rewrites, headers, crons, function settings) and functions in other languages.
 
 Railpack notes:
 
@@ -349,7 +508,7 @@ Railpack notes:
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
-node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper (Node 24)
+node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper and the functions runtime (Node 24)
 ```
 
 On a rootful daemon with AppArmor (GitHub's ubuntu runners) the tests that start a rootless BuildKit builder, including every end-to-end test, skip: Docker's default AppArmor profile blocks the builder and hanrel never runs it unconfined. They run on Docker Desktop and in the rootless job.
@@ -385,14 +544,24 @@ Warm numbers (2026-12-23, per-team builders, dev Mac):
 
 Before per-team builders (Docker's default builder, no `--load`) the rootless box's warm production deploy took 4.0 to 4.7 s, so the builders cost about 1 s per deploy, roughly the size of `load`.
 
+**Waking.** `TestWakeTimes` measures a request to a [sleeping](#sleep) service, from sending it through the proxy to the end of the answer. Medians of 10 samples, with the range (2026-12-23):
+
+| | From paused | From stopped | Target from stopped |
+|---|---|---|---|
+| Small Node app | 6.5 ms (3.8 to 15.1) | 144 ms (102 to 706) | under 1 s |
+| Function (cold start) | 5.6 ms (4.2 to 14.0) | 101 ms (90 to 125) | under 1 s |
+| Next.js app (`next-bench`) | 6.7 ms (5.5 to 10.7) | 289 ms (251 to 341) | 1 to 2 s |
+
+These are from a laptop, not the reference box: an Apple M3 (8 cores, 16 GB) under load from other work, with rootless Docker 28.0.4 and crun 1.31 on Ubuntu 24.04 in Docker Desktop's VM (8 CPUs, 8 GB). The test fails if a median from stopped misses its target, or one from paused takes over 1 s.
+
 On the reference box (8 vCPU, 32 GB, NVMe, Ubuntu 24.04, rootless Docker as user `hanrel`):
 
 ```sh
 go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
-cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'
+cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes'
 ```
 
-Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'` with a `GOOS=linux` binary. The CI `bench` job runs both benches (and `TestLoadTime`, the check of the `load` parser), on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes'` with a `GOOS=linux` binary. The CI `bench` job runs all three (and `TestLoadTime`, the check of the `load` parser), on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
 
 ## Build containers
 
@@ -461,7 +630,7 @@ Previews live under the preview domain, one DNS label per host:
 - Deploy: `<project>-dpl-<10 base32 characters of the deploy ID's SHA-256>`.
 - Another public service has the same hosts with `<project>-<service>` in place of `<project>`, such as `<project>-<service>-git-<branch>`.
 
-A branch URL always serves the newest deploy of that branch. A per-push (deploy) URL serves exactly that deploy and never other code: once a newer push to the same branch is live, the older per-push URL answers `410 Gone` with `This deploy was replaced. The branch URL serves the latest one.` The images of a preview's last 3 deploys are kept. A host, once handed to a branch, pull request or deploy, is never given to anything else: a branch whose label collides with another (or with a project's own name) gets no preview.
+A branch URL always serves the newest deploy of that branch. A per-push (deploy) URL serves exactly that deploy and never other code: after a newer push it goes on serving the older deploy for as long as that image is kept, which is the last 3 deploys of each service. Older ones answer `410 Gone` with `This deploy was replaced. The branch URL serves the latest one.`, and so do replaced deploys of a service with a disk, which two containers must never write. A replaced deploy [sleeps](#sleep) from the start: its first request starts it. At most 4 of them are awake or paused on the box; one more takes the place of the longest idle one, or gets `503` while all are in use. Its calls to private services reach the preview's current ones. A host, once handed to a branch, pull request or deploy, is never given to anything else: a branch whose label collides with another (or with a project's own name) gets no preview.
 
 Env has two environments. Production deploys get `production` (the default for `hanrel env set` and `PUT /api/projects/{name}/env/{key}`); previews get `preview` only (`hanrel env set NAME KEY --preview`, or `?environment=preview`), never a production value. Fork pull request previews get no env at all unless the project opts in with `hanrel project set NAME --fork-preview-env=true` (`PATCH /api/projects/{name}` `{"forkPreviewEnv": true}`, audited), which warns that code from forks will see the preview env vars. Each preview runs on its own network, `hanrel-<project>_pv_<id>`, and never gets private egress, even when the project has opted in.
 
@@ -473,12 +642,54 @@ Previews are served from DNS-01 wildcard certificates, `*.<base-domain>` and, wi
 
 1. In Cloudflare, create an API token with **Zone, DNS, Edit** on the zone of the base domain (and the preview domain's zone, if that is a different zone). Nothing else.
 2. Point `*.<base-domain>` (and `*.<preview-domain>`) at the box with A/AAAA records.
-3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
+3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare`, or on the box itself `hanrel dns set cloudflare --data DIR` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
 4. Restart `hanrel serve --tls`. The token is read at startup; changing it needs a restart.
 
-With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard once it is issued. Preview hosts are never issued a certificate of their own. Production hosts and `api.<base-domain>` fall back to their own on demand HTTP-01 certificate while no wildcard is available (the first issuance after `dns set`, which can take minutes, a wrong token, or a Cloudflare outage), so turning DNS on never takes production HTTPS or the remote API down; a host that fell back keeps renewing its own certificate. Hosts outside the wildcards (custom domains, later) get one on demand by HTTP-01, only when routed. The token must be 20 to 256 printable characters; a wrong one shows up as wildcard issuance errors in serve's log. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
+With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard once it is issued. Preview hosts are never issued a certificate of their own. Production hosts and `api.<base-domain>` fall back to their own on demand HTTP-01 certificate while no wildcard is available (the first issuance after `dns set`, which can take minutes, a wrong token, or a Cloudflare outage), so turning DNS on never takes production HTTPS or the remote API down; a host that fell back keeps renewing its own certificate. Hosts outside the wildcards are custom domains (see [Custom domains](#custom-domains)). The token must be 20 to 256 printable characters; a wrong one shows up as wildcard issuance errors in serve's log. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
 
 `--preview-domain` puts previews on another domain. By default previews share the base domain, so preview code (any branch, or an approved fork) can set a cookie for `<base-domain>` that every production app receives, and could plant a session or CSRF cookie there. A separate preview domain stops that, as long as it is its own registrable domain (`example-preview.com`, not `preview.example.com` or a sibling under `example.com`, which can still set cookies for `example.com`; serve warns when one domain is inside the other). It must be a lowercase domain name and may not be `api.<base-domain>`. Previews never get a host or certificate on the base domain then, and production never gets one on the preview domain.
+
+## Public and internal mode
+
+A box behind a firewall runs with `hanrel serve --tls --internal`. The difference:
+
+| | public (default) | internal |
+|---|---|---|
+| Certificates | DNS-01 wildcard, and on demand for hosts without one | DNS-01 only; nothing is issued on demand |
+| Custom domains | HTTP-01 or DNS-01 | DNS-01, also for domains added with HTTP-01 before |
+| GitHub | webhooks (polling with `--github-poll`) | polling |
+| Needs | ports 80 and 443 open to the internet | a DNS provider (`hanrel dns set`); outbound access only |
+
+An internal box has no certificate at all, not even for its own API, until it has a DNS provider. So give it the token first, on the box, as the user `serve` runs as; the token is read from stdin:
+
+```sh
+sudo -u hanrel hanrel dns set cloudflare --data /var/lib/hanrel < token
+```
+
+This writes to the database directly, works before the first `serve` start, and is audited as `settings:dns`. Restart `serve` to apply it. It is also the way back in if the stored token stops working and the wildcard expires.
+
+A GitHub App created in internal mode has webhooks switched off. If you later run without `--internal`, turn them on in the App's settings on GitHub, or pushes wait for the reconcile every 10 minutes.
+
+`GET /api/network` (`projects:read`) reports the mode, the domains, whether TLS and a DNS provider are on, and `webhook` or `poll`.
+
+`hanrel detect-mode --base-domain D --email E` prints which one fits. It asks Let's Encrypt's staging CA for a throwaway certificate for `api.<D>` by TLS-ALPN-01, so an outside party has to connect to port 443 of this machine, the way GitHub would. Run it before `serve`, with DNS in place. Anything that keeps the CA out (a firewall, a missing record, a CDN in front) gives `internal`, which also works on a public box. If something else holds port 443 on the machine it fails instead, because then it cannot tell.
+
+## Custom domains
+
+```sh
+hanrel domains add shop www.example.com      # prints a TXT record: _hanrel.www.example.com = hanrel-verify=...
+hanrel domains verify shop www.example.com   # once the record is in place
+hanrel domains list shop
+hanrel domains remove shop www.example.com
+```
+
+A custom domain serves the production deploy of the project's primary service, through every later deploy and rollback. The API is `POST` and `GET /api/projects/{name}/domains`, `POST .../domains/{host}/verify` and `DELETE .../domains/{host}` (`projects:update`, and `projects:read` to list), audited as `domains:add`, `domains:verify` and `domains:remove`.
+
+- **Ownership comes first.** Until the TXT record holds the project's own random value, the host is not routed and no certificate is requested. An A or CNAME record pointing at the box proves nothing, because every project's domains point at the same box. The record is checked when you run `verify`, not again later.
+- **One holder.** A pending claim blocks nobody. Once a project has verified a host, no other project or team can add or verify it (`409`) until the holder removes it. If a domain changes hands, its old project keeps receiving the traffic until it removes the domain, or until the box owner runs `hanrel domains release HOST` (`DELETE /api/domains/{host}`, `settings:admin` in the default team, audited as `domains:release` in both teams). The new owner can then verify it.
+- **Names at or under the base domain and the preview domain are refused**: hanrel serves those itself. That includes the bare base domain.
+- **Certificates.** `--challenge http-01` (the default) obtains one on the first HTTPS request, so point the domain at the box first and keep port 80 reachable. `--challenge dns-01` obtains one right after verification and needs no inbound port, but the box's DNS provider token must cover the domain's zone. It never falls back to HTTP-01.
+- A project can have 50 domains, because all teams share the box's Let's Encrypt account limits. Wildcard custom domains are not supported.
 
 ## Known limitations
 

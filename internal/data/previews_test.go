@@ -6,115 +6,161 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/data/datatest"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
-func TestPreviewDatabase(t *testing.T) {
+func (f fixture) preview(t *testing.T, p store.Project, branch string, fork bool) store.Preview {
+	t.Helper()
+	in := store.Preview{ProjectID: p.ID, Branch: branch, Label: p.Name + "-git-" + branch, Fork: fork}
+	if fork {
+		in.PR = 7
+	}
+	pv, err := f.st.EnsurePreview(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pv
+}
+
+// ready gives pv each of dbs, as a deploy does.
+func (f fixture) ready(pv store.Preview, dbs ...store.Database) (cs []deploy.Conn, err error) {
+	for _, db := range dbs {
+		c, err := f.m.PreviewConn(db, pv, "net-"+pv.Branch)
+		if err != nil {
+			return nil, err
+		}
+		cs = append(cs, c)
+	}
+	_, err = f.m.ReadyPreview(context.Background(), pv)
+	return cs, err
+}
+
+func (f fixture) server(t *testing.T) string {
+	t.Helper()
+	all, err := f.st.PreviewServers()
+	if err != nil || len(all) != 1 {
+		t.Fatalf("preview servers: %+v %v", all, err)
+	}
+	return Container(all[0].ID)
+}
+
+// Previews share one server that is not production's, each with a database and
+// role of its own, and the server goes with the last of them.
+func TestPreviewServer(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
-	db := f.create(t, "main", store.Postgres)
-	ensure := func(pv store.Preview, network string) (deploy.Conn, error) {
-		c, err := f.m.PreviewConn(db, pv, network)
-		if err == nil {
-			err = f.m.ReadyPreview(ctx, pv)
-		}
-		return c, err
-	}
-	copyData := func(on bool) {
-		t.Helper()
-		if err := f.m.Configure(f.tok, db, store.DatabaseConfig{PreviewCopy: on}); err != nil {
-			t.Fatal(err)
-		}
-		f.m.Wait()
-	}
-	mk := func(p store.Project, branch string, fork bool) store.Preview {
-		t.Helper()
-		in := store.Preview{ProjectID: p.ID, Branch: branch, Label: p.Name + "-git-" + branch, Fork: fork}
-		if fork {
-			in.PR = 7
-		}
-		pv, err := f.st.EnsurePreview(in)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return pv
-	}
-	a, fork := mk(f.p, "a", false), mk(f.p, "f", true)
+	db, second := f.create(t, "main", store.Postgres), f.create(t, "events", store.Postgres)
+	before := len(f.r.Execs(""))
+	a, b := f.preview(t, f.p, "a", false), f.preview(t, f.p, "b", true)
 	other, err := f.st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "blog", RepoURL: "https://github.com/a/c"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ensure(mk(other, "a", false), "net"); err == nil {
+	if _, err := f.ready(f.preview(t, other, "a", false), db); err == nil {
 		t.Fatal("another project's preview got a database")
 	}
-	if _, err := ensure(store.Preview{ID: "pv_x; DROP ROLE app", ProjectID: f.p.ID}, "net"); err == nil {
-		t.Fatal("an ID that is not one reached SQL")
-	}
-	copyData(true)
-	if _, err := ensure(fork, "netf"); err != nil || len(f.r.Execs("--single-transaction")) != 0 {
-		t.Fatalf("a fork gets an empty database, never production's data: %v", err)
-	}
-	if _, err := ensure(a, "net"); err == nil || !strings.Contains(err.Error(), "no backup") {
-		t.Fatalf("copied without a backup: %v", err)
-	}
-	// It failed before it was ready, so the next call starts it over.
-	if _, err := f.m.Backup(f.tok, db); err != nil {
-		t.Fatal(err)
-	}
-	f.m.Wait()
-	c, err := ensure(a, "net")
-	if err != nil || c.User != a.ID || c.Database != a.ID || c.Host != "main" || f.r.Connected(Container(db.ID), "net") != "main" {
-		t.Fatalf("%+v %v", c, err)
-	}
-	if again, err := ensure(a, "net"); err != nil || again != c || len(f.r.Execs("--single-transaction")) != 1 {
-		t.Fatalf("second time: %v", err)
-	}
-	if e := f.r.Execs("--single-transaction"); len(e) != 1 || !strings.Contains(strings.Join(e[0].Cmd, " "), " sh "+a.ID+" "+a.ID) {
-		t.Fatalf("copied with %+v", e)
-	}
-	for _, e := range f.r.Execs("") {
-		if strings.Contains(strings.Join(e.Cmd, " "), c.Password) {
-			t.Fatalf("password in the argv of %s", e.Cmd[0])
-		}
+	if has, err := f.m.ReadyPreview(ctx, a); has || err != nil {
+		t.Fatalf("a preview without databases: %v %v", has, err)
 	}
 
-	// A stopped preview is off its network and keeps its data. A recreated
-	// server joins the networks of running previews only.
-	if err := f.st.RetirePreview(a.ID, "stopped"); err != nil {
+	// A database only the branch declares has no ID, and goes there too.
+	branchOnly := store.Database{ProjectID: f.p.ID, Name: "extra", Engine: store.Postgres}
+	ca, err := f.ready(a, db, second, branchOnly)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.m.DetachPreview(ctx, a.ID); err != nil || f.r.Connected(Container(db.ID), "net") != "" {
-		t.Fatalf("detach: %v", err)
+	cb, err := f.ready(b, db)
+	if err != nil {
+		t.Fatal(err)
 	}
-	copyData(false)
-	if f.r.Connected(Container(db.ID), "net") != "" || f.r.Connected(Container(db.ID), "netf") == "" {
-		t.Fatal("reconnected the wrong previews")
+	seen := map[string]bool{}
+	for _, c := range append(ca, cb...) {
+		if c.User == deploy.PostgresApp || c.User != c.Database || seen[c.User] || seen[c.Password] {
+			t.Fatalf("not a role, database and password of its own: %+v", c)
+		}
+		seen[c.User], seen[c.Password] = true, true
 	}
+	srv := f.server(t)
+	if f.r.Connected(srv, "net-a") != "main,events,extra" || f.r.Connected(srv, "net-b") != "main" {
+		t.Fatalf("connected as %q and %q", f.r.Connected(srv, "net-a"), f.r.Connected(srv, "net-b"))
+	}
+	for _, e := range f.r.Execs("")[before:] {
+		if e.Container != srv {
+			t.Errorf("%v ran on %s, not the preview server", e.Cmd, e.Container)
+		}
+		for pw := range seen {
+			if strings.HasPrefix(pw, "pd_") {
+				continue
+			}
+			if strings.Contains(strings.Join(e.Cmd, " "), pw) {
+				t.Errorf("password in the argv of %s", e.Cmd[0])
+			}
+		}
+	}
+	if spec, _ := f.r.Running(srv); spec.Limits.MemoryBytes != previewServerConfig.MemoryMB<<20 || spec.Volume.Name != srv || strings.Contains(spec.Network, "net-") {
+		t.Fatalf("server: %+v", spec)
+	}
+
+	// The next push finds the same ones, and makes nothing.
 	made := len(f.r.Execs("psql"))
-	if _, err := ensure(a, "net"); err != nil || f.r.Connected(Container(db.ID), "net") == "" || len(f.r.Execs("psql")) != made {
-		t.Fatalf("a stopped preview does not come back with its data: %v", err)
+	if again, err := f.ready(a, db, second, branchOnly); err != nil || again[0] != ca[0] || len(f.r.Execs("psql")) != made {
+		t.Fatalf("second push: %v", err)
 	}
 	// A failed seed starts over.
 	if err := f.m.ResetPreview(a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ensure(a, "net"); err != nil || len(f.r.Execs("psql")) != made+1 {
-		t.Fatalf("not made again after a reset: %v", err)
+	if _, err := f.ready(a, db); err != nil || len(f.r.Execs("psql")) != made+3 {
+		t.Fatalf("after a reset: %v, %d", err, len(f.r.Execs("psql"))-made)
 	}
 
-	// A failed drop stays on record.
+	// A stopped preview is off its network, stays off when the server is
+	// recreated, and comes back with its data.
+	if err := f.st.RetirePreview(a.ID, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.DetachPreview(ctx, a.ID); err != nil || f.r.Connected(srv, "net-a") != "" {
+		t.Fatalf("detach: %v", err)
+	}
+	made = len(f.r.Execs("psql"))
+	_ = f.r.Halt(ctx, srv)
+	c := f.preview(t, f.p, "c", false)
+	if _, err := f.ready(c, db); err != nil || f.r.Connected(srv, "net-b") != "main" || f.r.Connected(srv, "net-a") != "" {
+		t.Fatalf("a recreated server is on net-b as %q, net-a as %q: %v", f.r.Connected(srv, "net-b"), f.r.Connected(srv, "net-a"), err)
+	}
+	if err := f.st.ActivatePreview(a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ready(a, db); err != nil || f.r.Connected(srv, "net-a") == "" || len(f.r.Execs("psql")) != made+1 {
+		t.Fatalf("a stopped preview does not come back with its data: %v, on its network as %q, %d", err, f.r.Connected(srv, "net-a"), len(f.r.Execs("psql"))-made)
+	}
+
+	// Its volume lost, the server and every database on it start from nothing.
+	f.r.LoseVolume(srv)
+	if _, err := f.ready(b, db); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := f.st.PreviewDatabases(b.ID); !p[0].Ready {
+		t.Fatal("not made again")
+	}
+	if p, _ := f.st.PreviewDatabases(c.ID); p[0].Ready {
+		t.Fatal("a lost database counts as made")
+	}
+
+	// A failed drop stays on record, and the next start of hanrel finishes it,
+	// for closed previews only.
 	f.r.OnExec = func(datatest.Exec, io.Writer) error { return errors.New("down") }
 	if err := f.m.DropPreview(ctx, a.ID); err == nil {
 		t.Fatal("a failed drop passed")
 	}
 	f.r.OnExec = nil
-	if pds, _ := f.st.PreviewDatabases(a.ID, ""); len(pds) != 1 {
+	if pds, _ := f.st.PreviewDatabases(a.ID); len(pds) != 3 {
 		t.Fatalf("forgotten: %+v", pds)
 	}
-	// The next start of hanrel finishes it, for closed previews only.
 	if err := f.st.RetirePreview(a.ID, "closed"); err != nil {
 		t.Fatal(err)
 	}
@@ -123,22 +169,156 @@ func TestPreviewDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-done
-	if pds, _ := f.st.PreviewDatabases("", ""); len(pds) != 1 || pds[0].PreviewID != fork.ID || f.r.Connected(Container(db.ID), "net") != "" {
+	if pds, _ := f.st.PreviewDatabases(""); len(pds) != 2 || f.r.Connected(srv, "net-a") != "" || f.r.Connected(srv, "net-b") == "" {
 		t.Fatalf("after the sweep: %+v", pds)
 	}
 
-	// Deleting the server takes its previews' rows along.
-	if _, err := ensure(a, "net"); err != nil {
-		t.Fatal(err)
-	}
+	// Deleting production's database takes nothing from a preview. The last
+	// preview takes the server with it.
 	if err := f.m.Delete(f.tok, db, true); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()
-	if pds, _ := f.st.PreviewDatabases("", ""); len(pds) != 0 {
-		t.Fatalf("rows left: %+v", pds)
+	if err := f.m.DropPreview(ctx, b.ID); err != nil || f.r.State(srv) != "running" {
+		t.Fatalf("the server went before its last preview: %v", err)
 	}
-	if err := f.m.DropPreview(ctx, a.ID); err != nil {
-		t.Fatalf("a teardown after the server went: %v", err)
+	if err := f.m.DropPreview(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	vols, _ := f.r.VolumeNames(ctx)
+	if all, _ := f.st.PreviewServers(); len(all) != 0 || f.r.State(srv) != "gone" || strings.Contains(strings.Join(vols, " "), srv) {
+		t.Fatalf("left behind: %+v, %v", all, vols)
+	}
+}
+
+// The preview server sleeps when no preview that uses it is awake, and a wake
+// brings it back on every network.
+func TestPreviewServerSleeps(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	db, cache := f.create(t, "main", store.Postgres), f.create(t, "cache", store.Redis)
+	a, b := f.preview(t, f.p, "a", false), f.preview(t, f.p, "b", false)
+	for _, pv := range []store.Preview{a, b} {
+		if _, err := f.ready(pv, db, cache); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv, awake, start := f.server(t), map[string]bool{b.ID: true}, time.Now()
+	f.m.Awake = func(projectID, previewID string) bool { return projectID == f.p.ID && awake[previewID] }
+	at := func(d time.Duration, want string) {
+		t.Helper()
+		f.m.SleepServers(ctx, start.Add(d))
+		if got := f.r.State(srv); got != want {
+			t.Fatalf("after %v: %s, want %s", d, got, want)
+		}
+	}
+	at(time.Hour, "running") // b is awake
+	awake[b.ID] = false
+	at(time.Minute, "running")
+	at(serverPauseAfter+time.Minute, "paused")
+	at(serverHaltAfter+time.Minute, "stopped")
+
+	cs, err := f.m.Companions(ctx, f.p.ID, a.ID)
+	if err != nil || len(cs) != 2 {
+		t.Fatalf("companions: %+v %v", cs, err)
+	}
+	own := 0
+	for _, c := range cs {
+		if c.Container == srv {
+			t.Fatal("one preview falling asleep would stop the server of all")
+		}
+		if c.Container != "" {
+			own++
+			_ = f.r.Halt(ctx, c.Container)
+		}
+		if err := c.Up(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if c.Container != "" && f.r.State(c.Container) != "running" {
+			t.Fatal("its Redis is not up after a wake")
+		}
+	}
+	if own != 1 || f.r.State(srv) != "running" || f.r.Connected(srv, "net-a") != "main" || f.r.Connected(srv, "net-b") != "main" {
+		t.Fatalf("after a wake: %s, net-a %q, net-b %q", f.r.State(srv), f.r.Connected(srv, "net-a"), f.r.Connected(srv, "net-b"))
+	}
+	if cs, err := f.m.Companions(ctx, f.p.ID, ""); err != nil || len(cs) != 0 {
+		t.Fatal("production has companions")
+	}
+}
+
+func TestPreviewRedis(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	db := f.create(t, "cache", store.Redis)
+	a, fork := f.preview(t, f.p, "a", false), f.preview(t, f.p, "f", true)
+	ca, err := f.ready(a, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cf, err := f.ready(fork, db)
+	if err != nil || cf[0].Password == ca[0].Password {
+		t.Fatalf("fork: %v", err)
+	}
+	pds, _ := f.st.PreviewDatabases(a.ID)
+	name := Container(pds[0].ID)
+	spec, ok := f.r.Running(name)
+	if !ok || spec.Network != "net-a" || spec.Volume.Name != "" || spec.Scratch != "/data" || spec.Limits != previewRedisLimits {
+		t.Fatalf("%+v", spec)
+	}
+	if all := strings.Join(append(spec.Entrypoint, spec.Cmd...), " "); strings.Contains(all, ca[0].Password) || !strings.Contains(all, "allkeys-lru") {
+		t.Fatalf("argv: %s", all)
+	}
+	if err := f.m.DetachPreview(ctx, a.ID); err != nil || f.r.State(name) != "gone" {
+		t.Fatalf("a stopped preview keeps its network in use: %v", err)
+	}
+	// A push that asks for another version gets a new one, and the old one goes.
+	db.Version = "7"
+	if _, err := f.ready(a, db); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	if pds, _ = f.st.PreviewDatabases(a.ID); len(pds) != 1 || pds[0].Version != "7" {
+		t.Fatalf("%+v", pds)
+	}
+	if err := errors.Join(f.m.DropPreview(ctx, a.ID), f.m.DropPreview(ctx, fork.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if pds, _ := f.st.PreviewDatabases(""); len(pds) != 0 {
+		t.Fatalf("left: %+v", pds)
+	}
+}
+
+// With previewCopy a preview starts with the data of the newest backup.
+// Production's server is not asked for anything, and a fork gets none of it.
+func TestPreviewCopy(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	db.Config.PreviewCopy = true
+	a, fork := f.preview(t, f.p, "a", false), f.preview(t, f.p, "f", true)
+	if _, err := f.ready(fork, db); err != nil || len(f.r.Execs("--single-transaction")) != 0 {
+		t.Fatalf("a fork gets an empty database: %v", err)
+	}
+	if _, err := f.ready(a, db); err == nil || !strings.Contains(err.Error(), "no backup") {
+		t.Fatalf("copied without a backup: %v", err)
+	}
+	if _, err := f.m.Backup(f.tok, db); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	before := len(f.r.Execs(""))
+	cs, err := f.ready(a, db) // it was not ready, so it starts over
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range f.r.Execs("")[before:] {
+		if e.Container == Container(db.ID) {
+			t.Fatalf("production ran %v", e.Cmd)
+		}
+	}
+	if e := f.r.Execs("--single-transaction"); len(e) != 1 || !strings.Contains(strings.Join(e[0].Cmd, " "), "-U "+cs[0].User+" -d "+cs[0].Database) {
+		t.Fatalf("copied with %+v", e)
+	}
+	if _, err := f.ready(a, db); err != nil || len(f.r.Execs("--single-transaction")) != 1 {
+		t.Fatalf("copied again: %v", err)
 	}
 }

@@ -1,12 +1,23 @@
 name: ci
 
+# Branches are tested by their pull request, whatever its base; a branch
+# without one runs nothing until it is opened (or started by hand).
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A newer commit cancels the run in progress for the same pull request, a newer
+# manual run the one on the same branch; the two never cancel each other.
+# Every run on main gets a group of its own: in a shared one GitHub would drop
+# a waiting run even with cancel-in-progress off.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   lint:
@@ -19,8 +30,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: go vet (including integration, rootless and bench tagged files)
-        run: go vet -tags integration,rootless,bench ./...
+      - name: go vet (including integration, rootless, bench and acme tagged files)
+        run: go vet -tags integration,rootless,bench,acme ./...
       - name: golangci-lint (gosec, errcheck, staticcheck, bodyclose, sqlclosecheck)
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
@@ -46,7 +57,92 @@ jobs:
       # node --test takes files or globs, not a bare directory.
       - run: node --test internal/build/templates/*.test.mjs
 
+  # install.sh from start to finish on both architectures, on a runner with
+  # its Docker removed: tampered releases are refused, the real one installs,
+  # serves and deploys. The release is built here and signed with a throwaway
+  # key; nothing is published.
+  installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Remove the runner's Docker, for a host as a fresh VM has it
+        run: sudo .github/scripts/remove-docker.sh
+      - name: Build releases, two of them broken, and sign them with a throwaway key
+        run: |
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.1
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.2
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.3 exit
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.4 die
+      - name: Refuse tampered releases, install, deploy
+        run: sudo .github/scripts/installer-test.sh /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
+      - name: Update, refuse a tampered update, revert broken ones
+        run: sudo .github/scripts/update-test.sh /tmp/release
+
+  # Certificates and reachability detection against Pebble, Let's Encrypt's
+  # test CA, which connects back to ports 80 and 443: hence root.
+  acme:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: |
+          GOBIN=/tmp/acme go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3 github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.3
+          go test -c -tags acme -o /tmp/acme/acme.test ./internal/proxy
+          # Its own network namespace: now and then something on a runner
+          # holds port 443.
+          sudo env PATH="/tmp/acme:$PATH" unshare --net sh -c 'ip link set lo up && exec /tmp/acme/acme.test -test.v -test.run TestACME'
+
+  # The dashboard. Install scripts stay off: nothing in the tree needs one.
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: npm ci --ignore-scripts
+      - run: npm audit
+      - run: npm test
+      - run: npm run build
+      - name: The built dashboard fits its Content-Security-Policy
+        run: HANREL_WEB_BUILT=1 go test ./internal/web
+        working-directory: .
+
+  # Two runners, so two Docker daemons: packages sharing one broke each
+  # other's builds, probably because one removing its images lets containerd
+  # collect a layer another is exporting ("parent snapshot ... not found").
+  # internal/build has a runner to itself, all other packages take turns.
   integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        packages: [build, rest]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -58,7 +154,7 @@ jobs:
           go-version-file: go.mod
       - name: Install crun and register it with Docker
         run: |
-          sudo .github/scripts/install-crun.sh
+          sudo install/crun.sh
           conf=/etc/docker/daemon.json
           if [ -s "$conf" ]; then cur=$(sudo cat "$conf"); else cur='{}'; fi
           # The containerd image store: dockerd 28 refuses Railpack's MergeOp
@@ -75,7 +171,18 @@ jobs:
       # builder (never run unconfined), so tests that start one (the
       # builder tests and every serve based e2e test) skip here
       # (runtimetest.SkipIfBuildersBlocked); the rootless job runs them.
-      - run: go test -tags integration -timeout 30m ./...
+      - name: Integration tests (${{ matrix.packages }})
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          lists=$(mktemp -d)
+          go list -tags integration ./... >"$lists/all"
+          go list -tags integration ./internal/build/... >"$lists/build"
+          grep -vxFf "$lists/build" "$lists/all" >"$lists/rest"
+          # Every package is in exactly one list, or nothing runs.
+          sort "$lists/build" "$lists/rest" | diff <(sort "$lists/all") -
+          cat "$lists/$PACKAGES"
+          xargs go test -p 1 -tags integration -timeout 30m <"$lists/$PACKAGES"
 
   # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
   # with the egress policy installed as the installer ships it. Gates
@@ -143,6 +250,7 @@ jobs:
   # rootless setup: cold deploy, then a one line change with unchanged
   # dependencies must be live within HANREL_BENCH_BUDGET, for production
   # (TestWarmNextDeploy) and for a branch preview (TestWarmPreviewDeploy);
+  # TestWakeTimes measures waking from both sleep tiers.
   # TestLoadTime pins the parser behind the logged load time. Runners are slower
   # than the reference box (8 vCPU, 32 GB, NVMe); see README "Speed".
   bench:
@@ -168,4 +276,4 @@ jobs:
           cd /tmp/bench
           uid=$(id -u hanrel)
           sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" HANREL_BENCH_BUDGET=20s \
-            /tmp/bench.test -test.v -test.timeout 30m -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestLoadTime'
+            /tmp/bench.test -test.v -test.timeout 30m -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes|TestLoadTime'

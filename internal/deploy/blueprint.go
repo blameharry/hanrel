@@ -339,7 +339,7 @@ func (d *Deployer) prepareNeeding(svc store.Service, ref, commit string, keys []
 type previewExtra struct {
 	values   map[string][]byte // sealed, in the repo
 	generate []string          // keys to make up a value for
-	links    []store.Link      // to the project's databases
+	links    []store.Link      // to databases of the project's or of this file
 	note     string            // for the build log
 }
 
@@ -385,6 +385,28 @@ func capToProduction(c store.ServiceConfig, has store.ServiceConfig) (store.Serv
 // as the project has and five more, and at least ten.
 func maxPreviewServices(own int) int { return max(10, own+5) }
 
+// branchDatabase is the database a branch's file calls name: production's, or
+// one without an ID if production has none: like any other it goes to the
+// preview, and the branch makes nothing for production. What merging
+// the file would refuse is refused here.
+func (d *Deployer) branchDatabase(projectID string, f *blueprint.File, name string, own []store.Service) (store.Database, error) {
+	x := f.Databases[slices.IndexFunc(f.Databases, func(x blueprint.Database) bool { return x.Name == name })] // Parse checked it is there
+	db, err := d.Store.GetDatabase(projectID, name)
+	if err == nil {
+		if db.Engine != x.Engine || (x.Version != "" && db.Version != x.Version) {
+			return db, fmt.Errorf("%w: it runs as %s %s, which a file cannot change; use another name", validate.ErrInvalid, db.Engine, db.Version)
+		}
+		return db, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return db, err
+	}
+	if slices.ContainsFunc(own, func(s store.Service) bool { return s.Name == name }) {
+		return db, fmt.Errorf("%w: the project has a service of that name", validate.ErrInvalid)
+	}
+	return store.Database{ProjectID: projectID, Name: name, Engine: x.Engine, Version: x.Version}, nil
+}
+
 // previewServices returns the services pv runs at commit, with what the
 // commit's hanrel.yaml adds to each, by service ID. The file is this preview's
 // alone: nothing of it reaches production. A fork's file is not read: its
@@ -427,11 +449,10 @@ func (d *Deployer) previewServices(ctx context.Context, p store.Project, pv stor
 	for i, svc := range svcs {
 		x := &previewExtra{values: decl[i].Values[store.EnvPreview], generate: slices.Sorted(maps.Keys(decl[i].Defaults[store.EnvPreview]))}
 		for _, key := range slices.Sorted(maps.Keys(decl[i].Links)) {
-			// A preview's database lives on the server production runs.
 			l := decl[i].Links[key]
-			db, err := d.Store.GetDatabase(p.ID, l.Database)
-			if errors.Is(err, store.ErrNotFound) {
-				return refuse(fmt.Errorf("%s: database %s does not run yet: previews use the project's own server, so merge the file that declares it first, or make it with hanrel db create", blueprint.Name, l.Database))
+			db, err := d.branchDatabase(p.ID, f, l.Database, own)
+			if errors.Is(err, validate.ErrInvalid) {
+				return refuse(fmt.Errorf("%s: database %s: %w", blueprint.Name, l.Database, err))
 			}
 			if err != nil {
 				return nil, nil, nil, err

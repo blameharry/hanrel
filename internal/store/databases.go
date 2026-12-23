@@ -30,8 +30,8 @@ const (
 // MaxDatabases caps the servers of one project: each holds memory all the time.
 const MaxDatabases = 10
 
-// ErrTooMany means the project has as many databases as it may.
-var ErrTooMany = fmt.Errorf("a project may have at most %d databases", MaxDatabases)
+// ErrTooManyDatabases means the project has as many databases as it may.
+var ErrTooManyDatabases = fmt.Errorf("a project may have at most %d databases", MaxDatabases)
 
 // ErrDeleting means the database is being deleted.
 var ErrDeleting = errors.New("the database is being deleted")
@@ -178,16 +178,16 @@ type Link struct {
 	Managed bool `json:"managed"`
 }
 
-// recheck refuses a write inside its own transaction unless by is still valid
-// and still covers projectID: the request's first check can be as old as its
-// body took to arrive. The caller sees ErrNotFound, as for a foreign project.
-// ponytail: knows API tokens only. Browser sessions (phase 9) act with a user
-// ID and are refused here until this also reads their membership.
-func recheck(tx *sql.Tx, by Token, projectID string) error {
+// recheck checks by again inside a write's own transaction, and that projectID
+// is still one it reaches: in its team, and the token's own if it is limited to
+// one. A project out of reach is ErrNotFound, lost access ErrActor.
+func recheck(tx *sql.Tx, by Actor, projectID string) error {
+	if err := by.check(tx); err != nil {
+		return err
+	}
 	var ok bool
-	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM tokens t JOIN projects p ON p.team_id = t.team_id
-WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND p.id = ? AND (t.project_id = '' OR t.project_id = p.id))`,
-		by.ID, now(), projectID).Scan(&ok)
+	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM projects WHERE id = ?1 AND team_id = ?2)
+AND NOT EXISTS (SELECT 1 FROM tokens WHERE id = ?3 AND (team_id != ?2 OR project_id NOT IN ('', ?1)))`, projectID, by.TeamID, by.TokenID).Scan(&ok)
 	if err == nil && !ok {
 		return ErrNotFound
 	}
@@ -195,7 +195,7 @@ WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND p.id = ? AND (t
 }
 
 // write runs f in a transaction after recheck.
-func (s *Store) write(by Token, projectID string, f func(*sql.Tx) error) error {
+func (s *Store) write(by Actor, projectID string, f func(*sql.Tx) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -240,13 +240,16 @@ func nameTaken(q querier, projectID, name string) (bool, error) {
 // each of services (IDs) under DefaultLinkKey, except where that key is linked
 // already: ServiceLinks tells. The caller has checked engine and version. A
 // name a service or database of the project has is ErrExists; one database
-// over the cap is ErrTooMany.
-func (s *Store) CreateDatabase(by Token, d Database, services []string) (Database, error) {
+// over the cap is ErrTooManyDatabases.
+func (s *Store) CreateDatabase(by Actor, d Database, services []string) (Database, error) {
 	if err := validate.ServiceName(d.Name); err != nil {
 		return Database{}, err
 	}
 	if err := d.Config.Validate(); err != nil {
 		return Database{}, err
+	}
+	if d.Config.PreviewCopy && by.Role != RoleOwner {
+		return Database{}, ErrActor
 	}
 	cfg, err := json.Marshal(d.Config)
 	if err != nil {
@@ -264,7 +267,7 @@ func (s *Store) CreateDatabase(by Token, d Database, services []string) (Databas
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM databases WHERE project_id = ?`, d.ProjectID).Scan(&n); err != nil {
 			return err
 		} else if n >= MaxDatabases {
-			return ErrTooMany
+			return ErrTooManyDatabases
 		}
 		if _, err := tx.Exec(`INSERT INTO databases (id, project_id, name, engine, version, config, password, volume, status, managed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			d.ID, d.ProjectID, d.Name, d.Engine, d.Version, string(cfg), d.Password, d.Volume, d.Status, d.ManagedBy, d.CreatedAt.UnixNano()); err != nil {
@@ -325,18 +328,46 @@ func (s *Store) ListDatabases(projectID string) ([]Database, error) {
 	return out, rows.Err()
 }
 
-// SetDatabaseConfig replaces a database's limits.
-func (s *Store) SetDatabaseConfig(by Token, d Database, c DatabaseConfig) error {
-	if err := c.Validate(); err != nil {
-		return err
-	}
-	cfg, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	return s.write(by, d.ProjectID, func(tx *sql.Tx) error {
-		return mustAffect(tx.Exec(`UPDATE databases SET config = ? WHERE id = ? AND project_id = ? AND status != 'deleting'`, string(cfg), d.ID, d.ProjectID))
+// NeedsOwner reports whether only an owner may change a database's config from
+// c to next: it shows production's data to every branch's code, or keeps fewer
+// backups, which deletes the oldest.
+func (c DatabaseConfig) NeedsOwner(next DatabaseConfig) bool {
+	return (next.PreviewCopy && !c.PreviewCopy) || next.Kept() < c.Kept()
+}
+
+// ChangeDatabaseConfig applies change to the config the database has now, in
+// the same transaction: a request that took its time cannot bring back what
+// another one changed meanwhile. It returns the new config. Of a database that
+// hanrel.yaml declares only the retention can change (ErrManaged).
+func (s *Store) ChangeDatabaseConfig(by Actor, d Database, change func(*DatabaseConfig) error) (DatabaseConfig, error) {
+	var c DatabaseConfig
+	err := s.write(by, d.ProjectID, func(tx *sql.Tx) error {
+		var raw, managedBy string
+		if err := tx.QueryRow(`SELECT config, managed_by FROM databases WHERE id = ? AND project_id = ? AND status != 'deleting'`, d.ID, d.ProjectID).Scan(&raw, &managedBy); err != nil {
+			return notFound(err)
+		}
+		if err := json.Unmarshal([]byte(raw), &c); err != nil {
+			return err
+		}
+		was := c
+		if err := errors.Join(change(&c), c.Validate()); err != nil {
+			return err
+		}
+		if others := c; managedBy != "" {
+			if others.Backups = was.Backups; others != was {
+				return ErrManaged
+			}
+		}
+		if was.NeedsOwner(c) && by.Role != RoleOwner {
+			return ErrActor
+		}
+		cfg, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		return mustAffect(tx.Exec(`UPDATE databases SET config = ? WHERE id = ?`, string(cfg), d.ID))
 	})
+	return c, err
 }
 
 // SetDatabaseStatus records what hanrel is doing with a database, or how that
@@ -354,27 +385,6 @@ func (s *Store) SetDatabaseVolume(id, volume string) error {
 	return mustAffect(s.db.Exec(`UPDATE databases SET volume = ? WHERE id = ?`, volume, id))
 }
 
-// StartOver gives a database whose volume is lost a new, empty one, for a
-// restore to fill.
-func (s *Store) StartOver(id, volume string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }() // no-op after Commit
-	if err := mustAffect(tx.Exec(`UPDATE databases SET volume = ?, initialized = 0 WHERE id = ?`, volume, id)); err != nil {
-		return err
-	}
-	// The previews' databases were in the lost volume: make and seed them again.
-	if _, err := tx.Exec(`DELETE FROM preview_seeds WHERE preview_id IN (SELECT preview_id FROM preview_databases WHERE database_id = ?)`, id); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE preview_databases SET ready = 0 WHERE database_id = ?`, id); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 // SetDatabaseInitialized records that a database has answered once.
 func (s *Store) SetDatabaseInitialized(id string) error {
 	return mustAffect(s.db.Exec(`UPDATE databases SET initialized = 1 WHERE id = ?`, id))
@@ -383,7 +393,7 @@ func (s *Store) SetDatabaseInitialized(id string) error {
 // BeginDeleteDatabase marks a database deleting and drops its links, so no
 // later deploy gets its credentials. From here on it only goes away, after a
 // final backup unless skipFinal. It may be called again to change skipFinal.
-func (s *Store) BeginDeleteDatabase(by Token, d Database, skipFinal bool) error {
+func (s *Store) BeginDeleteDatabase(by Actor, d Database, skipFinal bool) error {
 	return s.write(by, d.ProjectID, func(tx *sql.Tx) error {
 		if err := mustAffect(tx.Exec(`UPDATE databases SET status = 'deleting', error = '', skip_final = ? WHERE id = ? AND project_id = ?`, skipFinal, d.ID, d.ProjectID)); err != nil {
 			return err
@@ -399,10 +409,7 @@ func (s *Store) DeleteDatabase(id string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()                                                          // no-op after Commit
-	if _, err := tx.Exec(`DELETE FROM preview_databases WHERE database_id = ?`, id); err != nil { // gone with the server's volume
-		return err
-	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
 	if _, err := tx.Exec(`UPDATE restores SET status = 'failed', error = 'the database was deleted', finished_at = ? WHERE database_id = ? AND status IN ('pending', 'running', 'switched')`, now(), id); err != nil {
 		return err
 	}
@@ -432,7 +439,7 @@ func (s *Store) ServiceLinks(serviceID string) ([]Link, error) {
 
 // SetLink links key of svc to a property of db, replacing what key was linked
 // to. Both must belong to one project. A link hanrel.yaml set is ErrManaged.
-func (s *Store) SetLink(by Token, svc Service, db Database, key, property string) error {
+func (s *Store) SetLink(by Actor, svc Service, db Database, key, property string) error {
 	if err := validate.EnvKey(key); err != nil {
 		return err
 	}
@@ -464,7 +471,7 @@ func unmanaged(tx *sql.Tx, serviceID, key string) error {
 
 // DeleteLink removes the link of svc's env var key, unless hanrel.yaml set it
 // (ErrManaged).
-func (s *Store) DeleteLink(by Token, svc Service, key string) error {
+func (s *Store) DeleteLink(by Actor, svc Service, key string) error {
 	return s.write(by, svc.ProjectID, func(tx *sql.Tx) error {
 		if err := unmanaged(tx, svc.ID, key); err != nil {
 			return err

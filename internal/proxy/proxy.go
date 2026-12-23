@@ -35,16 +35,24 @@ const RetiredBody = "This deploy was replaced. The branch URL serves the latest 
 
 // Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>"),
 // or marks them retired. A route to "" is down: its service is restarting.
+// A sleeping host's requests are held until it is awake (sleep.go).
 type Router struct {
-	mu      sync.RWMutex
-	routes  map[string]string
-	active  map[string]int // requests in flight by upstream address
-	retired map[string]bool
-	rp      *httputil.ReverseProxy
+	mu       sync.RWMutex
+	routes   map[string]string
+	active   map[string]int // requests in flight by upstream address
+	retired  map[string]bool
+	used     map[string]time.Time    // by host: its last request, or Set
+	naps     map[string]*nap         // hosts whose route is asleepRoute
+	held     int                     // requests waiting for a wake
+	handlers map[string]http.Handler // hosts hanrel answers itself (the API and the dashboard)
+	aliases  map[string]string       // custom domain to the host whose route it serves
+	rp       *httputil.ReverseProxy
+
+	holdTimeout time.Duration
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}}
+	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, used: map[string]time.Time{}, naps: map[string]*nap{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}, holdTimeout: holdTimeout}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
@@ -82,13 +90,18 @@ type upstreamKey struct{}
 func (r *Router) begin(host string) (up string, end func(), ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	up, ok = r.routes[normalize(host)]
-	if !ok || up == "" {
+	host = r.target(host)
+	up, ok = r.routes[host]
+	if !ok || up == "" || up == asleepRoute {
 		return up, func() {}, ok
 	}
 	r.active[up]++
+	r.used[host] = time.Now()
 	return up, func() {
 		r.mu.Lock()
+		if _, ok := r.routes[host]; ok {
+			r.used[host] = time.Now()
+		}
 		if r.active[up]--; r.active[up] <= 0 {
 			delete(r.active, up)
 		}
@@ -130,44 +143,104 @@ func normalize(host string) string {
 
 func (r *Router) Set(host, upstreamAddr string) {
 	r.mu.Lock()
-	r.routes[normalize(host)] = upstreamAddr
-	delete(r.retired, normalize(host))
+	host = normalize(host)
+	r.routes[host] = upstreamAddr
+	r.used[host] = time.Now()
+	r.endNap(host)
+	delete(r.retired, host)
 	r.mu.Unlock()
 }
 
+// SetHandler answers host with h in this process instead of an upstream.
+func (r *Router) SetHandler(host string, h http.Handler) {
+	r.mu.Lock()
+	r.handlers[normalize(host)] = h
+	r.mu.Unlock()
+}
+
+func (r *Router) handler(host string) http.Handler {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.handlers[normalize(host)]
+}
+
+// SetAlias serves host from whatever target serves, now and after every later
+// Set of target. A host with a route of its own keeps it.
+func (r *Router) SetAlias(host, target string) {
+	r.mu.Lock()
+	r.aliases[normalize(host)] = normalize(target)
+	r.mu.Unlock()
+}
+
+func (r *Router) DeleteAlias(host string) {
+	r.mu.Lock()
+	delete(r.aliases, normalize(host))
+	r.mu.Unlock()
+}
+
+// target is the host whose route serves host. Everything about a request
+// (route, nap, use, open connections) goes by it. The caller holds mu.
+func (r *Router) target(host string) string {
+	host = normalize(host)
+	if _, ok := r.routes[host]; !ok {
+		if t, ok := r.aliases[host]; ok {
+			return t
+		}
+	}
+	return host
+}
+
+func (r *Router) isAlias(host string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.aliases[normalize(host)]
+	return ok
+}
+
 // SetRetired makes host answer 410 with RetiredBody and no upstream.
-// ponytail: per-push URLs of replaced deploys are retired, not served; Phase 6
-// wakes them from their kept image.
+// It is the end of a per-push URL whose image is gone, or that has a disk.
 func (r *Router) SetRetired(host string) {
 	r.mu.Lock()
-	delete(r.routes, normalize(host))
+	r.unroute(host)
 	r.retired[normalize(host)] = true
 	r.mu.Unlock()
 }
 
 func (r *Router) Delete(host string) {
 	r.mu.Lock()
-	delete(r.routes, normalize(host))
+	r.unroute(host)
 	delete(r.retired, normalize(host))
 	r.mu.Unlock()
 }
 
-// Has reports whether host is routed or retired: both are answered, so both
-// get a certificate.
+func (r *Router) unroute(host string) {
+	host = normalize(host)
+	delete(r.routes, host)
+	delete(r.used, host)
+	r.endNap(host)
+}
+
+// Has reports whether host is routed, retired or answered by a handler: all
+// are answered, so all get a certificate.
 func (r *Router) Has(host string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	_, ok := r.routes[normalize(host)]
-	return ok || r.retired[normalize(host)]
+	h := r.target(host)
+	_, ok := r.routes[h]
+	return ok || r.handlers[normalize(host)] != nil || r.retired[h]
 }
 
 func (r *Router) isRetired(host string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.retired[normalize(host)]
+	return r.retired[r.target(host)]
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if h := r.handler(req.Host); h != nil {
+		h.ServeHTTP(w, req)
+		return
+	}
 	if r.isRetired(req.Host) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -176,6 +249,15 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	up, end, ok := r.begin(req.Host)
+	if up == asleepRoute {
+		if !r.hold(w, req) {
+			return
+		}
+		if up, end, ok = r.begin(req.Host); up == asleepRoute {
+			wakeFailed(w)
+			return
+		}
+	}
 	defer end()
 	if ok && up == "" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -213,6 +295,9 @@ type Config struct {
 	// APIHost (api.<base>) may get a certificate on demand, like a routed
 	// host, when no wildcard serves it.
 	APIHost string
+	// Internal means no CA can connect to this box: certificates come from
+	// DNS-01 only and nothing is issued on demand.
+	Internal bool
 	// CA is the ACME directory; "" is Let's Encrypt production. Set by tests
 	// and for a staging run only.
 	CA string
@@ -230,6 +315,9 @@ type Certs struct {
 	demand    *certmagic.Config
 	http      *certmagic.ACMEIssuer
 	wildcards []string
+
+	mu     sync.Mutex
+	custom map[string]context.CancelFunc // custom domains on DNS-01, by host; cancel stops issuance
 }
 
 // NewCerts sets up certificate storage under c.DataDir and the certmagic
@@ -246,19 +334,25 @@ func NewCerts(r *Router, c Config) (*Certs, error) {
 	if ca == "" {
 		ca = certmagic.LetsEncryptProductionCA
 	}
-	m := &Certs{wildcards: c.Wildcards}
+	m := &Certs{wildcards: c.Wildcards, custom: map[string]context.CancelFunc{}}
 	m.cache = certmagic.NewCache(certmagic.CacheOptions{
 		GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
-			if m.wild != nil && slices.ContainsFunc(cert.Names, func(n string) bool { return slices.Contains(m.wildcards, n) }) {
+			if m.wild != nil && slices.ContainsFunc(cert.Names, func(n string) bool { return slices.Contains(m.wildcards, n) || m.isCustom(n) }) {
 				return m.wild, nil
 			}
 			return m.demand, nil
 		},
 	})
+	decide := decision(r, c)
 	storage := &certmagic.FileStorage{Path: certDir}
 	m.demand = certmagic.New(m.cache, certmagic.Config{
-		Storage:  storage,
-		OnDemand: &certmagic.OnDemandConfig{DecisionFunc: decision(r, c)},
+		Storage: storage,
+		OnDemand: &certmagic.OnDemandConfig{DecisionFunc: func(ctx context.Context, name string) error {
+			if m.isCustom(name) {
+				return errors.New("this custom domain uses DNS-01 only")
+			}
+			return decide(ctx, name)
+		}},
 	})
 	m.http = certmagic.NewACMEIssuer(m.demand, certmagic.ACMEIssuer{CA: ca, Email: c.Email, Agreed: true})
 	m.demand.Issuers = []certmagic.Issuer{m.http}
@@ -284,6 +378,43 @@ func (m *Certs) Manage(ctx context.Context) error {
 	return m.wild.ManageAsync(ctx, m.wildcards)
 }
 
+// ManageDNS obtains (in the background) and maintains a certificate for
+// host by DNS-01, and keeps it off the on demand path. Without a DNS provider
+// it fails, and the host then gets no certificate at all.
+func (m *Certs) ManageDNS(ctx context.Context, host string) error {
+	m.Forget(host)
+	ctx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	m.custom[normalize(host)] = cancel
+	m.mu.Unlock()
+	if m.wild == nil {
+		return errors.New("no DNS provider")
+	}
+	return m.wild.ManageAsync(ctx, []string{normalize(host)})
+}
+
+// Forget stops obtaining, renewing and serving host's certificate, whichever
+// challenge it came from. An on demand host gets one again only if the
+// decision still allows it.
+func (m *Certs) Forget(host string) {
+	host = normalize(host)
+	m.mu.Lock()
+	cancel, ok := m.custom[host]
+	delete(m.custom, host)
+	m.mu.Unlock()
+	if ok {
+		cancel()
+	}
+	m.cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: host}})
+}
+
+func (m *Certs) isCustom(host string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.custom[normalize(host)]
+	return ok
+}
+
 // Stop ends certificate maintenance.
 func (m *Certs) Stop() { m.cache.Stop() }
 
@@ -302,6 +433,9 @@ func (m *Certs) TLSConfig() *tls.Config {
 	}
 	wild, demand := m.wild.TLSConfig(), tc.GetCertificate
 	tc.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if m.isCustom(hello.ServerName) {
+			return wild.GetCertificate(hello) // DNS-01 only: never on demand
+		}
 		w := wildcardFor(hello.ServerName, m.wildcards)
 		if w == "" {
 			return demand(hello)
@@ -342,7 +476,9 @@ func isPreviewHost(host string) bool {
 func decision(r *Router, c Config) func(context.Context, string) error {
 	return func(_ context.Context, name string) error {
 		switch {
-		case isPreviewHost(name): // serve warns at startup when there is no DNS provider
+		case c.Internal:
+			return errors.New("internal mode: certificates come from DNS-01 only")
+		case isPreviewHost(name) && !r.isAlias(name): // a custom domain may look like one; serve warns at startup when there is no DNS provider
 			return errors.New("preview hosts are served only by the wildcard certificate")
 		case c.APIHost != "" && normalize(name) == c.APIHost:
 		case !r.Has(name):

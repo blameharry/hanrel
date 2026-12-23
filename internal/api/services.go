@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -71,8 +72,7 @@ func editable(w http.ResponseWriter, svc store.Service) bool {
 // project from it. Applying the file changes services, so it needs
 // projects:update as well.
 func (s *Server) createRelease(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	if !slices.Contains(tok.Actions, "projects:update") {
-		writeErr(w, http.StatusForbidden, "token lacks projects:update")
+	if lacks(w, tok, "projects:update") {
 		return
 	}
 	p, ok := s.project(w, r, tok)
@@ -92,12 +92,24 @@ func (s *Server) createRelease(w http.ResponseWriter, r *http.Request, tok store
 		writeErr(w, http.StatusBadRequest, "ref: "+err.Error())
 		return
 	}
-	if err := s.audit(r, tok, "releases:create", p.Name+" ref="+in.Ref); err != nil {
-		internal(w, "audit", err)
+	deps, left, ok := s.release(w, r, tok, p, in.Ref)
+	if !ok {
 		return
 	}
-	rel, err := s.d.PrepareRelease(r.Context(), p.ID, in.Ref, "", nil)
-	deps := rel.Deploys
+	// left: the file stopped declaring these; they run on and are editable now.
+	writeJSON(w, http.StatusAccepted, map[string]any{"deploys": deps, "left": left})
+}
+
+// release applies hanrel.yaml of ref, if it has one, to p and starts the
+// production deploys. It writes the error response and returns ok false on
+// failure. Neither list is nil.
+func (s *Server) release(w http.ResponseWriter, r *http.Request, tok store.Token, p store.Project, ref string) (deps []store.Deploy, left []string, ok bool) {
+	if err := s.audit(r, tok, "releases:create", p.Name+" ref="+ref); err != nil {
+		internal(w, "audit", err)
+		return nil, nil, false
+	}
+	rel, err := s.d.PrepareRelease(r.Context(), p.ID, ref, "", nil)
+	deps, left = rel.Deploys, rel.Left
 	if err != nil {
 		slog.Error("api", "op", "prepare release", "project", p.Name, "err", err)
 	}
@@ -111,17 +123,15 @@ func (s *Server) createRelease(w http.ResponseWriter, r *http.Request, tok store
 	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal error")
-		return
+		return nil, nil, false
 	}
 	if deps == nil {
 		deps = []store.Deploy{}
 	}
-	left := rel.Left
 	if left == nil {
 		left = []string{}
 	}
-	// left: the file stopped declaring these; they run on and are editable now.
-	writeJSON(w, http.StatusAccepted, map[string]any{"deploys": deps, "left": left})
+	return deps, left, true
 }
 
 // exportBlueprint answers the project's services as a hanrel.yaml, with env
@@ -254,7 +264,14 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, tok store
 	if !ok || !editable(w, svc) {
 		return
 	}
-	if !decode(w, r, &svc.Config, false) { // into the current config: absent fields stay
+	var patch json.RawMessage
+	if !decode(w, r, &patch, false) {
+		return
+	}
+	// Into the config it has when it is written: absent fields stay.
+	change := func(c *store.ServiceConfig) error { return unmarshal(patch, c) }
+	if err := change(&svc.Config); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := svc.Config.Validate(svc.Type); err != nil {
@@ -265,8 +282,8 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, tok store
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetServiceConfig(svc, svc.Config); err != nil {
-		internal(w, "update service", err)
+	if err := s.st.ChangeServiceConfig(actor(r, tok, store.RoleMember), svc, change); err != nil {
+		writeFailed(w, "update service", err)
 		return
 	}
 	got, err := s.st.GetService(p.ID, svc.ID)

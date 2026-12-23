@@ -161,3 +161,20 @@ func TestServiceConfigValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestSleepConfig(t *testing.T) {
+	for _, tc := range []struct {
+		typ, sleep string
+		ok         bool
+	}{
+		{TypeWeb, "", true}, {TypeWeb, "on", true}, {TypeStatic, "off", true}, {TypePrivate, "on", true},
+		{TypeWeb, "auto", false}, {TypeWorker, "", true}, {TypeWorker, "on", false}, {TypeWorker, "off", false},
+	} {
+		if err := (ServiceConfig{Sleep: tc.sleep}).Validate(tc.typ); (err == nil) != tc.ok {
+			t.Errorf("%s sleep=%q: %v", tc.typ, tc.sleep, err)
+		}
+	}
+	if err := (ServiceConfig{Schedule: "* * * * *", Sleep: "on"}).Validate(TypeCron); err == nil {
+		t.Error("a cron service took sleep")
+	}
+}

@@ -41,6 +41,10 @@ func applyDatabases(tx *sql.Tx, projectID string, decl []DeclaredDatabase) (map[
 	return ids, nil
 }
 
+// errFileCopies refuses previewCopy in a file unless it is on already: whoever
+// can push would hand production's data to every branch.
+var errFileCopies = fmt.Errorf("%w: previewCopy shows production's data to previews, so a file can only keep it on; an owner has to turn it on first, through the API (hanrel db create, then hanrel db set --preview-copy=true)", validate.ErrInvalid)
+
 func applyDatabase(tx *sql.Tx, projectID string, d DeclaredDatabase) (string, error) {
 	cur, err := scanDatabase(tx.QueryRow(`SELECT `+databaseCols+` FROM databases d WHERE d.project_id = ? AND d.name = ?`, projectID, d.Name))
 	config := d.Config.On(cur.Config) // of a new one, on the defaults
@@ -58,11 +62,14 @@ func applyDatabase(tx *sql.Tx, projectID string, d DeclaredDatabase) (string, er
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM databases WHERE project_id = ?`, projectID).Scan(&n); err != nil {
 			return "", err
 		} else if n >= MaxDatabases {
-			return "", ErrTooMany
+			return "", ErrTooManyDatabases
 		}
 		v, err := DatabaseVersion(d.Engine, d.Version)
 		if err != nil {
 			return "", err
+		}
+		if config.PreviewCopy {
+			return "", errFileCopies
 		}
 		id := newID("db_")
 		_, err = tx.Exec(`INSERT INTO databases (id, project_id, name, engine, version, config, password, volume, status, managed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -79,6 +86,8 @@ func applyDatabase(tx *sql.Tx, projectID string, d DeclaredDatabase) (string, er
 		return "", fmt.Errorf("%w: is %s; to make it %s, use another name", validate.ErrInvalid, cur.Engine, d.Engine)
 	case d.Version != "" && d.Version != cur.Version:
 		return "", fmt.Errorf("%w: is version %s, which cannot change; restore a backup of it into a new database of version %s", validate.ErrInvalid, cur.Version, d.Version)
+	case config.PreviewCopy && !cur.Config.PreviewCopy:
+		return "", errFileCopies
 	case config.Kept() < cur.Config.Kept():
 		return "", fmt.Errorf("%w: backups: %d is lower than the %d it keeps now, which would delete the oldest; a file can only raise it, so an owner has to lower it first, through the API (hanrel db set --backups %d)", validate.ErrInvalid, config.Kept(), cur.Config.Kept(), config.Kept())
 	}

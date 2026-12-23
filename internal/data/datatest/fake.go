@@ -3,6 +3,7 @@
 package datatest
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"maps"
@@ -20,18 +21,20 @@ type Exec struct {
 	Stdin     string
 }
 
-// Runner records what a data.Manager asks of Docker. Every command succeeds
-// and prints a line, unless OnExec, called without a lock held, is set.
+// Runner records what a data.Manager asks of Docker. Every command succeeds,
+// and a dump prints a line, unless OnExec, called without a lock held, is set.
 type Runner struct {
 	OnExec func(e Exec, stdout io.Writer) error
 
 	mu         sync.Mutex
 	containers map[string]runtime.DatabaseSpec
 	volumes    map[string]bool // whether it is marked as initialized
+	retired    map[string]bool
 	execs      []Exec
 	networks   []string
 	starts     int
-	connected  map[string]string // "container network" to alias
+	connected  map[string]string // "container network" to its aliases, comma separated
+	state      map[string]string // of a container: "paused", "stopped" or "" (running)
 	err        map[string]error
 }
 
@@ -59,14 +62,18 @@ func (r *Runner) StartDatabase(_ context.Context, s runtime.DatabaseSpec) error 
 	if err := r.err["StartDatabase"]; err != nil {
 		return err
 	}
-	if _, ok := r.volumes[s.Volume.Name]; !ok && !s.NewVolume {
+	if _, ok := r.volumes[s.Volume.Name]; !ok && !s.NewVolume && s.Volume.Name != "" {
 		return runtime.ErrVolumeMissing
 	}
+	if _, ok := r.containers[s.Name]; !ok || r.state[s.Name] == "stopped" { // a new container
+		maps.DeleteFunc(r.connected, func(k, _ string) bool { return strings.HasPrefix(k, s.Name+" ") })
+	}
+	delete(r.state, s.Name)
 	if r.containers == nil {
 		r.containers, r.volumes = map[string]runtime.DatabaseSpec{}, map[string]bool{}
 	}
 	r.containers[s.Name] = s
-	if _, ok := r.volumes[s.Volume.Name]; !ok {
+	if _, ok := r.volumes[s.Volume.Name]; !ok && s.Volume.Name != "" {
 		r.volumes[s.Volume.Name] = false
 	}
 	r.starts++
@@ -93,6 +100,9 @@ func (r *Runner) Exec(_ context.Context, name string, s runtime.ExecSpec) error 
 		out = io.Discard
 	}
 	if r.OnExec == nil {
+		if cmd := strings.Join(e.Cmd, " "); e.Cmd[0] != "pg_dump" && !strings.Contains(cmd, "--rdb") {
+			return nil
+		}
 		_, err := io.WriteString(out, "a dump of "+name)
 		return err
 	}
@@ -127,18 +137,26 @@ func (r *Runner) Running(name string) (runtime.DatabaseSpec, bool) {
 	return s, ok
 }
 
-// Volumes returns the volumes that exist, sorted.
-func (r *Runner) Volumes(context.Context) ([]string, error) {
+// VolumeNames returns the volumes that exist, sorted.
+func (r *Runner) VolumeNames(context.Context) ([]string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Sorted(maps.Keys(r.volumes)), nil
 }
 
-func (r *Runner) InspectVolume(_ context.Context, name string) (exists, marked bool, err error) {
+func (r *Runner) InspectVolume(_ context.Context, name string) (runtime.VolumeState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	marked, exists = r.volumes[name]
-	return exists, marked, nil
+	marked, ok := r.volumes[name]
+	switch {
+	case !ok:
+		return runtime.VolumeMissing, nil
+	case r.retired[name]:
+		return runtime.VolumeReplaced, nil
+	case marked:
+		return runtime.VolumeInitialized, nil
+	}
+	return runtime.VolumeUnmarked, nil
 }
 
 // AddVolume makes a volume without the mark, as a cut off first start leaves.
@@ -164,13 +182,13 @@ func (r *Runner) Execs(word string) []Exec {
 	return out
 }
 
-func (r *Runner) ConnectNetwork(_ context.Context, name, network, alias string) error {
+func (r *Runner) ConnectNetwork(_ context.Context, name, network string, aliases ...string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.connected == nil {
 		r.connected = map[string]string{}
 	}
-	r.connected[name+" "+network] = alias
+	r.connected[name+" "+network] = strings.Join(aliases, ",")
 	return nil
 }
 
@@ -181,11 +199,39 @@ func (r *Runner) DisconnectNetwork(_ context.Context, name, network string) erro
 	return nil
 }
 
-// Connected is the alias a container has on a network it was connected to.
+// Connected is the aliases, comma separated, a container has on a network it was connected to.
 func (r *Runner) Connected(name, network string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.connected[name+" "+network]
+}
+
+func (r *Runner) RemoveNetwork(context.Context, string) error { return nil }
+
+func (r *Runner) Pause(_ context.Context, name string) error { return r.set(name, "paused") }
+
+func (r *Runner) Halt(_ context.Context, name string) error { return r.set(name, "stopped") }
+
+func (r *Runner) set(name, state string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state == nil {
+		r.state = map[string]string{}
+	}
+	if r.state[name] != "stopped" {
+		r.state[name] = state
+	}
+	return nil
+}
+
+// State is "running", "paused", "stopped" or "gone".
+func (r *Runner) State(name string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.containers[name]; !ok {
+		return "gone"
+	}
+	return cmp.Or(r.state[name], "running")
 }
 
 // LoseVolume makes a volume and its container vanish, as on a new box.
@@ -194,4 +240,21 @@ func (r *Runner) LoseVolume(name string) {
 	defer r.mu.Unlock()
 	delete(r.volumes, name)
 	delete(r.containers, name)
+}
+
+// MarkVolume marks a volume as initialized.
+func (r *Runner) MarkVolume(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.volumes[name] = true
+}
+
+func (r *Runner) RetireVolume(_ context.Context, name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.retired == nil {
+		r.retired = map[string]bool{}
+	}
+	r.retired[name], r.volumes[name] = true, false
+	return nil
 }

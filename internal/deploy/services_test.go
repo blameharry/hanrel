@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -694,5 +695,51 @@ func TestDeleteServiceFreesPreviewHosts(t *testing.T) {
 	}
 	if served(t, e.d.Router, "app-git-feat.example.test") == "" {
 		t.Fatal("the primary's preview host went too")
+	}
+}
+
+// After a restart production is served before any preview is looked at, and
+// previews, however slow, hold up nothing: not even a deploy to themselves.
+func TestRestoreProductionFirst(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOff) // previews that sleep are not restored at all (TestSleepingPreviewWakesBeforeItsTurn)
+	var stale []store.Deploy
+	for i := range restoreParallel + 1 { // enough to fill every restore place
+		stale = append(stale, e.previewStack(t, "b"+string(rune('a'+i)), "a")...)
+	}
+	prod := deployOK(t, e) // the newest of all
+	for _, id := range e.r.Running() {
+		e.r.Kill(id)
+	}
+	n := len(e.r.Specs())
+	e.d.Router = proxy.NewRouter()
+	previews, err := e.d.RestoreProduction(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := e.r.Specs()[n:]
+	if len(started) != 1 || started[0].Name != containerName(prod) || served(t, e.d.Router, e.host) != containerName(prod) {
+		t.Fatalf("started before the previews' turn: %+v", started)
+	}
+	host := func(b string) string { return "app-git-" + b + ".example.test" }
+	w := httptest.NewRecorder()
+	e.d.Router.ServeHTTP(w, httptest.NewRequest("GET", "http://"+host("ba")+"/", nil))
+	if w.Code != 503 {
+		t.Fatalf("a preview waiting for its turn answers %d, want 503", w.Code)
+	}
+
+	// A push and a teardown get in before the previews' turn.
+	pushed := e.previewStack(t, "ba", "b")[0]
+	if err := e.d.TeardownPreview(context.Background(), stale[1].PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	if err := previews(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if served(t, e.d.Router, host("ba")) != containerName(pushed) || e.d.Router.Has(host("bb")) || served(t, e.d.Router, host("bc")) != containerName(stale[2]) {
+		t.Fatalf("ba serves %q, bb routed %v, bc serves %q", served(t, e.d.Router, host("ba")), e.d.Router.Has(host("bb")), served(t, e.d.Router, host("bc")))
+	}
+	if n := len(e.r.Running()); n != restoreParallel+1 { // production, and the previews but the one torn down
+		t.Fatalf("%d containers run, want %d", n, restoreParallel+1)
 	}
 }

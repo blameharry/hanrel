@@ -22,7 +22,14 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=strict
+StateDirectory=hanrel
 ```
+
+(`install/systemd/hanrel.service` is the whole unit.) `ProtectSystem=strict`
+makes the file system read-only to hanrel except its data directory,
+`/var/lib/hanrel`. hanrel's binary and units are root's, so hanrel cannot
+replace what runs at the next start.
 
 The bounding set limits the process to this one capability. `PrivateTmp=true`
 gives hanrel its own `/tmp`, invisible to unprivileged host processes. hanrel
@@ -47,7 +54,7 @@ only mounts a user container can have are its own service's disk and empty
 volumes for its image's `VOLUME`s (see Service disks and helper containers). `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
-`.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
+`install/crun.sh` does) and registers it in `daemon.json`,
 because Ubuntu 24.04's crun 1.14 rejects the OCI spec version Docker 28
 writes.
 
@@ -58,6 +65,48 @@ On Linux, `hanrel serve` refuses to start against a rootful daemon. The
 path in process (`serve.Run`, the function `hanrel serve` calls) with
 `AllowRootful` set, the option `--allow-rootful` sets. Nothing else sets it.
 Never pass `--allow-rootful` on a real host.
+
+## The installer (root, once)
+
+`install/install.sh` runs as root and is the only part of hanrel that does.
+Before it runs or unpacks anything from a release it checks:
+
+1. cosign, the verifier, against the sha256 written in the script.
+2. the signature on `checksums.txt`: made by `release.yml` in this
+   repository for exactly the version being installed (GitHub's OIDC issuer,
+   certificate identity `.../release.yml@refs/tags/<version>`), and recorded
+   in Sigstore's transparency log. With `--trust-key` it is your own key
+   instead, and only your key.
+3. the archive against the signed checksum listed under its own name, which
+   includes version and architecture.
+
+Any mismatch stops it with nothing installed. What it then does as root is
+`install/setup.sh`: the packages (Docker's apt key is checked against its
+published fingerprint, Docker's versions are pinned), crun (checked against
+a sha256), the `hanrel` user, and the files and settings described below.
+It puts each release in its own root owned directory under
+`/usr/local/lib/hanrel/` and points `/usr/local/bin/hanrel` at it. Commands
+that touch hanrel's data (`detect-mode`, `dns set`, `token bootstrap`) run
+as `hanrel`; `detect-mode` gets `CAP_NET_BIND_SERVICE` to answer on port 443
+once. It refuses a host with another Docker version already installed.
+`setup.sh` runs again on every update, so it never opens a path hanrel can
+change (`/home/hanrel`, `/run/user/<uid>`, `/var/lib/hanrel`) as root: it
+reads and writes there as `hanrel`, in a session of its own.
+
+`curl | sudo sh` trusts GitHub over HTTPS for the script itself. To check it
+first, download `install.sh`, `checksums.txt` and
+`checksums.txt.sigstore.json` from the release and verify them with cosign
+(README, Install).
+
+## Updates (root, run by an admin)
+
+`sudo hanrel update` runs the installed release's `install.sh update` as
+root. No service, timer or socket starts it, and hanrel serve cannot: the
+binary, the script, the trusted key and `/usr/local/lib/hanrel` are root's.
+So a compromised hanrel process can neither update itself nor pick what the
+next version is. It checks a release exactly like the installer, refuses an
+older version, and works on hanrel's data directory only as `hanrel`,
+because root would follow a link planted there.
 
 ## Rootless Docker host prerequisites
 
@@ -101,7 +150,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
 
 - `builds/` (0700): one temp directory per running build, removed when it ends
 - the SQLite database (mode 0600): projects, services, deploys, sealed env values,
-  token hashes, and the append-only audit log
+  token hashes, argon2id password hashes, session id hashes, sealed
+  TOTP secrets, passkey public keys, and the append-only audit log
 - the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if
   it is group or world accessible. It never goes in the database or the repo.
   It is created only while the database holds no sealed values; if it goes
@@ -121,6 +171,14 @@ would lock serve out), writes only the token's hash and an audit entry, and
 prints the token to its own stdout. `hanrel serve` never prints one, because
 its output goes to journald.
 
+## Sleeping services
+
+Pausing, stopping and waking user containers uses the same Docker socket and
+adds no privilege. A stopped container starts only after the egress policy
+check that every container start passes; a paused one never lost its place
+behind the table. To leave memory for services that do not sleep, serve reads
+`/proc/meminfo`, which every local user can.
+
 ## Service disks and helper containers
 
 A service with a disk mounts one named volume, `hanrel-disk-<service ID>` (or
@@ -136,7 +194,10 @@ container that runs or may restart mounts it, and refuses to start if so.
 For each `VOLUME` an image declares, hanrel mounts an empty named volume
 (`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
 anonymous one: Docker's copy of the image's files into it fails in rootless
-mode. It is removed with its container, or at the next start of `serve`.
+mode. It is removed with its container, or by a sweep
+when `serve` starts once it is an hour old and its container is gone. The
+sweep also takes ones that lost their label, which it knows by the random ID
+of the container in their name; no other unlabelled volume is ever removed.
 
 hanrel runs two short lived helper containers of its own, from an alpine image
 pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
@@ -164,9 +225,7 @@ write. `runtime.StartDatabase` refuses a root user. Each container has:
   read-only rootfs, tmpfs on `/tmp` (and on Postgres' socket directory), and
   CPU, memory and PID limits. Postgres gets a quarter of its memory limit as
   `/dev/shm`, counted inside that limit.
-- Its project's bridge network, and for Postgres also the networks of the
-  project's running previews that have a database on it. No port is published,
-  not even on loopback.
+- Its project's bridge network. No port is published, not even on loopback.
 - Its volume mounted where the image declares its `VOLUME`, without Docker's
   copy-up. No host path is mounted. Its root holds `.hanrel-initialized` once
   the database has answered; a short lived helper container without a network
@@ -180,17 +239,30 @@ environment, never in an argument list, which every local user could read in
 its container. The password is in the container's environment, as every user
 env value is, readable by whoever holds the Docker socket: the `hanrel` user.
 
-A preview's role on a Postgres server owns one database and can connect to no
-other (`CONNECT` is revoked from `PUBLIC` on every one), is not a superuser,
-and can create no roles or databases. A `previewSeed` command runs as a user
-container like a cron run, with the preview's env, on the preview's network.
+Previews never reach a server that holds production's data. A project's
+previews share a Postgres container of their own (`hanrel-ps_<id>`), built like
+the ones above with a volume of its own. It is on a network of its own and on
+those of the active previews that have a database on it, never on production's.
+Being on several bridges does not connect them: the container forwards nothing
+and has no capability to change that. A preview's role there owns one database
+and can connect to no other (`CONNECT` is revoked from `PUBLIC` on every one),
+is not a superuser, and can create no roles or databases. It can still slow the
+other previews of its project down. A fork's preview gets a role there only with
+the project's opt-in, and no data of production's in any case.
+
+A preview's Redis is a container of its own (`hanrel-pd_<id>`), also built like
+the ones above, on that preview's network only, with 128 MB and no volume.
+
+A `previewSeed` command runs as a user container like a cron run, with the
+preview's env, on the preview's network.
 
 A restore of Redis uses a second container of the same kind,
 `hanrel-<database ID>-load`, with no network, on a new volume that becomes
-the database's own once it has loaded. The old one stays until the database is
-deleted. A restore of Postgres runs in the
+the database's own once it has loaded. The old one is set aside until the next
+restore. A restore of Postgres runs in the
 database's container as the app's role, never as the superuser, because a dump
-can run the app's own functions while it loads.
+can run the app's own functions while it loads. The text of a dump is never given
+to `psql`, which obeys shell commands in its input.
 
 Copies of backups go to an S3 compatible bucket a user names, straight from
 `hanrel serve`. It connects to https on public addresses only, checked on the
@@ -498,11 +570,14 @@ once):
 | `dockerd-egress` | `/usr/local/libexec/hanrel/dockerd-egress` | root:root 0755 |
 | `hanrel-egress.conf` | `~hanrel/.config/systemd/user/docker.service.d/hanrel-egress.conf` | hanrel 0644 |
 | `daemon.json` | `~hanrel/.config/docker/daemon.json` | hanrel 0644 |
-| `host-egress.nft` | `/etc/hanrel/host-egress.nft`, included from `/etc/nftables.conf` | root:root 0644 |
+| `host-egress.nft` | `/etc/hanrel/host-egress.nft`, loaded by `hanrel-egress.service` | root:root 0644 |
 
 What the installer does as root, once: installs the `nftables`,
 `slirp4netns` and `util-linux` (`nsenter`) packages; writes the files above;
-loads the host table and enables `nftables.service` so it loads at boot;
+loads the host table through its own unit, `hanrel-egress.service`, which
+`hanrel.service` requires and which runs at boot before hanrel's user
+manager (not through `/etc/nftables.conf`: Ubuntu's starts with `flush
+ruleset`, which could wipe another firewall's rules);
 loads the `br_netfilter` kernel module and persists it in
 `/etc/modules-load.d/hanrel.conf`. `"userland-proxy": false` needs it
 (dockerd checks `/proc/sys/net/bridge/bridge-nf-call-iptables`), and rootless
@@ -619,15 +694,25 @@ one per deploy.
   to clone project repos. Hosts must resolve to public IPs: private,
   loopback, link-local and metadata addresses (such as `169.254.169.254`)
   are blocked, and git is pinned to the checked address.
+- **GitHub sign in** (`github.com/login/oauth/access_token` and
+  `api.github.com/user`) when a user signs in with GitHub or links an
+  account. The user token is read once and dropped.
 - **The GitHub API** (`api.github.com`) once a GitHub App is set up: App
   JWT calls (installation tokens, installations), and installation token
   calls for branches, pull requests, check runs, PR comments and
-  collaborator permissions. See The GitHub App below.
+  collaborator permissions. The repo picker mints one token per listing that
+  covers a whole installation but can read metadata only; every other token
+  names a single repo. See The GitHub App below.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
   On-demand issuance is default deny: only hosts with a live deployment get
   one (or the API host), and never a preview host. Production and API hosts
   under a wildcard use their own certificate only while no wildcard is
-  available.
+  available. A custom domain gets one only after its project proved control
+  of it with a TXT record at `_hanrel.<host>`, and at most one project on
+  the box holds a host.
+- **DNS** through the host's resolver, for `_hanrel.<host>` TXT lookups when
+  a project verifies a custom domain. The name is looked up fully qualified,
+  so the host's search domains cannot answer for it.
 - **The Cloudflare API** (`api.cloudflare.com`) when a DNS provider is set,
   to create and delete `_acme-challenge` TXT records. See The Cloudflare DNS
   token below.
@@ -636,9 +721,15 @@ one per deploy.
 
 Inbound, hanrel listens on 80 and 443 for the proxy, and the API binds
 loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
-`--tls`. GitHub webhooks arrive at `POST /api/github/webhook` on the API,
-so webhook mode needs the API reachable from GitHub; `--github-poll` needs
-no inbound path at all (hanrel polls instead).
+`--tls`. With `--tls` the proxy also answers `https://api.<base-domain>`
+with the API, so whoever reaches port 443 reaches the API: every route needs
+a token (or a webhook signature) and failed attempts are rate limited per
+address. Port 80 only redirects there, so no token crosses the network in
+the clear, and without `--tls` the proxy does not serve the API at all.
+GitHub webhooks arrive at `POST /api/github/webhook` on that host;
+`--internal` and `--github-poll` need no inbound path from GitHub (hanrel
+polls instead). `hanrel detect-mode`, run once by the installer, asks Let's
+Encrypt's staging CA to connect to port 443.
 
 ## The Cloudflare DNS token
 
@@ -648,11 +739,16 @@ certificates by ACME DNS-01.
 
 - **Scope:** create it with Zone, DNS, Edit on the one zone holding the base
   domain (plus the preview domain's zone if that is a separate zone), and no
-  other permission. hanrel only creates and deletes `_acme-challenge` TXT
+  other permission. Add a custom domain's zone only if that domain should
+  use DNS-01. hanrel only creates and deletes `_acme-challenge` TXT
   records with it, through `github.com/libdns/cloudflare`, while a wildcard
   is issued or renewed.
 - **At rest:** sealed with AES-256-GCM under `master.key` in the `settings`
   table, like env values. The CLI reads it from stdin, never argv.
+- **Set on the box:** `hanrel dns set cloudflare --data DIR` writes it to the
+  database directly, as the database's owner only, audited with actor
+  `local`. Internal mode needs this: without a token it has no certificate
+  for the API.
 - **Never shown:** the API never returns it, the audit entry
   (`settings:dns`) records only the provider, and errors from the DNS
   provider have it replaced with `[redacted]` before certmagic logs them.

@@ -40,10 +40,11 @@ func live(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, tok, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam})
+	_, made, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tok := store.Actor{TokenID: made.ID, TeamID: made.TeamID, Role: store.RoleOwner}
 	m := &Manager{Store: st, Runner: rt, Key: make([]byte, 32), DataDir: t.TempDir()}
 	t.Cleanup(func() {
 		m.Wait()
@@ -104,7 +105,7 @@ func TestEngines(t *testing.T) {
 				}
 
 				before, _ := docker("inspect", "-f", "{{.Id}}", Container(db.ID))
-				if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 300}); err != nil {
+				if _, err := f.m.Configure(f.tok, db, set(store.DatabaseConfig{MemoryMB: 300})); err != nil {
 					t.Fatal(err)
 				}
 				f.m.Wait()

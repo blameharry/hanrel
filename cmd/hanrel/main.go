@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,8 +29,13 @@ import (
 )
 
 const usage = `usage:
-  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D]
+  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D] [--internal]
+  hanrel detect-mode --base-domain D --email E   (prints public or internal; needs port 443 free)
   hanrel token bootstrap --data DIR [--force]   (run as the user hanrel serve runs as; prints a new admin token once)
+  hanrel dns set cloudflare --data DIR           (the same user; API token read from stdin, before or without a running serve)
+  hanrel snapshot --data DIR FILE                (the same user: copy the database to a new file, also while serve runs; master.key is not in it)
+  hanrel version
+  hanrel update [--version vX.Y.Z]               (as root: verify and switch to a newer release; reverts by itself if it is not healthy)
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
@@ -67,20 +73,33 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel deploys NAME [--service S]
   hanrel rollback DEPLOY_ID
   hanrel run NAME SERVICE                   (start a cron service now)
-  hanrel runs NAME SERVICE
+  hanrel runs NAME SERVICE [--preview]
   hanrel logs DEPLOY_ID [--build] [-f]
   hanrel logs RUN_ID [-f]
   hanrel env set NAME KEY [--service S] [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
-  hanrel token create [--project NAME] --actions a,b [--ttl-days N]
+  hanrel env list NAME [--service S]        (keys only)
+  hanrel env rm NAME KEY [--service S] [--preview]
+  hanrel token create [--project NAME] [--name LABEL] --actions a,b [--ttl-days N]
+  hanrel token list
   hanrel token revoke ID
   hanrel audit
+  hanrel owner create EMAIL [--name NAME]   (admin token: the box's first user; password read from stdin)
+  hanrel user reset EMAIL                   (admin token: print a one-time link to set a new password)
   hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
   hanrel github link NAME OWNER/REPO
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
   hanrel previews list NAME
   hanrel previews approve NAME PR [--sha SHA]  (build exactly that fork PR commit; without --sha, shows the head and asks)
+  hanrel domains add NAME HOST [--challenge http-01|dns-01]   (prints the TXT record that proves you own HOST)
+  hanrel domains list NAME
+  hanrel domains verify NAME HOST
+  hanrel domains remove NAME HOST
+  hanrel domains release HOST               (box owner: take HOST from the project holding it, so its new owner can verify it)
   hanrel dns set cloudflare                 (box owner: API token read from stdin; restart hanrel serve to apply)
 `
+
+// version is set by scripts/build-release.sh.
+var version = "dev"
 
 // errUsage makes main exit 2.
 var errUsage = errors.New("usage")
@@ -105,8 +124,24 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	if args[0] == "serve" {
 		return serveCmd(args[1:])
 	}
+	if args[0] == "snapshot" {
+		return snapshotCmd(args[1:])
+	}
+	if args[0] == "update" {
+		return updateCmd(args[1:], out, errOut)
+	}
+	if args[0] == "detect-mode" {
+		return detectModeCmd(args[1:], out, errOut)
+	}
 	if len(args) > 1 && args[0] == "token" && args[1] == "bootstrap" {
 		return tokenBootstrapCmd(args[2:], out, errOut)
+	}
+	if len(args) > 1 && args[0] == "dns" && args[1] == "set" && slices.ContainsFunc(args, isDataFlag) {
+		return dnsSetLocalCmd(args[2:], in)
+	}
+	if args[0] == "version" || args[0] == "--version" {
+		_, err := fmt.Fprintln(out, version)
+		return err
 	}
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)
@@ -180,6 +215,7 @@ func serveCmd(args []string) error {
 	allowRootful := fs.Bool("allow-rootful", false, "allow a rootful Docker daemon (CI only)")
 	githubPoll := fs.Bool("github-poll", false, "poll GitHub instead of receiving webhooks (no public API needed)")
 	githubPollInterval := fs.Duration("github-poll-interval", 0, "with --github-poll, how often to poll (default 30s, minimum 10s)")
+	internal := fs.Bool("internal", false, "the internet cannot reach this box: certificates by DNS-01 only, and GitHub is polled")
 	previewDomain := fs.String("preview-domain", "", "previews are served at <label>.<preview-domain> (default: the base domain)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
@@ -207,7 +243,7 @@ func serveCmd(args []string) error {
 		DataDir: *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
-		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain,
+		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain, Internal: *internal,
 	})
 }
 
@@ -447,12 +483,19 @@ func (c *client) command(args []string) error {
 		}
 		return c.show("POST", "/api/deploys/"+esc(pos[0])+"/rollback", nil)
 	case args[0] == "run" || args[0] == "runs":
+		preview := fs.Bool("preview", false, "")
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
 			return err
 		}
 		if err := need(2, pos, args[0]+" NAME SERVICE"); err != nil {
 			return err
+		}
+		if *preview {
+			if args[0] == "run" {
+				return fmt.Errorf("%w: hanrel run starts production's service; a preview's runs start on schedule", errUsage)
+			}
+			return c.show("GET", projectPath(pos[0], pos[1])+"/runs?environment="+store.EnvPreview, nil)
 		}
 		method := map[string]string{"run": "POST", "runs": "GET"}[args[0]]
 		return c.show(method, projectPath(pos[0], pos[1])+"/runs", nil)
@@ -511,14 +554,47 @@ func (c *client) command(args []string) error {
 		project := fs.String("project", "", "")
 		actions := fs.String("actions", "", "")
 		ttl := fs.Int("ttl-days", 0, "")
+		label := fs.String("name", "", "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
 		}
 		if len(pos) != 0 || *actions == "" {
-			return fmt.Errorf("%w: hanrel token create [--project NAME] --actions a,b [--ttl-days N]", errUsage)
+			return fmt.Errorf("%w: hanrel token create [--project NAME] [--name LABEL] --actions a,b [--ttl-days N]", errUsage)
 		}
-		return c.show("POST", "/api/tokens", map[string]any{"projectId": *project, "actions": strings.Split(*actions, ","), "ttlDays": *ttl})
+		return c.show("POST", "/api/tokens", map[string]any{"projectId": *project, "actions": strings.Split(*actions, ","), "ttlDays": *ttl, "name": *label})
+	case name == "token list":
+		return c.show("GET", "/api/tokens", nil)
+	case name == "env list":
+		service := fs.String("service", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "env list NAME [--service S]"); err != nil {
+			return err
+		}
+		return c.show("GET", projectPath(pos[0], *service)+"/env", nil)
+	case name == "env rm":
+		service := fs.String("service", "", "")
+		preview := fs.Bool("preview", false, "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(2, pos, "env rm NAME KEY [--service S] [--preview]"); err != nil {
+			return err
+		}
+		path := projectPath(pos[0], *service) + "/env/" + esc(pos[1])
+		if *preview {
+			path += "?environment=" + store.EnvPreview
+		}
+		return c.call("DELETE", path, nil, nil)
+	case name == "user reset":
+		if len(args) != 3 {
+			return fmt.Errorf("%w: hanrel user reset EMAIL", errUsage)
+		}
+		return c.show("POST", "/api/resets", map[string]string{"email": args[2]})
 	case name == "token revoke":
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
@@ -528,10 +604,30 @@ func (c *client) command(args []string) error {
 			return err
 		}
 		return c.call("DELETE", "/api/tokens/"+esc(pos[0]), nil, nil)
+	case name == "owner create":
+		fullName := fs.String("name", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "owner create EMAIL [--name NAME] (password on stdin)"); err != nil {
+			return err
+		}
+		if *fullName == "" {
+			*fullName = pos[0]
+		}
+		b, err := io.ReadAll(io.LimitReader(c.in, 1<<16))
+		if err != nil {
+			return err
+		}
+		pw := strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
+		return c.show("POST", "/api/setup", map[string]string{"email": pos[0], "name": *fullName, "password": pw})
 	case args[0] == "audit":
 		return c.show("GET", "/api/audit", nil)
 	case args[0] == "github" && len(args) > 1:
 		return c.githubCommand(args[1], args[2:])
+	case args[0] == "domains" && len(args) > 1:
+		return c.domainsCommand(args[1], args[2:])
 	case name == "dns set":
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {

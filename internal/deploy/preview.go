@@ -58,7 +58,7 @@ func (d *Deployer) slotOf(dep store.Deploy) (slot, error) {
 
 // lockKey serializes deploys of one slot only, so the services of a project,
 // in production and in each preview, build in parallel.
-func (s slot) lockKey() string { return s.svc.ID + "/" + s.pv.ID }
+func (s slot) lockKey() string { return runKey(s.svc.ID, s.pv.ID) }
 
 func (s slot) network() string {
 	if s.pv.ID == "" {
@@ -249,12 +249,22 @@ func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv 
 			})
 			links = append(links, extra.links...)
 		}
-		public, err := d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, links, snap)
+		public, err := d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, links, "", snap)
 		if err != nil {
 			return store.Deploy{}, err
 		}
 		plain = append(plain, public...)
 		if _, err := d.open(snap); err != nil {
+			return store.Deploy{}, err
+		}
+	} else if !pd.NoEnv {
+		// A fork without the preview env still gets a Redis: a container of the
+		// preview's own, that holds nothing and reaches nothing of the project.
+		links, err := d.Store.ServiceLinks(svc.ID)
+		if err != nil {
+			return store.Deploy{}, fmt.Errorf("read database links: %w", err)
+		}
+		if plain, err = d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, links, store.Redis, snap); err != nil {
 			return store.Deploy{}, err
 		}
 	}
@@ -457,7 +467,7 @@ func (d *Deployer) dropOwn(p store.Project, svc store.Service, pv store.Preview)
 			return err
 		}
 	}
-	runs, err := d.Store.ListRuns(svc.ID, -1)
+	runs, err := d.Store.ListRuns(svc.ID, "", -1)
 	if err != nil {
 		return err
 	}
@@ -501,6 +511,7 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 		return err
 	}
 	revived := state == "active"
+	d.settle(s)
 	deps, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
 	if err != nil {
 		return err
@@ -535,9 +546,12 @@ func (d *Deployer) clean(ctx context.Context, s slot, deps []store.Deploy, image
 			continue
 		}
 		for i, h := range d.hosts(s, x) {
-			if i > 0 || !keepHost {
+			if i == 0 && !keepHost {
 				d.Router.Delete(h)
 			}
+		}
+		if s.pv.ID != "" {
+			x = d.dropReplaced(ctx, s, x, d.Router.Delete)
 		}
 		changed := false
 		if x.ContainerID != "" {
