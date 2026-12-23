@@ -120,7 +120,7 @@ export function Retention({ project, db }: { project: Overview; db: Database }) 
         <div><Button type="submit" busy={save.isPending} disabled={next === kept || (fewer && !owner)}>Save</Button></div>
       </form>
       {asking && <Irreversible title={`Keep only ${next}?`} name={db.name} action="Keep Fewer" busy={save.isPending} error={save.error} onClose={() => { setAsking(false); save.reset() }} onConfirm={() => save.mutate()}>
-        <p>From the next night on, hanrel keeps the newest {next} instead of {kept}. {lost ? <><strong>{lost === 1 ? 'The oldest backup is' : `The ${lost} oldest backups are`} deleted then</strong>, here and in the bucket, and cannot be brought back.</> : 'Nothing is deleted right away, but older days are no longer there to go back to.'}</p>
+        <p>From the next night on, hanrel keeps the newest {next} instead of {kept}. {lost === undefined ? 'What is older is deleted then, here and in the bucket, and cannot be brought back.' : lost ? <><strong>{lost === 1 ? 'The oldest backup is' : `The ${lost} oldest backups are`} deleted then</strong>, here and in the bucket, and cannot be brought back.</> : 'Nothing is deleted right away, but older days are no longer there to go back to.'}</p>
       </Irreversible>}
     </Section>
   )

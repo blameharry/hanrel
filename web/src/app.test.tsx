@@ -1174,3 +1174,12 @@ test('a preview server that was stopped says why', async () => {
   expect(screen.getByText('11 GB of 10 GB')).toBeTruthy()
   await accessible()
 })
+
+test('keeping fewer backups never says that nothing goes while the list is not there', async () => {
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/backups'] = () => Response.json({ error: 'no' }, { status: 500 })
+  open('/projects/web/databases/main')
+  fireEvent.change(await screen.findByLabelText('Nightly backups'), { target: { value: '2' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(within(await screen.findByRole('dialog')).getByText(/What is older is deleted then/)).toBeTruthy()
+})
