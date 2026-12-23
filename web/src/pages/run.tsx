@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link, useLocation } from 'wouter'
 import { call, enc } from '../api.ts'
-import { duration, when } from '../format.ts'
+import { duration, previewName, when } from '../format.ts'
 import { Logs } from '../logs.tsx'
 import { useAction, useOnChange, usePreviews, useElsewhere, useProject, useRun, useRuns } from '../queries.ts'
 import { useReachable } from '../reach.ts'
@@ -50,7 +50,7 @@ export function Runs({ project, service: s }: { project: Overview; service: Serv
             <li key={r.id}>
               <div>
                 <div className="row"><Status status={r.status} /><Link href={`/projects/${project.name}/runs/${r.id}`}>{when(r.startedAt)}</Link></div>
-                <p className="muted">{how(r)}{r.previewId && `, preview of ${branches?.find((b) => b.id === r.previewId)?.branch ?? 'a closed branch'}`}{result(r) && `. ${result(r)}`}</p>
+                <p className="muted">{how(r)}{r.previewId && `, preview of ${previewName(branches?.find((b) => b.id === r.previewId)?.branch ?? 'a closed branch')}`}{result(r) && `. ${result(r)}`}</p>
               </div>
               <div className="end"><Took run={r} /></div>
             </li>

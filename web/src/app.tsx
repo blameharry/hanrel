@@ -1,14 +1,15 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, Redirect, Route, Switch, useLocation } from 'wouter'
-import { ApiError, call, currentTeam, hooks, setTeam } from './api.ts'
-import { ago } from './format.ts'
+import { ApiError, call, currentTeam, enc, hooks, setTeam } from './api.ts'
+import { ago, bytes } from './format.ts'
 import { passkeysWork, withPasskey } from './passkey.ts'
 import { AccountPage } from './pages/account.tsx'
 import { GitHubReturn, InvitePage, LoginPage, ResetPage, SetupPage } from './pages/auth.tsx'
 import { ProjectDatabase } from './pages/databases.tsx'
 import { DeployPage } from './pages/deploy.tsx'
 import { NewPage } from './pages/new.tsx'
+import { goesWithPreview } from './pages/previews.tsx'
 import { ProjectPage, ProjectService } from './pages/project.tsx'
 import { ProjectsPage } from './pages/projects.tsx'
 import { goOn, useLeaveGuard } from './unsaved.ts'
@@ -16,8 +17,8 @@ import { RunPage } from './pages/run.tsx'
 import { SettingsPage } from './pages/settings.tsx'
 import { useBox, useNetwork, problem, useAction, useMe, useOverview, usePasskeys } from './queries.ts'
 import { useReachable } from './reach.ts'
-import type { Me, Team } from './types.ts'
-import { Copy, Button, Dialog, Empty, Field, Loaded, Mark, Menu, Problem, Toasts, useNow } from './ui.tsx'
+import type { Me, Network, Team } from './types.ts'
+import { Copy, Button, Confirm, Dialog, Empty, Field, Loaded, Mark, Menu, Problem, Toasts, useNow } from './ui.tsx'
 
 /** The last resort: a page that breaks says so instead of going blank. */
 class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -173,7 +174,7 @@ function Paused() {
           ? <>The network protection of this server is not in place, so hanrel starts nothing new until it is repaired. {repair ? 'Run this on the server:' : log ? 'The reason is in its log. On the server, run:' : net.egressError}</>
           : own ? <>The server needs a repair first. Switch to the team {own.name} to see how.</> : 'The server needs a repair first: ask an owner of this box.'}
       </Pause>}
-      {net?.disk === 'low' && <Pause command={box?.boxOwner && 'hanrel leftovers'}>
+      {net?.disk === 'low' && <Pause command={box?.boxOwner && 'hanrel leftovers'} more={box?.boxOwner && !!net.diskPreviews?.length && <BigPreviews list={net.diskPreviews} />}>
         <strong>Deploys are paused</strong>{box?.boxOwner && net.diskError ? '. ' : ' because this server is low on disk space. '}{!box ? null : box.boxOwner
           ? <>{net.diskError} Production stays up. This command lists the volumes that no project has any more:</>
           : own ? <>Switch to the team {own.name} to see what to do.</> : 'Ask the server owner to free some.'}
@@ -182,8 +183,28 @@ function Paused() {
   )
 }
 
-function Pause({ command, children }: { command?: string | false; children: ReactNode }) {
-  return <div className="paused"><p>{children}</p>{command && <div className="row"><code translate="no">{command}</code><Copy text={command} label="Copy command" /></div>}</div>
+function Pause({ command, more, children }: { command?: string | false; more?: ReactNode; children: ReactNode }) {
+  return <div className="paused"><p>{children}</p>{command && <div className="row"><code translate="no">{command}</code><Copy text={command} label="Copy command" /></div>}{more}</div>
+}
+
+/** The previews that use the most disk space, of any team. hanrel measures once a minute, so one that was closed stays listed for a while. */
+function BigPreviews({ list }: { list: NonNullable<Network['diskPreviews']> }) {
+  const mine = useOverview().data
+  const [asking, ask] = useState<string | null>(null)
+  const [closed, setClosed] = useState<string[]>([])
+  const drop = useAction((label: string) => call('DELETE', `/box/previews/${enc(label)}`).then(() => label), { refresh: ['network', 'previews', 'deploys', 'overview'], done: (label) => `Closing the preview ${label}.`, onDone: (label) => { setClosed((c) => [...c, label]); ask(null) } })
+  return (
+    <div className="big">
+      <p>These previews use the most:</p>
+      <ul>{list.map(({ project, preview, bytes: n }) => (
+        <li key={preview}><span translate="no">{mine?.some((p) => p.name === project) ? <Link href={`/projects/${project}/previews`}>{preview}</Link> : preview}</span> <span className="muted">of {project}, {bytes(n)}</span> {closed.includes(preview) ? <span className="muted">Closing…</span> : <Button onClick={() => ask(preview)} aria-label={`Close the preview ${preview}`}>Close</Button>}</li>
+      ))}</ul>
+      {asking && <Confirm title={`Close the preview ${asking}?`} action="Close Preview" busy={drop.isPending} onClose={() => ask(null)} onConfirm={() => drop.mutate(asking)}>
+        {goesWithPreview}
+        <p>It can belong to another team. A new push to its branch, or a new upload, makes it again, empty.</p>
+      </Confirm>}
+    </div>
+  )
 }
 
 function Theme() {

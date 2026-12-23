@@ -325,7 +325,7 @@ func Run(ctx context.Context, o Options) error {
 	}()
 	dbs.StartSchedule()
 	apiSrv := api.New(d, rt)
-	apiSrv.Settle = ctrl.Settle
+	apiSrv.Settle, apiSrv.PreviewClosed = ctrl.Settle, ctrl.PreviewClosed
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
 	apiSrv.Data = dbs
 	apiSrv.ProjectGone, apiSrv.DropBuilder = ctrl.ProjectGone, builders.Remove

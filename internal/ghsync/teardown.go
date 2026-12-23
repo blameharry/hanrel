@@ -140,6 +140,23 @@ func (c *Controller) ProjectGone(ctx context.Context, p store.Project) {
 	}
 }
 
+// PreviewClosed updates hanrel's comment on every open PR of a preview somebody
+// closed by hand, as far as GitHub lets it.
+func (c *Controller) PreviewClosed(ctx context.Context, p store.Project, pv store.Preview) {
+	if ok, err := c.linked(p); err != nil || !ok || deploy.IsUploadBranch(pv.Branch) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	gh, err := c.client()
+	if err == nil {
+		err = c.comment(ctx, gh, p, pv.ID, 0)
+	}
+	if err != nil {
+		slog.Warn("tell GitHub a preview is closed", "project", p.Name, "preview", pv.Label, "err", err)
+	}
+}
+
 // markRemoved edits hanrel's comment on PR pr, if it has one, to say the
 // preview is gone, with text.
 func (c *Controller) markRemoved(ctx context.Context, p store.Project, previewID string, pr int, text string) error {

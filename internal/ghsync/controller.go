@@ -318,6 +318,11 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 
 	pv, err := c.Store.PreviewByBranch(p.ID, ev.Branch)
 	switch {
+	case err == nil && pv.HeadSHA == ev.SHA && pv.State == "closed":
+		// Somebody closed it, maybe while it built, which fails the build. A
+		// listing that is behind, or a repeated delivery, is no new push. (A
+		// deleted branch has no HeadSHA any more.)
+		return nil
 	case err == nil && pv.HeadSHA == ev.SHA:
 		// As for production: only a failed build of this commit is retried.
 		deps, err := c.Store.ListSlotDeploys(p.ID, pv.ID)

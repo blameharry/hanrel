@@ -168,6 +168,7 @@ hanrel token list
 hanrel token revoke TOKEN_ID
 hanrel audit
 hanrel previews list myapp
+hanrel previews close myapp my-branch             # ends that preview and deletes its databases and disks; the next push makes it again, empty
 hanrel previews approve myapp 42 [--sha COMMIT]   # build exactly that commit of fork PR 42; without --sha it shows the head and asks
 printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard certificates; restart serve to apply
 ```
@@ -181,7 +182,7 @@ printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard 
 **Deploy a local directory.** `hanrel deploy myapp --dir .` uploads the directory and deploys it as a preview, with no commit and no push; `--prod` deploys it to production.
 
 - It sends what git would track there (`.gitignore` counts, also in a directory that is no repo), without what the `.dockerignore` at its root leaves out. `.git`, `node_modules`, `.env`, `.env.*` and `.envrc` never go, even if they are tracked: set those values with `hanrel env set`. The command says what it left out. Other files with secrets, such as an `.npmrc` or a key, go like in a push unless git ignores them. It needs git installed.
-- The preview is yours: each user has one per project, which the next upload replaces. It runs every service of the directory with the preview env, like a branch's, and counts towards the same limits. With no upload for 7 days it closes, database included; the next upload makes a new one. `--prod` deploys one service (`--service`, else the primary one) and does not apply `hanrel.yaml`.
+- The preview is yours: each user has one per project, which the next upload replaces. It runs every service of the directory with the preview env, like a branch's, and counts towards the same limits. With no upload for 7 days it closes, database included, and `hanrel previews close NAME PREVIEW` closes it now; the next upload makes a new one. `--prod` deploys one service (`--service`, else the primary one) and does not apply `hanrel.yaml`.
 - Deploy lists show `from a local directory by you@example.com` in place of a commit, and rollback works as for any deploy.
 - At most 200 MB compressed, 1 GB unpacked and 50,000 files and directories, in 15 minutes and at least 256 KB every 30 seconds. While the server is low on [disk space](#disk-space) an upload is refused before it is sent, and one that is coming in is cut off like a build. A team has at most 2 uploads going, the box 4. Links that lead out of the directory, and anything but files, directories and symlinks, are refused. hanrel deletes the directory once it is built.
 - **It needs its own right, `deploys:upload`.** A token with only `deploys:create` runs what is in the repo and cannot read a service's variables. An upload runs any code with them, so whoever may upload can read them. Members have the right. No token made before this release gained it; make one with `hanrel token create --project myapp --actions deploys:upload,deploys:read --name laptop` (`deploys:read` is for `--wait`).
@@ -457,7 +458,7 @@ Docker cannot hold an app, a disk or a build to a size here (see [docs/privilege
 - So **a server needs more than 6 GiB free** to deploy again. One that has 5.5 GiB at the best of times stays paused after a single dip: give it a larger disk.
 - **The writing stops first.** Every awake preview is paused at once, workers included, which loses nothing. Then the containers of previews are killed and removed to get space back, those that wrote the most first, until there is enough; what they wrote outside a disk or a database is lost. One that wrote next to nothing keeps its container and goes on as it was.
 - No preview wakes meanwhile; a visitor reads that it is stopped because the server is low on disk space. After it, the next request wakes it as usual. A preview with a worker comes back by itself. If its container was removed, or it has a disk, that is 5 minutes later at the earliest, and twice as long each time it did not last, up to 4 hours, so that one that fills the disk does not do so over and over. The Postgres that previews share stops and returns by the same limits.
-- **A preview's own disk stays**, so one that filled it keeps the space low for everyone. The box owner is told which previews use the most, with project, branch and size (dashboard, `diskError` in `GET /api/network`, log). Closing the preview, by deleting its branch or closing its pull request, frees its disk.
+- **A preview's own disk stays**, so one that filled it keeps the space low for everyone. The box owner is told which previews use the most: project, preview and size, nothing else of another team (dashboard, `diskPreviews` in `GET /api/network`, log). [Closing the preview](#teardown-and-limits) frees its disk. The box owner can close those, and only while the disk is low, whichever team they are of: `hanrel previews close --box PREVIEW` (`DELETE /api/box/previews/{preview}`). The audit logs of both teams say so.
 - Free inodes count too, since each file takes one: under 10% is low, until 12% are free.
 - **Production is never stopped for it**: its apps, databases, cron jobs, rollbacks and domains go on. **Limit:** so an app or a disk of production that grows without end can still fill the box.
 - The dashboard, `GET /api/network` (`disk`; the numbers and what to do for the box owner only) and the log say so.
@@ -491,7 +492,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `projects:delete` | delete a project with everything in it; owners only, and someone signed in confirms their password first |
 | `projects:branch` | change the production branch (with `projects:update`); owners only, with the same confirmation |
 | `deploys:create` | deploy a project's services |
-| `deploys:upload` | deploy a local directory. It can run any code in a service, so it can read its env values |
+| `deploys:upload` | deploy a local directory. It can run any code in a service, so it can read its env values. Also closes any preview of the project, with its databases and disks |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
 | `env:read` | list env keys (never values) |
@@ -499,7 +500,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `logs:read` | stream build and runtime logs, redacted |
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |
-| `settings:admin` | box settings such as the GitHub App (unscoped tokens of the default team only; anyone else gets 404) |
+| `settings:admin` | box settings such as the GitHub App, and closing a preview of any team that holds up a low disk (unscoped tokens of the default team only; anyone else gets 404) |
 | `previews:read` | list a project's previews |
 | `previews:approve` | approve a fork pull request's preview build |
 | `databases:read` | list databases and links (never credentials) |
@@ -731,6 +732,7 @@ Preview hosts live under `--preview-domain` (default: the base domain; see [Prev
 ### Teardown and limits
 
 - Deleting a branch tears its preview down: the branch and per-push URLs stop answering (404), its containers are stopped and its images removed. The preview's state becomes `closed`; pushing the branch again (even at the same commit) builds it as an active preview.
+- **Closing one by hand** does the same, for any preview: `hanrel previews close NAME PREVIEW` (`DELETE /api/projects/{name}/previews/{id}`, `deploys:upload`, which members have). It is the only way for a preview of [a local directory](#deploy-a-local-directory), which has no branch, besides waiting 7 days. Its databases and disks are deleted without a last backup, and a build or upload going on for it is cancelled. The branch can stay open: **the next push makes the preview again**, empty (a fork's after a new approval), and so does the next upload. If a teardown was cut off, by a restart for example, closing it again finishes it.
 - Closing a pull request tears its preview down and edits its comment to `Preview removed (PR closed).` For a same repo PR that is the branch preview, unless another open PR still comes from the branch; the next push to the branch rebuilds it. A fork PR's preview is always torn down.
 - A build running when its preview is torn down is cancelled; if it finishes anyway its result is discarded (no route, no container, image removed) and the deploy fails with `preview closed`.
 - Uninstalling the GitHub App, or removing a repo from the installation, tears down every preview of the affected projects and unlinks them (production keeps running). Suspending the installation stops builds and token use for its projects until it is unsuspended.

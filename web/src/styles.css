@@ -67,7 +67,7 @@ main > [role='alert']:empty { display: none; }
 .pupils { transition: transform 0.4s cubic-bezier(0.3, 1.4, 0.5, 1); }
 
 .paused { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 11px max(20px, env(safe-area-inset-left)); background: var(--raised); border-bottom: 2px solid var(--bad); }
-.paused strong { color: var(--bad); } .paused code { overflow-wrap: anywhere; }
+.paused > p strong { color: var(--bad); } .big { flex-basis: 100%; min-width: 0; } .big ul { list-style: none; margin: 6px 0 0; padding: 0; } .big li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 6px; } .big li span { min-width: 0; overflow-wrap: anywhere; } .paused code { overflow-wrap: anywhere; }
 .down { background: #a5123b; color: #fff; padding: 9px max(20px, env(safe-area-inset-left)); }
 
 /* controls */

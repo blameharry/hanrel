@@ -189,3 +189,11 @@ export function parseArgv(text: string): string[] | null {
 
 /** Writes arguments so that parseArgv reads the same ones back. */
 export const joinArgv = (argv: string[]) => argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replaceAll("'", `'\\''`)}'`)).join(' ')
+
+/** The preview of someone's uploaded directory (hanrel deploy --dir) has a branch no git branch can have: .local/NAME-ID. */
+export const uploaded = (branch: string) => branch.startsWith('.local/')
+export function previewName(branch: string) {
+  if (!uploaded(branch)) return branch
+  const who = branch.slice('.local/'.length).replace(/-[ut]_[^-]*$/, '')
+  return /^token-/.test(who) ? 'a directory uploaded with a token' : `the directory ${who} uploaded`
+}

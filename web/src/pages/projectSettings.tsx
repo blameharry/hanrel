@@ -1,3 +1,4 @@
+import { previewName } from '../format.ts'
 import { useState, type ReactNode } from 'react'
 import { Link, useLocation } from 'wouter'
 import { call, enc } from '../api.ts'
@@ -97,7 +98,7 @@ function DeleteDialog({ project: p, failed, close }: { project: Overview; failed
   const disks = p.services.filter((s) => s.config.diskPath).map((s) => s.name)
   const rows: [string, string[] | undefined][] = [
     ['Services', p.services.map((s) => s.name)], ['Disks, with their files, of', disks], ['Databases, with their data', databases.data?.map((d) => d.name)],
-    ['Previews of', previews.data?.filter((v) => v.state !== 'closed').map((v) => v.branch)], ['Domains', domains.data?.map((d) => d.host)],
+    ['Previews of', previews.data?.filter((v) => v.state !== 'closed').map((v) => previewName(v.branch))], ['Domains', domains.data?.map((d) => d.host)],
   ]
   const data = !databases.data || databases.data.length > 0
   const stored = !backups.data || backups.data.some((b) => b.status === 'done')

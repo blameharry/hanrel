@@ -846,6 +846,66 @@ test.each([
   await accessible()
 })
 
+const deletes = (status = 202) => {
+  const urls: string[] = []
+  const base = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => (init.method === 'DELETE' ? (urls.push(url), Promise.resolve(new Response('', { status }))) : base(url, init)))
+  return urls
+}
+const aPreview = (o: object) => ({ ...(routes['GET /projects/web/previews'] as object[])[0], ...o })
+
+test('the owner of a server low on disk space can close the previews that use the most', async () => {
+  const urls = deletes()
+  routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress: 'enforced', disk: 'low', diskError: left, diskPreviews: [{ project: 'shop', preview: 'shop-git-big', bytes: 3 * 2 ** 30 }, { project: 'web', preview: 'web-git-redesign', bytes: 2 ** 30 }] }
+  open('/projects/web')
+  // A link only where this team can follow it.
+  expect(await screen.findByRole('link', { name: 'web-git-redesign' })).toBeTruthy()
+  expect(screen.queryByRole('link', { name: 'shop-git-big' })).toBeNull()
+  expect(screen.getByText('of shop, 3.0 GB')).toBeTruthy()
+  await userEvent.click(screen.getByRole('button', { name: 'Close the preview shop-git-big' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/without a last backup/)).toBeTruthy()
+  expect(dialog.getByText(/can belong to another team/)).toBeTruthy()
+  await accessible()
+  await userEvent.click(dialog.getByRole('button', { name: 'Close Preview' }))
+  await waitFor(() => expect(urls).toEqual(['/api/box/previews/shop-git-big']))
+  // hanrel still lists it until it measures again.
+  expect(await screen.findByText('Closing…')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Close the preview shop-git-big' })).toBeNull()
+})
+
+test.each([
+  ['a branch', {}, 'redesign', /a new push to redesign makes it again, empty/],
+  ['a fork', { fork: true, pr: 7, approved: true }, '#7', /once someone approves it/],
+  ['an upload', { branch: '.local/olive-u_0a1b' }, 'the directory olive uploaded', /The next upload makes it again, empty/],
+])('closing the preview of %s says what goes and what brings it back', async (_, o, name, back) => {
+  const urls = deletes()
+  routes['GET /projects/web/previews'] = [aPreview({ id: 'pv_1', ...o })]
+  open('/projects/web/previews')
+  await userEvent.click(await screen.findByRole('button', { name: `Close the preview of ${name}` }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByRole('heading', { name: `Close the preview of ${name}?` })).toBeTruthy()
+  expect(dialog.getByText(/deleted for good, without a last backup/)).toBeTruthy()
+  expect(dialog.getByText((_, e) => e?.tagName === 'P' && back.test(e.textContent ?? ''))).toBeTruthy()
+  await accessible()
+  routes['GET /projects/web/previews'] = [aPreview({ id: 'pv_1', ...o, state: 'closed' })]
+  await userEvent.click(dialog.getByRole('button', { name: 'Close Preview' }))
+  await waitFor(() => expect(urls).toEqual(['/api/projects/web/previews/pv_1']))
+  await waitFor(() => expect(screen.queryByRole('button', { name: /^Close the preview/ })).toBeNull())
+})
+
+test('a project without GitHub shows the previews of uploads, and how to make one', async () => {
+  routes['GET /overview'] = [{ ...project, githubRepoId: 0 }]
+  routes['GET /projects/web/previews'] = [aPreview({ branch: '.local/token-t-9-t_9f', state: 'stopped' })]
+  const page = open('/projects/web/previews')
+  expect(await screen.findByText('A directory uploaded with a token')).toBeTruthy()
+  expect(screen.getByText(/Upload it again to bring it back/)).toBeTruthy()
+  page.unmount()
+  routes['GET /projects/web/previews'] = []
+  open('/projects/web/previews')
+  expect(await screen.findByText('hanrel deploy web --dir .')).toBeTruthy()
+})
+
 test.each(['ok', undefined])('nothing about the disk while it is %s', async (disk) => {
   routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress: 'enforced', disk, diskFreeBytes: 0 }
   open('/settings/box')

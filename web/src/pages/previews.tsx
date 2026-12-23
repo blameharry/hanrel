@@ -2,21 +2,22 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'wouter'
 import { ApiError, call, currentTeam, enc, get } from '../api.ts'
-import { shortSha } from '../format.ts'
+import { previewName, shortSha, uploaded } from '../format.ts'
 import { problem, useAction, useDeploys, usePreviews } from '../queries.ts'
 import type { ForkPull, Overview, Preview } from '../types.ts'
-import { Ago, Button, Dialog, External, Loaded, Problem, Section, Status, useTitle } from '../ui.tsx'
+import { Ago, Button, Confirm, Dialog, External, Loaded, Problem, Section, Status, useTitle } from '../ui.tsx'
 
 export function PreviewsTab({ project }: { project: Overview }) {
   useTitle(`Previews · ${project.name}`)
   const q = usePreviews(project.name)
   const deploys = useDeploys(project.name).data
   const [approving, setApproving] = useState<number | null>(null)
-  if (!project.githubRepoId) return <Section title="Previews"><p>Previews need a linked GitHub repo. Link one in the project’s <Link href={`/projects/${project.name}/settings`}>settings</Link>.</p></Section>
+  const [closing, setClosing] = useState<Preview | null>(null)
   return (
     <Section title="Previews">
       <Loaded q={q}>{(all) => {
         const open = all.filter((v) => v.state !== 'closed')
+        if (!open.length && !project.githubRepoId) return <p>Every branch gets a preview once the project has a GitHub repo. Link one in its <Link href={`/projects/${project.name}/settings`}>settings</Link>. Without one, <code>hanrel deploy {project.name} --dir .</code> makes a preview of a directory on your computer.</p>
         if (!open.length) return <p>Push any branch but <code>{project.branch}</code> and it gets its own address here, and in a comment on its pull request.</p>
         return (
           <ul className="ledger plain-rows">
@@ -29,13 +30,14 @@ export function PreviewsTab({ project }: { project: Overview }) {
               return (
                 <li key={v.id}>
                   <div>
-                    <p className="row"><strong className="clip" translate="no">{v.branch}</strong>{v.fork && <span className="pill">Fork</span>}{prs(v).map((n) => project.githubRepo && <External key={n} href={`https://github.com/${project.githubRepo}/pull/${n}`}>#{n}</External>)}</p>
-                    <p className="muted clip">{v.state === 'stopped' ? 'Stopped after a week without pushes. Push again to bring it back.' : v.fork && !v.approved && !own.some((d) => d.status === 'live') ? 'Waiting for someone to approve this commit' : serves ? <External href={v.url}>{host}</External> : host}</p>
+                    <p className="row"><strong className="clip" translate="no">{sentence(previewName(v.branch))}</strong>{v.fork && <span className="pill">Fork</span>}{prs(v).map((n) => project.githubRepo && <External key={n} href={`https://github.com/${project.githubRepo}/pull/${n}`}>#{n}</External>)}</p>
+                    <p className="muted clip">{v.state === 'stopped' ? (uploaded(v.branch) ? 'Stopped after a week without uploads. Upload it again to bring it back.' : 'Stopped after a week without pushes. Push again to bring it back.') : v.fork && !v.approved && !own.some((d) => d.status === 'live') ? 'Waiting for someone to approve this commit' : serves ? <External href={v.url}>{host}</External> : host}</p>
                   </div>
                   <div className="end">
                     <span className="muted">{v.headSha && <code>{shortSha(v.headSha)}</code>} <Ago at={v.lastPushAt} /></span>
                     {latest && <Link href={`/projects/${project.name}/deploys/${latest.id}`}><Status status={latest.status} sleep={v.sleep} /></Link>}
                     {v.fork && !v.approved && <Button onClick={() => setApproving(v.pr)}>Review and Approve</Button>}
+                    <Button kind="quiet" onClick={() => setClosing(v)} aria-label={`Close the preview of ${v.fork ? `#${v.pr}` : previewName(v.branch)}`}>Close</Button>
                   </div>
                 </li>
               )
@@ -46,7 +48,24 @@ export function PreviewsTab({ project }: { project: Overview }) {
       <Dialog title={`Build pull request #${approving ?? ''}?`} open={approving !== null} onClose={() => setApproving(null)}>
         {approving !== null && <Approve project={project} pr={approving} close={() => setApproving(null)} />}
       </Dialog>
+      {closing && <Close project={project} preview={closing} close={() => setClosing(null)} />}
     </Section>
+  )
+}
+
+const sentence = (s: string) => (/^(the|a) /.test(s) ? s[0]!.toUpperCase() + s.slice(1) : s)
+
+/** What goes with any preview. */
+export const goesWithPreview = <p>Its address stops working. Its containers, its logs and its own databases and disks are <strong>deleted for good, without a last backup</strong>. Production is not touched.</p>
+
+function Close({ project, preview: v, close }: { project: Overview; preview: Preview; close: () => void }) {
+  const name = v.fork ? `#${v.pr}` : previewName(v.branch)
+  const drop = useAction(() => call('DELETE', `/projects/${enc(project.name)}/previews/${enc(v.id)}`), { refresh: ['previews', 'deploys', 'overview', 'network'], done: `Closing the preview of ${name}.`, onDone: close })
+  return (
+    <Confirm title={`Close the preview of ${name}?`} action="Close Preview" busy={drop.isPending} onClose={close} onConfirm={() => drop.mutate()}>
+      {goesWithPreview}
+      <p>{v.fork ? 'A new push to the pull request can make it again, empty, once someone approves it.' : uploaded(v.branch) ? 'The next upload makes it again, empty.' : <>As long as the branch is there, a new push to <strong translate="no">{v.branch}</strong> makes it again, empty.</>}</p>
+    </Confirm>
   )
 }
 

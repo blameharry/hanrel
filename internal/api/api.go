@@ -98,6 +98,9 @@ type Server struct {
 	// ProjectGone tells GitHub that a project's previews are gone
 	// (ghsync.Controller.ProjectGone), as far as it can; nil tells nobody.
 	ProjectGone func(ctx context.Context, p store.Project)
+	// PreviewClosed tells GitHub that one preview was closed by hand
+	// (ghsync.Controller.PreviewClosed), as far as it can; nil tells nobody.
+	PreviewClosed func(ctx context.Context, p store.Project, pv store.Preview)
 	// DropBuilder removes a build container with its cache
 	// (build.Builders.Remove), EraseCert a host's certificate from the disk
 	// (proxy.Certs.Erase); nil: there are none.
@@ -106,9 +109,14 @@ type Server struct {
 	// Domains manages custom domains; nil answers 503 on their routes.
 	Domains *domains.Manager
 
-	ctx        context.Context
-	cancel     context.CancelFunc
-	uploads    map[string]int // uploads on the box by team, under mu
+	ctx     context.Context
+	cancel  context.CancelFunc
+	uploads map[string]int // uploads on the box by team, under mu
+	// sending cancels the uploads to a preview (previewKey) that are not deploys
+	// yet, under mu. One becomes deploys under closing's read lock, and a preview
+	// is closed under its write lock: so the upload is in, or it is cancelled.
+	sending    map[string]map[*context.CancelCauseFunc]bool
+	closing    sync.RWMutex
 	d          *deploy.Deployer
 	st         *store.Store
 	logs       LogSource
@@ -169,6 +177,8 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("GET /api/projects/{name}/previews", "previews:read", s.listPreviews)
 	s.route("GET /api/projects/{name}/previews/{pr}", "previews:read", s.forkPull)
 	s.route("POST /api/projects/{name}/previews/{pr}/approve", "previews:approve", s.approvePreview)
+	s.route("DELETE /api/projects/{name}/previews/{preview}", uploadAction, s.closePreview)
+	s.route("DELETE /api/box/previews/{preview}", "settings:admin", owner(fresh(s.closeBoxPreview)))
 	s.route("POST /api/projects/{name}/domains", "projects:update", s.addDomain)
 	s.route("GET /api/projects/{name}/domains", "projects:read", s.listDomains)
 	s.route("POST /api/projects/{name}/domains/{host}/verify", "projects:update", s.verifyDomain)

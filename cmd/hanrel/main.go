@@ -100,6 +100,8 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel github link NAME OWNER/REPO
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
   hanrel previews list NAME
+  hanrel previews close NAME PREVIEW [--confirm PREVIEW]   (ends one preview and deletes its databases and disks; PREVIEW is its label, branch or id)
+  hanrel previews close --box PREVIEW       (box owner: the same for a preview of any team that holds up a low disk, by the name hanrel gave)
   hanrel previews approve NAME PR [--sha SHA]  (build exactly that fork PR commit; without --sha, shows the head and asks)
   hanrel domains add NAME HOST [--challenge http-01|dns-01]   (prints the TXT record that proves you own HOST)
   hanrel domains list NAME
@@ -706,6 +708,32 @@ func (c *client) command(args []string) error {
 			return err
 		}
 		return c.show("GET", "/api/projects/"+esc(pos[0])+"/previews", nil)
+	case name == "previews close":
+		box := fs.Bool("box", false, "")
+		confirm := fs.String("confirm", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		n := 2
+		if *box {
+			n = 1
+		}
+		if err := need(n, pos, "previews close NAME PREVIEW [--confirm PREVIEW], or previews close --box PREVIEW"); err != nil {
+			return err
+		}
+		label, path := pos[n-1], "/api/box/previews/"+esc(pos[n-1])
+		if !*box {
+			var id string
+			if id, label, err = c.findPreview(pos[0], pos[1]); err != nil {
+				return err
+			}
+			path = "/api/projects/" + esc(pos[0]) + "/previews/" + esc(id)
+		}
+		if err := c.confirmName(label, confirm, "ends preview "+label+" and deletes its databases and disks for good, without a backup. The next push or upload makes it again, empty"); err != nil {
+			return err
+		}
+		return c.call("DELETE", path, nil, nil)
 	case name == "previews approve":
 		sha := fs.String("sha", "", "")
 		pos, err := parseArgs(fs, args[2:])
@@ -745,6 +773,34 @@ func printable(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// findPreview returns the ID and label of the project's preview that ref names:
+// its label, ID or branch. A fork's branch can have the name of the repo's own,
+// so a branch must name just one.
+func (c *client) findPreview(project, ref string) (id, label string, err error) {
+	var all []struct{ ID, Label, Branch string }
+	if err := c.call("GET", "/api/projects/"+esc(project)+"/previews", nil, &all); err != nil {
+		return "", "", err
+	}
+	for _, x := range all {
+		if x.ID == ref || x.Label == ref {
+			return x.ID, x.Label, nil
+		}
+	}
+	var labels []string
+	for _, x := range all {
+		if x.Branch == ref {
+			id, labels = x.ID, append(labels, x.Label)
+		}
+	}
+	switch len(labels) {
+	case 0:
+		return "", "", fmt.Errorf("%s has no preview %q; hanrel previews list %s shows them", project, ref, project)
+	case 1:
+		return id, labels[0], nil
+	}
+	return "", "", fmt.Errorf("%w: several previews are of branch %q, name one by its label: %s", errUsage, ref, strings.Join(labels, ", "))
 }
 
 // confirmHead shows fork PR pr's current head commit, head repo, branch,

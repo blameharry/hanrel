@@ -123,7 +123,7 @@ Picked: 1. Reason: gets both capability sets smooth soonest; speed comes from bu
   - Managed Postgres and Redis add back only the specific capabilities their images need.
 - **Input validation:** every external input is checked against an allowlist.
   - Project names: `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` (a DNS label), and `api` is reserved.
-  - Git URLs: `https://` or `ssh` only, and the host must resolve to public IPs. Private, loopback, link-local, and metadata addresses such as `169.254.169.254` are blocked (SSRF).
+  - Git URLs: `https://` only, and the host must resolve to public IPs. Private, loopback, link-local, and metadata addresses such as `169.254.169.254` are blocked (SSRF).
   - Refs: git ref rules, with no leading `-`.
   - Env keys: `^[A-Za-z_][A-Za-z0-9_]*$`.
   - Subprocesses use `exec.Command` with separate args only. Docker is driven through its API for runtime control (containers, networks, images, logs); builds run `docker buildx` via `exec.Command` with separate args.

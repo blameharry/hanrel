@@ -75,6 +75,47 @@ func (s *Server) endUpload(team string) {
 	}
 }
 
+// errClosedMeanwhile is why an upload to a preview that was just closed ends.
+var errClosedMeanwhile = errors.New("the preview was closed while this was being sent; upload again to make it anew")
+
+func previewKey(projectID, branch string) string { return projectID + " " + branch }
+
+// sendingTo returns a context that ends, with the cause errClosedMeanwhile, when
+// the preview key names is closed, and its release.
+func (s *Server) sendingTo(ctx context.Context, key string) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sending == nil {
+		s.sending = map[string]map[*context.CancelCauseFunc]bool{}
+	}
+	if s.sending[key] == nil {
+		s.sending[key] = map[*context.CancelCauseFunc]bool{}
+	}
+	s.sending[key][&cancel] = true
+	return ctx, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if delete(s.sending[key], &cancel); len(s.sending[key]) == 0 {
+			delete(s.sending, key)
+		}
+		cancel(nil)
+	}
+}
+
+func closedMeanwhile(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), errClosedMeanwhile)
+}
+
+// uploadBy is an upload of tok's, without its directory.
+func (s *Server) uploadBy(tok store.Token) (deploy.Upload, error) {
+	if tok.UserID == "" {
+		return deploy.Upload{Who: "token " + tok.ID, WhoID: tok.ID}, nil
+	}
+	who, err := s.st.UserByID(tok.UserID)
+	return deploy.Upload{Who: who.Email, WhoID: who.ID}, err
+}
+
 var errSlowUpload = errors.New("the upload was too slow: it has to send 256 KB in 30 seconds, and all of it in 15 minutes")
 
 // pacedReader reads an upload's body, and fails with errSlowUpload when the
@@ -178,12 +219,29 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 	defer cancel()
 	ctx, release := s.d.Writes(ctx, !prod) // cancelled if the disk runs low, like a build
 	defer release()
-	var err error
+	u, err := s.uploadBy(tok)
+	if err != nil {
+		internal(w, "upload user", err)
+		return
+	}
+	if !prod {
+		var sent func()
+		ctx, sent = s.sendingTo(ctx, previewKey(p.ID, u.Branch()))
+		defer sent()
+	}
+	// A read that waits for the client does not see that ctx ended.
+	stop := context.AfterFunc(ctx, func() { _ = rc.SetReadDeadline(time.Now()) })
 	dir, err = build.Unpack(ctx, filepath.Join(s.d.DataDir, "builds"), &pacedReader{r: r.Body, rc: rc})
+	stop()
 	if err != nil {
 		_ = rc.SetReadDeadline(time.Now().Add(refusedGrace)) // see upload
 	} else {
 		_ = rc.SetReadDeadline(time.Time{}) // it would cut off the connection's next request
+	}
+	if closedMeanwhile(ctx) {
+		_ = rc.SetReadDeadline(time.Now().Add(refusedGrace))
+		writeErr(w, http.StatusConflict, errClosedMeanwhile.Error())
+		return
 	}
 	if err != nil && deploy.CutOff(ctx) {
 		s.uploadDiskLow(w)
@@ -220,15 +278,7 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 	if p, ok = s.project(w, r, tok); !ok {
 		return
 	}
-	u := deploy.Upload{Dir: dir, Who: "token " + tok.ID, WhoID: tok.ID}
-	if tok.UserID != "" {
-		who, err := s.st.UserByID(tok.UserID)
-		if err != nil {
-			internal(w, "upload user", err)
-			return
-		}
-		u.Who, u.WhoID = who.Email, who.ID
-	}
+	u.Dir = dir
 	target, environment := p.Name, store.EnvPreview
 	var svc store.Service
 	if prod {
@@ -244,7 +294,15 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 		dep, derr := s.d.PrepareUpload(svc, u)
 		deps, err = []store.Deploy{dep}, derr
 	} else if host, err = s.d.UploadHost(p, u); err == nil {
-		deps, err = s.d.PreparePreview(r.Context(), p.ID, deploy.PreviewDeploy{Upload: &u})
+		s.closing.RLock()
+		if err = errClosedMeanwhile; !closedMeanwhile(ctx) {
+			deps, err = s.d.PreparePreview(r.Context(), p.ID, deploy.PreviewDeploy{Upload: &u})
+		}
+		s.closing.RUnlock()
+	}
+	if errors.Is(err, errClosedMeanwhile) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
 	}
 	if err != nil { // a deletion of the project may have begun just now
 		writeFailed(w, "prepare upload", err)

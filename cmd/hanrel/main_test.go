@@ -372,3 +372,36 @@ func TestProjectDelete(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+// previews close names the preview by label, ID or a branch only one has, and
+// deletes nothing that was not confirmed by its label.
+func TestPreviewsClose(t *testing.T) {
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			_, _ = io.WriteString(w, `[{"id":"pv_1","label":"web-git-feat","branch":"feat"},{"id":"pv_2","label":"web-git-pr-6","branch":"fix"},{"id":"pv_3","label":"web-git-fix","branch":"fix"}]`)
+			return
+		}
+		calls = append(calls, r.Method+" "+r.URL.RequestURI())
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	for args, c := range map[string]struct{ in, want string }{
+		"web feat":                                  {"web-git-feat\n", "DELETE /api/projects/web/previews/pv_1"},
+		"web pv_2 --confirm web-git-pr-6":           {"", "DELETE /api/projects/web/previews/pv_2"},
+		"web web-git-fix --confirm web-git-fix":     {"", "DELETE /api/projects/web/previews/pv_3"},
+		"--box shop-git-x --confirm shop-git-x":     {"", "DELETE /api/box/previews/shop-git-x"},
+		"web feat ":                                 {"yes\n", ""},
+		"web fix --confirm web-git-fix":             {"", ""}, // which?
+		"web nothing --confirm nothing":             {"", ""},
+		"--box web shop-git-x --confirm shop-git-x": {"", ""},
+	} {
+		calls = nil
+		err := run(append([]string{"previews", "close"}, strings.Fields(args)...), strings.NewReader(c.in), io.Discard, io.Discard)
+		if got := strings.Join(calls, " "); got != c.want || (err == nil) != (c.want != "") {
+			t.Errorf("%s: sent %q, %v", args, got, err)
+		}
+	}
+}
