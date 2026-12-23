@@ -44,9 +44,10 @@ func things(t *testing.T, marks []string) [][]string {
 
 // A project with an app, a disk, a preview and databases is deleted, hanrel
 // stops in the middle of it, and after the next start nothing of it is left in
-// Docker or in the data directory but its backups.
+// Docker or in the data directory but its backups. The team's build container
+// is shared: it stays for the team's other project, and goes with that one.
 func TestDeleteProject(t *testing.T) {
-	name := "goner" + runID
+	name, keeper := "goner"+runID, "keeper"+runID
 	dir := t.TempDir()
 	var d *deploy.Deployer
 	h, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
@@ -69,10 +70,14 @@ func TestDeleteProject(t *testing.T) {
 	}
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": name, "repoUrl": src}, &p)
-	marks := []string{"hanrel-" + name, "hanrel/" + name + ":", p.ID, "hanrel-bk-" + team}
+	marks := []string{"hanrel-" + name, "hanrel/" + name + ":", p.ID}
+	teamMark := []string{"hanrel-bk-" + team}
+	var k store.Project
+	h.call(t, "POST", "/api/projects", map[string]any{"name": keeper, "repoUrl": repo(t, "app"), "port": 3000}, &k)
+	keeperMarks := []string{"hanrel-" + keeper, "hanrel/" + keeper + ":", k.ID}
 	t.Cleanup(func() { // what a failed test left
 		_ = stopServe()
-		for _, rm := range things(t, marks) {
+		for _, rm := range things(t, slices.Concat(marks, keeperMarks, teamMark)) {
 			_ = exec.Command("docker", rm...).Run() //nolint:gosec // G204: fixed binary, names this test's own IDs are in
 		}
 	})
@@ -112,15 +117,33 @@ func TestDeleteProject(t *testing.T) {
 			marks = append(marks, x.ServerID)
 		}
 	}
-	had := things(t, marks)
-	if !slices.ContainsFunc(had, func(c []string) bool { return c[len(c)-1] == "hanrel-bk-"+team }) {
-		t.Fatalf("no build container of the team: %v", had)
+	h.deploy(t, "/api/projects/"+keeper+"/deploys", map[string]any{})
+	kept := things(t, slices.Concat(keeperMarks, teamMark))
+	deployed, err := d.Store.ProjectDeploys(p.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(had) < 12 { // apps, databases, preview's, builders, volumes, networks, images
+	had := slices.Concat(things(t, marks), things(t, teamMark))
+	for _, builder := range []string{"hanrel-bk-" + team, "hanrel-bkp-" + p.ID} {
+		if !slices.ContainsFunc(had, func(c []string) bool { return c[len(c)-1] == builder }) {
+			t.Fatalf("no build container %s: %v", builder, had)
+		}
+	}
+	if len(had) < 14 { // apps, databases, preview's, builders, volumes, networks, images
 		t.Fatalf("the test sees too little: %v", had)
 	}
 
 	h.call(t, "DELETE", base+"?confirm="+name, nil, nil)
+	// Past its backups: before that a restart ends the deletion.
+	for end := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		now, err := d.Store.ProjectByID(p.ID)
+		if err != nil || now.DeleteError != "" || time.Now().After(end) {
+			t.Fatalf("never got to the removal: %+v %v", now, err)
+		}
+		if now.DeleteStage == store.DeleteRemoving {
+			break
+		}
+	}
 	if err := stopServe(); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
@@ -130,31 +153,67 @@ func TestDeleteProject(t *testing.T) {
 	token := h.token
 	h, stopServe = startServe(t, dir)
 	h.token = token
-	gone := func() bool {
-		req, _ := http.NewRequest("GET", h.api+base+"/services", nil)
+	h.deleted(t, base)
+	if left := things(t, marks); len(left) != 0 {
+		t.Errorf("left in Docker: %v", left)
+	}
+	logs := func() (names []string) {
+		es, err := os.ReadDir(filepath.Join(dir, "logs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range es {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+	for _, dep := range deployed {
+		if slices.ContainsFunc(logs(), func(n string) bool { return strings.Contains(n, dep.ID) }) {
+			t.Errorf("log of %s left: %v", dep.ID, logs())
+		}
+	}
+	// The team's other project has everything it had, the shared build
+	// container and cache included, and is served.
+	if now := things(t, slices.Concat(keeperMarks, teamMark)); !slices.EqualFunc(now, kept, slices.Equal) {
+		t.Errorf("the other project has %v, had %v", now, kept)
+	}
+	req, _ := http.NewRequest("GET", h.proxy+"/", nil)
+	req.Host = keeper + ".localtest"
+	if resp, err := http.DefaultClient.Do(req); err != nil {
+		t.Error(err)
+	} else if _ = resp.Body.Close(); resp.StatusCode != http.StatusOK {
+		t.Errorf("the other project answers %d", resp.StatusCode)
+	}
+	backups, err := os.ReadDir(filepath.Join(dir, "backups"))
+	if err != nil || len(backups) != 2 {
+		t.Errorf("final backups: %v %v", backups, err)
+	}
+	h.call(t, "POST", "/api/projects", map[string]any{"name": name, "repoUrl": src}, nil) // the name is free
+
+	// The team's last project takes the build container with it.
+	h.call(t, "DELETE", "/api/projects/"+name+"?confirm="+name, nil, nil)
+	h.deleted(t, base)
+	h.call(t, "DELETE", "/api/projects/"+keeper+"?confirm="+keeper, nil, nil)
+	h.deleted(t, "/api/projects/"+keeper)
+	if left := things(t, slices.Concat(marks, keeperMarks, teamMark)); len(left) != 0 || len(logs()) != 0 {
+		t.Errorf("left of the last project: %v, logs %v", left, logs())
+	}
+}
+
+// deleted waits until the project at path is gone.
+func (h harness) deleted(t *testing.T, path string) {
+	t.Helper()
+	for end := time.Now().Add(3 * time.Minute); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
+		req, _ := http.NewRequest("GET", h.api+path+"/services", nil)
 		req.Header.Set("Authorization", "Bearer "+h.token)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusNotFound
-	}
-	for end := time.Now().Add(3 * time.Minute); !gone(); time.Sleep(300 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatalf("not deleted: %s", h.text(t, "/api/projects"))
+		if resp.StatusCode == http.StatusNotFound {
+			return
 		}
 	}
-	if left := things(t, marks); len(left) != 0 {
-		t.Errorf("left in Docker: %v", left)
-	}
-	logs, err := os.ReadDir(filepath.Join(dir, "logs"))
-	if err != nil || len(logs) != 0 {
-		t.Errorf("logs left: %v %v", logs, err)
-	}
-	backups, err := os.ReadDir(filepath.Join(dir, "backups"))
-	if err != nil || len(backups) < 2 { // a restart in the middle can take one twice
-		t.Errorf("final backups: %v %v", backups, err)
-	}
-	h.call(t, "POST", "/api/projects", map[string]any{"name": name, "repoUrl": src}, nil) // the name is free
+	t.Fatalf("not deleted: %s", h.text(t, "/api/projects"))
 }
