@@ -45,6 +45,7 @@ type group struct {
 	// by themselves. Written under mu; Nap reads it without.
 	parked atomic.Bool
 	halted bool      // its containers are stopped, not only paused
+	frozen bool      // all of it was paused for the disk, see freeze; until a wake or a new deploy
 	since  time.Time // its last use before it fell asleep
 	// After a stop for the disk: when it may come back by itself, see holdBack.
 	diskNext time.Time
@@ -411,12 +412,16 @@ func (d *Deployer) waker(k groupKey) func(context.Context) {
 // try. A public member that is routed is never touched, whatever its health:
 // its route must not outlive its container. g.mu must be held.
 func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
+	if d.diskFor(k.previewID) != nil {
+		return // not even a paused one: its hosts go on answering 503
+	}
 	if k.previewID != "" {
 		var end func()
 		ctx, end = d.wakeOf(ctx, k)
 		defer end()
 	}
 	start, halted := time.Now(), g.halted
+	g.frozen = false
 	all, err := d.members(k)
 	if err != nil {
 		slog.Error("wake", "project", k.projectID, "preview", k.previewID, "err", err)

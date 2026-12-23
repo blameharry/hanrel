@@ -201,9 +201,9 @@ func (r *Runtime) sweepScratch(ctx context.Context, v volume.Volume, age time.Du
 	if _, err := r.cli.ContainerInspect(ctx, owner, client.ContainerInspectOptions{}); !cerrdefs.IsNotFound(err) {
 		return true, false
 	}
-	if r.Known != nil {
-		if known, err := r.Known(owner); err != nil || !known {
-			return true, false // of an app this database does not know: data hanrel leaves alone
+	if r.Spent != nil {
+		if spent, err := r.Spent(owner); err != nil || !spent {
+			return true, false
 		}
 	}
 	if err := r.removeScratch(ctx, v.Name); err != nil { // Docker refuses one that is in use

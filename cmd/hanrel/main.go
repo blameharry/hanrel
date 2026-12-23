@@ -40,7 +40,10 @@ const usage = `usage:
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
   hanrel project list
-  hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]
+  hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false] [--branch B]
+      --branch sets the production branch (owner only); it deploys at the next push to B, or with hanrel deploy
+  hanrel project delete NAME [--confirm NAME] [--skip-final-backup]   (owner only)
+      deletes everything of the project but its database backups, after a last one of each; hanrel project list shows how it goes
   hanrel service list NAME
   hanrel service create NAME SERVICE [--type web|private|worker|cron|static] [settings] [-- COMMAND ARG...]
   hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]   (applies at the next deploy)
@@ -397,11 +400,15 @@ func (c *client) command(args []string) error {
 	case name == "project set":
 		private := fs.String("private-egress", "", "")
 		forkEnv := fs.String("fork-preview-env", "", "")
+		branch := fs.String("branch", "", "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
 		}
-		in := map[string]bool{}
+		in := map[string]any{}
+		if *branch != "" {
+			in["branch"] = *branch
+		}
 		for flag, field := range map[*string]string{private: "privateEgress", forkEnv: "forkPreviewEnv"} {
 			if *flag == "" {
 				continue
@@ -413,18 +420,32 @@ func (c *client) command(args []string) error {
 			in[field] = on
 		}
 		if len(pos) != 1 || err != nil || len(in) == 0 {
-			return fmt.Errorf("%w: hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]", errUsage)
+			return fmt.Errorf("%w: hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false] [--branch B]", errUsage)
 		}
 		if err := c.show("PATCH", "/api/projects/"+esc(pos[0]), in); err != nil {
 			return err
 		}
-		if in["privateEgress"] {
+		if in["privateEgress"] == true {
 			_, _ = fmt.Fprintf(c.errOut, "warning: %s's containers can now reach private network ranges (your VPC and other hosts). Cloud metadata and this host stay blocked, and builds stay blocked.\n", pos[0])
 		}
-		if in["forkPreviewEnv"] {
+		if in["forkPreviewEnv"] == true {
 			_, _ = fmt.Fprintf(c.errOut, "warning: code from fork pull requests to %s (anyone on GitHub, once approved) will now see %s's preview env vars.\n", pos[0], pos[0])
 		}
 		return nil
+	case name == "project delete":
+		confirm := fs.String("confirm", "", "")
+		skip := fs.Bool("skip-final-backup", false, "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "project delete NAME [--confirm NAME] [--skip-final-backup]"); err != nil {
+			return err
+		}
+		if err := c.confirmName(pos[0], confirm, "deletes project "+pos[0]+" with its services, previews, databases, disks and history"); err != nil {
+			return err
+		}
+		return c.show("DELETE", "/api/projects/"+esc(pos[0])+"?"+url.Values{"confirm": {pos[0]}, "skipFinalBackup": {strconv.FormatBool(*skip)}}.Encode(), nil)
 	case args[0] == "db" && len(args) > 1:
 		return c.dbCommand(args[1], args[2:])
 	case name == "blueprint export":

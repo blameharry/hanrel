@@ -109,6 +109,11 @@ func Run(ctx context.Context, o Options) error {
 	if err := os.Chmod(o.DataDir, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
 		return err
 	}
+	unlock, err := lockDataDir(o.DataDir)
+	if err != nil {
+		return err
+	}
+	defer unlock() // last: after everything that writes there
 	st, err := store.Open(filepath.Join(o.DataDir, "hanrel.db"))
 	if err != nil {
 		return err
@@ -142,10 +147,10 @@ func Run(ctx context.Context, o Options) error {
 	if warn != "" {
 		slog.Warn("INSECURE RUNTIME: " + warn)
 	}
-	if rt.Install, err = installID(key); err != nil {
+	if rt.Install, err = InstallID(key); err != nil {
 		return err
 	}
-	rt.Known = st.Owned
+	rt.Spent = st.Spent
 	// Before anything starts, is routed or gets on a network.
 	if err := evictOrphans(ctx, st, rt, orphanOptions{install: rt.Install, dataDir: o.DataDir, dedicated: goruntime.GOOS == "linux" && !o.AllowRootful, all: o.RemoveUnknown}); err != nil {
 		return err
@@ -255,6 +260,13 @@ func Run(ctx context.Context, o Options) error {
 	if o.Deployer != nil {
 		o.Deployer(d)
 	}
+	// Before anything can build. The lock on the data directory says that no
+	// other serve is building there.
+	if n, err := build.SweepWorkDir(filepath.Join(o.DataDir, "builds")); err != nil {
+		slog.Error("clear what killed builds left behind", "err", err)
+	} else if n > 0 {
+		slog.Info("cleared what killed builds left behind", "builds", n)
+	}
 	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
@@ -306,6 +318,10 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv := api.New(d, rt)
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
 	apiSrv.Data = dbs
+	apiSrv.ProjectGone, apiSrv.DropBuilder = ctrl.ProjectGone, builders.Remove
+	if certs != nil {
+		apiSrv.EraseCert = certs.Erase
+	}
 	apiSrv.Web = web.Handler()
 	apiSrv.AppURL = appURL(o.TLS, pc.HTTPListener.Addr().String(), o.HTTPSAddr)
 	apiSrv.Domains = dom
@@ -313,6 +329,9 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv.Egress = egressNow.get
 	apiSrv.Disk = d.Disk
 	apiSrv.Leftovers = listLeftovers
+	if err := apiSrv.ResumeDeletes(); err != nil {
+		slog.Error("resume the deletion of projects", "err", err)
+	}
 	if o.TLS {
 		// Over HTTPS only (port 80 redirects), so a token never crosses the
 		// network in the clear. GitHub webhooks arrive here.

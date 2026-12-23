@@ -348,3 +348,27 @@ func TestEnvListAndRemovePaths(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestProjectDelete(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.String())
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"name":"app","deleting":true}`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "t")
+	del := func(in string, args ...string) error {
+		return run(append([]string{"project", "delete"}, args...), strings.NewReader(in), io.Discard, io.Discard)
+	}
+	if err := del("other\n", "app"); err == nil || len(got) != 0 {
+		t.Fatalf("not confirmed: %v %v", err, got)
+	}
+	if err := errors.Join(del("app\n", "app"), del("", "app", "--confirm", "app", "--skip-final-backup")); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"DELETE /api/projects/app?confirm=app&skipFinalBackup=false", "DELETE /api/projects/app?confirm=app&skipFinalBackup=true"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v", got)
+	}
+}

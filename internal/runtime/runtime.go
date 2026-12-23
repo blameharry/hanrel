@@ -76,11 +76,11 @@ var allowedCaps = []string{"CHOWN", "SETUID", "SETGID", "FOWNER", "DAC_OVERRIDE"
 // Runtime wraps a Docker client.
 type Runtime struct {
 	// Install labels every container and volume hanrel makes with the hanrel
-	// they belong to; "" leaves the label out. Known reports whether the owner
-	// in a container's name is one this hanrel's database has, so that Volumes
-	// keeps the scratch volume of any other; nil is always. Set both before use.
+	// they belong to; "" leaves the label out. Spent reports whether the scratch
+	// volumes a container called name left may go; nil is always. Set both
+	// before use.
 	Install string
-	Known   func(name string) (bool, error)
+	Spent   func(name string) (bool, error)
 
 	cli  *client.Client
 	info system.Info
@@ -539,6 +539,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 func (r *Runtime) Stop(ctx context.Context, id string) error { return r.stop(ctx, id, true) }
 
 func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
+	var grace *int // nil is the container's own, else Docker's 10 s
 	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("inspect container: %w", err)
@@ -549,6 +550,9 @@ func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
 			return fmt.Errorf("refusing to stop container %s: it lacks the label hanrel=1", id)
 		}
 		id = res.Container.ID
+		if !volumes && res.Container.Config.Labels["hanrel.role"] != "database" {
+			grace = new(evictGrace) // every site waits for this at a start; an app's own can be minutes
+		}
 	}
 	r.mu.Lock()
 	for a, cid := range r.addrs {
@@ -560,7 +564,7 @@ func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
 	if err != nil { // not found: nothing to stop
 		return nil
 	}
-	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{}) // the container's own StopTimeout, else Docker's 10 s
+	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: grace})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
 	}

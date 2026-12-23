@@ -81,6 +81,8 @@ type Runner interface {
 	ImageExists(ctx context.Context, ref string) (bool, error)
 	ImageLabel(ctx context.Context, ref, key string) (string, error)
 	ContainerSizes(ctx context.Context) (map[string]int64, error)
+	Containers(ctx context.Context) ([]runtime.Found, error)
+	VolumeInfos(ctx context.Context) (map[string]runtime.VolumeInfo, error)
 }
 
 // Deployer runs deploys. Deploys of one service in production, or in one
@@ -114,10 +116,10 @@ type Deployer struct {
 	// Memory returns the box's available and total memory in bytes; a wake
 	// starts nothing while under a tenth is free (memory.go). nil skips the check.
 	Memory func() (avail, total uint64)
-	// DiskFree returns the bytes free where Docker and hanrel keep their data;
+	// DiskFree returns what is free where Docker and hanrel keep their data;
 	// see disk.go. nil skips every check of it. DiskFloor is what is kept free
 	// for production; 0 is the constant DiskFloor.
-	DiskFree  func() (uint64, error)
+	DiskFree  func() (DiskSpace, error)
 	DiskFloor uint64
 	// Companions returns the containers of a preview that are not services of
 	// its project, such as its own Redis. They sleep and wake with it (see
@@ -417,6 +419,11 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	dep, err = d.execute(ctx, s, dep)
 	if err != nil && cutOff(ctx) {
 		return d.fail(dep, "deploy", ErrDiskLow, nil)
+	}
+	if err == nil && cutOff(ctx) { // live a moment before, perhaps with its container paused
+		if _, uerr := d.Runner.Unpause(context.WithoutCancel(ctx), dep.ContainerID); uerr != nil {
+			slog.Warn("resume a deploy", "deploy", dep.ID, "err", uerr)
+		}
 	}
 	return dep, err
 }
@@ -833,7 +840,7 @@ func (d *Deployer) switchTo(s slot, dep, prev store.Deploy) (store.Deploy, bool,
 	for _, h := range d.hosts(s, dep) {
 		d.Router.Set(h, dep.Addr)
 	}
-	g.asleep, g.halted = false, false
+	g.asleep, g.halted, g.frozen = false, false, false
 	g.parked.Store(false)
 	if prev.ID != "" {
 		// Its per-push URL goes on being served by its container, until
@@ -1001,7 +1008,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 		if p, err := d.Store.ProjectByID(x.ProjectID); err == nil && x.ContainerID == "" {
 			x.ContainerID = containerFor(p, x)
 		}
-		x.Status, x.Error = "failed", "interrupted by restart"
+		x.Status, x.Error = "failed", store.Interrupted
 		errs = append(errs, d.Store.UpdateDeploy(x))
 	}
 	runs, err := d.failInterruptedRuns()
@@ -1064,7 +1071,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 	errs = append(errs, part(ctx, false)...)
 	return func(ctx context.Context) error {
 		errs := append(part(ctx, true), d.stopSeeds(ctx, stuck))
-		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepDisks(ctx))...)
+		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepVolumes(ctx))...)
 	}, errors.Join(errs...)
 }
 
@@ -1109,6 +1116,15 @@ func (d *Deployer) dropMissingImages(ctx context.Context) error {
 		errs = append(errs, d.Store.UpdateDeploy(x))
 	}
 	return errors.Join(errs...)
+}
+
+// sweepVolumes removes the scratch volumes whose container is gone (see
+// runtime.Volumes). Disks stay, a closed preview's too: at a start only
+// hanrel.db says that it is closed, and one that was put back can be older than
+// its next push. The box owner sees them (serve's leftovers).
+func (d *Deployer) sweepVolumes(ctx context.Context) error {
+	_, err := d.Runner.Volumes(ctx)
+	return err
 }
 
 func (d *Deployer) restoreAll(ctx context.Context, live []store.Deploy) []error {
@@ -1168,7 +1184,7 @@ func (d *Deployer) restore(ctx context.Context, id string) error {
 	if s.pv.ID != "" && s.pv.State != "active" {
 		// A crash between a stop or teardown and its cleanup: finish it,
 		// never route the preview again.
-		return d.shutdown(ctx, s)
+		return d.shutdown(ctx, s, false)
 	}
 	if s.svc.Type == store.TypeCron {
 		return nil // the scheduler starts its runs

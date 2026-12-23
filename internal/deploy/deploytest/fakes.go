@@ -134,28 +134,29 @@ type Runner struct {
 	JobExit  int
 	JobBlock chan struct{}
 
-	labels     map[string]string // by image
-	jobs       []runtime.RunSpec
-	mu         sync.Mutex
-	n          int
-	containers map[string]*container
-	specs      []runtime.RunSpec
-	networks   []string
-	removed    []string
-	lost       map[string]bool
-	sizes      map[string]int64
-	healthErr  error
-	health     func(ctx context.Context, name string) error
-	runErr     error
-	volumes    map[string]bool
-	stopErr    error
-	stopSkip   int // with stopOnce: stops that still work before the failing one
-	stopOnce   bool
-	calls      []string // Pause, Unpause, Halt, Start and Run, with the container name
-	startErr   error
-	halt       func(name string, grace time.Duration) error
-	pausedHits atomic.Int32
-	shared     bool // two running containers had the same volume
+	labels      map[string]string // by image
+	jobs        []runtime.RunSpec
+	mu          sync.Mutex
+	n           int
+	containers  map[string]*container
+	specs       []runtime.RunSpec
+	networks    []string
+	removed     []string
+	lost        map[string]bool
+	sizes       map[string]int64
+	volumeSizes map[string]int64
+	healthErr   error
+	health      func(ctx context.Context, name string) error
+	runErr      error
+	volumes     map[string]bool
+	stopErr     error
+	stopSkip    int // with stopOnce: stops that still work before the failing one
+	stopOnce    bool
+	calls       []string // Pause, Unpause, Halt, Start and Run, with the container name
+	startErr    error
+	halt        func(name string, grace time.Duration) error
+	pausedHits  atomic.Int32
+	shared      bool // two running containers had the same volume
 
 	healthDelay           time.Duration
 	inHealth, maxInHealth int
@@ -536,6 +537,40 @@ func (r *Runner) SetImageLabel(ref, value string) {
 	r.labels[ref] = value
 }
 
+// Containers returns every container, killed and halted ones as exited.
+func (r *Runner) Containers(context.Context) ([]runtime.Found, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []runtime.Found
+	for id, c := range r.containers {
+		f := runtime.Found{ID: id, Name: c.spec.Name, Labels: c.spec.Labels, State: "exited"}
+		if c.paused.Load() {
+			f.State = "paused"
+		} else if c.running {
+			f.State = "running"
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// VolumeInfos returns what SetVolumeSizes set, 0 for other volumes.
+func (r *Runner) VolumeInfos(context.Context) (map[string]runtime.VolumeInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]runtime.VolumeInfo{}
+	for name := range r.volumes {
+		out[name] = runtime.VolumeInfo{Size: r.volumeSizes[name]}
+	}
+	return out, nil
+}
+
+func (r *Runner) SetVolumeSizes(byName map[string]int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.volumeSizes = byName
+}
+
 // ContainerSizes returns what SetSizes set, by container name, 0 for others.
 func (r *Runner) ContainerSizes(context.Context) (map[string]int64, error) {
 	r.mu.Lock()
@@ -630,6 +665,17 @@ func (r *Runner) SetRunErr(err error) {
 	r.mu.Lock()
 	r.runErr = err
 	r.mu.Unlock()
+}
+
+// ContainerNames returns the name of every container, running or not.
+func (r *Runner) ContainerNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var names []string
+	for _, c := range r.containers {
+		names = append(names, c.spec.Name)
+	}
+	return names
 }
 
 // Running returns the IDs of running containers.

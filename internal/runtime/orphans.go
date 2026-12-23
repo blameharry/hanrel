@@ -16,9 +16,13 @@ const (
 	projectLabel = "hanrel.project"
 )
 
+// evictGrace is how many seconds an evicted app gets after SIGTERM.
+const evictGrace = 10
+
 // Found is a container with the label hanrel=1, running or not.
 type Found struct {
 	ID, Name string
+	State    string // Docker's: running, paused, restarting, created, exited, removing or dead
 	Labels   map[string]string
 	Networks []string
 	Volumes  []string
@@ -32,7 +36,7 @@ func (r *Runtime) Containers(ctx context.Context) ([]Found, error) {
 	}
 	out := make([]Found, 0, len(res.Items))
 	for _, c := range res.Items {
-		f := Found{ID: c.ID, Labels: c.Labels}
+		f := Found{ID: c.ID, State: string(c.State), Labels: c.Labels}
 		if len(c.Names) > 0 {
 			f.Name = strings.TrimPrefix(c.Names[0], "/")
 		}

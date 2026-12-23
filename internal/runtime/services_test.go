@@ -263,9 +263,9 @@ func TestImageVolumes(t *testing.T) {
 	sweepOwn(t, r, scratch, scratchAge, true, false)
 	sweepOwn(t, r, disk, 0, true, false)
 	// Nor one of an app the database does not know, however old.
-	r.Known = func(name string) (bool, error) { return name != s.Name, nil }
+	r.Spent = func(name string) (bool, error) { return name != s.Name, nil }
 	sweepOwn(t, r, scratch, 0, true, false)
-	r.Known = func(string) (bool, error) { return true, nil }
+	r.Spent = func(string) (bool, error) { return true, nil }
 	sweepOwn(t, r, scratch, 0, true, true)
 }
 
