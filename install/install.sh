@@ -52,7 +52,7 @@ preflight() {
 	# Private to root. The system's temp cleanup removes it; only the DNS
 	# token is removed at once.
 	work=$(mktemp -d)
-	trap 'rm -f "$work/dns-token"' EXIT
+	trap 'rm -f "$work/dns-token"; [ -z "${noecho:-}" ] || stty echo </dev/tty' EXIT
 }
 
 check_version() {
@@ -133,9 +133,10 @@ activate() {
 
 # Points hanrel at release directory $1, atomically.
 use() {
-	ln -sfn "$1" "$root/current.new"
-	mv -T "$root/current.new" "$root/current"
-	ln -sfn "$root/current/hanrel" /usr/local/bin/hanrel
+	# Chained: set -e does not reach into a function called from a condition.
+	ln -sfn "$1" "$root/current.new" &&
+		mv -T "$root/current.new" "$root/current" &&
+		ln -sfn "$root/current/hanrel" /usr/local/bin/hanrel
 }
 
 is_domain() {
@@ -156,9 +157,11 @@ read_dns_token() {
 		(umask 077 && cat "$dns_token_file" >"$work/dns-token")
 	elif [ "$tls" = 1 ] && (exec </dev/tty) 2>/dev/null; then
 		printf "Cloudflare API token for the zone of %s (Zone, DNS, Edit; empty to skip): " "$domain" >/dev/tty
+		noecho=1
 		stty -echo </dev/tty
 		IFS= read -r token </dev/tty || true
 		stty echo </dev/tty
+		noecho=''
 		echo >/dev/tty
 		(umask 077 && printf %s "$token" >"$work/dns-token")
 		unset token
@@ -235,50 +238,71 @@ install_cmd() {
 	chmod 0644 /etc/hanrel/serve.env
 
 	say "starting hanrel"
-	systemctl restart hanrel.service || { journalctl --no-pager -n 50 -u hanrel >&2; die "hanrel did not start"; }
+	systemctl restart hanrel.service || {
+		journalctl --no-pager -n 50 -u hanrel >&2
+		systemctl stop hanrel.service # or it would keep retrying behind a failed install
+		die "hanrel did not start; fix the cause and run the installer again"
+	}
 	systemctl enable --quiet hanrel.service
 	url=http://127.0.0.1:7070
 	[ "$tls" = 0 ] || url=https://api.$domain
 	echo
 	say "hanrel $version is running. API: $url"
 	[ "$tls" = 0 ] || say "point *.$domain${preview:+ and *.$preview} at this server if you have not yet"
-	# Straight to this terminal: never to a file or the journal.
-	runuser -u hanrel -- /usr/local/bin/hanrel token bootstrap --data /var/lib/hanrel ||
-		say "create an admin token with: sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel --force"
+	# Only ever to a terminal: an unattended install's output is a log file
+	# (cloud-init keeps one).
+	if [ -t 1 ] && setsid --wait runuser -u hanrel -- /usr/local/bin/hanrel token bootstrap --data /var/lib/hanrel; then return; fi
+	say "create the admin token with: sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel"
 }
 
 # start_healthy starts hanrel and succeeds only if it reports ready (see
-# hanrel.service) within 5 minutes and is still the same process 10 s later.
+# hanrel.service, which also limits how long that may take) and is still the
+# same process 10 s later.
 start_healthy() {
-	timeout 300 systemctl start hanrel.service || return 1
+	systemctl start hanrel.service || return 1
 	pid=$(systemctl show -p MainPID --value hanrel.service)
 	sleep 10
 	systemctl is-active --quiet hanrel.service && [ "$pid" = "$(systemctl show -p MainPID --value hanrel.service)" ]
 }
 
 # Everything in hanrel's own directory is done as hanrel: root would follow a
-# link planted there.
+# link planted there. In its own session, away from root's terminal.
 data=/var/lib/hanrel
-in_data() { (cd / && runuser -u hanrel -- "$@"); }
+in_data() { (cd / && setsid --wait runuser -u hanrel -- "$@" 9>&-); }
 
-# snapshot copies the database, with hanrel stopped, to hanrel.db.before-$1.
-snapshot() {
-	in_data cp -p "$data/hanrel.db" "$data/hanrel.db.before-$1"
-	for x in -wal -shm; do
-		# Left only by a crash; the pair must match its database.
-		if [ -e "$data/hanrel.db$x" ]; then in_data cp -p "$data/hanrel.db$x" "$data/hanrel.db.before-$1$x"; fi
-	done
+# check_space dies unless the data disk has room for the copy of the database
+# and for the new version to rebuild its own, so that neither fails halfway.
+check_space() {
+	size=$(in_data sh -c 'cat "$1"/hanrel.db "$1"/hanrel.db-wal 2>/dev/null | wc -c' sh "$data")
+	need=$((size * 2 / 1048576 + 200))
+	free=$(($(df --output=avail -B1 "$data" | tail -n 1) / 1048576))
+	[ "$free" -ge "$need" ] || die "not enough free space for a safe update: $data has $free MiB free and needs $need MiB"
 }
 
-# restore puts the snapshot back and keeps the failed version's database as
-# hanrel.db.failed-$1, so whatever it recorded (audit entries) is not lost.
+# restore puts the copy $before back by renaming it, which needs no space and
+# cannot stop halfway. The failed version's database stays as $failed, so
+# whatever it recorded (audit entries) is not lost.
 restore() {
-	for x in '' -wal -shm; do
-		if [ -e "$data/hanrel.db$x" ]; then in_data mv "$data/hanrel.db$x" "$data/hanrel.db.failed-$1$x"; fi
+	in_data ln "$data/hanrel.db" "$failed" || :
+	# A WAL left beside the copy would be applied to it.
+	for x in -wal -shm; do
+		if in_data test -e "$data/hanrel.db$x"; then in_data mv "$data/hanrel.db$x" "$failed$x" || return 1; fi
 	done
-	for x in '' -wal -shm; do
-		if [ -e "$data/hanrel.db.before-$1$x" ]; then in_data cp -p "$data/hanrel.db.before-$1$x" "$data/hanrel.db$x"; fi
-	done
+	in_data mv -T "$before" "$data/hanrel.db" && in_data sync -f "$data"
+}
+
+# revert goes back to $old after $version failed. No step may keep it from
+# the last one, starting the old version, and none needs the network.
+revert() {
+	trouble=''
+	systemctl stop hanrel.service || :
+	use "$old" || trouble="$trouble The link $root/current could not be switched back."
+	restore || trouble="$trouble The database could not be put back: the copy from before the update is $before."
+	sh "$root/$old/install/setup.sh" --offline 9>&- || trouble="$trouble The host setup of $old_version did not finish: once the cause is fixed, run sudo sh $root/current/install/setup.sh."
+	if start_healthy; then
+		die "$version failed its health check; $old_version is running again.${trouble:- Its data is as it was before the update.}"
+	fi
+	die "$version failed and $old_version did not come back either: see journalctl -u hanrel.$trouble"
 }
 
 # update_cmd replaces the running version by a newer verified one, and puts
@@ -312,33 +336,32 @@ update_cmd() {
 	# expected to read a newer one's database.
 	dpkg --compare-versions "$(echo "${version#v}" | tr - '~')" gt "$(echo "${old_version#v}" | tr - '~')" ||
 		die "$version is older than the installed $old_version; hanrel does not downgrade"
+	check_space
 	get_release
 	unpack
 
 	# From here a hangup or Ctrl-C must not leave the switch half done.
 	trap '' HUP INT TERM PIPE
 	say "updating $old_version to $version"
-	if ! sh "$root/$release/install/setup.sh"; then
-		sh "$root/$old/install/setup.sh" || :
+	if ! sh "$root/$release/install/setup.sh" 9>&-; then
+		sh "$root/$old/install/setup.sh" --offline 9>&- || :
 		die "the host setup of $version failed; $old_version keeps running"
 	fi
-	systemctl stop hanrel.service
-	if ! snapshot "$version"; then
+	# A name per attempt: nothing of an earlier one can be mistaken for it.
+	attempt=$version.$(date +%Y%m%d%H%M%S)
+	before=$data/hanrel.db.before-$attempt failed=$data/hanrel.db.failed-$attempt
+	systemctl stop hanrel.service || :
+	if ! in_data "$root/$old/hanrel" snapshot --data "$data" "$before"; then
 		systemctl start hanrel.service || :
-		die "could not copy the database (disk full?); $old_version is running again"
+		die "could not copy the database, so nothing was changed; $old_version was started again"
 	fi
-	use "$release"
-	if start_healthy; then
+	if use "$release" && start_healthy; then
 		say "hanrel $version is running"
 		return
 	fi
 	journalctl --no-pager -n 50 -u hanrel >&2 || :
 	say "$version is not healthy: going back to $old_version"
-	systemctl stop hanrel.service || :
-	restore "$version"
-	activate "$old"
-	start_healthy || die "$version failed and $old_version did not come back either: see journalctl -u hanrel"
-	die "$version failed its health check; $old_version is running again with its data from before the update"
+	revert
 }
 
 # In a function, so a download cut short runs nothing.

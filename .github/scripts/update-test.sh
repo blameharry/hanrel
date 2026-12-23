@@ -52,5 +52,30 @@ if hanrel update --from "$releases/v0.0.1" --version v0.0.1 &>/dev/null; then fa
 works v0.0.2 "a downgrade is refused"
 
 reverts v0.0.3 "a version that damages the database and exits"
-[ "$(cat /var/lib/hanrel/hanrel.db.failed-v0.0.3)" = damaged ] || fail "the failed version's database was not kept"
+[ "$(cat /var/lib/hanrel/hanrel.db.failed-v0.0.3.*)" = damaged ] || fail "the failed version's database was not kept"
 reverts v0.0.4 "a version that reports ready and dies"
+
+# A second attempt at a version that failed before brings back today's data,
+# not that of the first attempt.
+hanrel project create between --repo https://github.com/octocat/Spoon-Knife.git >/dev/null
+reverts v0.0.3 "a second attempt at a failed version"
+page=$(hanrel project list)
+grep -q '"name": "between"' <<<"$page" || fail "the revert restored the data of an earlier attempt"
+
+# The way back works when the old version's host setup does not (a package
+# mirror that is down, for one).
+setup=/usr/local/lib/hanrel/current/install/setup.sh
+cp "$setup" /root/setup.sh.good
+sed -i '2i echo "mirror unreachable" >&2; exit 1' "$setup"
+reverts v0.0.4 "a revert whose host setup fails"
+cp /root/setup.sh.good "$setup"
+
+# Too little space for the copy: refused with nothing touched.
+free=$(($(df --output=avail -B1 /var/lib/hanrel | tail -n 1)))
+fallocate -l $((free - 50 * 1048576)) /var/lib/hanrel-test-filler
+before=$(pid)
+if out=$(hanrel update --from "$releases/v0.0.4" --version v0.0.4 2>&1); then fail "updated without space"; fi
+rm /var/lib/hanrel-test-filler
+grep -q "not enough free space" <<<"$out" || fail "full disk: $out"
+[ "$(pid)" = "$before" ] || fail "an update without space restarted hanrel"
+works v0.0.2 "too little disk space is refused"

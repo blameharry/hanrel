@@ -95,6 +95,21 @@ func dnsSetLocalCmd(args []string, in io.Reader) error {
 	return serve.SetDNS(*data, pos[0], strings.TrimSpace(string(b)))
 }
 
+// snapshotCmd copies the database to one new file, consistent even while
+// serve runs. hanrel update keeps such a copy to go back to.
+func snapshotCmd(args []string) error {
+	fs := newFlagSet("snapshot")
+	data := fs.String("data", "", "")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || checkDataDir(*data) != nil {
+		return fmt.Errorf("%w: hanrel snapshot --data DIR FILE", errUsage)
+	}
+	return serve.Snapshot(*data, pos[0])
+}
+
 // updateScript is the installed release's own installer: it verifies the new
 // release exactly like a first install.
 const updateScript = "/usr/local/lib/hanrel/current/install/install.sh"

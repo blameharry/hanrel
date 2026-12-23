@@ -11,7 +11,7 @@ on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
   pull_request:
-    paths: ['.github/workflows/release.yml', '.github/scripts/installer-test.sh', 'scripts/build-release.sh', 'install/**']
+    paths: ['.github/workflows/release.yml', '.github/scripts/installer-test.sh', '.github/scripts/sign-release.sh', '.github/scripts/remove-docker.sh', 'scripts/build-release.sh', 'install/**']
   workflow_dispatch:
 
 permissions:
