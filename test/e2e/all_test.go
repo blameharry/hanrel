@@ -110,8 +110,17 @@ func TestEverythingInOnePreview(t *testing.T) {
 		}
 	}
 
+	paused := func() string {
+		return dockerOut(t, "ps", "--filter", "label=hanrel=1", "--filter", "name="+project, "--filter", "status=paused", "--format", "{{.Names}}")
+	}
 	d.SleepTick(ctx, time.Now().Add(6*time.Minute))
+	if paused() == "" {
+		t.Fatal("nothing sleeps, so a wake proves nothing")
+	}
 	see("woken", "redis=2 postgres=true user=pd_")
+	if left := paused(); left != "" {
+		t.Fatalf("still paused after a request: %s", left)
+	}
 	push()
 	see("after the same commit again", "redis=3 postgres=true user=pd_")
 

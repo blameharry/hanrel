@@ -15,7 +15,8 @@ import (
 
 // languages are what the README and the design promise to build and run without
 // any configuration, each with a tiny app in testdata/lang that answers
-// "hello <name>". Next.js has tests of its own (nextjs_test.go).
+// "hello <name>", a text its source does not hold in a form that could be served
+// as it is (but for static, where there is nothing to run). Next.js has tests of its own (nextjs_test.go).
 var languages = []string{
 	"node", "python", "go", "ruby", "php", "rust", "java",
 	"vite", "astro", "remix", "sveltekit", "nuxt", "static",

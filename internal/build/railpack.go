@@ -291,12 +291,13 @@ const fileCapsStep = "hanrel:file-capabilities"
 //
 // setcap is not in Railpack's runtime image, but perl is, as in every Debian. It
 // calls lremovexattr itself: a file without capabilities is only looked at,
-// never written, so it takes no space in the image. An image without perl or
+// never written, so it takes no space in the image. A builder that may not do it
+// says so once. An image without perl or
 // find (a repo's railpack.json can name any) is left as it is.
 const fileCapsCmd = `sh -c 'command -v perl >/dev/null && command -v find >/dev/null || exit 0
 case $(uname -m) in x86_64) n=198;; aarch64) n=15;; *) exit 0;; esac
 find / -xdev -type f -perm /111 -print0 2>/dev/null | perl -0 -ne "chomp; \$a = q(security.capability);
-if (syscall($n, \$_, \$a) == 0) { print qq(hanrel: took the file capabilities off \$_\n) } elsif (\$! != 61 && \$! != 95) { print qq(hanrel: \$_: \$!\n) }"'`
+if (syscall($n, \$_, \$a) == 0) { print qq(hanrel: took the file capabilities off \$_\n) } elsif (\$! != 61 && \$! != 95) { print qq(hanrel: file capabilities stay on \$_: \$!\n); exit 0 if \$! == 1 }"'`
 
 // dropFileCaps returns a step that puts the image together as deploy says and
 // runs fileCapsCmd on it, and makes deploy take that as its base. The step stays
