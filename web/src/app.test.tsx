@@ -5,15 +5,16 @@ import axe from 'axe-core'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { App } from './app.tsx'
 import { makeClient } from './queries.ts'
-import type { Deploy } from './types.ts'
+import type { Deploy, ServiceConfig } from './types.ts'
 import { useNow } from './ui.tsx'
 
 const user = { id: 'u_1', email: 'olive@acme.dev', name: 'Olive', totp: false, githubLogin: '' }
 const me = { user, teams: [{ id: 'default', name: 'Acme', role: 'owner' }] }
-const deploy = (id: string, o: Partial<Deploy>): Deploy => ({ id, projectId: 'p', serviceId: 's', ref: 'main', commit: `${id}aaaaaaaaaa`, status: 'superseded', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: '2026-12-23T10:00:12Z', finishedAt: '2026-12-23T10:00:14Z', previewId: '', url: 'https://web.acme.dev', canRollback: true, ...o })
+const config: ServiceConfig = { port: 3000, healthPath: '', command: [], cpuMillis: 0, memoryMB: 0, pids: 0, rootDir: '', dockerfile: '', drainSeconds: 0, diskPath: '', schedule: '', timeoutSeconds: 0, publishPath: '', previews: false }
+const deploy = (id: string, o: Partial<Deploy>): Deploy => ({ id, projectId: 'p', serviceId: 's', ref: 'main', commit: `${id}aaaaaaaaaa`, status: 'superseded', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: '2026-12-23T10:00:12Z', finishedAt: '2026-12-23T10:00:14Z', previewId: '', url: 'https://web.acme.dev', canRollback: true, config, ...o })
 const live = deploy('d1', { status: 'live', canRollback: false })
-const service = { id: 's', name: 'web', type: 'web', host: 'web', primary: true, managedBy: '', url: 'https://web.acme.dev', live, latest: live }
-const api = { id: 's2', name: 'api', type: 'worker', host: '', primary: false, managedBy: 'blueprint', url: '', live: null, latest: null }
+const service = { id: 's', name: 'web', type: 'web', host: 'web', primary: true, managedBy: '', leftBlueprint: '', config, url: 'https://web.acme.dev', live, latest: live }
+const api = { id: 's2', name: 'api', type: 'worker', host: '', primary: false, managedBy: 'blueprint', leftBlueprint: '', config: { ...config, port: 0, command: ['node', 'worker.js'], memoryMB: 512 }, url: '', live: null, latest: null }
 const project = { services: [service], id: 'p', name: 'web', repoUrl: 'https://github.com/acme/web', branch: 'main', port: 3000, privateEgress: false, githubRepoId: 1, githubRepo: 'acme/web', forkPreviewEnv: false, createdAt: '2026-12-23T10:00:00Z', url: 'https://web.acme.dev', live, latest: live }
 
 type Route = unknown | ((body: unknown) => unknown)
@@ -199,7 +200,7 @@ test('a project with several services shows each, and keeps their variables apar
   routes['GET /deploys/d9'] = deploy('d9', { status: 'building', serviceId: 's2' })
   open('/projects/web')
   await screen.findByRole('heading', { name: 'Services' })
-  expect(screen.getByText('No public address')).toBeTruthy()
+  expect(screen.getByText('No address')).toBeTruthy()
   await accessible()
   await userEvent.click(screen.getByRole('link', { name: 'Variables' }))
   await screen.findByText('API_KEY')
@@ -448,4 +449,121 @@ test('a live preview deploy without an address links nowhere', async () => {
   open('/projects/web/deploys/d8')
   await screen.findByRole('link', { name: 'All deploys of web' })
   expect(screen.queryByRole('link', { name: /Visit/ })).toBeNull()
+})
+
+// ---- services ----
+
+test('Deploy releases the whole project, and says what hanrel.yaml let go of', async () => {
+  routes['GET /overview'] = [{ ...project, services: [service, api] }]
+  routes['POST /projects/web/releases'] = { deploys: [deploy('n1', { status: 'building' }), deploy('n2', { status: 'failed' })], left: ['old-job'] }
+  open('/projects/web')
+  await userEvent.click(await screen.findByRole('button', { name: 'Deploy main' }))
+  await screen.findByText(/Deploying 1 service, 1 could not start\. hanrel\.yaml no longer has old-job/)
+  expect(location.pathname).toBe('/projects/web') // several deploys: the list shows them all
+})
+
+test('a release of one service goes to its deploy', async () => {
+  routes['POST /projects/web/releases'] = { deploys: [deploy('n1', { status: 'building', builtAt: null, finishedAt: null })], left: [] }
+  routes['GET /deploys/n1'] = deploy('n1', { status: 'building', builtAt: null, finishedAt: null })
+  open('/projects/web')
+  await userEvent.click(await screen.findByRole('button', { name: 'Deploy main' }))
+  await waitFor(() => expect(location.pathname).toBe('/projects/web/deploys/n1'))
+})
+
+test.each([
+  ['Web service', { port: 0, healthPath: '', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, pids: 0, diskPath: '', drainSeconds: 0 }],
+  ['Worker', { command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, pids: 0, diskPath: '', drainSeconds: 0 }],
+  ['Cron job', { schedule: '0 6 * * *', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, pids: 0, diskPath: '', timeoutSeconds: 0, previews: false }],
+  ['Static site', { rootDir: '', publishPath: '', cpuMillis: 0, memoryMB: 0, pids: 0, drainSeconds: 0 }],
+])('a new %s is sent only the settings it takes', async (kind, want) => {
+  const bodies: { name: string; type: string; config: object }[] = []
+  routes['POST /projects/web/services'] = (b: unknown) => { bodies.push(b as never); return service }
+  open('/projects/web/new-service')
+  await userEvent.click(await screen.findByRole('radio', { name: new RegExp(`^${kind}`) }))
+  await userEvent.type(screen.getByLabelText('Name'), 'extra')
+  if (kind === 'Cron job') await userEvent.click(screen.getByRole('button', { name: 'Every day at 06:00' }))
+  await accessible()
+  await userEvent.click(screen.getByRole('button', { name: 'Create Service' }))
+  await waitFor(() => expect(bodies).toHaveLength(1))
+  expect(bodies[0]!.config).toEqual(want)
+})
+
+test('editing sends only what changed, and leaves what someone else changed alone', async () => {
+  let now = { ...service, config: { ...config, command: ['node', 'server.js'] } }
+  const patches: unknown[] = []
+  routes['GET /overview'] = () => [{ ...project, services: [now] }]
+  routes['PATCH /projects/web/services/web'] = (b: unknown) => { patches.push(b); now = { ...now, config: { ...now.config, ...(b as object) } }; return now }
+  open('/projects/web/services/web')
+  const command = await screen.findByLabelText('Command')
+  expect(command).toHaveProperty('value', 'node server.js')
+  expect(screen.getByRole('button', { name: 'Save Settings' })).toHaveProperty('disabled', true)
+  now = { ...now, config: { ...now.config, memoryMB: 2048 } } // a colleague, in another window
+  await userEvent.type(command, " --name 'two words'")
+  await userEvent.click(screen.getByText('Limits'))
+  await userEvent.type(screen.getByLabelText('CPU'), '0.5')
+  await userEvent.click(screen.getByRole('button', { name: 'Save Settings' }))
+  await screen.findByText('Saved. It applies at the next deploy.')
+  expect(patches).toEqual([{ command: ['node', 'server.js', '--name', 'two words'], cpuMillis: 500 }])
+  await screen.findByText(/What is running still has its old settings/)
+  expect(screen.getByLabelText('Memory')).toHaveProperty('value', '2048')
+  await accessible()
+})
+
+test('a command that expects a shell is pointed out, and an open quote cannot be saved', async () => {
+  open('/projects/web/services/web')
+  const command = await screen.findByLabelText('Command')
+  fireEvent.change(command, { target: { value: 'npm run migrate && npm start' } })
+  await screen.findByText(/There is no shell/)
+  fireEvent.change(command, { target: { value: "sh -c 'oops" } })
+  await screen.findByText('A quote is not closed.')
+  expect(screen.getByRole('button', { name: 'Save Settings' })).toHaveProperty('disabled', true)
+})
+
+test('a service from hanrel.yaml is shown but not editable', async () => {
+  routes['GET /overview'] = [{ ...project, services: [service, api] }]
+  open('/projects/web/services/api')
+  await screen.findByText(/These come from/)
+  expect(screen.getByText('node worker.js')).toBeTruthy()
+  expect(screen.getByText('512 MB')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Save Settings' })).toBeNull()
+  expect(screen.queryByRole('button', { name: /Delete/ })).toBeNull()
+  await accessible()
+})
+
+test('deleting a service with a disk says so, even when only hanrel knows of the disk', async () => {
+  const own = { ...api, managedBy: '' }
+  routes['GET /overview'] = [{ ...project, services: [service, own] }]
+  const asked: string[] = []
+  const base = globalThis.fetch
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (init.method !== 'DELETE') return base(url, init)
+    asked.push(url)
+    return url.includes('deleteDisk=true') ? new Response(null, { status: 204 }) : Response.json({ error: "the service has a disk, and deleting it deletes the disk's data; repeat with deleteDisk=true" }, { status: 409 })
+  })
+  open('/projects/web/services/api')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete api' }))
+  const confirm = screen.getByRole('button', { name: 'Delete Service' })
+  expect(confirm).toHaveProperty('disabled', true)
+  await userEvent.type(screen.getByLabelText('Type api to confirm'), 'api')
+  await userEvent.click(confirm)
+  await screen.findByText(/Everything on that disk is deleted for good/)
+  expect(asked).toHaveLength(1) // it asks again instead of going on by itself
+  await userEvent.click(screen.getByRole('button', { name: 'Delete Service and Disk' }))
+  await waitFor(() => expect(location.pathname).toBe('/projects/web'))
+  expect(asked[1]).toContain('deleteDisk=true')
+})
+
+test('the primary service has no delete button', async () => {
+  open('/projects/web/services/web')
+  await screen.findByRole('heading', { name: 'Settings' })
+  expect(screen.queryByRole('button', { name: /Delete/ })).toBeNull()
+})
+
+test('a cron deploy does not talk about traffic', async () => {
+  routes['GET /overview'] = [{ ...project, services: [service, { ...api, type: 'cron' }] }]
+  routes['GET /deploys/c1'] = deploy('c1', { status: 'live', serviceId: 's2', url: '' })
+  open('/projects/web/deploys/c1')
+  await screen.findByText('Live: the next run uses this')
+  expect(screen.queryByRole('button', { name: 'Runtime' })).toBeNull()
+  expect(screen.queryByText(/traffic/i)).toBeNull()
 })

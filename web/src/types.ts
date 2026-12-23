@@ -10,14 +10,22 @@ export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'supers
 export interface Deploy {
   id: string; projectId: string; serviceId: string; ref: string; commit: string; status: DeployStatus; error: string
   createdAt: string; builtAt: string | null; finishedAt: string | null
-  previewId: string; url: string; canRollback: boolean
+  previewId: string; url: string; canRollback: boolean; config: ServiceConfig
 }
 export interface Project {
   id: string; name: string; repoUrl: string; branch: string; port: number; privateEgress: boolean
   githubRepoId: number; githubRepo: string; forkPreviewEnv: boolean; createdAt: string
 }
+export type ServiceType = 'web' | 'private' | 'worker' | 'cron' | 'static'
+/** Zero and empty mean hanrel's default. */
+export interface ServiceConfig {
+  port: number; healthPath: string; command: string[]; cpuMillis: number; memoryMB: number; pids: number
+  rootDir: string; dockerfile: string; drainSeconds: number; diskPath: string
+  schedule: string; timeoutSeconds: number; publishPath: string; previews: boolean
+}
+/** managedBy is 'blueprint' while hanrel.yaml declares it; leftBlueprint is the commit that stopped. */
 export interface Service {
-  id: string; name: string; type: string; host: string; primary: boolean; managedBy: string
+  id: string; name: string; type: ServiceType; host: string; primary: boolean; managedBy: string; leftBlueprint: string; config: ServiceConfig
   url: string; live: Deploy | null; latest: Deploy | null
 }
 /** url, live and latest are the primary service's. */

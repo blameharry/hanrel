@@ -8,7 +8,7 @@ import { AccountPage } from './pages/account.tsx'
 import { GitHubReturn, InvitePage, LoginPage, ResetPage, SetupPage } from './pages/auth.tsx'
 import { DeployPage } from './pages/deploy.tsx'
 import { NewPage } from './pages/new.tsx'
-import { ProjectPage } from './pages/project.tsx'
+import { ProjectPage, ProjectService } from './pages/project.tsx'
 import { ProjectsPage } from './pages/projects.tsx'
 import { SettingsPage } from './pages/settings.tsx'
 import { problem, useAction, useMe, useOverview, usePasskeys } from './queries.ts'
@@ -92,6 +92,7 @@ function Frame({ me }: { me: Me }) {
           <Route path="/" component={ProjectsPage} />
           <Route path="/new" component={NewPage} />
           <Route path="/projects/:name/deploys/:id">{(p) => <DeployPage name={p.name} id={p.id} />}</Route>
+          <Route path="/projects/:name/services/:service">{(p) => <ProjectService name={p.name} service={p.service} />}</Route>
           <Route path="/projects/:name/:tab?">{(p) => <ProjectPage name={p.name} tab={p.tab ?? ''} />}</Route>
           <Route path="/settings/:tab?">{(p) => <SettingsPage tab={p.tab ?? ''} team={team} me={me} />}</Route>
           <Route path="/account"><AccountPage me={me} /></Route>
@@ -239,7 +240,7 @@ function PaletteList({ close, owner }: { close: () => void; owner: boolean }) {
   const [at, setAt] = useState(0)
   const projects = useOverview().data ?? []
   const all: [string, string, string][] = [
-    ...projects.flatMap((p): [string, string, string][] => [[p.name, 'Project', `/projects/${p.name}`], [`${p.name} variables`, 'Project', `/projects/${p.name}/variables`], [`${p.name} previews`, 'Project', `/projects/${p.name}/previews`]]),
+    ...projects.flatMap((p): [string, string, string][] => [[p.name, 'Project', `/projects/${p.name}`], [`${p.name} variables`, 'Project', `/projects/${p.name}/variables`], [`${p.name} previews`, 'Project', `/projects/${p.name}/previews`], ...(p.services.length > 1 ? p.services.map((s): [string, string, string] => [`${p.name} ${s.name}`, 'Service', `/projects/${p.name}/services/${s.name}`]) : [])]),
     ['Projects', 'Page', '/'], ['New project', 'Page', '/new'], ['Members', 'Settings', '/settings'], ['API tokens', 'Settings', '/settings/tokens'],
     ...(owner ? [['Audit log', 'Settings', '/settings/audit'] as [string, string, string]] : []),
     ['GitHub', 'Settings', '/settings/github'], ['Account and security', 'Account', '/account'],

@@ -113,3 +113,37 @@ export function projectName(repo: string) {
 // eslint-disable-next-line no-control-regex
 const ansi = /\x1b\[[0-9;?]*[A-Za-z]/g
 export const plain = (s: string) => s.replace(ansi, '')
+
+/**
+ * Splits a command as typed into its arguments, with a shell's quotes and
+ * backslashes but nothing else of a shell. null if a quote is not closed.
+ */
+export function parseArgv(text: string): string[] | null {
+  const out: string[] = []
+  let word: string | null = null // null between words, so '' can be one
+  let quote = ''
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    if (quote) {
+      if (c === quote) quote = ''
+      else if (c === '\\' && quote === '"' && /["\\]/.test(text[i + 1] ?? '')) word = (word ?? '') + text[++i]!
+      else word = (word ?? '') + c
+    } else if (c === '"' || c === "'") {
+      quote = c
+      word ??= ''
+    } else if (c === '\\' && i + 1 < text.length) {
+      word = (word ?? '') + text[++i]!
+    } else if (/\s/.test(c)) {
+      if (word !== null) out.push(word)
+      word = null
+    } else {
+      word = (word ?? '') + c
+    }
+  }
+  if (quote) return null
+  if (word !== null) out.push(word)
+  return out
+}
+
+/** Writes arguments so that parseArgv reads the same ones back. */
+export const joinArgv = (argv: string[]) => argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replaceAll("'", `'\\''`)}'`)).join(' ')

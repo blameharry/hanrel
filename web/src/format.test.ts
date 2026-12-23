@@ -1,10 +1,10 @@
 import { expect, test } from 'vitest'
-import { ago, commitUrl, duration, parseEnv, plain, projectName, spans } from './format.ts'
+import { ago, commitUrl, duration, joinArgv, parseArgv, parseEnv, plain, projectName, spans } from './format.ts'
 import { nextPage } from './pages/auth.tsx'
 import type { Deploy, Project } from './types.ts'
 import { marks } from './ui.tsx'
 
-const deploy = (o: Partial<Deploy>): Deploy => ({ id: 'd', projectId: 'p', serviceId: 's', ref: 'main', commit: '', status: 'live', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: null, finishedAt: null, previewId: '', url: '', canRollback: false, ...o })
+const deploy = (o: Partial<Deploy>): Deploy => ({ id: 'd', projectId: 'p', serviceId: 's', ref: 'main', commit: '', status: 'live', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: null, finishedAt: null, previewId: '', url: '', canRollback: false, config: {} as Deploy['config'], ...o })
 const at = (s: number) => new Date(Date.parse('2026-12-23T10:00:00Z') + s * 1000).toISOString()
 
 test('spans', () => {
@@ -72,4 +72,15 @@ test('terminal colors are stripped from logs', () => expect(plain('\x1b[32mok\x1
 test('signing in never leads off the dashboard', () => {
   for (const bad of ['https://evil.test', '//evil.test', '/\\evil.test', 'javascript:alert(1)', '']) expect(nextPage(`?next=${encodeURIComponent(bad)}`)).toBe('/')
   expect(nextPage('?next=%2Fprojects%2Fweb')).toBe('/projects/web')
+})
+
+test('parseArgv splits like a shell and does nothing else of one', () => {
+  expect(parseArgv(String.raw`node server.js --name 'two words' "a \"b\" \\ $HOME" x\ y ''`)).toEqual(['node', 'server.js', '--name', 'two words', 'a "b" \\ $HOME', 'x y', ''])
+  expect(parseArgv('  ')).toEqual([])
+  expect(parseArgv('a && b')).toEqual(['a', '&&', 'b'])
+  for (const open of ["sh -c 'x", 'say "x', `'a" `]) expect(parseArgv(open)).toBeNull()
+})
+
+test('joinArgv writes what parseArgv reads back', () => {
+  for (const argv of [[], ['node', 'server.js'], ['sh', '-c', `echo "it's $HOME" && ls \\ *`], ['', ' ', "'", '"', '\\', 'a\nb', 'é', '--x=y']]) expect(parseArgv(joinArgv(argv))).toEqual(argv)
 })
