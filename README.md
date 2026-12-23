@@ -46,6 +46,20 @@ sha256sum -c --ignore-missing checksums.txt
 
 Settings live in `/etc/hanrel/serve.env`, data in `/var/lib/hanrel`, logs in `journalctl -u hanrel`. For your own builds, `scripts/build-release.sh` makes the release files and `--from DIR --version V --trust-key KEY.pub` installs them. What the installer does as root is in [docs/privileges.md](docs/privileges.md).
 
+## Update
+
+```sh
+sudo hanrel update                    # the latest release
+sudo hanrel update --version v1.3.0   # or a particular newer one
+```
+
+The new release is verified like a first install, before hanrel is touched. Then hanrel stops, its database is copied, and the new version starts. It must report ready (runtime and egress checks passed, live apps restored, proxy and API answering) within 5 minutes and still be running 10 seconds later. If not, the old version and the database copy go back and the command fails.
+
+- Apps keep running, but nothing is served while hanrel restarts. If a release changes the Docker setup, Docker restarts too, and the apps with it.
+- After a revert, the failed version's database stays as `/var/lib/hanrel/hanrel.db.failed-<version>`; the copy from before an update is `hanrel.db.before-<version>`. Old releases stay in `/usr/local/lib/hanrel/`. Remove them by hand when you need the space.
+- hanrel does not downgrade, because an older version may not read a newer database.
+- A power cut in the middle of the switch is not reverted: the new version starts at boot.
+
 ## Running serve locally
 
 Needs Go, git, and Docker with buildx. On Linux, Docker must run in rootless mode with a seccomp profile; `serve` refuses to start otherwise (`--allow-rootful` exists for CI only). On macOS it warns and continues, for development.

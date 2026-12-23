@@ -34,6 +34,7 @@ const usage = `usage:
   hanrel token bootstrap --data DIR [--force]   (run as the user hanrel serve runs as; prints a new admin token once)
   hanrel dns set cloudflare --data DIR           (the same user; API token read from stdin, before or without a running serve)
   hanrel version
+  hanrel update [--version vX.Y.Z]               (as root: verify and switch to a newer release; reverts by itself if it is not healthy)
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
@@ -85,6 +86,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	}
 	if args[0] == "serve" {
 		return serveCmd(args[1:])
+	}
+	if args[0] == "update" {
+		return updateCmd(args[1:], out, errOut)
 	}
 	if args[0] == "detect-mode" {
 		return detectModeCmd(args[1:], out, errOut)

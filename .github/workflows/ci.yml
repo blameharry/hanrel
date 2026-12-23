@@ -70,11 +70,16 @@ jobs:
           sudo apt-get purge -y -q 'docker-ce*' 'docker-buildx-plugin' 'docker-compose-plugin' containerd.io
           sudo ip link del docker0 || true
           if command -v docker; then exit 1; fi
-      - name: Build a release and sign it with a throwaway key
+      - name: Build releases, two of them broken, and sign them with a throwaway key
         run: |
           .github/scripts/sign-test-release.sh /tmp/release v0.0.1
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.2
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.3 exit
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.4 die
       - name: Refuse tampered releases, install, deploy
         run: sudo .github/scripts/installer-test.sh /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
+      - name: Update, refuse a tampered update, revert broken ones
+        run: sudo .github/scripts/update-test.sh /tmp/release
 
   # Certificates and reachability detection against Pebble, Let's Encrypt's
   # test CA, which connects back to ports 80 and 443: hence root.

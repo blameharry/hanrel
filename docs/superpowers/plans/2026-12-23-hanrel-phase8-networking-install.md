@@ -8,8 +8,8 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md` (Networking, Security
 2. **Custom domains.** `domains` table, add / verify / list / remove (API and CLI), TXT ownership proof, router aliases, HTTP-01 or DNS-01 per domain.
 3. **Internal mode.** `serve --internal` (DNS-01 only, GitHub polling), the API served on `api.<base-domain>` through the proxy, `GET /api/network`, `hanrel detect-mode` for the installer.
 4. **Installer.** `scripts/build-release.sh`, `install/install.sh` (download and verify), `install/setup.sh` (configure the box), the systemd unit, a CI job on clean amd64 and arm64 runners.
-5. **Release workflow.** Tag driven, keyless cosign, checksums, SBOMs. Manual runs build and verify everything and publish nothing.
-6. **Self-update.** `sudo hanrel update`: verify, snapshot, switch, health check, revert. CI proves a failing update reverts.
+5. **Self-update.** `sudo hanrel update`: verify, snapshot, switch, health check, revert. CI proves a failing update reverts.
+6. **Release workflow.** Tag driven, keyless cosign, checksums, SBOMs. Manual runs build and verify everything and publish nothing.
 
 ## Decisions (and the cost if wrong)
 

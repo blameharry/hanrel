@@ -91,6 +91,16 @@ first, download `install.sh`, `checksums.txt` and
 `checksums.txt.sigstore.json` from the release and verify them with cosign
 (README, Install).
 
+## Updates (root, run by an admin)
+
+`sudo hanrel update` runs the installed release's `install.sh update` as
+root. No service, timer or socket starts it, and hanrel serve cannot: the
+binary, the script, the trusted key and `/usr/local/lib/hanrel` are root's.
+So a compromised hanrel process can neither update itself nor pick what the
+next version is. It checks a release exactly like the installer, refuses an
+older version, and works on hanrel's data directory only as `hanrel`,
+because root would follow a link planted there.
+
 ## Rootless Docker host prerequisites
 
 Rootless Docker for the `hanrel` user needs a few things set up once on the

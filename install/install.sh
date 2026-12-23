@@ -33,7 +33,7 @@ usage: install.sh --domain D --email E [options]
 USAGE
 }
 
-say() { echo "hanrel: $*"; }
+say() { echo "hanrel: $*" || :; } # never fatal: the terminal may be gone during an update
 die() { echo "hanrel: $*" >&2; exit 1; }
 fetch() { curl -fsSL --proto '=https' --retry 5 --connect-timeout 30 -o "$2" "$1"; }
 
@@ -128,6 +128,11 @@ unpack() {
 # its binary.
 activate() {
 	sh "$root/$1/install/setup.sh"
+	use "$1"
+}
+
+# Points hanrel at release directory $1, atomically.
+use() {
 	ln -sfn "$1" "$root/current.new"
 	mv -T "$root/current.new" "$root/current"
 	ln -sfn "$root/current/hanrel" /usr/local/bin/hanrel
@@ -242,6 +247,107 @@ install_cmd() {
 		say "create an admin token with: sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel --force"
 }
 
+# start_healthy starts hanrel and succeeds only if it reports ready (see
+# hanrel.service) within 5 minutes and is still the same process 10 s later.
+start_healthy() {
+	timeout 300 systemctl start hanrel.service || return 1
+	pid=$(systemctl show -p MainPID --value hanrel.service)
+	sleep 10
+	systemctl is-active --quiet hanrel.service && [ "$pid" = "$(systemctl show -p MainPID --value hanrel.service)" ]
+}
+
+# Everything in hanrel's own directory is done as hanrel: root would follow a
+# link planted there.
+data=/var/lib/hanrel
+in_data() { (cd / && runuser -u hanrel -- "$@"); }
+
+# snapshot copies the database, with hanrel stopped, to hanrel.db.before-$1.
+snapshot() {
+	in_data cp -p "$data/hanrel.db" "$data/hanrel.db.before-$1"
+	for x in -wal -shm; do
+		# Left only by a crash; the pair must match its database.
+		if [ -e "$data/hanrel.db$x" ]; then in_data cp -p "$data/hanrel.db$x" "$data/hanrel.db.before-$1$x"; fi
+	done
+}
+
+# restore puts the snapshot back and keeps the failed version's database as
+# hanrel.db.failed-$1, so whatever it recorded (audit entries) is not lost.
+restore() {
+	for x in '' -wal -shm; do
+		if [ -e "$data/hanrel.db$x" ]; then in_data mv "$data/hanrel.db$x" "$data/hanrel.db.failed-$1$x"; fi
+	done
+	for x in '' -wal -shm; do
+		if [ -e "$data/hanrel.db.before-$1$x" ]; then in_data cp -p "$data/hanrel.db.before-$1$x" "$data/hanrel.db$x"; fi
+	done
+}
+
+# update_cmd replaces the running version by a newer verified one, and puts
+# the old one back if the new one is not healthy.
+# ponytail: a power cut during the switch is not reverted; the new version
+# then simply starts at boot. A marker checked at boot would close that.
+update_cmd() {
+	version='' from='' trust_key=''
+	while [ $# -gt 0 ]; do
+		[ $# -ge 2 ] || die "usage: hanrel update [--version vX.Y.Z] [--from DIR]"
+		case $1 in
+		--version) version=$2 ;;
+		--from) from=$2 ;;
+		*) die "usage: hanrel update [--version vX.Y.Z] [--from DIR]" ;;
+		esac
+		shift 2
+	done
+	preflight
+	[ -L "$root/current" ] && [ -e /etc/hanrel/serve.env ] || die "hanrel was not installed by its installer"
+	exec 9>/run/hanrel-update.lock
+	flock -n 9 || die "another update is running"
+	[ ! -s /etc/hanrel/release-key.pub ] || trust_key=/etc/hanrel/release-key.pub
+	old=$(readlink "$root/current")
+	old_version=$(/usr/local/bin/hanrel version)
+	resolve_version
+	if [ "$version" = "$old_version" ]; then
+		say "already at $version"
+		return
+	fi
+	# "~" sorts a pre-release before its release. An older hanrel cannot be
+	# expected to read a newer one's database.
+	dpkg --compare-versions "$(echo "${version#v}" | tr - '~')" gt "$(echo "${old_version#v}" | tr - '~')" ||
+		die "$version is older than the installed $old_version; hanrel does not downgrade"
+	get_release
+	unpack
+
+	# From here a hangup or Ctrl-C must not leave the switch half done.
+	trap '' HUP INT TERM PIPE
+	say "updating $old_version to $version"
+	if ! sh "$root/$release/install/setup.sh"; then
+		sh "$root/$old/install/setup.sh" || :
+		die "the host setup of $version failed; $old_version keeps running"
+	fi
+	systemctl stop hanrel.service
+	if ! snapshot "$version"; then
+		systemctl start hanrel.service || :
+		die "could not copy the database (disk full?); $old_version is running again"
+	fi
+	use "$release"
+	if start_healthy; then
+		say "hanrel $version is running"
+		return
+	fi
+	journalctl --no-pager -n 50 -u hanrel >&2 || :
+	say "$version is not healthy: going back to $old_version"
+	systemctl stop hanrel.service || :
+	restore "$version"
+	activate "$old"
+	start_healthy || die "$version failed and $old_version did not come back either: see journalctl -u hanrel"
+	die "$version failed its health check; $old_version is running again with its data from before the update"
+}
+
 # In a function, so a download cut short runs nothing.
-main() { install_cmd "$@"; }
+main() {
+	if [ "${1:-}" = update ]; then
+		shift
+		update_cmd "$@"
+	else
+		install_cmd "$@"
+	fi
+}
 main "$@"

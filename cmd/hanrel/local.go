@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/proxy"
@@ -89,4 +93,37 @@ func dnsSetLocalCmd(args []string, in io.Reader) error {
 		return fmt.Errorf("read the token from stdin: %w", err)
 	}
 	return serve.SetDNS(*data, pos[0], strings.TrimSpace(string(b)))
+}
+
+// updateScript is the installed release's own installer: it verifies the new
+// release exactly like a first install.
+const updateScript = "/usr/local/lib/hanrel/current/install/install.sh"
+
+// updateCmd replaces this installation by a newer release. Only an admin
+// runs it, as root: hanrel serve cannot, so a compromised one cannot either.
+func updateCmd(args []string, out, errOut io.Writer) error {
+	if os.Geteuid() != 0 {
+		return errors.New("update replaces files that belong to root: run sudo hanrel update")
+	}
+	if _, err := os.Stat(updateScript); err != nil {
+		return errors.New("this hanrel was not installed by its installer, so update it the way you installed it")
+	}
+	cmd := exec.Command("/bin/sh", append([]string{updateScript, "update"}, args...)...) //nolint:gosec // G204: a root owned script run by root, args passed separately
+	// The script outlives its terminal: it writes to pipes this process
+	// drains, and only it decides when Ctrl-C (sent to both) may stop it.
+	cmd.Stdout, cmd.Stderr = lossy{out}, lossy{errOut}
+	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
+	signal.Notify(make(chan os.Signal, 1), os.Interrupt, syscall.SIGTERM)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("update: %w", err)
+	}
+	return nil
+}
+
+// lossy drops what a closed terminal refuses.
+type lossy struct{ w io.Writer }
+
+func (l lossy) Write(p []byte) (int, error) {
+	_, _ = l.w.Write(p)
+	return len(p), nil
 }
