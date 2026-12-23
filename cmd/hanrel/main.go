@@ -54,6 +54,11 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
   hanrel previews list NAME
   hanrel previews approve NAME PR [--sha SHA]  (build exactly that fork PR commit; without --sha, shows the head and asks)
+  hanrel domains add NAME HOST [--challenge http-01|dns-01]   (prints the TXT record that proves you own HOST)
+  hanrel domains list NAME
+  hanrel domains verify NAME HOST
+  hanrel domains remove NAME HOST
+  hanrel domains release HOST               (box owner: take HOST from the project holding it, so its new owner can verify it)
   hanrel dns set cloudflare                 (box owner: API token read from stdin; restart hanrel serve to apply)
 `
 
@@ -478,6 +483,8 @@ func (c *client) command(args []string) error {
 		return c.show("GET", "/api/audit", nil)
 	case args[0] == "github" && len(args) > 1:
 		return c.githubCommand(args[1], args[2:])
+	case args[0] == "domains" && len(args) > 1:
+		return c.domainsCommand(args[1], args[2:])
 	case name == "dns set":
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {

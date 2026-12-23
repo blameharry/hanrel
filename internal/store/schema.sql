@@ -209,3 +209,18 @@ CREATE TABLE IF NOT EXISTS github_poll (
   branches      TEXT NOT NULL DEFAULT '{}',
   pulls         TEXT NOT NULL DEFAULT '{}'
 );
+
+-- Custom domains. A project may claim any host; the claim is worth nothing
+-- until verified (verified_at set), and a host has one verified row at most
+-- (domains_verified), across every team. token is the public value the
+-- owner puts in a TXT record, not a secret.
+CREATE TABLE IF NOT EXISTS domains (
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  host        TEXT NOT NULL,
+  challenge   TEXT NOT NULL CHECK (challenge IN ('http-01', 'dns-01')),
+  token       TEXT NOT NULL,
+  verified_at INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (project_id, host)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS domains_verified ON domains(host) WHERE verified_at != 0;
