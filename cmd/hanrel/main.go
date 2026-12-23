@@ -240,7 +240,14 @@ func (c *client) request(method, path string, in any) (*http.Response, error) {
 	if resp.StatusCode >= 300 {
 		defer func() { _ = resp.Body.Close() }()
 		var e struct{ Error string }
-		if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&e) != nil || e.Error == "" {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		switch {
+		case json.Unmarshal(raw, &e) == nil && e.Error != "":
+		case bytes.Contains(raw, []byte("HTTP request to an HTTPS server")):
+			// Go's answer on a TLS port: serve --tls serves the API over
+			// HTTPS on every address, loopback included.
+			e.Error = "this API serves HTTPS (hanrel serve --tls); set HANREL_URL=https://api.<base-domain>"
+		default:
 			e.Error = "no error message"
 		}
 		return nil, fmt.Errorf("%s: %s", resp.Status, e.Error)

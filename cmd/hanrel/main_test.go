@@ -289,3 +289,17 @@ func TestDNSSetFromStdin(t *testing.T) {
 		}
 	}
 }
+
+// Task 17: with --tls the API serves HTTPS on loopback too. A plain http
+// HANREL_URL then gets Go's non JSON 400, which must reach the user instead
+// of "no error message".
+func TestHTTPToTLSAPIExplains(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", strings.Replace(srv.URL, "https://", "http://", 1))
+	t.Setenv("HANREL_TOKEN", "tok")
+	err := run([]string{"project", "list"}, strings.NewReader(""), io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "HTTPS") || !strings.Contains(err.Error(), "HANREL_URL=https://") {
+		t.Fatalf("err = %v, want the HTTPS server message and the HANREL_URL hint", err)
+	}
+}
