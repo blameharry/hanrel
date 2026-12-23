@@ -22,7 +22,14 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=strict
+StateDirectory=hanrel
 ```
+
+(`install/systemd/hanrel.service` is the whole unit.) `ProtectSystem=strict`
+makes the file system read-only to hanrel except its data directory,
+`/var/lib/hanrel`. hanrel's binary and units are root's, so hanrel cannot
+replace what runs at the next start.
 
 The bounding set limits the process to this one capability. `PrivateTmp=true`
 gives hanrel its own `/tmp`, invisible to unprivileged host processes. hanrel
@@ -47,7 +54,7 @@ only mounts a user container can have are its own service's disk and empty
 volumes for its image's `VOLUME`s (see Service disks and helper containers). `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
-`.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
+`install/crun.sh` does) and registers it in `daemon.json`,
 because Ubuntu 24.04's crun 1.14 rejects the OCI spec version Docker 28
 writes.
 
@@ -58,6 +65,48 @@ On Linux, `hanrel serve` refuses to start against a rootful daemon. The
 path in process (`serve.Run`, the function `hanrel serve` calls) with
 `AllowRootful` set, the option `--allow-rootful` sets. Nothing else sets it.
 Never pass `--allow-rootful` on a real host.
+
+## The installer (root, once)
+
+`install/install.sh` runs as root and is the only part of hanrel that does.
+Before it runs or unpacks anything from a release it checks:
+
+1. cosign, the verifier, against the sha256 written in the script.
+2. the signature on `checksums.txt`: made by `release.yml` in this
+   repository for exactly the version being installed (GitHub's OIDC issuer,
+   certificate identity `.../release.yml@refs/tags/<version>`), and recorded
+   in Sigstore's transparency log. With `--trust-key` it is your own key
+   instead, and only your key.
+3. the archive against the signed checksum listed under its own name, which
+   includes version and architecture.
+
+Any mismatch stops it with nothing installed. What it then does as root is
+`install/setup.sh`: the packages (Docker's apt key is checked against its
+published fingerprint, Docker's versions are pinned), crun (checked against
+a sha256), the `hanrel` user, and the files and settings described below.
+It puts each release in its own root owned directory under
+`/usr/local/lib/hanrel/` and points `/usr/local/bin/hanrel` at it. Commands
+that touch hanrel's data (`detect-mode`, `dns set`, `token bootstrap`) run
+as `hanrel`; `detect-mode` gets `CAP_NET_BIND_SERVICE` to answer on port 443
+once. It refuses a host with another Docker version already installed.
+`setup.sh` runs again on every update, so it never opens a path hanrel can
+change (`/home/hanrel`, `/run/user/<uid>`, `/var/lib/hanrel`) as root: it
+reads and writes there as `hanrel`, in a session of its own.
+
+`curl | sudo sh` trusts GitHub over HTTPS for the script itself. To check it
+first, download `install.sh`, `checksums.txt` and
+`checksums.txt.sigstore.json` from the release and verify them with cosign
+(README, Install).
+
+## Updates (root, run by an admin)
+
+`sudo hanrel update` runs the installed release's `install.sh update` as
+root. No service, timer or socket starts it, and hanrel serve cannot: the
+binary, the script, the trusted key and `/usr/local/lib/hanrel` are root's.
+So a compromised hanrel process can neither update itself nor pick what the
+next version is. It checks a release exactly like the installer, refuses an
+older version, and works on hanrel's data directory only as `hanrel`,
+because root would follow a link planted there.
 
 ## Rootless Docker host prerequisites
 
@@ -482,11 +531,14 @@ once):
 | `dockerd-egress` | `/usr/local/libexec/hanrel/dockerd-egress` | root:root 0755 |
 | `hanrel-egress.conf` | `~hanrel/.config/systemd/user/docker.service.d/hanrel-egress.conf` | hanrel 0644 |
 | `daemon.json` | `~hanrel/.config/docker/daemon.json` | hanrel 0644 |
-| `host-egress.nft` | `/etc/hanrel/host-egress.nft`, included from `/etc/nftables.conf` | root:root 0644 |
+| `host-egress.nft` | `/etc/hanrel/host-egress.nft`, loaded by `hanrel-egress.service` | root:root 0644 |
 
 What the installer does as root, once: installs the `nftables`,
 `slirp4netns` and `util-linux` (`nsenter`) packages; writes the files above;
-loads the host table and enables `nftables.service` so it loads at boot;
+loads the host table through its own unit, `hanrel-egress.service`, which
+`hanrel.service` requires and which runs at boot before hanrel's user
+manager (not through `/etc/nftables.conf`: Ubuntu's starts with `flush
+ruleset`, which could wipe another firewall's rules);
 loads the `br_netfilter` kernel module and persists it in
 `/etc/modules-load.d/hanrel.conf`. `"userland-proxy": false` needs it
 (dockerd checks `/proc/sys/net/bridge/bridge-nf-call-iptables`), and rootless
@@ -630,9 +682,15 @@ one per deploy.
 
 Inbound, hanrel listens on 80 and 443 for the proxy, and the API binds
 loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
-`--tls`. GitHub webhooks arrive at `POST /api/github/webhook` on the API,
-so webhook mode needs the API reachable from GitHub; `--github-poll` needs
-no inbound path at all (hanrel polls instead).
+`--tls`. With `--tls` the proxy also answers `https://api.<base-domain>`
+with the API, so whoever reaches port 443 reaches the API: every route needs
+a token (or a webhook signature) and failed attempts are rate limited per
+address. Port 80 only redirects there, so no token crosses the network in
+the clear, and without `--tls` the proxy does not serve the API at all.
+GitHub webhooks arrive at `POST /api/github/webhook` on that host;
+`--internal` and `--github-poll` need no inbound path from GitHub (hanrel
+polls instead). `hanrel detect-mode`, run once by the installer, asks Let's
+Encrypt's staging CA to connect to port 443.
 
 ## The Cloudflare DNS token
 
@@ -648,6 +706,10 @@ certificates by ACME DNS-01.
   is issued or renewed.
 - **At rest:** sealed with AES-256-GCM under `master.key` in the `settings`
   table, like env values. The CLI reads it from stdin, never argv.
+- **Set on the box:** `hanrel dns set cloudflare --data DIR` writes it to the
+  database directly, as the database's owner only, audited with actor
+  `local`. Internal mode needs this: without a token it has no certificate
+  for the API.
 - **Never shown:** the API never returns it, the audit entry
   (`settings:dns`) records only the provider, and errors from the DNS
   provider have it replaced with `[redacted]` before certmagic logs them.

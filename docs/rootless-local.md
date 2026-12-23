@@ -30,7 +30,7 @@ volume so hanrel's dockerd stores images on ext4, not overlay on overlay.
   It has no AppArmor and no `apparmor_restrict_unprivileged_userns`, so the
   box's `apparmor_parser` is a shim that skips loading the rootlesskit
   profile. The profile itself is only exercised in CI.
-- The kernel has `ip_tables` built in but no `modules.builtin`; the harness
+- The kernel has `ip_tables` and `nf_tables` built in but no `modules.builtin`; the harness
   writes that file (only when `/proc/config.gz` says `CONFIG_IP_NF_IPTABLES=y`)
   so `dockerd-rootless-setuptool.sh` accepts it.
 - The box is nested: hanrel's rootless Docker runs inside a privileged

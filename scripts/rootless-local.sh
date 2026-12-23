@@ -56,9 +56,9 @@ EOF
 			[ "$i" -le 60 ] || { echo "systemd did not start in $name" >&2; exit 1; }
 			sleep 1
 		done
-		# Docker Desktop's kernel has ip_tables built in but ships no
+		# Docker Desktop's kernel has ip_tables and nf_tables built in but ships no
 		# modules.builtin, which dockerd-rootless-setuptool.sh checks.
-		docker exec "$name" sh -c 'zcat /proc/config.gz | grep -qx CONFIG_IP_NF_IPTABLES=y && d=/lib/modules/$(uname -r) && mkdir -p "$d" && echo kernel/net/ipv4/netfilter/ip_tables.ko >"$d/modules.builtin"' || true
+		docker exec "$name" sh -c 'zcat /proc/config.gz | grep -qx CONFIG_IP_NF_IPTABLES=y && d=/lib/modules/$(uname -r) && mkdir -p "$d" && printf "kernel/net/ipv4/netfilter/ip_tables.ko\nkernel/net/netfilter/nf_tables.ko\n" >"$d/modules.builtin"' || true
 	fi
 	docker exec "$name" /repo/.github/scripts/rootless-setup.sh
 	docker exec "$name" touch /var/lib/hanrel-rootless-ready
