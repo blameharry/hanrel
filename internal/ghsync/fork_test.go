@@ -148,7 +148,7 @@ func TestForkApproveReadUserDenied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.FetchRef != "refs/pull/6/head" || req.WantCommit != sha("a") || req.Scope != (build.Scope{Kind: build.ScopeFork, ID: live.ID}) || len(req.Env) != 0 || req.GitToken == "" {
+	if req.FetchRef != "refs/pull/6/head" || req.WantCommit != sha("a") || req.Scope != (build.Scope{Kind: build.ScopeFork, ID: live.PreviewID + "_" + sha("a")[:12]}) || len(req.Env) != 0 || req.GitToken == "" {
 		t.Fatalf("request = %+v", req)
 	}
 	if pv.ApprovedSHA != sha("a") || pv.ApprovedBy != "github:writer" {

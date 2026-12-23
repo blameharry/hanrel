@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/proxy"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -438,5 +440,258 @@ func TestParseMemInfo(t *testing.T) {
 	avail, total := parseMemInfo("MemTotal:       32768 kB\nMemFree:  1 kB\nMemAvailable:   1024 kB\nHugePages_Total:       0\n")
 	if avail != 1<<20 || total != 32<<20 {
 		t.Fatalf("%d of %d", avail, total)
+	}
+}
+
+// A preview's companion (its Redis) sleeps and wakes with it, is up before the
+// services, and is needed by a deploy into a sleeping preview.
+func TestCompanionSleepsWithPreview(t *testing.T) {
+	for _, worker := range []bool{false, true} {
+		e := setup(t)
+		if worker {
+			e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+		}
+		spec := runtime.RunSpec{Name: "hanrel-app-redis", Image: "redis"}
+		if _, err := e.r.Run(context.Background(), spec); err != nil {
+			t.Fatal(err)
+		}
+		up := func(ctx context.Context) error {
+			if n := len(e.r.Running()); !worker && n != 0 {
+				t.Errorf("%d services were up before it", n)
+			}
+			_ = e.r.Stop(ctx, spec.Name)
+			_, err := e.r.Run(ctx, spec)
+			return err
+		}
+		e.d.Companions = func(_ context.Context, _, previewID string) ([]Companion, error) {
+			if previewID == "" {
+				t.Error("asked for production")
+			}
+			return []Companion{{Container: spec.Name, Up: up}}, nil
+		}
+		deployOK(t, e)
+		e.idle(time.Hour) // production alone: nothing sleeps
+		if err := e.r.Stop(context.Background(), status(t, e, deployIDs(t, e)[0]).ContainerID); err != nil {
+			t.Fatal(err)
+		}
+		deps := e.previewStack(t, "feat", "a")
+		branch := PreviewHost(must(PreviewLabel("app", "feat")), "example.test")
+		web := deps[0]
+		e.calls()
+		e.idle(6 * time.Minute)
+		if worker {
+			e.want(t, "a worker may use it", "pause "+web.ID)
+			continue
+		}
+		e.want(t, "paused together", "pause "+web.ID+", pause redis")
+		served(t, e.d.Router, branch)
+		e.want(t, "resumed together", "unpause "+web.ID+", unpause redis")
+		e.idle(6 * time.Minute)
+		e.idle(time.Hour)
+		e.calls()
+		if served(t, e.d.Router, branch) != containerName(web) {
+			t.Fatal("did not wake")
+		}
+		e.want(t, "started again", "run redis, start "+web.ID)
+		e.idle(6 * time.Minute)
+		e.calls()
+		next := e.previewStack(t, "feat", "b")[0]
+		if got := e.calls(); !strings.Contains(got, "unpause redis") || !strings.Contains(got, "run "+next.ID) {
+			t.Fatalf("a push into the sleeping preview: %q", got)
+		}
+	}
+}
+
+func deployIDs(t *testing.T, e env) []string {
+	t.Helper()
+	ds, err := e.d.Store.ListDeploys(e.p.ID, "", -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, d := range ds {
+		ids = append(ids, d.ID)
+	}
+	return ids
+}
+
+// A stop whose cleanup comes after a push has made the preview active again
+// leaves the push's deploy alone, asleep or awake.
+func TestStopRacesWakeAndPush(t *testing.T) {
+	for range 20 {
+		e := setup(t)
+		d1, branch := e.preview(t, "a")
+		e.idle(time.Hour)
+		e.idle(time.Hour)
+		var wg sync.WaitGroup
+		wg.Go(func() { _ = e.d.StopPreview(context.Background(), d1.PreviewID) })
+		wg.Go(func() { fetch(e.d.Router, branch) })
+		var d2 store.Deploy
+		wg.Go(func() {
+			dep, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})
+			if err == nil {
+				d2, _ = e.d.Execute(context.Background(), dep)
+			}
+		})
+		wg.Wait()
+		live, err := e.d.Store.LiveSlotDeploy(d1.ServiceID, d1.PreviewID)
+		want := 0
+		if err == nil {
+			want = 1
+			if live.ID == d2.ID && served(t, e.d.Router, branch) != containerName(d2) {
+				t.Fatal("the push's deploy is live but not served")
+			}
+		}
+		if n := len(e.r.Running()); n != want {
+			t.Fatalf("%d running, %d live", n, want)
+		}
+	}
+}
+
+// twoWebs is a project whose two production web services sleep, with their
+// hosts.
+func twoWebs(t *testing.T) (e env, a, b store.Deploy, hostB string) {
+	t.Helper()
+	e = setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	svc := e.service(t, "docs", store.ServiceConfig{Sleep: store.SleepOn})
+	return e, deployOK(t, e), e.deployService(t, svc), "app-docs.example.test"
+}
+
+// A wake for a broken service leaves its awake neighbour alone, even one that
+// fails a health check at that moment: it keeps its container and its route.
+func TestWakeLeavesAwakeNeighbour(t *testing.T) {
+	e, a, b, hostB := twoWebs(t)
+	e.idle(6 * time.Minute)
+	e.idle(time.Hour)
+	e.r.SetHealth(func(_ context.Context, name string) error {
+		if name == containerName(b) {
+			return errors.New("broken")
+		}
+		return nil
+	})
+	if served(t, e.d.Router, e.host) != containerName(a) {
+		t.Fatal("the healthy service did not wake")
+	}
+	e.r.SetHealthErr(errors.New("slow right now")) // now nothing passes
+	e.calls()
+	e.d.Router.SetAsleep([]string{hostB}, e.d.waker(groupKey{projectID: e.p.ID})) // past the pause between tries
+	if code, _ := fetch(e.d.Router, hostB); code != http.StatusServiceUnavailable {
+		t.Fatalf("broken service: %d", code)
+	}
+	if got := e.calls(); strings.Contains(got, a.ID) {
+		t.Fatalf("the neighbour was touched: %q", got)
+	}
+	if served(t, e.d.Router, e.host) != containerName(a) {
+		t.Fatal("the neighbour is gone")
+	}
+}
+
+// A healthy service serves as soon as it is up, not when the slowest is.
+func TestWakeDoesNotWaitForTheSlowest(t *testing.T) {
+	e, a, b, hostB := twoWebs(t)
+	e.idle(6 * time.Minute)
+	e.idle(time.Hour)
+	release := make(chan struct{})
+	e.r.SetHealth(func(_ context.Context, name string) error {
+		if name == containerName(b) {
+			<-release
+		}
+		return nil
+	})
+	slow := make(chan string)
+	go func() { slow <- served(t, e.d.Router, hostB) }()
+	if served(t, e.d.Router, e.host) != containerName(a) { // would hang until the slow one is up
+		t.Fatal("the healthy service did not wake")
+	}
+	close(release)
+	if got := <-slow; got != containerName(b) {
+		t.Fatalf("the slow service: %q", got)
+	}
+}
+
+// The time a wake has does not run while it waits for its turn.
+func TestWakeTimeStartsWithTheLock(t *testing.T) {
+	e := setup(t)
+	_, branch := e.preview(t, "a")
+	e.idle(6 * time.Minute)
+	e.idle(time.Hour)
+	var left time.Duration
+	e.r.SetHealth(func(ctx context.Context, _ string) error {
+		end, _ := ctx.Deadline()
+		left = time.Until(end)
+		return nil
+	})
+	pvs, _ := e.d.Store.ListPreviews(e.p.ID)
+	g := e.d.group(groupKey{projectID: e.p.ID, previewID: pvs[0].ID})
+	g.mu.Lock()
+	time.AfterFunc(300*time.Millisecond, g.mu.Unlock)
+	if served(t, e.d.Router, branch) == "" || left < wakeTimeout-250*time.Millisecond {
+		t.Fatalf("%v left for the health check", left)
+	}
+}
+
+// Whatever happens, a route never points at a port its container no longer
+// holds: Docker may give that port to another project. Closed ports answer
+// 502, so there is never one, and a host only ever serves its own service.
+func TestRoutesNeverOutliveContainers(t *testing.T) {
+	for seed := range uint64(6) {
+		e, _, _, hostB := twoWebs(t)
+		e.d.DrainDelay = time.Millisecond // as in serve, a replaced container ends its open requests
+		t.Cleanup(e.d.WaitDrains)
+		docs, _ := e.d.Store.GetService(e.p.ID, "docs")
+		web, _ := e.d.Store.PrimaryService(e.p.ID)
+		rnd := rand.New(rand.NewPCG(seed, 1)) //nolint:gosec // a repeatable test order
+		flaky := func(p float64) func(context.Context, string) error {
+			return func(context.Context, string) error {
+				if p > 0 && time.Now().UnixNano()%10 < int64(p*10) {
+					return errors.New("unhealthy")
+				}
+				return nil
+			}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		for h, svc := range map[string]store.Service{e.host: web, hostB: docs} {
+			wg.Go(func() {
+				for ctx.Err() == nil {
+					code, body := fetch(e.d.Router, h)
+					if code == http.StatusBadGateway {
+						t.Errorf("seed %d: %s is routed to a closed port", seed, h)
+						return
+					}
+					if code == http.StatusOK {
+						if x, err := e.d.Store.GetDeploy(strings.TrimPrefix(body, "hanrel-app-")); err != nil || x.ServiceID != svc.ID {
+							t.Errorf("seed %d: %s serves %s", seed, h, body)
+							return
+						}
+					}
+				}
+			})
+		}
+		for range 40 {
+			switch rnd.IntN(6) {
+			case 0, 1:
+				e.idle(6 * time.Minute)
+			case 2:
+				e.idle(6 * time.Minute)
+				e.idle(time.Hour)
+			case 3:
+				e.r.SetHealth(flaky([]float64{0, 0.5, 1}[rnd.IntN(3)]))
+			case 4:
+				e.r.SetStartErr([]error{nil, errors.New("port taken")}[rnd.IntN(2)])
+			case 5:
+				dep, err := e.d.PrepareService([]store.Service{web, docs}[rnd.IntN(2)], "main")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = e.d.Execute(context.Background(), dep) // may fail its health check
+			}
+		}
+		cancel()
+		wg.Wait()
+		if e.r.PausedHits() != 0 {
+			t.Fatalf("seed %d: a request reached a paused container", seed)
+		}
 	}
 }

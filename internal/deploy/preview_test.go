@@ -145,7 +145,7 @@ func TestPreviewDeployRoutes(t *testing.T) {
 
 	// A fork deploy builds in its own throwaway scope, on the PR host.
 	f := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat", PR: 3, Fork: true}, SHA: sha("c"), FetchRef: "refs/pull/3/head"})
-	if req := e.b.Requests()[3]; req.Scope != (build.Scope{Kind: build.ScopeFork, ID: f.ID}) {
+	if req := e.b.Requests()[3]; req.Scope != (build.Scope{Kind: build.ScopeFork, ID: f.PreviewID + "_" + sha("c")[:12]}) {
 		t.Fatalf("fork scope = %+v", req.Scope)
 	}
 	if got := served(t, e.d.Router, PreviewHost(must(PRLabel("app", 3)), "example.test")); got != containerName(f) {
@@ -453,7 +453,11 @@ func TestStopRacingPush(t *testing.T) {
 	d1 := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
 	pv, _ := e.d.Store.PreviewByID(d1.PreviewID)
 	branch := PreviewHost(pv.Label, "example.test")
-	unlock := e.d.lock(slot{p: e.p, pv: pv}.lockKey()) // a deploy holds the slot
+	web, err := e.d.Store.PrimaryService(e.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := e.d.lock(slot{p: e.p, svc: web, pv: pv}.lockKey()) // a deploy holds the slot
 	stopped := make(chan error, 1)
 	go func() { stopped <- e.d.StopPreview(context.Background(), pv.ID) }()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
@@ -515,4 +519,29 @@ func previewNet(t *testing.T, e env) string {
 		t.Fatalf("previews = %+v %v", pvs, err)
 	}
 	return PreviewNetwork(e.p, pvs[0])
+}
+
+// The cleanup of a stop that a push overtook leaves the preview active, with
+// whatever the push made live.
+func TestShutdownNeverStopsARevivedPreview(t *testing.T) {
+	e := setup(t)
+	d1 := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
+	if err := e.d.Store.RetirePreview(d1.PreviewID, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := e.d.slotOf(d1) // what the stop read before the push
+	if err != nil || stale.pv.State != "stopped" {
+		t.Fatalf("slot = %+v %v", stale, err)
+	}
+	d2 := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})
+	if err := e.d.shutdown(context.Background(), stale); err != nil {
+		t.Fatal(err)
+	}
+	pv, _ := e.d.Store.PreviewByID(d1.PreviewID)
+	if pv.State != "active" || status(t, e, d2.ID).Status != "live" || served(t, e.d.Router, PreviewHost(pv.Label, "example.test")) != containerName(d2) {
+		t.Fatalf("preview %s, its deploy %s", pv.State, status(t, e, d2.ID).Status)
+	}
+	if len(e.r.Running()) != 1 {
+		t.Fatalf("%d containers run, want the push's only", len(e.r.Running()))
+	}
 }

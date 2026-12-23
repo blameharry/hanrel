@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 )
 
@@ -53,8 +54,20 @@ func (r *Runtime) Halt(ctx context.Context, id string) error {
 }
 
 // Start starts a stopped container again, on the host port it had. It fails
-// if another process has that port now.
+// if another process has that port now, or another container its disk.
 func (r *Runtime) Start(ctx context.Context, id string) (Container, error) {
+	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		return Container{}, fmt.Errorf("inspect container: %w", err)
+	}
+	for _, m := range res.Container.Mounts {
+		if m.Type != mount.TypeVolume || (res.Container.State != nil && res.Container.State.Running) {
+			continue
+		}
+		if err := r.volumeFree(ctx, m.Name); err != nil {
+			return Container{}, err
+		}
+	}
 	if _, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
 		return Container{}, fmt.Errorf("start container: %w", err)
 	}
