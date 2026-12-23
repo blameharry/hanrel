@@ -2,7 +2,7 @@ import { QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } fro
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AuditEntry, Box, Deploy, EnvKey, Environment, Invite, Me, Member, Overview, Passkey, Preview, Repo, Run, Service, Token } from './types.ts'
+import type { AuditEntry, Box, Deploy, EnvKey, Environment, Invite, Me, Member, Network, Overview, Passkey, Preview, Repo, Run, Service, Token } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -21,6 +21,7 @@ const key = (...k: unknown[]): QueryKey => [currentTeam(), ...k]
 
 export const useMe = () => useQuery({ queryKey: ['me'], queryFn: get<Me>('/me'), retry: false, staleTime: 60_000 })
 export const useBox = () => useQuery({ queryKey: key('box'), queryFn: get<Box>('/box'), staleTime: 60_000 })
+export const useNetwork = () => useQuery({ queryKey: key('network'), queryFn: get<Network>('/network'), staleTime: 60_000 })
 
 const overview = () => ({ queryKey: key('overview'), queryFn: get<Overview[]>('/overview') })
 export const useOverview = () => useQuery({
