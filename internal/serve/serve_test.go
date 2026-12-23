@@ -1,7 +1,6 @@
 package serve
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,7 +15,6 @@ import (
 	"github.com/libdns/cloudflare"
 	"github.com/libdns/libdns"
 
-	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -49,48 +47,6 @@ func TestRuntimeCheck(t *testing.T) {
 	}
 }
 
-// A new admin token is printed whenever no valid token is left.
-func TestBootstrapToken(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "hanrel.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
-	boot := func() string {
-		t.Helper()
-		var out bytes.Buffer
-		if err := bootstrapToken(st, &out); err != nil {
-			t.Fatal(err)
-		}
-		lines := strings.Split(out.String(), "\n")
-		if len(lines) < 2 {
-			return ""
-		}
-		return lines[1]
-	}
-	first := boot()
-	tok, err := st.AuthToken(first)
-	if err != nil || tok.TeamID != store.DefaultTeam || len(tok.Actions) != len(api.AllActions()) {
-		t.Fatalf("first token = %+v, %v", tok, err)
-	}
-	if days := time.Until(tok.ExpiresAt).Hours() / 24; days < 89 || days > 90 {
-		t.Fatalf("expires in %.1f days", days)
-	}
-	if again := boot(); again != "" {
-		t.Fatalf("printed a second token while one is valid: %q", again)
-	}
-	if err := st.RevokeToken(store.DefaultTeam, "", tok.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: api.AllActions(), ExpiresAt: time.Now().Add(-time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	next := boot()
-	if _, err := st.AuthToken(next); err != nil || next == first {
-		t.Fatalf("no recovery token after revoke and expiry: %q %v", next, err)
-	}
-}
-
 // A lost master.key is never silently replaced while sealed data exists.
 func TestMissingKeyWithSealedData(t *testing.T) {
 	dir := t.TempDir()
@@ -110,7 +66,7 @@ func TestMissingKeyWithSealedData(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Run must fail on the key before it reaches Docker
-	err = Run(ctx, Options{DataDir: dir, BaseDomain: "example.test"}, &bytes.Buffer{})
+	err = Run(ctx, Options{DataDir: dir, BaseDomain: "example.test"})
 	if err == nil || !strings.Contains(err.Error(), "master.key missing") || !strings.Contains(err.Error(), "restore it from backup") {
 		t.Fatalf("Run = %v, want a missing master.key error", err)
 	}
@@ -211,7 +167,7 @@ func TestPollFlagMinimum(t *testing.T) {
 	}
 	// serve refuses --github-poll-interval 1s before touching the data dir.
 	dir := filepath.Join(t.TempDir(), "data")
-	err := Run(context.Background(), Options{DataDir: dir, GitHubPoll: true, GitHubPollInterval: time.Second}, &bytes.Buffer{})
+	err := Run(context.Background(), Options{DataDir: dir, GitHubPoll: true, GitHubPollInterval: time.Second})
 	if err == nil || !strings.Contains(err.Error(), "minimum") {
 		t.Fatalf("Run with a 1s poll interval = %v", err)
 	}

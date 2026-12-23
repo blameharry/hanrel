@@ -134,7 +134,7 @@ Picked: 1. Reason: gets both capability sets smooth soonest; speed comes from bu
   - Generated as 32 random bytes. Only SHA-256 hashes are stored.
   - Scoped to a team, optionally to one project, and to a list of actions.
   - Expire after 90 days by default.
-  - The bootstrap token is printed once and never written to disk.
+  - The bootstrap token is created by `hanrel token bootstrap` (run as the database owner), printed once by that command, and never written to disk or to serve's output.
 - **Authorization:** every resource has a `team_id` from day one. Every endpoint checks authorization, not just authentication. Tests prove that cross-team and cross-project access is denied for every resource type. A resource from another team returns 404, so its existence isn't leaked.
 - **Audit log:** an append-only table, enforced by SQLite triggers that reject UPDATE and DELETE. Each entry records who, what, when, and from which IP. It covers logins, deploys, rollbacks, env changes, token create and revoke, and permission changes.
 - **HTTP:**

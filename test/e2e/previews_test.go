@@ -42,11 +42,10 @@ func TestGitHubPreviewFlow(t *testing.T) {
 
 	dir := t.TempDir()
 	var d *deploy.Deployer
-	h, out, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
+	h, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
 		o.GitHubAPI, o.GitCAFile = gh.Client(), ca
 	}, func(x *deploy.Deployer) { d = x })
 	t.Cleanup(func() { _ = stopServe() })
-	h.token = strings.Split(out.String(), "\n")[1]
 	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
 
 	// The repo URL is the fake's, which the link route refuses (it wants
@@ -132,11 +131,10 @@ func TestForkPreviewFlow(t *testing.T) {
 
 	dir := t.TempDir()
 	var d *deploy.Deployer
-	h, out, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
+	h, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
 		o.GitHubAPI, o.GitCAFile = gh.Client(), ca
 	}, func(x *deploy.Deployer) { d = x })
 	t.Cleanup(func() { _ = stopServe() })
-	h.token = strings.Split(out.String(), "\n")[1]
 	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
 	p, err := d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: project, RepoURL: gh.URL + "/acme/" + project + ".git", Branch: "main", Port: 3000})
 	if err != nil {
@@ -237,10 +235,9 @@ func TestTeardownFlow(t *testing.T) {
 	}
 	dir := t.TempDir()
 	var d *deploy.Deployer
-	h, out, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
+	h, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
 		o.GitHubAPI, o.GitCAFile = gh.Client(), ca
 	}, func(x *deploy.Deployer) { d = x })
-	h.token = strings.Split(out.String(), "\n")[1]
 	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
 	p, err := d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: project, RepoURL: gh.URL + "/acme/" + project + ".git", Branch: "main", Port: 3000})
 	if err != nil {
@@ -325,11 +322,10 @@ func TestPollingFlow(t *testing.T) {
 	}
 	dir := t.TempDir()
 	var d *deploy.Deployer
-	h, out, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
+	h, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
 		o.GitHubAPI, o.GitCAFile = gh.Client(), ca
 		o.GitHubPoll, o.GitHubPollInterval = true, 10*time.Second
 	}, func(x *deploy.Deployer) { d = x })
-	h.token = strings.Split(out.String(), "\n")[1]
 	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
 	p, err := d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: project, RepoURL: gh.URL + "/acme/" + project + ".git", Branch: "main", Port: 3000})
 	if err != nil {
