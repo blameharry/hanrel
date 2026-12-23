@@ -61,7 +61,9 @@ jobs:
       - run: |
           GOBIN=/tmp/acme go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3 github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.3
           go test -c -tags acme -o /tmp/acme/acme.test ./internal/proxy
-          sudo env PATH="/tmp/acme:$PATH" /tmp/acme/acme.test -test.v -test.run TestACME
+          # Its own network namespace: now and then something on a runner
+          # holds port 443.
+          sudo env PATH="/tmp/acme:$PATH" unshare --net sh -c 'ip link set lo up && exec /tmp/acme/acme.test -test.v -test.run TestACME'
 
   integration:
     runs-on: ubuntu-24.04

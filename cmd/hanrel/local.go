@@ -40,7 +40,8 @@ func tokenBootstrapCmd(args []string, out, errOut io.Writer) error {
 }
 
 // detectModeCmd prints public when the internet reaches this machine as
-// api.<base-domain> on port 443, else internal, and says why on errOut.
+// api.<base-domain> on port 443, else internal, and says why on errOut. It
+// fails when it cannot tell because it cannot use the port itself.
 func detectModeCmd(args []string, out, errOut io.Writer) error {
 	fs := newFlagSet("detect-mode")
 	base := fs.String("base-domain", "", "")
@@ -56,7 +57,9 @@ func detectModeCmd(args []string, out, errOut io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	mode := "public"
-	if err := proxy.Reachable(ctx, "api."+*base, *email, *ca); err != nil {
+	if err := proxy.Reachable(ctx, "api."+*base, *email, *ca); errors.Is(err, proxy.ErrPort) {
+		return fmt.Errorf("%w (is another web server running, or is this not root?)", err)
+	} else if err != nil {
 		_, _ = fmt.Fprintln(errOut, err)
 		mode = "internal"
 	}
