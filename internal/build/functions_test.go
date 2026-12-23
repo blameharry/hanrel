@@ -134,9 +134,14 @@ func TestFunctionsLabel(t *testing.T) {
 	if err != nil {
 		t.Skip("no node to compare with functions-build.mjs")
 	}
-	out := t.TempDir()
+	// The embedded copy: CI also runs this test's binary away from the source.
+	script, err := templateFS.ReadFile("templates/functions-build.mjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(writeFiles(t, map[string]string{"build.mjs": string(script)}), "build.mjs")
 	// "true" stands for esbuild: only the routes matter here.
-	log, err := exec.Command(node, "templates/functions-build.mjs", dir, out, "true").CombinedOutput() //nolint:gosec // a fixed script on the test's own files
+	log, err := exec.Command(node, path, dir, t.TempDir(), "true").CombinedOutput() //nolint:gosec // a fixed script on the test's own files
 	if err != nil {
 		t.Fatalf("%v: %s", err, log)
 	}
