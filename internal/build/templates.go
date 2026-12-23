@@ -81,6 +81,8 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 	switch {
 	case d.Kind == KindNext:
 		name = "next.Dockerfile.tmpl"
+	case d.Kind == KindFunctions:
+		name = "functions.Dockerfile.tmpl"
 	case d.Kind == KindStatic && !d.Build:
 		// Plain static: no package manager, no node stage.
 		var buf bytes.Buffer
@@ -92,7 +94,7 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 		return nil, fmt.Errorf("no hanrel template for %s", d.Kind)
 	}
 	p, ok := pmPlans[d.PM]
-	if !ok {
+	if !ok && (d.Kind != KindFunctions || d.PM != "") { // api/ alone needs no package.json
 		return nil, fmt.Errorf("%w: package manager %q", validate.ErrInvalid, d.PM)
 	}
 	install := p.install[0]
@@ -116,6 +118,7 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 		"Corepack": p.corepack, "PMEnv": p.env, "Install": install, "Setup": p.setup,
 		"BuildCmd": buildCmd, "Secrets": secretKeys, "Build": d.Build, "Publish": d.Publish, "Nginx": nginxImage,
 		"Bun": d.PM == PMBun, "Alpine": alpineImage, "BunVersion": bunVersion, "BunAMD64": bunSHA256["amd64"], "BunARM64": bunSHA256["arm64"],
+		"EsbuildVersion": esbuildVersion, "EsbuildAMD64": esbuildSHA256["amd64"], "EsbuildARM64": esbuildSHA256["arm64"],
 	})
 	return buf.Bytes(), err
 }

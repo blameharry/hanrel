@@ -5,6 +5,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime/multipart"
@@ -15,6 +16,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,6 +245,7 @@ func cookies(a answer) string {
 
 func TestNextMatrix(t *testing.T) {
 	app := newNextApp(t, "common", "next"+nextVersion(t))
+	app.h.setEnv(t, "HANREL_NEXT_CACHE_MB", "8") // so that a flood can fill it
 	one := app.deploy(t)
 	s := app.live()
 
@@ -300,6 +304,7 @@ func TestNextMatrix(t *testing.T) {
 	})
 
 	t.Run("images", func(t *testing.T) { nextImages(t, s) })
+	t.Run("a visitor cannot empty, flood or poison the cache", func(t *testing.T) { hostileVisitor(t, app, one) })
 
 	// What an open tab holds when the next deploy lands.
 	form := s.get(t, "/action").body
@@ -422,6 +427,122 @@ func nextImages(t *testing.T, s site) {
 	}
 	if a := img(target); a.status < 400 {
 		t.Errorf("the optimizer reached a private address: %d %s", a.status, a.header.Get("Content-Type"))
+	}
+}
+
+// cacheState counts the entries in dep's cache volume and the bytes of its
+// invalidation log.
+func cacheState(t *testing.T, a *nextApp, dep store.Deploy) (entries int, log string) {
+	t.Helper()
+	d, err := a.d.Store.GetDeploy(dep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(strings.Fields(dockerOut(t, "exec", d.ContainerID, "find", "/hanrel-cache/entries", "-type", "f"))),
+		dockerOut(t, "exec", d.ContainerID, "find", "/hanrel-cache/tags", "-type", "f", "-size", "+0", "-printf", "%f %s ")
+}
+
+// hostileVisitor sends what a visitor can choose, and checks that others still
+// get what was cached, and that the cache did not grow or lose anything by it.
+func hostileVisitor(t *testing.T, app *nextApp, dep store.Deploy) {
+	s := app.live()
+	useful := func() map[string]string {
+		return map[string]string{
+			"fetch": s.val(t, "/data", "fetch"), "unstable_cache": s.val(t, "/data", "fn"),
+			"static page": s.val(t, "/path", "path"), "page made on demand": s.val(t, "/legacy/kept", "legacy kept"),
+		}
+	}
+	want := useful()
+	check := func(after string) {
+		t.Helper()
+		for k, v := range useful() {
+			same(t, k+" after "+after, v, want[k])
+		}
+	}
+	time.Sleep(61 * time.Second) // asked for again after probation: these are in use
+	check("a minute")
+	entries, log := cacheState(t, app, dep)
+
+	// Variants of pages that are cached: no new entry, nothing invalidated, and
+	// the next visitor gets the page, not the variant.
+	for _, h := range [][]string{
+		{"x-prerender-revalidate", "x"},
+		{"x-prerender-revalidate", "x", "x-prerender-revalidate-if-generated", "1"},
+		{"x-next-revalidated-tags", "data", "x-next-revalidate-tag-token", "x"},
+		{"RSC", "1"},
+		{"RSC", "1", "Next-Router-Prefetch", "1"},
+		{"RSC", "1", "Next-Router-Prefetch", "1", "Next-Router-Segment-Prefetch", "/_tree"},
+		{"RSC", "1", "Next-Router-State-Tree", "%5B%22%22%5D", "Next-Url", "/other"},
+		{"x-nextjs-data", "1"},
+		{"x-matched-path", "/isr", "x-now-route-matches", "1=other", "x-invoke-path", "/isr"},
+		{"x-middleware-rewrite", "/isr", "x-middleware-prefetch", "1", "x-middleware-subrequest", "middleware"},
+		{"Cookie", "__prerender_bypass=x; __next_preview_data=x"},
+		{"Cache-Control", "no-cache", "Pragma", "no-cache"},
+		{"X-Forwarded-Host", "evil.example", "Accept", "text/x-component"},
+	} {
+		for _, path := range []string{"/path", "/legacy/kept", "/legacy/built"} {
+			s.do(t, "GET", path, nil, h...)
+			s.do(t, "GET", path+"?a=1&_rsc=x&nxtPid=other&__nextLocale=xx&amp=1", nil, h...)
+			s.do(t, "HEAD", path, nil, h...)
+		}
+		for _, path := range []string{"/path", "/legacy/kept"} {
+			if a := s.get(t, path); !strings.HasPrefix(a.header.Get("Content-Type"), "text/html") || !strings.Contains(a.body, "<main>") || strings.Contains(a.body, "evil.example") {
+				t.Errorf("%s after a request with %v: %s %.200s", path, h, a.header.Get("Content-Type"), a.body)
+			}
+		}
+		check(strings.Join(h, " "))
+	}
+	for i := range 50 {
+		s.get(t, fmt.Sprintf("/path?q=%d", i))
+		s.get(t, fmt.Sprintf("/legacy/kept?q=%d", i))
+	}
+	s.do(t, "POST", "/path", strings.NewReader("[]"), "Next-Action", strings.Repeat("a", 40), "Origin", "http://"+host)
+	check("queries and a made up action")
+	// The built page may have been stored by now: one entry, not one per variant.
+	if n, l := cacheState(t, app, dep); n > entries+1 || l != log {
+		t.Errorf("variants left %d entries and the log %q, before %d and %q", n, l, entries, log)
+	}
+
+	flood := func(n int, path func(int) string, h ...string) {
+		t.Helper()
+		var wg sync.WaitGroup
+		var failed atomic.Int32
+		for w := range 16 {
+			wg.Go(func() {
+				for i := w; i < n; i += 16 {
+					req, _ := http.NewRequest("GET", s.base+path(i), nil)
+					req.Host = s.host
+					for j := 0; j+1 < len(h); j += 2 {
+						req.Header.Set(h[j], h[j+1])
+					}
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						failed.Add(1)
+						continue
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != 200 {
+						failed.Add(1)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if f := failed.Load(); f > int32(n/10) { //nolint:gosec // G115: n is a small constant
+			t.Fatalf("%d of %d flood requests failed, so it proves nothing", f, n)
+		}
+	}
+	long := strings.Repeat("x", 6000)
+	flood(1500, func(i int) string { return fmt.Sprintf("/legacy/%d%s", i, long) }, "x-prerender-revalidate", "x")
+	check("1500 new pages that claim to be revalidations")
+	if _, l := cacheState(t, app, dep); l != log {
+		t.Errorf("the flood wrote to the invalidation log: %q, before %q", l, log)
+	}
+	flood(3000, func(i int) string { return fmt.Sprintf("/legacy/flood-%d", i) })
+	check("3000 more new pages")
+	if n, _ := cacheState(t, app, dep); n > 8<<20/4096 {
+		t.Errorf("%d entries, over the bound", n)
 	}
 }
 

@@ -97,6 +97,17 @@ func (s *Server) sameOrigin(r *http.Request) bool {
 	return want != "" && r.Header.Get("Origin") == want
 }
 
+const crossOrigin = "cross-origin request refused"
+
+// foreignPage reports whether a browser says that a page of another origin,
+// a sibling app included, made this request. Reads need this too: a page
+// cannot see the answer, but can tell 200 from 404 and so learn which names
+// exist. Older browsers send no Sec-Fetch-Site and are let through to csrf.
+func foreignPage(r *http.Request) bool {
+	f := r.Header.Get("Sec-Fetch-Site")
+	return f != "" && f != "same-origin" && f != "none"
+}
+
 func safeMethod(m string) bool { return m == http.MethodGet || m == http.MethodHead }
 
 // csrf refuses an unsafe request that did not come from our own pages.
@@ -104,7 +115,7 @@ func (s *Server) csrf(w http.ResponseWriter, r *http.Request) bool {
 	if safeMethod(r.Method) || s.sameOrigin(r) {
 		return true
 	}
-	writeErr(w, http.StatusForbidden, "cross-origin request refused")
+	writeErr(w, http.StatusForbidden, crossOrigin)
 	return false
 }
 

@@ -382,8 +382,8 @@ func (r *Runtime) discard(ctx context.Context, id string) {
 	_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 }
 
-// Inspect returns the container and whether it is running. A missing
-// container is (Container{}, false, nil).
+// Inspect returns the container and whether it is running (a paused one is
+// not). A missing container is (Container{}, false, nil).
 func (r *Runtime) Inspect(ctx context.Context, id string) (Container, bool, error) {
 	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if cerrdefs.IsNotFound(err) {
@@ -403,7 +403,7 @@ func (r *Runtime) Inspect(ctx context.Context, id string) (Container, bool, erro
 			}
 		}
 	}
-	running := ci.State != nil && ci.State.Running && !ci.State.Restarting
+	running := ci.State != nil && ci.State.Running && !ci.State.Restarting && !ci.State.Paused
 	return c, running, nil
 }
 
@@ -427,7 +427,7 @@ func (r *Runtime) exited(ctx context.Context, addr string) bool {
 	return st == nil || !st.Running || st.Restarting || res.Container.RestartCount > 0
 }
 
-// WaitHealthy polls GET http://addr<path> every 100 ms until a healthy
+// WaitHealthy polls GET http://addr<path> every 25 ms until a healthy
 // response arrives: under 400, or under 500 on "/" when path is "". It fails when the timeout passes or the container has exited.
 func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -444,7 +444,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 		// A redirect is already a healthy answer; never follow it off host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	tick := time.NewTicker(100 * time.Millisecond)
+	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)

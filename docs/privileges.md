@@ -169,6 +169,14 @@ would lock serve out), writes only the token's hash and an audit entry, and
 prints the token to its own stdout. `hanrel serve` never prints one, because
 its output goes to journald.
 
+## Sleeping services
+
+Pausing, stopping and waking user containers uses the same Docker socket and
+adds no privilege. A stopped container starts only after the egress policy
+check that every container start passes; a paused one never lost its place
+behind the table. To leave memory for services that do not sleep, serve reads
+`/proc/meminfo`, which every local user can.
+
 ## Service disks and helper containers
 
 A service with a disk mounts one named volume, `hanrel-disk-<service ID>` (or
@@ -188,7 +196,7 @@ like a disk. A Dockerfile that sets the label gets its own service's volume and
 nothing else. Unlike a disk it is shared by the containers of that one slot
 while a deploy overlaps; no other service, preview or project ever mounts it.
 It goes with its preview or service. hanrel's handler in the image keeps it
-under about 650 MB, but like a disk it has no quota: the app's own code can
+under about 650 MB, whatever visitors ask for, but like a disk it has no quota: the app's own code can
 write to it.
 
 The key a Next.js app encrypts server action arguments with is derived from the
@@ -196,7 +204,10 @@ master key (HKDF-SHA256, info `hanrel next action key v1`, then HMAC-SHA256 over
 the service and preview ID), so every service and preview has its own and it
 says nothing about the master key. The build gets it as a BuildKit secret and
 Next.js writes it into the server files of the image, as it does with the key
-it would otherwise make itself. hanrel redacts it from logs.
+it would otherwise make itself. hanrel redacts it from logs, and removes Next's
+copy from the build cache that the branches of a project share. That cache also
+holds Next's draft mode keys (`.previewinfo`, 14 days), so the previews of a
+project's own branches share those; production and forks have other builders.
 
 For each `VOLUME` an image declares, hanrel mounts an empty named volume
 (`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
@@ -509,7 +520,23 @@ code (containers and build steps have their own netns, no `CAP_NET_ADMIN`,
 and no handle on this one), not a compromised hanrel process, which owns the
 namespace and its own systemd drop-ins and could flush the table. Layer 2 is
 root owned and holds even then, but only for the destinations that are never
-opt-in.
+opt-in. It is also the only layer that knows the host's own addresses: without
+it a container can reach whatever listens on a public address of the host,
+and an opted-in project the host's private ones.
+
+**Layer 2 is required at boot, and only checked there.** A drop-in for
+hanrel's user manager, `user@<uid of hanrel>.service` and no other user's,
+runs `require-host-floor` as root first. If the floor is not loaded, the user
+manager does not start, and with it neither rootless Docker nor any
+container; `hanrel.service` needs `hanrel-egress.service` anyway. The journal
+(`journalctl -u user@<uid>`) says what is missing and how to repair it.
+Nothing notices a floor removed later: `hanrel serve` checks Layer 1 before
+every build and container start, but cannot see Layer 2, because listing the
+host's tables takes root. Only root can remove it, and it is back at the next
+boot, or after `systemctl reload hanrel-egress`. The drop-in
+uses `Wants=`, not `Requires=`: systemd would otherwise stop every app
+whenever `nftables.service` restarts. An update installs the drop-in on
+servers that lack it, without restarting anything for it.
 
 **Files** (shipped in `install/egress/`, installed by the installer as root,
 once):
@@ -521,6 +548,8 @@ once):
 | `hanrel-egress.conf` | `~hanrel/.config/systemd/user/docker.service.d/hanrel-egress.conf` | hanrel 0644 |
 | `daemon.json` | `~hanrel/.config/docker/daemon.json` | hanrel 0644 |
 | `host-egress.nft` | `/etc/hanrel/host-egress.nft`, loaded by `hanrel-egress.service` | root:root 0644 |
+| `require-host-floor` | `/usr/local/libexec/hanrel/require-host-floor` | root:root 0755 |
+| `../systemd/hanrel-user-floor.conf` | `/etc/systemd/system/user@<uid>.service.d/hanrel-floor.conf` | root:root 0644 |
 
 What the installer does as root, once: installs the `nftables`,
 `slirp4netns` and `util-linux` (`nsenter`) packages; writes the files above;

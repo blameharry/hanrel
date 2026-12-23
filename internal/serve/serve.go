@@ -54,6 +54,8 @@ type Options struct {
 	// Internal is for a box the internet cannot reach: certificates by
 	// DNS-01 only, and GitHub is polled whatever GitHubPoll says.
 	Internal bool
+	// Version is the release the dashboard shows.
+	Version string
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
 	PreviewDomain string
 	// CA overrides the ACME directory (Let's Encrypt production): tests,
@@ -184,6 +186,7 @@ func Run(ctx context.Context, o Options) error {
 		DataDir:    o.DataDir,
 		DrainDelay: 2 * time.Second,
 		Egress:     egressCheck,
+		Memory:     deploy.MemInfo,
 	}
 	d.PreviewDomain = previewDomain
 	gh := o.GitHubAPI
@@ -249,6 +252,7 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 
+	go d.RunSleep() // WaitDrains ends it and waits
 	cronDone := make(chan struct{})
 	go func() {
 		d.RunCron(ctx)
@@ -373,7 +377,7 @@ func noDNSWarning(o Options) string {
 
 // network describes how o makes the box reachable.
 func network(o Options, previewDomain string, dns bool) api.Network {
-	n := api.Network{Mode: "public", BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, TLS: o.TLS, GitHub: "webhook"}
+	n := api.Network{Mode: "public", BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, TLS: o.TLS, GitHub: "webhook", Version: o.Version}
 	if o.Internal {
 		n.Mode = "internal"
 	}

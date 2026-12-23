@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blameharry/hanrel/internal/domains"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -141,6 +142,43 @@ func TestReleaseDomain(t *testing.T) {
 	}
 }
 
+// Whoever lost their access while hanrel waited for DNS verifies nothing: a
+// removed member, a signed out session and a revoked token alike.
+func TestVerifyDomainChecksCallerAfterLookup(t *testing.T) {
+	for name, lose := range map[string]func(fixture, *testing.T){
+		"removed member": func(f fixture, t *testing.T) { f.sql(t, `DELETE FROM memberships WHERE user_id = 'u_m@example.test'`) },
+		"signed out":     func(f fixture, t *testing.T) { f.sql(t, `DELETE FROM sessions WHERE user_id = 'u_m@example.test'`) },
+		"revoked token":  func(f fixture, t *testing.T) { f.sql(t, `UPDATE tokens SET revoked_at = 1 WHERE id = ?`, f.tokAID) },
+		"nothing":        nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.setupOwner(t)
+			b := f.user(t, "m@example.test", store.DefaultTeam, store.RoleMember)
+			d, err := f.s.Domains.Add(f.a, "www.shop.org", store.ChallengeHTTP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, value := domains.Record(d)
+			f.s.Domains.LookupTXT = func(context.Context, string) ([]string, error) {
+				if lose != nil {
+					lose(f, t)
+				}
+				return []string{value}, nil
+			}
+			var code int
+			if name == "revoked token" {
+				code = f.req(t, "POST", domainsPath+"/www.shop.org/verify", f.tokA, "").Code
+			} else {
+				code = b.do(t, "POST", domainsPath+"/www.shop.org/verify", "").Code
+			}
+			if want := lose == nil; (code == 200) != want || (!want && code != 403) || f.d.Router.Has("www.shop.org") != want {
+				t.Fatalf("%d, routed %t", code, f.d.Router.Has("www.shop.org"))
+			}
+		})
+	}
+}
+
 func TestNetworkAPI(t *testing.T) {
 	f := setup(t)
 	f.s.Network = Network{Mode: "internal", BaseDomain: "example.test", GitHub: "poll"}
@@ -156,5 +194,19 @@ func TestNetworkAPI(t *testing.T) {
 	}
 	if w := f.req(t, "GET", "/api/network", "", ""); w.Code != 401 {
 		t.Fatalf("without a token: %d", w.Code)
+	}
+	// Any signed in user sees the version. A token never does.
+	f.s.Network.Version = "v1.2.3"
+	f.setupOwner(t)
+	for _, role := range []string{store.RoleOwner, store.RoleMember} {
+		b := f.user(t, "net-"+role+"@example.test", f.teamB, role)
+		if w := b.want(t, 200, "GET", "/api/network", ""); !strings.Contains(w.Body.String(), `"version":"v1.2.3"`) {
+			t.Errorf("%s: %s", role, w.Body)
+		}
+	}
+	for _, tok := range []string{f.tokA, f.tokB, none, ""} {
+		if w := f.req(t, "GET", "/api/network", tok, ""); strings.Contains(w.Body.String(), "v1.2.3") {
+			t.Errorf("a token or nobody sees the version: %s", w.Body)
+		}
 	}
 }

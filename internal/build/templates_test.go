@@ -128,8 +128,8 @@ func TestNextTemplateRender(t *testing.T) {
 				t.Errorf("the image does not ask for the cache volume:\n%s", last)
 			}
 			// A new env must draw a new build id, and no build may see the
-			// fetch data of an earlier one.
-			if strings.Index(df, "ARG HANREL_SECRETS_HASH") > strings.Index(df, "RUN node /hanrel/wrap-next.mjs /app\n") || !strings.Contains(build, "rm -rf .next/cache/fetch-cache && ") {
+			// fetch data of an earlier one, nor leave its action key behind.
+			if strings.Index(df, "ARG HANREL_SECRETS_HASH") > strings.Index(df, "RUN node /hanrel/wrap-next.mjs /app\n") || !regexp.MustCompile(`rm -rf \.next/cache/fetch-cache \.next/cache/\.rscinfo && .* && rm -f \.next/cache/\.rscinfo$`).MatchString(build) {
 				t.Errorf("build id or fetch cache handling:\n%s", df)
 			}
 			if !strings.Contains(last, "\nUSER node\n") || strings.Contains(last, "ARG ") || strings.Contains(last, "secret") {
@@ -322,7 +322,7 @@ func TestStaticTemplateRender(t *testing.T) {
 			if install == "" || strings.Contains(install, "type=secret") {
 				t.Errorf("install RUN missing or has a secret mount: %q", install)
 			}
-			if !strings.Contains(df, "hanrel: no out, dist or build directory after the build") {
+			if !strings.Contains(df, "hanrel: no out, dist or build directory with an index.html after the build") {
 				t.Error("no output dir check")
 			}
 			finalFrom(t, df)

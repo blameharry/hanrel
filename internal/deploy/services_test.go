@@ -703,6 +703,7 @@ func TestDeleteServiceFreesPreviewHosts(t *testing.T) {
 // previews, however slow, hold up nothing: not even a deploy to themselves.
 func TestRestoreProductionFirst(t *testing.T) {
 	e := setup(t)
+	e.productionSleeps(t, store.SleepOff) // previews that sleep are not restored at all (TestSleepingPreviewWakesBeforeItsTurn)
 	var stale []store.Deploy
 	for i := range restoreParallel + 1 { // enough to fill every restore place
 		stale = append(stale, e.previewStack(t, "b"+string(rune('a'+i)), "a")...)
