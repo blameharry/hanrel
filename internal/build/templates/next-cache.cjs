@@ -274,35 +274,53 @@ class Store {
     if (kept) return kept.data;
     const e = await this.read("new", ns, key);
     if (!e) return null;
-    if (Date.now() - e.born >= this.probation) {
-      const to = this.file("kept", ns, key);
-      await fs.promises
-        .mkdir(path.dirname(to), { recursive: true })
-        .then(() => fs.promises.rename(this.file("new", ns, key), to))
-        .catch((err) => err.code === "ENOENT" || warn("keep", err)); // another reader was first
-    }
+    if (Date.now() - e.born >= this.probation && (await this.keep(e))) await this.forget("new", e);
     return e.data;
   }
 
   async set(ns, key, data) {
-    let seg = "new";
-    let born = Date.now();
-    if (fs.existsSync(this.file("kept", ns, key))) seg = "kept";
+    const e = { ns, key, born: Date.now(), data };
+    if (await this.isKept(ns, key)) {
+      await this.keep(e);
+      return;
+    }
     // Made again because someone asked for it again.
-    else born = (await this.read("new", ns, key))?.born ?? born;
-    const file = this.file(seg, ns, key);
+    e.born = (await this.read("new", ns, key))?.born ?? e.born;
+    await this.write("new", e);
+  }
+
+  async isKept(ns, key) {
+    return fs.existsSync(this.file("kept", ns, key));
+  }
+
+  // keep stores an entry that passed probation, and reports whether it did.
+  keep(e) {
+    return this.write("kept", e);
+  }
+
+  async forget(seg, e) {
+    await fs.promises.rm(this.file(seg, e.ns, e.key), { force: true }).catch((err) => warn("remove", err));
+  }
+
+  async write(seg, e) {
+    const file = this.file(seg, e.ns, e.key);
     const tmp = `${file}.${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`;
     try {
-      const buf = v8.serialize({ ns, key, born, data });
-      if (buf.length > this.maxBytes / 32) return await fs.promises.rm(file, { force: true });
+      const buf = v8.serialize(e);
+      if (buf.length > this.maxBytes / 32) {
+        await fs.promises.rm(file, { force: true });
+        return false;
+      }
       await fs.promises.mkdir(path.dirname(file), { recursive: true });
       await fs.promises.writeFile(tmp, buf);
       await fs.promises.rename(tmp, file);
       this.written += Math.max(buf.length, 4096);
       if (this.written > this.maxBytes / 20) await this.sweep();
+      return true;
     } catch (err) {
       warn("write", err);
       await fs.promises.rm(tmp, { force: true }).catch(() => {});
+      return false;
     }
   }
 
@@ -327,12 +345,11 @@ class Store {
 // x-prerender-revalidate header of its own res.revalidate() requests.
 let secret;
 function revalidateSecret(serverDistDir) {
-  if (secret === undefined) {
+  if (secret === undefined && serverDistDir) { // Next 16 also makes a handler for proxy.js, without one
     try {
       secret = JSON.parse(fs.readFileSync(path.join(serverDistDir, "..", "prerender-manifest.json"), "utf8")).preview.previewModeId;
     } catch (err) {
       warn("no revalidation secret", err);
-      secret = null;
     }
   }
   return secret;
@@ -355,7 +372,7 @@ function incrementalCache({ store, tags, build, NextCache }) {
   return class HanrelIncrementalCache {
     constructor(ctx) {
       this.next = NextCache && new NextCache({ ...ctx, flushToDisk: false });
-      this.onDemand = isRevalidation(ctx._requestHeaders, ctx._requestHeaders && revalidateSecret(ctx.serverDistDir));
+      this.onDemand = ctx._requestHeaders?.["x-prerender-revalidate"] !== undefined && isRevalidation(ctx._requestHeaders, revalidateSecret(ctx.serverDistDir));
     }
 
     async get(key, ctx = {}) {
@@ -457,6 +474,22 @@ function useCache({ store, tags, build }) {
   };
 }
 
+// openStore uses the project's Redis for the entries when hanrel passes one. The
+// invalidations stay in root: every container of the service has it, and they
+// must not be lost when Redis is.
+function openStore(root, opts) {
+  const url = process.env.HANREL_NEXT_REDIS;
+  if (/^redis:\/\//.test(url ?? "")) {
+    try {
+      const { Redis, RedisStore } = require("./next-redis.cjs");
+      return new RedisStore(root, opts, new Redis(url), new URL(url).hash.slice(1), warn);
+    } catch (err) {
+      warn("Redis, using files", err);
+    }
+  }
+  return new Store(root, opts);
+}
+
 // open returns the store in root, or null when there is none to use.
 function open(root) {
   if (!root) return null; // next build, and images run outside hanrel
@@ -468,7 +501,8 @@ function open(root) {
     } catch {}
     const onChange = (tag, { stale, expired }) => manifest?.set(tag, { stale, expired });
     const mb = Number(process.env.HANREL_NEXT_CACHE_MB); // for tests, and a box short of disk
-    return { store: new Store(root, mb >= 1 ? { maxBytes: mb * MB } : {}), tags: new Tags(path.join(root, "tags"), { onChange }), build: require("./build.cjs").id };
+    const opts = mb >= 1 ? { maxBytes: mb * MB } : {};
+    return { store: openStore(root, opts), tags: new Tags(path.join(root, "tags"), { onChange }), build: require("./build.cjs").id };
   } catch (err) {
     warn("not usable, using Next's own cache", err);
     return null;
