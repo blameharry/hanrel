@@ -135,6 +135,21 @@ func (s *Server) verifyDomain(w http.ResponseWriter, r *http.Request, tok store.
 	writeJSON(w, http.StatusOK, viewDomain(d))
 }
 
+// domainStatus looks at the domain's DNS records and certificate now. It
+// changes nothing, so unlike verify it is not audited and can be repeated.
+func (s *Server) domainStatus(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.domainProject(w, r, tok)
+	if !ok {
+		return
+	}
+	st, err := s.Domains.Check(r.Context(), p, domainHost(r.PathValue("host")))
+	if err != nil {
+		s.domainErr(w, "domain status", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
 func (s *Server) removeDomain(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, ok := s.domainProject(w, r, tok)
 	if !ok {

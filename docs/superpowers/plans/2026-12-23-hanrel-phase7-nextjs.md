@@ -29,6 +29,8 @@ A page missing from the store falls back to the one prerendered in the image, un
 
 **Store:** one volume per service and per preview, mounted at `/hanrel-cache`, shared only by the containers of that slot. An entry is one file, written aside and renamed. Invalidations are appended to numbered log files, so two containers never rewrite each other's; a new file starts with everything still known, so nothing is forgotten unless more than 1 MB of different tags is live. Entries are bounded at 512 MB. Every error is a miss, never a failed request.
 
+**Everything on disk is bounded, per service:** entries 512 MB, invalidations 6 MB, browser files of earlier builds 128 MB, all in the volume; pictures 256 MB in the container, by `images.maximumDiskCacheSize` where the installed Next has it (it would take half of the free disk) and by `next-start.cjs` where not. Without a usable volume Next caches in memory only (50 MB), since its own files are never deleted.
+
 **Hostile visitors** (added after the first review). A visitor chooses paths, queries, headers and cookies. So: a request is `res.revalidate()` only with the build's own `previewModeId`, compared in constant time; tags hanrel makes from a path are hashed; a new entry is on probation in a quarter of the room and is kept only once it is asked for again a minute after it was made; pictures have a cap of their own, which Next 14 lacks. What is left: a flood that asks for every made up path twice, a minute apart, costs the app a render and two requests for each 4 KB it displaces, and displaces what nobody asked for in that time.
 
 ## Decisions and their cost if wrong

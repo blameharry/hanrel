@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const wrap = join(import.meta.dirname, "wrap-next.mjs");
@@ -15,7 +15,10 @@ async function load(files, next = "16.5.3") {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "wrap-next-")));
   mkdirSync(join(dir, "node_modules/next"), { recursive: true });
   writeFileSync(join(dir, "node_modules/next/package.json"), JSON.stringify({ version: next }));
-  for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), body);
+  for (const [name, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), body);
+  }
   execFileSync(process.execPath, [wrap, dir], { cwd: dir });
   const name = existsSync(join(dir, "next.config.ts")) ? "next.config.ts" : "next.config.mjs";
   const mod = await import(pathToFileURL(join(dir, name)).href);
@@ -71,6 +74,24 @@ test("Next 15 has cacheHandlers under experimental, for apps that use them", asy
   assert.deepEqual(await load({}, "15.5.31"), rest);
   const cfg = await load({ "next.config.mjs": 'export default { experimental: { useCache: true, cacheHandlers: { remote: "/r.js" } } };' }, "15.5.31");
   assert.deepEqual(cfg, { ...rest, experimental: { useCache: true, cacheHandlers: { default: uc, remote: "/r.js" } } });
+});
+
+test("a limit for stored pictures, where Next has one and the app has not", async () => {
+  // The option is known by the installed Next, not by its version.
+  const next = { "node_modules/next/dist/shared/lib/image-config.js": "exports.imageConfigDefault = { maximumDiskCacheSize: undefined };" };
+  assert.deepEqual((await load(next, "15.5.31")).images, { maximumDiskCacheSize: 256 << 20 });
+  const own = { "next.config.mjs": 'export default { images: { maximumDiskCacheSize: 5, formats: ["image/webp"] } };' };
+  assert.deepEqual((await load({ ...next, ...own })).images, { maximumDiskCacheSize: 5, formats: ["image/webp"] });
+  assert.equal((await load({}, "15.0.0")).images, undefined);
+});
+
+test("no redirects for pictures once private addresses are allowed", async () => {
+  const next = { "node_modules/next/dist/shared/lib/image-config.js": "exports.imageConfigDefault = { maximumRedirects: 3 };" };
+  const images = async (cfg, files = next) => (await load({ ...files, "next.config.mjs": `export default { images: ${JSON.stringify(cfg)} };` })).images;
+  assert.deepEqual(await images({ dangerouslyAllowLocalIP: true }), { dangerouslyAllowLocalIP: true, maximumRedirects: 0 });
+  assert.deepEqual(await images({ dangerouslyAllowLocalIP: true, maximumRedirects: 2 }), { dangerouslyAllowLocalIP: true, maximumRedirects: 2 });
+  assert.equal((await images({ formats: ["image/webp"] })).maximumRedirects, undefined); // Next checks every hop
+  assert.equal((await images({ dangerouslyAllowLocalIP: true }, {})).maximumRedirects, undefined); // unknown to this Next
 });
 
 test("Next 14 has no cacheHandlers", async () => {

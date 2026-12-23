@@ -1,10 +1,10 @@
 import { expect, test } from 'vitest'
-import { ago, commitUrl, duration, parseEnv, plain, projectName, spans } from './format.ts'
+import { ago, commitUrl, duration, joinArgv, parseArgv, parseEnv, plain, projectName, scheduleWords, seconds, spans, when } from './format.ts'
 import { nextPage } from './pages/auth.tsx'
 import type { Deploy, Project } from './types.ts'
 import { marks } from './ui.tsx'
 
-const deploy = (o: Partial<Deploy>): Deploy => ({ id: 'd', projectId: 'p', serviceId: 's', ref: 'main', commit: '', status: 'live', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: null, finishedAt: null, previewId: '', url: '', canRollback: false, ...o })
+const deploy = (o: Partial<Deploy>): Deploy => ({ id: 'd', projectId: 'p', serviceId: 's', ref: 'main', commit: '', status: 'live', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: null, finishedAt: null, previewId: '', url: '', canRollback: false, config: {} as Deploy['config'], ...o })
 const at = (s: number) => new Date(Date.parse('2026-12-23T10:00:00Z') + s * 1000).toISOString()
 
 test('spans', () => {
@@ -72,4 +72,33 @@ test('terminal colors are stripped from logs', () => expect(plain('\x1b[32mok\x1
 test('signing in never leads off the dashboard', () => {
   for (const bad of ['https://evil.test', '//evil.test', '/\\evil.test', 'javascript:alert(1)', '']) expect(nextPage(`?next=${encodeURIComponent(bad)}`)).toBe('/')
   expect(nextPage('?next=%2Fprojects%2Fweb')).toBe('/projects/web')
+})
+
+test('parseArgv splits like a shell and does nothing else of one', () => {
+  expect(parseArgv(String.raw`node server.js --name 'two words' "a \"b\" \\ $HOME" x\ y ''`)).toEqual(['node', 'server.js', '--name', 'two words', 'a "b" \\ $HOME', 'x y', ''])
+  expect(parseArgv('  ')).toEqual([])
+  expect(parseArgv('a && b')).toEqual(['a', '&&', 'b'])
+  for (const open of ["sh -c 'x", 'say "x', `'a" `]) expect(parseArgv(open)).toBeNull()
+})
+
+test('joinArgv writes what parseArgv reads back', () => {
+  for (const argv of [[], ['node', 'server.js'], ['sh', '-c', `echo "it's $HOME" && ls \\ *`], ['', ' ', "'", '"', '\\', 'a\nb', 'é', '--x=y']]) expect(parseArgv(joinArgv(argv))).toEqual(argv)
+})
+
+test('scheduleWords', () => {
+  for (const [expr, words] of [
+    ['0 6 * * *', 'Every day at 06:00 UTC'], ['* * * * *', 'Every minute'], ['*/15 * * * *', 'Every 15 minutes'], ['0 * * * *', 'Every hour'], ['5 * * * *', 'Every hour, at 5 past'],
+    ['0 */6 * * *', 'Every 6 hours'], ['30 6 * * 1', 'Every Monday at 06:30 UTC'], ['0 0 * * 7', 'Every Sunday at 00:00 UTC'], ['0 9 * * 1-5', 'Monday to Friday at 09:00 UTC'],
+    ['0 6 1 * *', 'The 1st of each month at 06:00 UTC'], ['0 6 12 * *', 'The 12th of each month at 06:00 UTC'], ['0 6 23 * *', 'The 23rd of each month at 06:00 UTC'],
+    // Not what they look like, or not common: no words.
+    ['*/7 * * * *', null], ['0 */5 * * *', null], ['0 6 1 * 1', null], ['0 6 1 1 *', null], ['0 6,18 * * *', null], ['99 6 * * *', null], ['0 6 * *', null], ['0 6 * * * *', null], ['', null],
+  ] as const) expect(scheduleWords(expr), expr).toBe(words)
+})
+
+test('seconds', () => {
+  expect([1, 30, 90, 120, 3600, 5400, 86400].map(seconds)).toEqual(['1 second', '30 seconds', '90 seconds', '2 minutes', '1 hour', '90 minutes', '24 hours'])
+})
+
+test('when names the time zone', () => {
+  expect(when('2026-12-23T06:00:00Z')).toMatch(/(UTC|GMT|[A-Z]{3,4})([+-][\d:]+)?$/)
 })

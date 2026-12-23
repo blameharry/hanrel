@@ -63,9 +63,20 @@ function keepStatic(own, kept, id, { keep = KEEP, maxBytes = MAX_BYTES } = {}) {
   }
 }
 
+// nextBoundsImages reports whether the app's Next has a limit for the pictures
+// next/image stores (next-config.cjs sets one if the app does not).
+function nextBoundsImages(app) {
+  try {
+    const { config } = JSON.parse(fs.readFileSync(path.join(app, ".next", "required-server-files.json"), "utf8"));
+    return typeof config.images.maximumDiskCacheSize === "number";
+  } catch {
+    return false;
+  }
+}
+
 // boundImages keeps the pictures next/image stores in the container under
-// maxBytes: a visitor picks the width, the quality and, for a local picture, any
-// query, and Next 14 never deletes one.
+// maxBytes, where Next does not: a visitor picks the width, the quality and, for
+// a local picture, any query, and Next 14 never deletes one.
 function boundImages(dir, maxBytes = 256 << 20, every = 60_000) {
   const { trim } = require("./next-cache.cjs");
   let busy = false;
@@ -77,7 +88,7 @@ function boundImages(dir, maxBytes = 256 << 20, every = 60_000) {
   }, every).unref();
 }
 
-module.exports = { keepStatic, boundImages };
+module.exports = { keepStatic, boundImages, nextBoundsImages };
 
 if (require.main === module) {
   const app = path.dirname(__dirname);
@@ -89,7 +100,7 @@ if (require.main === module) {
       console.warn(`hanrel: files of earlier builds are not served: ${err.message}`);
     }
   }
-  boundImages(path.join(app, ".next", "cache", "images"));
+  if (!nextBoundsImages(app)) boundImages(path.join(app, ".next", "cache", "images"));
   try {
     process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY ||= fs.readFileSync(path.join(__dirname, "action-key"), "utf8");
   } catch {} // Next 15 and later have it in the build

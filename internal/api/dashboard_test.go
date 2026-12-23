@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
@@ -313,5 +314,42 @@ func TestPreviewDeployURLs(t *testing.T) {
 		if !ok || !strings.HasSuffix(host, ".preview.test") || !f.d.Router.Has(host) {
 			t.Errorf("%s shows %q, which is not served", name, v.URL)
 		}
+	}
+}
+
+// The next run follows the schedule that is live, not one saved but not
+// deployed yet.
+func TestOverviewNextRun(t *testing.T) {
+	f := setup(t)
+	next := func() (out map[string]*time.Time) {
+		var ps []struct {
+			Services []struct {
+				Name    string
+				NextRun *time.Time
+			}
+		}
+		if w := f.req(t, "GET", "/api/overview", f.tokA, ""); json.Unmarshal(w.Body.Bytes(), &ps) != nil {
+			t.Fatal(w.Body)
+		}
+		out = map[string]*time.Time{}
+		for _, s := range ps[0].Services {
+			out[s.Name] = s.NextRun
+		}
+		return out
+	}
+	svc, _ := mkCron(t, f, f.a) // 0 6 * * *
+	if w := f.req(t, "PATCH", "/api/projects/alpha/services/digest", f.tokA, `{"schedule":"30 7 * * *"}`); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	if _, err := f.st.CreateService(store.Service{ProjectID: f.a.ID, Name: "idle", Type: store.TypeCron, Config: svc.Config}); err != nil {
+		t.Fatal(err)
+	}
+	got := next()
+	at := got["digest"]
+	if at == nil || at.Hour() != 6 || at.Minute() != 0 || !at.After(time.Now()) || time.Until(*at) > 24*time.Hour {
+		t.Fatalf("digest: %v", at)
+	}
+	if got["web"] != nil || got["idle"] != nil {
+		t.Fatalf("a web service and one that is not deployed: %v", got)
 	}
 }

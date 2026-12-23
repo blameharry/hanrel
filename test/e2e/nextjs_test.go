@@ -409,6 +409,17 @@ func nextImages(t *testing.T, s site) {
 	if a := img("https://raw.githubusercontent.com/other/x.png"); a.status != 400 {
 		t.Errorf("a path remotePatterns does not allow: %d, want 400", a.status)
 	}
+	// remotePatterns refuses this address, but not a redirect to it. Next 14 and
+	// 15 follow one and have no option against it, which the README says; on 16
+	// hanrel turns redirects off when the app allows private addresses.
+	inside := "http://127.0.0.1:3000/pic.png"
+	if a := img(inside); a.status != 400 {
+		t.Errorf("a refused address: %d, want 400", a.status)
+	}
+	hop := img("http://127.0.0.1:3000/api/hop?to=" + url.QueryEscape(inside))
+	if followed := hop.status == 200; followed != (nextVersion(t) != "16") {
+		t.Errorf("a redirect to a refused address on Next %s: %d %.200s", nextVersion(t), hop.status, hop.body)
+	}
 	private := os.Getenv("EGRESS_NONHOST_IP")
 	if private == "" {
 		if os.Getenv("GITHUB_ACTIONS") == "true" {
@@ -498,8 +509,13 @@ func hostileVisitor(t *testing.T, app *nextApp, dep store.Deploy) {
 	}
 	s.do(t, "POST", "/path", strings.NewReader("[]"), "Next-Action", strings.Repeat("a", 40), "Origin", "http://"+host)
 	check("queries and a made up action")
-	// The built page may have been stored by now: one entry, not one per variant.
-	if n, l := cacheState(t, app, dep); n > entries+1 || l != log {
+	// Next 14 keeps a second copy of a page for ?amp=1, one and no more. The rest
+	// adds at most the built page, which may have been stored by now.
+	more := 1
+	if nextVersion(t) == "14" {
+		more = 3
+	}
+	if n, l := cacheState(t, app, dep); n > entries+more || l != log {
 		t.Errorf("variants left %d entries and the log %q, before %d and %q", n, l, entries, log)
 	}
 
@@ -541,6 +557,7 @@ func hostileVisitor(t *testing.T, app *nextApp, dep store.Deploy) {
 	}
 	flood(3000, func(i int) string { return fmt.Sprintf("/legacy/flood-%d", i) })
 	check("3000 more new pages")
+	time.Sleep(2 * time.Second) // the last trim
 	if n, _ := cacheState(t, app, dep); n > 8<<20/4096 {
 		t.Errorf("%d entries, over the bound", n)
 	}

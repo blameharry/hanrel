@@ -6,6 +6,8 @@ export default {
     remotePatterns: [
       { protocol: "https", hostname: "raw.githubusercontent.com", pathname: "/nodejs/**" },
       { protocol: "http", hostname: "10.214.0.2" },
+      // A host of the app's choice that redirects to where the visitor says.
+      { protocol: "http", hostname: "127.0.0.1", port: "3000", pathname: "/api/hop" },
     ],
   },
 };
