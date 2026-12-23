@@ -43,8 +43,8 @@ gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
 limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others
 (a container always has all three limits). A service's command is an argument
 list passed to the Docker API as the entrypoint, never a shell string. The
-only mount a user container can have is its own service's disk (see Service
-disks and helper containers). `crun` is used when the daemon has
+only mounts a user container can have are its own service's disk and empty
+volumes for its image's `VOLUME`s (see Service disks and helper containers). `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
 `.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
@@ -107,11 +107,19 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   It is created only while the database holds no sealed values; if it goes
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
-- `logs/` (0700): build logs (0600), with known secret values redacted
+- `logs/` (0700): build and cron run logs (0600), with known secret values redacted
 - `backups/` (0700): database backups (0600). Not encrypted, so that they restore
   without the master key; they hold whatever the apps store
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
   (0644, no secrets) and buildx's builder list
+
+Whoever can write this directory is the box's admin: `hanrel token bootstrap
+--data DIR` creates an admin token in the database directly, for the first
+login and for when every token has expired. It needs no privilege beyond
+owning the database (it refuses any other user, root included, whose WAL files
+would lock serve out), writes only the token's hash and an audit entry, and
+prints the token to its own stdout. `hanrel serve` never prints one, because
+its output goes to journald.
 
 ## Service disks and helper containers
 
@@ -122,15 +130,26 @@ mount or remove a volume without that label. The mount path must be absolute
 and clean, and may not be `/` or under `/proc`, `/sys` or `/dev`. No host path
 is ever mounted into a user container. The volume's root is world writable
 inside it, so an image can run as any user; only its own service mounts it.
+Before a container starts with a disk, hanrel asks Docker whether any other
+container that runs or may restart mounts it, and refuses to start if so.
+
+For each `VOLUME` an image declares, hanrel mounts an empty named volume
+(`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
+anonymous one: Docker's copy of the image's files into it fails in rootless
+mode. It is removed with its container, or at the next start of `serve`.
 
 hanrel runs two short lived helper containers of its own, from an alpine image
-pinned by digest (`runtime.HelperImage`): one makes a new disk writable (no
+pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
 network), and one checks the health of a private service from inside the
 project network, so its port is never published on the host. Both have
 `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a read-only
 rootfs and limits of half a CPU, 64 MiB and 32 PIDs, get no env, and are
 removed as soon as they are done. The probe runs as uid 65534. Commands are
 argument lists, never a shell string.
+
+A cron run is a user container like any other (same hardening, limits,
+network and egress policy), except that Docker never restarts it. Its output
+is redacted before it is written to `logs/<run ID>.run.log` (0600).
 
 ## Managed databases
 
@@ -198,6 +217,15 @@ public repos. hanrel redacts the token and its base64 form from the build log
 and from a failed deploy's error. Deploys from GitHub fetch the commit by SHA,
 and the build fails before anything is built if the fetched HEAD is not that
 commit.
+
+Before a push or a release is built, hanrel reads `hanrel.yaml` from its
+commit the same way: the same URL checks, address pin, token handling and
+refused redirects, in a fresh 0700 directory under `builds/` that is removed
+right after. It asks for the commit's tree and that one file only
+(`--filter=blob:none`), refuses anything but a regular file of at most 256 KiB,
+and parses it strictly. A fork's file is never read. The file can only set what
+the API can set, within the same limits: it cannot add a privilege, a
+capability, a host path or a network.
 
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
@@ -489,8 +517,8 @@ is the Layer 1 limit above.
   BuildKit garbage collection (`defaultKeepStorage` 20GB), the containerd
   image store and the crun runtime. It sets `"default-address-pools":
   [{"base": "172.18.0.0/15", "size": 24}]`: every project has a bridge and
-  every project with previews a second one, and Docker's default pools run
-  out at about 30 networks. That is 512 `/24`s inside `172.16.0.0/12`,
+  every running preview one of its own, and Docker's default pools run out
+  at about 30 networks. That is 512 `/24`s inside `172.16.0.0/12`,
   which `@private4` already covers, so the table needs no change.
 
 - **`hanrel-egress.conf`** also sets
@@ -545,9 +573,10 @@ to a private database): the next packet a container sends on one is
 refused, TCP with a reset. If that sync fails the API says the setting is saved but not applied,
 and it applies at the next successful sync.
 
-**Previews never get private egress.** A project's preview containers run
-on its own preview bridge, `hanrel-<name>_pv`, never on the production
-network `hanrel-<name>`. The sync only ever adds production networks to
+**Previews never get private egress.** The containers of
+each preview run on a bridge of their own, `hanrel-<name>_pv_<preview id>`,
+never on the production network `hanrel-<name>` or another preview's. It is
+removed with the preview's last container. The sync only ever adds production networks to
 `@optin`, and the `_` keeps a preview network name from equalling any
 project's production network (project names have no `_`), so preview
 containers always get the default deny for private ranges, whatever the
@@ -651,7 +680,8 @@ credentials.
   `X-Hub-Signature-256` (HMAC-SHA256 with the webhook secret, compared with
   `hmac.Equal`), unsigned or SHA-1 only deliveries refused, the App id in
   `X-GitHub-Hook-Installation-Target-ID` checked, bodies capped at 5 MiB and
-  read within 30 s, delivery ids deduplicated (kept 30 days). Failed
+  read within 30 s, at most 8 bodies over 64 KiB held at once (more get
+  503), delivery ids deduplicated (kept 30 days). Failed
   signatures count against the per-IP auth limiter, which only ever refuses
   further failed signatures: GitHub sends every customer's webhooks from
   shared IPs, so a validly signed delivery is never rate limited. A pushed

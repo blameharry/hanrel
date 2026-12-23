@@ -2,7 +2,8 @@
 // container it starts is hardened: all capabilities dropped (with a small
 // allowlist that can be added back), no-new-privileges, the daemon's default
 // seccomp profile, CPU, memory and PID limits, a bridge network, no mounts
-// but its service's own named volume, and a port published on loopback only. The
+// but its service's own named volume and scratch volumes for the image's
+// VOLUMEs, and a port published on loopback only. The
 // per-team BuildKit containers (builder.go) are the one documented exception.
 package runtime
 
@@ -142,6 +143,28 @@ func (r *Runtime) EnsureNetwork(ctx context.Context, name string) error {
 	return nil
 }
 
+// RemoveNetwork removes a bridge network hanrel made once no container is on
+// it; one still in use, or missing, is left alone without an error.
+func (r *Runtime) RemoveNetwork(ctx context.Context, name string) error {
+	res, err := r.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect network %s: %w", name, err)
+	}
+	if res.Network.Labels["hanrel"] != "1" {
+		return fmt.Errorf("refusing to remove network %s: it lacks the label hanrel=1", name)
+	}
+	if len(res.Network.Containers) > 0 {
+		return nil
+	}
+	if _, err := r.cli.NetworkRemove(ctx, name, client.NetworkRemoveOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("remove network %s: %w", name, err)
+	}
+	return nil
+}
+
 // BridgeName returns the host interface of a bridge network: br- and the
 // first 12 hex of its ID (hanrel never sets a custom bridge name). A missing
 // network returns Docker's not found error.
@@ -168,13 +191,14 @@ func (r *Runtime) checkBridge(ctx context.Context, name string) error {
 	return nil
 }
 
-// Run creates and starts a hardened container. If the container dies before
-// its port can be read, Run removes it and returns an error. Run never leaves
-// a container behind on any error path.
-func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
+// userContainer checks s and returns the hardened config every user container
+// gets, long running or one shot, with no published port. It creates the
+// volume s names if it is missing, and a scratch volume for each of the
+// image's VOLUMEs, which the caller drops (dropScratch) with the container.
+func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Config, *container.HostConfig, *network.NetworkingConfig, error) {
 	for _, c := range s.CapAdd {
 		if !slices.Contains(allowedCaps, c) {
-			return Container{}, fmt.Errorf("capability %q is not allowed", c)
+			return nil, nil, nil, fmt.Errorf("capability %q is not allowed", c)
 		}
 	}
 	lim := DefaultLimits
@@ -182,14 +206,14 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 		lim = *s.Limits
 	}
 	if lim.NanoCPUs <= 0 || lim.MemoryBytes <= 0 || lim.PIDs <= 0 {
-		return Container{}, errors.New("limits must all be positive")
+		return nil, nil, nil, errors.New("limits must all be positive")
 	}
 	if s.Port < 0 || s.Port > 65535 {
-		return Container{}, fmt.Errorf("port %d out of range", s.Port)
+		return nil, nil, nil, fmt.Errorf("port %d out of range", s.Port)
 	}
 	if s.Volume != nil {
 		if err := validate.MountPath(s.Volume.Path); err != nil {
-			return Container{}, err
+			return nil, nil, nil, err
 		}
 	}
 	netName := s.Network
@@ -198,12 +222,20 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 	}
 	// Refuses host, none and container:<id> modes: only bridge networks pass.
 	if err := r.checkBridge(ctx, netName); err != nil {
-		return Container{}, fmt.Errorf("network: %w", err)
+		return nil, nil, nil, fmt.Errorf("network: %w", err)
 	}
 	if s.Volume != nil {
-		if err := r.ensureVolume(ctx, s.Volume.Name); err != nil {
-			return Container{}, err
+		if err := r.volumeFree(ctx, s.Volume.Name); err != nil {
+			return nil, nil, nil, err
 		}
+		if err := r.ensureVolume(ctx, s.Volume.Name, nil); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	scratch, err := r.scratchVolumes(ctx, s.Name, s.Image, s.Volume)
+	if err != nil {
+		r.dropScratch(ctx, s.Name, scratch)
+		return nil, nil, nil, err
 	}
 
 	labels := map[string]string{}
@@ -242,13 +274,29 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 		// NoCopy: a disk starts empty, whatever the image has at that path.
 		hc.Mounts = []mount.Mount{{Type: mount.TypeVolume, Source: s.Volume.Name, Target: s.Volume.Path, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}}
 	}
+	hc.Mounts = append(hc.Mounts, scratch...)
 	var nc *network.NetworkingConfig
 	if len(s.Aliases) > 0 {
 		nc = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{netName: {Aliases: s.Aliases}}}
 	}
+	return cfg, hc, nc, nil
+}
+
+// Run creates and starts a hardened container. If the container dies before
+// its port can be read, Run removes it and returns an error. Run never leaves
+// a container behind on any error path.
+func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
+	cfg, hc, nc, err := r.userContainer(ctx, s)
+	if err != nil {
+		return Container{}, err
+	}
+	defer func() {
+		if err != nil {
+			r.dropScratch(ctx, s.Name, hc.Mounts)
+		}
+	}()
 	var port network.Port
 	if s.Port > 0 {
-		var err error
 		if port, err = network.ParsePort(strconv.Itoa(s.Port) + "/tcp"); err != nil {
 			return Container{}, err
 		}
@@ -275,8 +323,7 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 			return Container{}, fmt.Errorf("create container: %w", err)
 		}
 		id = res.ID
-		_, err = r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{})
-		if err == nil {
+		if _, err = r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err == nil {
 			break
 		}
 		r.discard(ctx, id)
@@ -287,8 +334,8 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 	if s.Port == 0 {
 		return Container{ID: id}, nil
 	}
-	got, _, err := r.Inspect(ctx, id)
-	if err == nil && got.Addr == "" {
+	got, _, ierr := r.Inspect(ctx, id)
+	if err = ierr; err == nil && got.Addr == "" {
 		err = errors.New("container exited before its port was published")
 	}
 	if err != nil {
@@ -441,6 +488,11 @@ func (r *Runtime) Stop(ctx context.Context, id string) error {
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("remove container: %w", err)
 	}
+	var mounts []mount.Mount
+	for _, m := range res.Container.Mounts {
+		mounts = append(mounts, mount.Mount{Type: m.Type, Source: m.Name})
+	}
+	r.dropScratch(ctx, strings.TrimPrefix(res.Container.Name, "/"), mounts)
 	return nil
 }
 

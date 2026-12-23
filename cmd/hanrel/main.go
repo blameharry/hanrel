@@ -29,16 +29,18 @@ import (
 
 const usage = `usage:
   hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D]
+  hanrel token bootstrap --data DIR [--force]   (run as the user hanrel serve runs as; prints a new admin token once)
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
   hanrel project list
   hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]
   hanrel service list NAME
-  hanrel service create NAME SERVICE [--type web|private|worker] [settings] [-- COMMAND ARG...]
+  hanrel service create NAME SERVICE [--type web|private|worker|cron|static] [settings] [-- COMMAND ARG...]
   hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]   (applies at the next deploy)
       settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N (0 is the default)
                 --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
+                --schedule "M H DOM MON DOW" (cron, UTC) --timeout-seconds N --previews (cron) --publish-path DIR (static)
   hanrel service delete NAME SERVICE [--delete-disk]
   hanrel db list NAME
   hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [--from-backup ID] [settings]
@@ -56,9 +58,15 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel db link NAME DB KEY [--service S] [--property url|host|port|user|password|database]
   hanrel db unlink NAME KEY [--service S]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
+  hanrel deploy NAME --all [--ref R] [--wait]    (apply hanrel.yaml at that ref and deploy every service)
+  hanrel blueprint export NAME                   (print the project's services as a hanrel.yaml)
+  hanrel blueprint check [FILE]                  (check ./hanrel.yaml, or FILE; needs no server)
   hanrel deploys NAME [--service S]
   hanrel rollback DEPLOY_ID
+  hanrel run NAME SERVICE                   (start a cron service now)
+  hanrel runs NAME SERVICE
   hanrel logs DEPLOY_ID [--build] [-f]
+  hanrel logs RUN_ID [-f]
   hanrel env set NAME KEY [--service S] [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
   hanrel token create [--project NAME] --actions a,b [--ttl-days N]
   hanrel token revoke ID
@@ -92,11 +100,17 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 		return fmt.Errorf("%w\n%s", errUsage, usage)
 	}
 	if args[0] == "serve" {
-		return serveCmd(args[1:], out)
+		return serveCmd(args[1:])
+	}
+	if len(args) > 1 && args[0] == "token" && args[1] == "bootstrap" {
+		return tokenBootstrapCmd(args[2:], out, errOut)
 	}
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)
 		return err
+	}
+	if len(args) > 1 && args[0] == "blueprint" && args[1] == "check" {
+		return checkBlueprint(args[2:], out)
 	}
 	c, err := newClient(in, out, errOut)
 	if err != nil {
@@ -151,7 +165,7 @@ func checkDataDir(dir string) error {
 	return nil
 }
 
-func serveCmd(args []string, out io.Writer) error {
+func serveCmd(args []string) error {
 	fs := newFlagSet("serve")
 	data := fs.String("data", "", "data directory (absolute)")
 	baseDomain := fs.String("base-domain", "", "apps are served at <project>.<base-domain>")
@@ -191,7 +205,7 @@ func serveCmd(args []string, out io.Writer) error {
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
 		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain,
-	}, out)
+	})
 }
 
 // ---- client ----
@@ -232,7 +246,7 @@ func newClient(in io.Reader, out, errOut io.Writer) (*client, error) {
 	}
 	tok := os.Getenv("HANREL_TOKEN")
 	if tok == "" {
-		return nil, fmt.Errorf("%w: HANREL_TOKEN is not set; use the admin token printed by the first `hanrel serve`, or one from `hanrel token create`", errUsage)
+		return nil, fmt.Errorf("%w: HANREL_TOKEN is not set; create the admin token with `hanrel token bootstrap`, or one with `hanrel token create`", errUsage)
 	}
 	return &client{base: strings.TrimSuffix(base, "/"), token: tok, in: in, out: out, errOut: errOut, hc: &http.Client{}}, nil
 }
@@ -363,15 +377,34 @@ func (c *client) command(args []string) error {
 		return nil
 	case args[0] == "db" && len(args) > 1:
 		return c.dbCommand(args[1], args[2:])
+	case name == "blueprint export":
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "blueprint export NAME"); err != nil {
+			return err
+		}
+		resp, err := c.request("GET", projectPath(pos[0], "")+"/blueprint", nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, err = io.Copy(c.out, resp.Body)
+		return err
 	case args[0] == "service" && len(args) > 1:
 		return c.serviceCommand(args[1], args[2:])
 	case args[0] == "deploy":
 		service := fs.String("service", "", "")
 		ref := fs.String("ref", "", "")
 		wait := fs.Bool("wait", false, "")
+		all := fs.Bool("all", false, "")
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
 			return err
+		}
+		if *all && *service != "" {
+			return fmt.Errorf("%w: --all and --service exclude each other", errUsage)
 		}
 		if err := need(1, pos, "deploy NAME [--service S] [--ref R] [--wait]"); err != nil {
 			return err
@@ -379,6 +412,9 @@ func (c *client) command(args []string) error {
 		in := map[string]string{}
 		if *ref != "" {
 			in["ref"] = *ref
+		}
+		if *all {
+			return c.release(pos[0], in, *wait)
 		}
 		var dep store.Deploy
 		if err := c.call("POST", projectPath(pos[0], *service)+"/deploys", in, &dep); err != nil {
@@ -407,6 +443,16 @@ func (c *client) command(args []string) error {
 			return err
 		}
 		return c.show("POST", "/api/deploys/"+esc(pos[0])+"/rollback", nil)
+	case args[0] == "run" || args[0] == "runs":
+		pos, err := parseArgs(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if err := need(2, pos, args[0]+" NAME SERVICE"); err != nil {
+			return err
+		}
+		method := map[string]string{"run": "POST", "runs": "GET"}[args[0]]
+		return c.show(method, projectPath(pos[0], pos[1])+"/runs", nil)
 	case args[0] == "logs":
 		buildLog := fs.Bool("build", false, "")
 		follow := fs.Bool("f", false, "")
@@ -416,6 +462,16 @@ func (c *client) command(args []string) error {
 		}
 		if err := need(1, pos, "logs DEPLOY_ID [--build] [-f]"); err != nil {
 			return err
+		}
+		if strings.HasPrefix(pos[0], "r_") { // a cron run
+			if *buildLog {
+				return fmt.Errorf("%w: a run has no build log; use its deploy's", errUsage)
+			}
+			path := "/api/runs/" + esc(pos[0]) + "/logs"
+			if *follow {
+				path += "?follow=1"
+			}
+			return c.logs(path)
 		}
 		q := url.Values{"type": {"runtime"}}
 		if *buildLog {

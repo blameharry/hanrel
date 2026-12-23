@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"log/slog"
 	"net"
@@ -74,7 +73,7 @@ type Options struct {
 // Run serves until ctx ends or a server fails. The proxy listens before
 // Restore, so restored apps are routed one by one as they come back; the API
 // starts after Restore, so no deploy can race it.
-func Run(ctx context.Context, o Options, out io.Writer) error {
+func Run(ctx context.Context, o Options) error {
 	poll, err := pollInterval(o.GitHubPoll, o.GitHubPollInterval)
 	if err != nil {
 		return err
@@ -100,7 +99,12 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = st.Close() }() // runs after every server and deploy has stopped
+	settled := true // false: a deploy outlived the shutdown wait and still writes
+	defer func() {  // runs after every server and deploy has stopped
+		if settled {
+			_ = st.Close()
+		}
+	}()
 	key, err := loadKey(st, filepath.Join(o.DataDir, "master.key"))
 	if err != nil {
 		return err
@@ -157,8 +161,11 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
 	go builders.Run(ctx)
-	if err := bootstrapToken(st, out); err != nil {
+	if has, err := st.HasValidToken(); err != nil {
 		return err
+	} else if !has {
+		// Never the token itself: this output lands in journald.
+		slog.Warn("no valid API token: create one as the user that runs hanrel serve", "command", "hanrel token bootstrap --data "+o.DataDir)
 	}
 
 	router := proxy.NewRouter()
@@ -230,6 +237,11 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		slog.Warn("restore", "err", err)
 	}
 
+	cronDone := make(chan struct{})
+	go func() {
+		d.RunCron(ctx)
+		close(cronDone)
+	}()
 	ctrlDone := ctrl.Start(ctx) // before the API serves Approve
 	// Poll mode lists linked repos every poll; webhook mode (poll 0)
 	// reconciles at startup and every 10 minutes. Both feed ctrl's queue.
@@ -240,7 +252,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	}()
 	dbs.StartSchedule()
 	apiSrv := api.New(d, rt)
-	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull
+	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
 	apiSrv.Data = dbs
 	apiLn := o.APIListener
 	if apiLn == nil {
@@ -266,25 +278,42 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	}
 	// Both servers are down: cancel in flight deploys and wait for them before
 	// the deferred store close. Restore fails any that did not finish.
-	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The controller's builds get longer: each stops its container, then has
+	// 30 s to finish its check run. The deadlines run side by side.
+	bctx, bcancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer bcancel()
+	sctx, cancel := context.WithTimeout(bctx, 30*time.Second)
 	defer cancel()
 	if err := apiSrv.Shutdown(sctx); err != nil {
 		slog.Warn("shutdown", "err", err)
+		settled = false
 	}
 	if err := dbs.Shutdown(sctx); err != nil {
 		slog.Warn("shutdown", "err", err)
+		settled = false
 	}
-	select { // the controller's builds, cancelled with ctx
-	case <-ctrlDone:
-	case <-sctx.Done():
+	if !finished(bctx, ctrlDone, pollDone) {
 		slog.Warn("shutdown: GitHub builds still running")
+		settled = false
 	}
-	select { // the poll loop, before the store closes
-	case <-pollDone:
-	case <-sctx.Done():
+	if !finished(bctx, cronDone) { // stopped with ctx; Restore fails any that did not end
+		slog.Warn("shutdown: cron runs still running")
+		settled = false
 	}
-	d.WaitDrains() // at most DrainDelay: no deploy can start a new drain now
+	d.WaitDrains() // bounded: no deploy can start a new drain now
 	return errors.Join(errs...)
+}
+
+// finished waits for every done channel to close; false if ctx ends first.
+func finished(ctx context.Context, done ...<-chan struct{}) bool {
+	for _, d := range done {
+		select {
+		case <-d:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
 }
 
 var domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -506,22 +535,6 @@ func egressMode(goos string, rootless, allowRootful bool) (required bool, warnin
 		return false, "--allow-rootful: the egress policy is not enforced: builds and containers can reach cloud metadata and private networks. Use this in CI only."
 	}
 	return false, "the egress policy is not enforced: the Docker daemon is not rootless"
-}
-
-// bootstrapToken creates a default team token with every action when no valid
-// (unexpired, unrevoked) token exists, such as on the first start or after
-// every token expired, and prints it once. It is never written to disk.
-func bootstrapToken(st *store.Store, out io.Writer) error {
-	has, err := st.HasValidToken()
-	if err != nil || has {
-		return err
-	}
-	plain, saved, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: api.AllActions()})
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(out, "Admin token (shown once, expires %s):\n%s\nexport HANREL_TOKEN=<token> to use the CLI.\n", saved.ExpiresAt.Format(time.DateOnly), plain)
-	return err
 }
 
 // serveAPI serves h until ctx ends. With TLS (needed for a non loopback

@@ -62,9 +62,8 @@ func featBranch(t *testing.T, src string) string {
 func TestPreviewEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	var d *deploy.Deployer
-	h, out, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
+	h, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
 	t.Cleanup(func() { _ = stopServe() })
-	h.token = strings.Split(out.String(), "\n")[1]
 
 	src := repo(t, "app")
 	head := featBranch(t, src)
@@ -77,10 +76,11 @@ func TestPreviewEndToEnd(t *testing.T) {
 	h.call(t, "PUT", "/api/projects/"+project+"/env/VERSION?environment=preview", map[string]string{"value": "pv"}, nil)
 
 	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
-	dep, err := d.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: head})
+	deps, err := d.PreparePreview(context.Background(), p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: head})
 	if err != nil {
 		t.Fatal(err)
 	}
+	dep := deps[0]
 	if dep, err = d.Execute(context.Background(), dep); err != nil {
 		bl, _ := os.ReadFile(deploy.BuildLogPath(dir, dep.ID))
 		t.Fatalf("preview deploy: %v\nbuild log:\n%s", err, bl)

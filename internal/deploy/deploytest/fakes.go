@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -35,6 +36,8 @@ type Builder struct {
 	Err           error
 	Block         chan struct{}
 	Uncancellable bool
+	files         map[string]string
+	readErr       error
 }
 
 func (b *Builder) Build(ctx context.Context, r build.Request) (build.Result, error) {
@@ -67,6 +70,41 @@ func (b *Builder) Build(ctx context.Context, r build.Request) (build.Result, err
 	return build.Result{Image: r.ImageTag, Commit: Commit}, nil
 }
 
+// SetFile makes ReadFile return data for commit ("" is every commit); an
+// empty data means the commit has no such file.
+func (b *Builder) SetFile(commit, data string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.files == nil {
+		b.files = map[string]string{}
+	}
+	b.files[commit] = data
+}
+
+// SetReadErr makes ReadFile fail with err (nil restores it).
+func (b *Builder) SetReadErr(err error) {
+	b.mu.Lock()
+	b.readErr = err
+	b.mu.Unlock()
+}
+
+func (b *Builder) ReadFile(_ context.Context, r build.Request, _ string, _ int64) ([]byte, string, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.readErr != nil {
+		return nil, "", false, b.readErr
+	}
+	commit := r.WantCommit
+	if commit == "" {
+		commit = Commit
+	}
+	data, ok := b.files[commit]
+	if !ok {
+		data = b.files[""]
+	}
+	return []byte(data), commit, data != "", nil
+}
+
 // Requests returns a copy of every request seen so far.
 func (b *Builder) Requests() []build.Request {
 	b.mu.Lock()
@@ -90,6 +128,11 @@ type container struct {
 // Runner fakes runtime.Runtime. Call Close (or register it with t.Cleanup)
 // to shut down the servers of containers still running.
 type Runner struct {
+	// JobExit and JobBlock drive RunJob; set them before it is called.
+	JobExit  int
+	JobBlock chan struct{}
+
+	jobs       []runtime.RunSpec
 	mu         sync.Mutex
 	n          int
 	containers map[string]*container
@@ -99,6 +142,9 @@ type Runner struct {
 	healthErr  error
 	runErr     error
 	volumes    map[string]bool
+	stopErr    error
+	stopSkip   int // with stopOnce: stops that still work before the failing one
+	stopOnce   bool
 	shared     bool // two running containers had the same volume
 
 	healthDelay           time.Duration
@@ -109,6 +155,18 @@ func (r *Runner) EnsureNetwork(_ context.Context, name string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.networks = append(r.networks, name)
+	return nil
+}
+
+func (r *Runner) RemoveNetwork(_ context.Context, name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.containers {
+		if c.running && c.spec.Network == name {
+			return nil
+		}
+	}
+	r.networks = slices.DeleteFunc(r.networks, func(n string) bool { return n == name })
 	return nil
 }
 
@@ -193,6 +251,31 @@ func (r *Runner) WaitHealthy(_ context.Context, addr, _ string, _ time.Duration)
 	return errors.New("no running container at " + addr)
 }
 
+// RunJob records s, writes "job <name>" and every env value to log, and
+// returns JobExit. With a non nil JobBlock it first waits for that or ctx.
+func (r *Runner) RunJob(ctx context.Context, s runtime.RunSpec, log io.Writer) (int, error) {
+	r.mu.Lock()
+	r.jobs = append(r.jobs, s)
+	block, exit := r.JobBlock, r.JobExit
+	r.mu.Unlock()
+	_, _ = fmt.Fprintf(log, "job %s env %v\n", s.Name, s.Env)
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	return exit, nil
+}
+
+// Jobs returns a copy of every RunSpec passed to RunJob.
+func (r *Runner) Jobs() []runtime.RunSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]runtime.RunSpec(nil), r.jobs...)
+}
+
 // WaitPort is healthy like WaitHealthy, for a container that publishes no port.
 func (r *Runner) WaitPort(_ context.Context, id, _ string, _ int, _ string, _ time.Duration) error {
 	r.mu.Lock()
@@ -223,6 +306,12 @@ func (r *Runner) VolumeExists(_ context.Context, name string) (bool, error) {
 	return r.volumes[name], nil
 }
 
+func (r *Runner) Volumes(context.Context) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Sorted(maps.Keys(r.volumes)), nil
+}
+
 func (r *Runner) RemoveVolume(_ context.Context, name string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -237,6 +326,21 @@ func (r *Runner) SharedDisk() bool {
 	return r.shared
 }
 
+// SetStopErr makes every Stop fail with err (nil restores it).
+func (r *Runner) SetStopErr(err error) {
+	r.mu.Lock()
+	r.stopErr, r.stopOnce, r.stopSkip = err, false, 0
+	r.mu.Unlock()
+}
+
+// SetStopErrOnce makes one Stop of a running container fail with err, after
+// skip that work.
+func (r *Runner) SetStopErrOnce(err error, skip int) {
+	r.mu.Lock()
+	r.stopErr, r.stopOnce, r.stopSkip = err, true, skip
+	r.mu.Unlock()
+}
+
 // Stop removes the container, found by ID or, like Docker, by name. A
 // missing container is not an error.
 func (r *Runner) Stop(_ context.Context, id string) error {
@@ -247,6 +351,17 @@ func (r *Runner) Stop(_ context.Context, id string) error {
 		}
 	}
 	c, ok := r.containers[id]
+	if err := r.stopErr; ok && err != nil {
+		if r.stopOnce && r.stopSkip > 0 {
+			r.stopSkip--
+		} else {
+			if r.stopOnce {
+				r.stopErr = nil
+			}
+			r.mu.Unlock()
+			return err
+		}
+	}
 	delete(r.containers, id)
 	r.mu.Unlock()
 	if ok && c.running {

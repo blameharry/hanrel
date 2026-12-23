@@ -9,10 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/cron"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
-// Service types. Cron and static cannot be created yet.
+// Service types.
 const (
 	TypeWeb     = "web"
 	TypePrivate = "private"
@@ -20,6 +21,9 @@ const (
 	TypeCron    = "cron"
 	TypeStatic  = "static"
 )
+
+// ServiceTypes are all of them.
+var ServiceTypes = []string{TypeWeb, TypePrivate, TypeWorker, TypeCron, TypeStatic}
 
 // PrimaryName is the name of the service every project is created with.
 const PrimaryName = "web"
@@ -43,7 +47,7 @@ type Service struct {
 	Type      string        `json:"type"`
 	Host      string        `json:"host"`
 	Primary   bool          `json:"primary"`
-	ManagedBy string        `json:"managedBy"` // "blueprint": read only in the API
+	ManagedBy string        `json:"managedBy"` // "", ManagedBlueprint or ManagedPreview
 	Config    ServiceConfig `json:"config"`
 	CreatedAt time.Time     `json:"createdAt"`
 }
@@ -53,26 +57,37 @@ type Service struct {
 // stored deploys rely on it.
 type ServiceConfig struct {
 	// Port is where the container listens, also given to it as PORT.
-	Port int `json:"port"`
+	Port int `json:"port" yaml:"port,omitempty"`
 	// HealthPath must answer under 400 for a deploy to go live. "" accepts
 	// any answer under 500 on "/".
-	HealthPath string `json:"healthPath"`
+	HealthPath string `json:"healthPath" yaml:"healthPath,omitempty"`
 	// Command replaces the image's entrypoint and command. It is an argv, never
 	// a shell string.
-	Command []string `json:"command"`
+	Command []string `json:"command" yaml:"command,omitempty"`
 	// Limits. 0 is runtime.DefaultLimits: 1 CPU, 1024 MB, 512 PIDs.
-	CPUMillis int64 `json:"cpuMillis"`
-	MemoryMB  int64 `json:"memoryMB"`
-	PIDs      int64 `json:"pids"`
+	CPUMillis int64 `json:"cpuMillis" yaml:"cpuMillis,omitempty"`
+	MemoryMB  int64 `json:"memoryMB" yaml:"memoryMB,omitempty"`
+	PIDs      int64 `json:"pids" yaml:"pids,omitempty"`
 	// RootDir is the build context, a directory of the repo; "" is its root.
-	RootDir string `json:"rootDir"`
+	RootDir string `json:"rootDir" yaml:"rootDir,omitempty"`
 	// Dockerfile is a path below RootDir. "" detects how to build.
-	Dockerfile string `json:"dockerfile"`
+	Dockerfile string `json:"dockerfile" yaml:"dockerfile,omitempty"`
 	// DrainSeconds is how long a replaced container gets to finish its open
 	// requests, and then again after SIGTERM. 0 is 30 s, then 10 s.
-	DrainSeconds int `json:"drainSeconds"`
+	DrainSeconds int `json:"drainSeconds" yaml:"drainSeconds,omitempty"`
 	// DiskPath mounts the service's persistent disk there; "" is no disk.
-	DiskPath string `json:"diskPath"`
+	DiskPath string `json:"diskPath" yaml:"diskPath,omitempty"`
+	// Schedule is when a cron service runs: five cron fields, in UTC.
+	Schedule string `json:"schedule" yaml:"schedule,omitempty"`
+	// TimeoutSeconds ends a cron run; 0 is one hour.
+	TimeoutSeconds int `json:"timeoutSeconds" yaml:"timeoutSeconds,omitempty"`
+	// PublishPath is the directory below RootDir a static site is served from
+	// (after its build, if it has one). "" is out, dist or build, or without a
+	// build RootDir itself.
+	PublishPath string `json:"publishPath" yaml:"publishPath,omitempty"`
+	// Previews runs a cron service in previews too; every other type always
+	// runs there.
+	Previews bool `json:"previews" yaml:"previews,omitempty"`
 }
 
 // Public reports whether services of type typ are served on a host.
@@ -104,7 +119,24 @@ func (c ServiceConfig) Validate(typ string) error {
 			return bad("command", "each argument is at most 4096 bytes, without NUL")
 		}
 	}
-	for field, p := range map[string]string{"rootDir": c.RootDir, "dockerfile": c.Dockerfile} {
+	switch {
+	case typ == TypeCron:
+		if _, err := cron.Parse(c.Schedule); err != nil {
+			return err
+		}
+	case c.Schedule != "" || c.TimeoutSeconds != 0 || c.Previews:
+		return bad("schedule", "only a cron service takes a schedule, timeoutSeconds and previews")
+	}
+	if c.TimeoutSeconds < 0 || c.TimeoutSeconds > 24*60*60 {
+		return bad("timeoutSeconds", "must be 1 to 86400, or 0 for the default")
+	}
+	if typ == TypeStatic && (len(c.Command) > 0 || c.Dockerfile != "" || c.DiskPath != "") {
+		return bad("type", "a static site takes no command, dockerfile or diskPath; use a web service for those")
+	}
+	if typ != TypeStatic && c.PublishPath != "" {
+		return bad("publishPath", "only a static site takes one")
+	}
+	for field, p := range map[string]string{"rootDir": c.RootDir, "dockerfile": c.Dockerfile, "publishPath": c.PublishPath} {
 		if p == "" {
 			continue
 		}
@@ -206,14 +238,9 @@ func (s *Store) CreateService(svc Service) (Service, error) {
 	if err != nil {
 		return Service{}, err
 	}
-	svc.Primary, svc.Host = false, ""
-	if Public(svc.Type) {
-		svc.Host = p.Name + "-" + svc.Name
-		// The project name rules also keep a service off every preview host:
-		// service "git-x" of "shop" would be the preview of shop's branch x.
-		if err := validate.ProjectName(svc.Host); err != nil || len(svc.Host) > maxServiceHost {
-			return Service{}, fmt.Errorf("%w: service name: %s must be at most %d characters and not a reserved preview form", validate.ErrInvalid, svc.Host, maxServiceHost)
-		}
+	svc.Primary = false
+	if svc.Host, err = serviceHost(p.Name, svc.Name, svc.Type); err != nil {
+		return Service{}, err
 	}
 	tx, err := s.db.Begin() // holds the write lock, so no database can take the name meanwhile
 	if err != nil {
@@ -226,9 +253,25 @@ func (s *Store) CreateService(svc Service) (Service, error) {
 	return svc, tx.Commit()
 }
 
-// GetService finds a service by ID or name inside projectID only.
+// serviceHost is the production host label of a non primary service, "" for
+// a type without one.
+func serviceHost(project, name, typ string) (string, error) {
+	if !Public(typ) {
+		return "", nil
+	}
+	h := project + "-" + name
+	// The project name rules also keep a service off every preview host:
+	// service "git-x" of "shop" would be the preview of shop's branch x.
+	if err := validate.ProjectName(h); err != nil || len(h) > maxServiceHost {
+		return "", fmt.Errorf("%w: service name: %s must be at most %d characters and not a reserved preview form", validate.ErrInvalid, h, maxServiceHost)
+	}
+	return h, nil
+}
+
+// GetService finds a service by ID or name inside projectID only. One that is
+// being deleted is not found, here and in ListServices.
 func (s *Store) GetService(projectID, idOrName string) (Service, error) {
-	return scanService(s.db.QueryRow(`SELECT `+serviceCols+` FROM services WHERE project_id = ? AND (id = ? OR name = ?)`, projectID, idOrName, idOrName))
+	return scanService(s.db.QueryRow(`SELECT `+serviceCols+` FROM services WHERE project_id = ? AND (id = ? OR name = ?) AND deleting = 0`, projectID, idOrName, idOrName))
 }
 
 // PrimaryService returns projectID's primary service.
@@ -236,9 +279,17 @@ func (s *Store) PrimaryService(projectID string) (Service, error) {
 	return scanService(s.db.QueryRow(`SELECT `+serviceCols+` FROM services WHERE project_id = ? AND is_primary = 1`, projectID))
 }
 
+const whereProject = `WHERE project_id = ? AND deleting = 0 ORDER BY is_primary DESC, name`
+
 // ListServices returns a project's services, the primary first, then by name.
 func (s *Store) ListServices(projectID string) ([]Service, error) {
-	rows, err := s.db.Query(`SELECT `+serviceCols+` FROM services WHERE project_id = ? ORDER BY is_primary DESC, name`, projectID)
+	return queryServices(s.db, whereProject, projectID)
+}
+
+func queryServices(q interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}, where string, args ...any) ([]Service, error) {
+	rows, err := q.Query(`SELECT `+serviceCols+` FROM services `+where, args...) //nolint:gosec // serviceCols and every where passed here are constants; values are bound as args
 	if err != nil {
 		return nil, err
 	}
@@ -266,30 +317,60 @@ func (s *Store) SetServiceConfig(svc Service, c ServiceConfig) error {
 	return mustAffect(s.db.Exec(`UPDATE services SET config = ? WHERE id = ?`, string(b), svc.ID))
 }
 
-// DeleteService removes a service and its env in one transaction. Its deploys
-// stay as history, with a live one superseded, so nothing restores it.
-func (s *Store) DeleteService(id string) error {
+// MarkServiceDeleting starts the deletion of a service: it is not found any
+// more and none of its deploys is live, but its name and host stay taken until
+// DeleteService, so nobody can claim them while it still serves.
+func (s *Store) MarkServiceDeleting(id string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
 	var primary bool
-	if err := tx.QueryRow(`SELECT is_primary FROM services WHERE id = ?`, id).Scan(&primary); err != nil {
+	if err := tx.QueryRow(`SELECT is_primary FROM services WHERE id = ? AND deleting = 0`, id).Scan(&primary); err != nil {
 		return notFound(err)
 	}
 	if primary {
 		return ErrPrimary
 	}
 	for _, q := range []string{
+		`UPDATE services SET deleting = 1 WHERE id = ?`,
 		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
-		`DELETE FROM env WHERE service_id = ?`,
 		`DELETE FROM database_links WHERE service_id = ?`,
-		`DELETE FROM services WHERE id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
+	}
+	return tx.Commit()
+}
+
+// DeletingServices returns the services whose deletion has not finished,
+// across all teams, for Restore.
+func (s *Store) DeletingServices() ([]Service, error) {
+	return queryServices(s.db, `WHERE deleting = 1`)
+}
+
+// DeleteService ends the deletion MarkServiceDeleting started: the service,
+// its env and its run history go, in one transaction, and its name and host are free. Its deploys
+// stay as history.
+func (s *Store) DeleteService(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	for _, q := range []string{
+		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
+		`DELETE FROM env WHERE service_id = ? AND service_id IN (SELECT id FROM services WHERE deleting = 1)`,
+		`DELETE FROM cron_runs WHERE service_id = ?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	if err := mustAffect(tx.Exec(`DELETE FROM services WHERE id = ? AND deleting = 1`, id)); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -340,6 +421,7 @@ ALTER TABLE projects DROP COLUMN port;`); err != nil {
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
+  managed     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (service_id, environment, key)
 );
 INSERT INTO env_new (service_id, environment, key, sealed)

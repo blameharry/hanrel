@@ -95,7 +95,10 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 	if err := r.ensureImage(ctx, s.Image); err != nil {
 		return err
 	}
-	if err := r.ensureVolume(ctx, s.Volume.Name); err != nil {
+	if err := r.ensureVolume(ctx, s.Volume.Name, nil); err != nil {
+		return err
+	}
+	if err := r.volumeFree(ctx, s.Volume.Name); err != nil { // two servers would corrupt the data
 		return err
 	}
 	pids, grace := s.Limits.PIDs, int(s.StopGrace.Seconds())

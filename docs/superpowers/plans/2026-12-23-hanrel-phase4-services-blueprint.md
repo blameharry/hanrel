@@ -44,7 +44,7 @@ projects: - port (moved into the primary service's config)
 }
 ```
 
-0 or empty means the default (port 3000, any answer under 500 on `/`, the image's own command, 1 CPU, 1024 MB, 512 PIDs). The last four arrive with PR 2; PRs 3 and 4 add `schedule`, `publishPath` and `previews`. Deploy JSON gains `serviceId` and `config`. Project JSON keeps `port` (the primary service's).
+0 or empty means the default (port 3000, any answer under 500 on `/`, the image's own command, 1 CPU, 1024 MB, 512 PIDs). The last four arrive with PR 2; PRs 3 and 4 add `schedule`, `timeoutSeconds`, `publishPath` and `previews`. Deploy JSON gains `serviceId` and `config`. Project JSON keeps `port` (the primary service's).
 
 ### Routes
 
@@ -74,7 +74,8 @@ Runs once, in one transaction, when `projects.port` still exists: each project g
 1. **Service model.** The shape above, `web` services only. Several web services per project; a push to the production branch deploys all of them. Limits, port, health path and command per service. Previews cover the primary only until PR 4.
 2. **Service types.** `private` and `worker`, reachable by name on the project network; `rootDir` and `dockerfile` for monorepos; graceful drain (wait for in-flight requests, then SIGTERM with a configurable grace); persistent disks.
 3. **Cron and static.** One-off containers on a schedule with run history and redacted logs; static sites.
-4. **Blueprint.** `hanrel.yaml` parsed strictly, applied at deploy, managed services read only in the API, export; full-stack previews.
+4. **Full-stack previews.** Every service in a preview, on a network per preview, under one check run.
+5. **Blueprint.** `hanrel.yaml` parsed strictly, applied by a release, managed services read only in the API, export, previews of a branch's own file.
 
 ## Decisions
 
@@ -85,7 +86,7 @@ Runs once, in one transaction, when `projects.port` still exists: each project g
 | Existing env moves to the primary service | Same containers see the same env | None known |
 | Host `<project>-<service>`, first come first served | Readable; the wildcard needs one label | A project and a service of another project can want the same label; the second gets a 409 |
 | No new token actions; services use `projects:read` and `projects:update` | Existing tokens keep working after an upgrade | Coarser grants; split later |
-| One build per service per push | Simplest; BuildKit cache makes the repeat cheap | A few seconds per extra service for `--load`; PR 4 shares one checkout |
+| One build per service per push | Simplest; BuildKit cache makes the repeat cheap | A second to fetch and a few for `--load` per extra service |
 | Private service overlap: both containers carry the service name while they overlap | The alternative, reconnecting the new one under the name once healthy, silently kills the database pools it opened while booting | A client that never tries a second address can see one refused connection per deploy |
 | A private service is probed from a helper container on its network | Its port is never published on the host, not even on loopback | About half a second per deploy |
 | A service with a disk stops the old container before starting the new one | Two writers corrupt data | Seconds of downtime per deploy, stated in the docs; a failed deploy starts the old one again |
@@ -93,7 +94,10 @@ Runs once, in one transaction, when `projects.port` still exists: each project g
 | One bridge network per preview | Services find each other by name, and two previews must not share the name `api` | One /24 per live preview, out of 512 in `daemon.json` |
 | YAML by `go.yaml.in/yaml/v3`, the maintained fork, with known fields only | No YAML in the standard library | One dependency |
 
-## Blueprint outline (PR 4)
+## Blueprint (PR 5)
+
+`services.managed_by` is `blueprint` for a service the production branch's file declares, and `preview` for one only another branch declares (no production host, never deployed to production, dropped when its last preview closes). `env.managed` marks a value the file sets. Routes: `POST /api/projects/{name}/releases` (`{"ref"}`, answers `{"deploys": [...]}`) and `GET /api/projects/{name}/blueprint`. `Deployer.PrepareRelease` and `PreparePreview` are the two places that read the file; phase 5 resolves `fromDatabase` where `Deployer.declared` seals the file's values.
+
 
 ```yaml
 services:
@@ -112,6 +116,8 @@ services:
     command: [node, digest.js]
     previews: true
 ```
+
+Env entries take `value` (with an optional `previewValue`), `sync: false` or `generate: true`.
 
 Unknown keys are errors, so phase 5 adds `databases:` and `fromDatabase:` as new keys with no ambiguity about older files.
 

@@ -105,7 +105,7 @@ func TestDatabaseCRUD(t *testing.T) {
 	// A service takes its links with it.
 	side, _ := s.CreateService(Service{ProjectID: p.ID, Name: "side", Type: TypeWorker})
 	require(t, s.SetLink(tok, side, db, "K", "host") == nil, "link side")
-	require(t, s.DeleteService(side.ID) == nil, "delete a linked service")
+	require(t, s.MarkServiceDeleting(side.ID) == nil && s.DeleteService(side.ID) == nil, "delete a linked service")
 }
 
 // Every write rechecks the token in its own transaction: one revoked, expired

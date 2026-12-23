@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -88,33 +89,73 @@ func (c *Controller) url(label string) string {
 	return "https://" + deploy.PreviewHost(label, c.PreviewDomain)
 }
 
-// checkRun is the completed check run of a finished preview deploy.
-func (c *Controller) checkRun(p store.Project, pv store.Preview, dep store.Deploy) github.CheckRun {
-	cr := github.CheckRun{Name: checkName(p), HeadSHA: dep.Commit, Status: "completed"}
-	if dep.Status == "live" {
+// member is one service's deploy in a preview, with its URLs ("" for a service
+// without a public host).
+type member struct {
+	name, branch, push string
+	dep                store.Deploy
+}
+
+func (c *Controller) members(p store.Project, pv store.Preview, stack []store.Deploy) []member {
+	var out []member
+	for _, d := range stack {
+		m := member{name: d.ServiceID, dep: d}
+		if svc, err := c.Store.GetService(p.ID, d.ServiceID); err == nil { // else deleted meanwhile
+			m.name = svc.Name
+			if store.Public(svc.Type) {
+				if l, err := deploy.BranchLabel(p, svc, pv); err == nil {
+					m.branch = c.url(l)
+				}
+				if l, err := deploy.DeployLabel(deploy.ServiceLabel(p, svc), d.ID); err == nil {
+					m.push = c.url(l)
+				}
+			}
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// checkRun is the completed check run of a finished preview: a success only
+// if every service is live.
+func (c *Controller) checkRun(p store.Project, pv store.Preview, stack []store.Deploy) github.CheckRun {
+	cr := github.CheckRun{Name: checkName(p), HeadSHA: stack[0].Commit, Status: "completed"}
+	ms := c.members(p, pv, stack)
+	var parts []string
+	if stackStatus(stack) == "live" {
 		cr.Conclusion, cr.DetailsURL, cr.Title = "success", c.url(pv.Label), "Preview ready"
-		cr.Summary = "Branch URL: " + c.url(pv.Label) + "\n\nThis push: " + c.pushURL(p, dep) + "\n"
+		for _, m := range ms {
+			part := "Branch URL: " + m.branch + "\n\nThis push: " + m.push + "\n"
+			if m.branch == "" {
+				part = "Running, no public URL.\n"
+			}
+			if len(ms) > 1 {
+				part = "**" + m.name + "**\n\n" + part // the name is a DNS label: nothing to escape
+			}
+			parts = append(parts, part)
+		}
+		cr.Summary = strings.Join(parts, "\n")
 		return cr
 	}
 	cr.Conclusion, cr.Title = "failure", "Preview failed"
-	cr.Summary = c.failureSummary(dep, pv.Fork && len(dep.Env) > 0)
-	return cr
-}
-
-func (c *Controller) pushURL(p store.Project, dep store.Deploy) string {
-	l, err := deploy.DeployLabel(p.Name, dep.ID)
-	if err != nil {
-		return "(none)"
+	failed := slices.DeleteFunc(ms, func(m member) bool { return m.dep.Status != "failed" })
+	for _, m := range failed {
+		part := c.failureSummary(m.dep, pv.Fork && len(m.dep.Env) > 0, maxSummary/len(failed)-100)
+		if len(stack) > 1 {
+			part = "**" + m.name + "** failed.\n\n" + part
+		}
+		parts = append(parts, part)
 	}
-	return c.url(l)
+	cr.Summary = strings.Join(parts, "\n")
+	return cr
 }
 
 // failureSummary is dep's error and the last 50 lines of its build log, both
 // redacted again with dep's own secret values (preview snapshot only, see
 // deploy.SecretValues) and fenced. noLog leaves the log out: a fork build
 // that had env could print a value transformed past the redactor, and its
-// check run is public.
-func (c *Controller) failureSummary(dep store.Deploy, noLog bool) string {
+// check run is public. Build log lines are dropped to stay within limit bytes.
+func (c *Controller) failureSummary(dep store.Deploy, noLog bool, limit int) string {
 	vals, err := c.Deployer.SecretValues(dep)
 	if err != nil {
 		return "The build failed; its log could not be redacted, so it is not shown here. Read it with hanrel logs " + dep.ID + " --build.\n"
@@ -127,7 +168,7 @@ func (c *Controller) failureSummary(dep store.Deploy, noLog bool) string {
 	// Keep the newest log lines: trim the tail from its front, at a line
 	// start, before fencing, so the fence always closes.
 	tail = redact(tail, vals)
-	if budget := maxSummary - len(head) - 100; len(tail) > budget {
+	if budget := max(0, limit-len(head)-100); len(tail) > budget {
 		tail = tail[len(tail)-budget:]
 		if i := strings.IndexByte(tail, '\n'); i >= 0 {
 			tail = tail[i+1:]
@@ -174,22 +215,41 @@ func lastLines(path string, n int) string {
 	return strings.Join(lines[max(0, len(lines)-n):], "\n")
 }
 
-// commentBody is the one PR comment of (PR, project): branch URL, the newest
-// push's URL, its commit and status. Only escaped text reaches Markdown;
+// commentBody is the one PR comment of (PR, project): the newest push's commit
+// and status, and each service's branch and per push URL. Only escaped text reaches Markdown;
 // hosts come from the label functions.
 func (c *Controller) commentBody(p store.Project, pv store.Preview) string {
-	status, push, commit := "Waiting for a push to build", "(none yet)", "(none yet)"
+	const failed = "Failed (see the hanrel check run)"
+	status, commit := "Waiting for a push to build", "(none yet)"
+	lines := "- Branch URL: " + c.url(pv.Label) + "\n- This push: (none yet)\n"
 	deps, err := c.Store.ListSlotDeploys(p.ID, pv.ID)
 	if err == nil && len(deps) > 0 {
-		d := deps[0]
-		commit, push = d.Commit, c.pushURL(p, d)
-		switch d.Status {
-		case "live":
-			status = "Ready"
-		case "failed":
-			status, push = "Failed (see the hanrel check run)", "(build failed)"
-		default:
-			status = "Building"
+		commit, lines = deps[0].Commit, ""
+		stack := stackOf(deps, commit)
+		state := func(st string) string {
+			switch st {
+			case "live":
+				return "Ready"
+			case "failed":
+				return failed
+			}
+			return "Building"
+		}
+		status = state(stackStatus(stack))
+		ms := c.members(p, pv, stack)
+		for _, m := range ms {
+			st, push := state(m.dep.Status), m.push
+			if st == failed {
+				push = "(build failed)"
+			}
+			switch {
+			case len(ms) == 1:
+				lines = "- Branch URL: " + c.url(pv.Label) + "\n- This push: " + push + "\n"
+			case m.branch == "":
+				lines += "- " + m.name + ": " + st + "\n" // the name is a DNS label: nothing to escape
+			default:
+				lines += "- " + m.name + ": " + st + ", " + m.branch + " (this push: " + push + ")\n"
+			}
 		}
 	}
 	switch pv.State {
@@ -201,8 +261,8 @@ func (c *Controller) commentBody(p store.Project, pv store.Preview) string {
 	if pv.Fork && pv.ApprovedSHA != pv.HeadSHA {
 		status = "Waiting for a maintainer to approve " + mdEscape(pv.HeadSHA) + " (hanrel previews approve " + p.Name + " " + strconv.Itoa(pv.PR) + ")"
 	}
-	return fmt.Sprintf("**hanrel preview** of %s, branch %s\n\n- Status: %s\n- Branch URL: %s\n- This push: %s\n- Commit: %s\n",
-		mdEscape(p.Name), mdEscape(pv.Branch), status, c.url(pv.Label), push, mdEscape(commit))
+	return fmt.Sprintf("**hanrel preview** of %s, branch %s\n\n- Status: %s\n%s- Commit: %s\n",
+		mdEscape(p.Name), mdEscape(pv.Branch), status, lines, mdEscape(commit))
 }
 
 // comment creates or edits hanrel's comment on PR pr of the preview, or,
@@ -240,25 +300,25 @@ func (c *Controller) comment(ctx context.Context, gh *github.Client, p store.Pro
 }
 
 // report completes j's check run and refreshes the PR comment.
-func (c *Controller) report(ctx context.Context, j *job, dep store.Deploy) {
+func (c *Controller) report(ctx context.Context, j *job, deps []store.Deploy) {
 	gh, err := c.client()
 	if err != nil {
-		slog.Warn("github report", "deploy", dep.ID, "err", err)
+		slog.Warn("github report", "project", j.p.Name, "sha", j.sha, "err", err)
 		return
 	}
-	pv, err := c.Store.GetPreview(j.p.TeamID, j.p.ID, dep.PreviewID)
+	pv, err := c.Store.GetPreview(j.p.TeamID, j.p.ID, j.key)
 	if err != nil {
-		slog.Warn("github report", "deploy", dep.ID, "err", err)
+		slog.Warn("github report", "project", j.p.Name, "sha", j.sha, "err", err)
 		return
 	}
 	if j.check != 0 {
-		cr := c.checkRun(j.p, pv, dep)
+		cr := c.checkRun(j.p, pv, deps)
 		cr.ID = j.check
 		if err := gh.UpdateCheckRun(ctx, repoOf(j.p), cr); err != nil {
-			slog.Warn("github check run", "deploy", dep.ID, "err", err)
+			slog.Warn("github check run", "project", j.p.Name, "sha", j.sha, "err", err)
 		}
 	}
 	if err := c.comment(ctx, gh, j.p, pv.ID, 0); err != nil {
-		slog.Warn("github comment", "deploy", dep.ID, "err", err)
+		slog.Warn("github comment", "project", j.p.Name, "sha", j.sha, "err", err)
 	}
 }

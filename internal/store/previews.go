@@ -227,6 +227,12 @@ func (s *Store) LivePreviewDeploy(previewID string) (Deploy, error) {
 	return d, notFound(err)
 }
 
+// SupersedeSlot retires a service's live deploy in one preview.
+func (s *Store) SupersedeSlot(serviceID, previewID string) error {
+	_, err := s.db.Exec(`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND preview_id = ? AND status = 'live'`, serviceID, previewID)
+	return err
+}
+
 // PreviewPR is a pull request a preview serves, with hanrel's comment on it
 // (CommentID 0: not posted yet).
 type PreviewPR struct {

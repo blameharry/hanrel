@@ -4,6 +4,7 @@
 package ghsync
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +24,8 @@ import (
 const (
 	queueSize    = 256
 	reportWithin = 30 * time.Second // GitHub writes for a build cancelled by shutdown
+	maxRetries   = 5                // of a webhook event GitHub's API failed, 30 s to 8 min apart
+	firstRetry   = 30 * time.Second
 )
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -44,7 +47,7 @@ type Controller struct {
 	IdleStop      time.Duration // previews with no push for this long are stopped; 0 means 7 days
 
 	initOnce sync.Once
-	queue    chan github.Event
+	queue    chan item
 	slots    chan struct{}
 
 	mu      sync.Mutex
@@ -52,6 +55,7 @@ type Controller struct {
 	locks   map[string]chan struct{} // one per slot key, never freed
 	pending map[string]*job          // the queued, not yet started job of a slot key
 
+	evMu      sync.Mutex // one event or Reassign at a time; taken before forkMu
 	commentMu sync.Mutex
 	limitMu   sync.Mutex                           // MaxLive enforcement
 	forkMu    sync.Mutex                           // fork preview approval state, see Approve
@@ -59,14 +63,24 @@ type Controller struct {
 	stopped   bool                                 // Start's loop ended: no build starts, under mu
 	wg        sync.WaitGroup                       // builds; Add only under mu while !stopped
 	after     func(time.Duration) <-chan time.Time // Poll's waits; time.After when nil (tests set a fake clock)
+	retryIn   time.Duration                        // first webhook retry; firstRetry when 0 (tests shorten it)
 }
 
-// job is one prepared deploy waiting for its slot (and a build slot, for
+// item is an event on its way to Start's loop. done (buffered), if set, gets
+// Handle's error: the sender retries. Otherwise the loop does, counting tries.
+type item struct {
+	ev    github.Event
+	tries int
+	done  chan error
+}
+
+// job is one push's prepared deploys (one service in production, every
+// service of a preview) waiting for their slot (and a build slot, for
 // previews). key is the service ID for production, the preview ID for a
 // preview.
 type job struct {
 	key, sha string
-	dep      store.Deploy
+	deps     []store.Deploy
 	p        store.Project
 	preview  bool
 	check    int64         // the preview build's check run, 0 if creating it failed
@@ -76,7 +90,7 @@ type job struct {
 
 func (c *Controller) init() {
 	c.initOnce.Do(func() {
-		c.queue = make(chan github.Event, queueSize)
+		c.queue = make(chan item, queueSize)
 		n := c.MaxBuilds
 		if n <= 0 {
 			n = 2
@@ -88,10 +102,12 @@ func (c *Controller) init() {
 }
 
 // Enqueue queues ev for Start's loop; false when the queue (256) is full.
-func (c *Controller) Enqueue(ev github.Event) bool {
+func (c *Controller) Enqueue(ev github.Event) bool { return c.enqueue(item{ev: ev}) }
+
+func (c *Controller) enqueue(it item) bool {
 	c.init()
 	select {
-	case c.queue <- ev:
+	case c.queue <- it:
 		return true
 	default:
 		return false
@@ -131,17 +147,53 @@ func (c *Controller) loop(ctx context.Context) {
 			return
 		case <-idle.C:
 			c.stopIdle(ctx)
-		case ev := <-c.queue:
-			if err := c.Handle(ctx, ev); err != nil {
-				slog.Warn("github event", "kind", ev.Kind, "delivery", ev.Delivery, "repo", ev.Repo, "err", err)
-			}
+		case it := <-c.queue:
+			c.process(ctx, it)
 		}
 	}
+}
+
+// process handles it. A webhook event that failed for a reason that passes is
+// queued again later: GitHub never redelivers on its own, and a reconcile
+// cannot see a PR that opened and closed between two listings. Events can so
+// be handled late or out of order; Handle checks each against GitHub.
+// ponytail: pending retries are in memory and lost when hanrel stops; the
+// startup reconcile finds most of them again.
+func (c *Controller) process(ctx context.Context, it item) {
+	ev := it.ev
+	err := c.Handle(ctx, ev)
+	if err != nil {
+		slog.Warn("github event", "kind", ev.Kind, "delivery", ev.Delivery, "repo", ev.Repo, "try", it.tries+1, "err", err)
+	}
+	if it.done != nil {
+		it.done <- err
+		return
+	}
+	if !passing(err) || it.tries >= maxRetries {
+		return
+	}
+	wait := max(cmp.Or(c.retryIn, firstRetry)<<it.tries, github.RetryAfter(err))
+	it.tries++
+	time.AfterFunc(wait, func() {
+		if ctx.Err() == nil && !c.enqueue(it) {
+			slog.Warn("github event dropped: queue full on retry", "kind", ev.Kind, "delivery", ev.Delivery, "repo", ev.Repo)
+		}
+	})
+}
+
+// passing reports whether err may go away by itself: GitHub down, slow or
+// rate limiting, or hanrel stopping. A refusal (403, 404, a name with no
+// preview label) is not.
+func passing(err error) bool {
+	return errors.Is(err, github.ErrTemporary) || errors.Is(err, github.ErrRateLimited) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, errStopped)
 }
 
 // Handle acts on one event. Builds it starts run in the background under ctx.
 func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 	c.init()
+	c.evMu.Lock()
+	defer c.evMu.Unlock()
 	if !ev.RepoScoped() {
 		// Installation events act only on an installation bound to a team.
 		team, err := c.Store.InstallationTeam(ev.InstallationID)
@@ -269,7 +321,7 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 		if err != nil {
 			return err
 		}
-		if len(deps) == 0 || deps[0].Commit != ev.SHA || deps[0].Status != "failed" {
+		if stackStatus(stackOf(deps, ev.SHA)) != "failed" {
 			return nil
 		}
 	case err != nil && !errors.Is(err, store.ErrNotFound):
@@ -278,12 +330,12 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 	if ok, err := isHead(ctx, gh, p, ev); !ok {
 		return err
 	}
-	dep, err := c.Deployer.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: ev.Branch}, SHA: ev.SHA})
+	deps, err := c.Deployer.PreparePreview(ctx, p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: ev.Branch}, SHA: ev.SHA})
 	if err != nil {
 		return err
 	}
-	j := &job{key: dep.PreviewID, sha: ev.SHA, dep: dep, p: p, preview: true}
-	if pv, err = c.Store.GetPreview(p.TeamID, p.ID, dep.PreviewID); err != nil {
+	j := &job{key: deps[0].PreviewID, sha: ev.SHA, deps: deps, p: p, preview: true}
+	if pv, err = c.Store.GetPreview(p.TeamID, p.ID, j.key); err != nil {
 		c.abandon(j, err)
 		return err
 	}
@@ -299,50 +351,58 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 	return c.start(ctx, j)
 }
 
-// pushProduction deploys ev's commit to every service of p that has not
-// deployed it yet.
+// pushProduction releases ev's commit: every service of p, as its hanrel.yaml
+// declares them, that has not deployed it yet.
 func (c *Controller) pushProduction(ctx context.Context, gh *github.Client, p store.Project, ev github.Event) error {
 	svcs, err := c.Store.ListServices(p.ID)
 	if err != nil {
 		return err
 	}
-	var due []store.Service
+	due := func(svc store.Service) (bool, error) { return c.due(p, svc, ev) }
+	any := false
 	for _, svc := range svcs {
-		deps, err := c.Store.ListServiceDeploys(svc.ID, "")
+		if svc.ManagedBy == store.ManagedPreview {
+			continue
+		}
+		ok, err := due(svc)
 		if err != nil {
 			return err
 		}
-		if len(deps) > 0 && deps[0].Ref == ev.SHA && deps[0].Status != "failed" {
-			continue
-		}
-		// A listing can be minutes old (webhook mode reconciles every 10
-		// minutes), so a polled push of a commit production already ran is
-		// one a rollback or a manual deploy has since replaced: never undo it.
-		if ev.Polled && slices.ContainsFunc(deps, func(d store.Deploy) bool {
-			return d.Status != "failed" && (d.Ref == ev.SHA || d.Commit == ev.SHA)
-		}) {
-			slog.Info("github polled push skipped: production already deployed this commit", "project", p.Name, "service", svc.Name, "sha", ev.SHA)
-			continue
-		}
-		due = append(due, svc)
+		any = any || ok
 	}
-	if len(due) == 0 {
+	if !any {
 		return nil
 	}
 	if ok, err := isHead(ctx, gh, p, ev); !ok {
 		return err
 	}
-	var errs []error
-	for _, svc := range due { // one service that cannot start never holds back the others
-		dep, err := c.Deployer.PrepareService(svc, ev.SHA)
-		if err == nil {
-			err = c.start(ctx, &job{key: svc.ID, sha: ev.SHA, dep: dep, p: p})
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("service %s: %w", svc.Name, err))
-		}
+	deps, err := c.Deployer.PrepareRelease(ctx, p.ID, ev.SHA, ev.SHA, due)
+	errs := []error{err}
+	for _, dep := range deps { // whatever was prepared deploys, even if a later one could not be
+		errs = append(errs, c.start(ctx, &job{key: dep.ServiceID, sha: ev.SHA, deps: []store.Deploy{dep}, p: p}))
 	}
 	return errors.Join(errs...)
+}
+
+// due reports whether svc still has to deploy ev's commit to production.
+func (c *Controller) due(p store.Project, svc store.Service, ev github.Event) (bool, error) {
+	deps, err := c.Store.ListServiceDeploys(svc.ID, "")
+	if err != nil {
+		return false, err
+	}
+	if len(deps) > 0 && deps[0].Ref == ev.SHA && deps[0].Status != "failed" {
+		return false, nil
+	}
+	// A listing can be minutes old (webhook mode reconciles every 10
+	// minutes), so a polled push of a commit production already ran is one a
+	// rollback or a manual deploy has since replaced: never undo it.
+	if ev.Polled && slices.ContainsFunc(deps, func(d store.Deploy) bool {
+		return d.Status != "failed" && (d.Ref == ev.SHA || d.Commit == ev.SHA)
+	}) {
+		slog.Info("github polled push skipped: production already deployed this commit", "project", p.Name, "service", svc.Name, "sha", ev.SHA)
+		return false, nil
+	}
+	return true, nil
 }
 
 // prOpen records a same repo PR on its branch preview: the PR comment, and
@@ -362,6 +422,16 @@ func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Even
 	gh, err := c.client()
 	if err != nil {
 		return err
+	}
+	// A late or replayed event must not mark a closed PR open again: its
+	// branch preview would then outlive the branch's other PRs.
+	pull, err := gh.Pull(ctx, repoOf(p), ev.PR)
+	if err != nil && !errors.Is(err, github.ErrNotFound) {
+		return err
+	}
+	if err == nil && pull.State != "open" {
+		slog.Info("github PR open skipped: the pull request is closed", "project", p.Name, "pr", ev.PR)
+		return nil
 	}
 	label, err := deploy.PreviewLabel(p.Name, ev.HeadRef)
 	if err != nil {
@@ -384,15 +454,19 @@ func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Even
 }
 
 // ensureCheck creates the missing check run of pv's head from its newest
-// deploy's state.
+// deploys' state.
 func (c *Controller) ensureCheck(ctx context.Context, gh *github.Client, p store.Project, pv store.Preview) error {
 	deps, err := c.Store.ListSlotDeploys(p.ID, pv.ID)
-	if err != nil || len(deps) == 0 || deps[0].Commit != pv.HeadSHA {
+	if err != nil {
 		return err
 	}
+	stack := stackOf(deps, pv.HeadSHA)
+	if len(stack) == 0 {
+		return nil
+	}
 	cr := github.CheckRun{Name: checkName(p), HeadSHA: pv.HeadSHA, Status: "in_progress", Title: "Building preview", Summary: "Building " + pv.HeadSHA + "."}
-	if d := deps[0]; d.Status == "live" || d.Status == "failed" {
-		cr = c.checkRun(p, pv, d)
+	if st := stackStatus(stack); st == "live" || st == "failed" {
+		cr = c.checkRun(p, pv, stack)
 	}
 	if pv.CheckRunID, err = gh.CreateCheckRun(ctx, repoOf(p), cr); err != nil {
 		return err
@@ -473,19 +547,71 @@ func (c *Controller) run(ctx context.Context, j *job, lock chan struct{}) {
 		c.drop(ctx, j)
 		return
 	}
-	dep, err := c.Deployer.Execute(ctx, j.dep)
-	if err != nil {
-		slog.Warn("github deploy failed", "project", j.p.Name, "deploy", dep.ID, "err", err)
-	} else if j.preview {
+	deps := c.execute(ctx, j)
+	if !j.preview {
+		return
+	}
+	if err := c.Deployer.SettlePreview(ctx, deps); err != nil {
+		slog.Warn("stop services a preview no longer has", "project", j.p.Name, "err", err)
+	}
+	if slices.ContainsFunc(deps, func(d store.Deploy) bool { return d.Status == "live" }) {
 		if err := c.limit(ctx, j.p); err != nil {
 			slog.Warn("live preview limit", "project", j.p.Name, "err", err)
 		}
 	}
-	if j.preview {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportWithin)
-		defer cancel()
-		c.report(rctx, j, dep)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportWithin)
+	defer cancel()
+	c.report(rctx, j, deps)
+}
+
+// execute runs j's deploys side by side and returns how each ended.
+// ponytail: MaxBuilds counts previews, not services: a preview of ten
+// services builds ten images at once, in its project's one builder (2 CPUs).
+func (c *Controller) execute(ctx context.Context, j *job) []store.Deploy {
+	out := make([]store.Deploy, len(j.deps))
+	var wg sync.WaitGroup
+	for i, dep := range j.deps {
+		wg.Go(func() {
+			var err error
+			if out[i], err = c.Deployer.Execute(ctx, dep); err != nil {
+				slog.Warn("github deploy failed", "project", j.p.Name, "deploy", dep.ID, "err", err)
+			}
+		})
 	}
+	wg.Wait()
+	return out
+}
+
+// stackOf returns the newest deploy of commit sha of each service in deps (one
+// preview's deploys, newest first).
+func stackOf(deps []store.Deploy, sha string) []store.Deploy {
+	var out []store.Deploy
+	for _, d := range deps {
+		if d.Commit == sha && !slices.ContainsFunc(out, func(x store.Deploy) bool { return x.ServiceID == d.ServiceID }) {
+			out = append(out, d)
+		}
+	}
+	slices.Reverse(out) // the order they were prepared in, the primary first
+	return out
+}
+
+// stackStatus is "failed" if any deploy of a stack failed, "live" if all are
+// live, "" for no deploys, and "building" or "superseded" otherwise.
+func stackStatus(stack []store.Deploy) string {
+	status := ""
+	for _, d := range stack {
+		switch {
+		case d.Status == "failed":
+			return "failed"
+		case d.Status == "building" || d.Status == "starting":
+			status = "building"
+		case status != "building" && d.Status != "live":
+			status = d.Status
+		case status == "":
+			status = d.Status
+		}
+	}
+	return status
 }
 
 // drop records a job that never started as failed: superseded by a newer
@@ -516,15 +642,16 @@ func (c *Controller) drop(ctx context.Context, j *job) {
 		cr.Title = "Cancelled"
 	}
 	if err := gh.UpdateCheckRun(rctx, repoOf(j.p), cr); err != nil {
-		slog.Warn("github check run", "deploy", j.dep.ID, "err", err)
+		slog.Warn("github check run", "project", j.p.Name, "sha", j.sha, "err", err)
 	}
 }
 
-// abandon marks j's deploy failed with err, which never holds a secret.
+// abandon marks j's deploys failed with err, which never holds a secret.
 func (c *Controller) abandon(j *job, err error) {
-	dep := j.dep
-	dep.Status, dep.Error = "failed", err.Error()
-	if uerr := c.Store.UpdateDeploy(dep); uerr != nil {
-		slog.Warn("record dropped deploy", "deploy", dep.ID, "err", uerr)
+	for _, dep := range j.deps {
+		dep.Status, dep.Error = "failed", err.Error()
+		if uerr := c.Store.UpdateDeploy(dep); uerr != nil {
+			slog.Warn("record dropped deploy", "deploy", dep.ID, "err", uerr)
+		}
 	}
 }

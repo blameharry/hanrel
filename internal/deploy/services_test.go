@@ -253,7 +253,7 @@ func TestPreviewDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	deployOK(t, e)
-	dep, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	dep, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
 	if err == nil {
 		dep, err = e.d.Execute(context.Background(), dep)
 	}
@@ -262,7 +262,7 @@ func TestPreviewDisk(t *testing.T) {
 	}
 	specs := e.r.Specs()
 	prod, pv := specs[0].Volume.Name, specs[1].Volume.Name
-	if prod == pv || e.r.SharedDisk() || len(specs[1].Aliases) != 0 {
+	if prod == pv || e.r.SharedDisk() || !slices.Equal(specs[1].Aliases, []string{"web"}) {
 		t.Fatalf("volumes %s and %s, preview aliases %v", prod, pv, specs[1].Aliases)
 	}
 	if err := e.d.TeardownPreview(context.Background(), dep.PreviewID); err != nil {
@@ -323,5 +323,319 @@ func TestGracefulDrain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func (e env) previewStack(t *testing.T, branch, commit string) []store.Deploy {
+	t.Helper()
+	deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: branch}, SHA: strings.Repeat(commit, 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, dep := range deps {
+		if deps[i], err = e.d.Execute(context.Background(), dep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.d.SettlePreview(context.Background(), deps); err != nil {
+		t.Fatal(err)
+	}
+	return deps
+}
+
+// A preview runs every service but cron on its own network, with a host for
+// each public one, and goes away as a whole.
+func TestFullStackPreview(t *testing.T) {
+	e := setup(t)
+	docs := e.typed(t, "docs", store.TypeStatic, store.ServiceConfig{})
+	api := e.typed(t, "api", store.TypePrivate, store.ServiceConfig{})
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{DiskPath: "/data"})
+	e.typed(t, "nightly", store.TypeCron, store.ServiceConfig{Schedule: "* * * * *"})
+	digest := e.typed(t, "digest", store.TypeCron, store.ServiceConfig{Schedule: "* * * * *", Previews: true})
+	if err := e.d.Store.SetEnv(api.ID, store.EnvPreview, "ONLY", sealFor(t, e, "api")); err != nil {
+		t.Fatal(err)
+	}
+
+	a := e.previewStack(t, "feat", "a")
+	b := e.previewStack(t, "other", "b")
+	if len(a) != 5 || len(b) != 5 {
+		t.Fatalf("%d and %d deploys, want 5 each (no nightly)", len(a), len(b))
+	}
+	nets := map[string]int{}
+	for _, s := range e.r.Specs() {
+		nets[s.Network]++
+		if (s.Env["ONLY"] != "") != slices.Equal(s.Aliases, []string{"api"}) {
+			t.Errorf("env of %v: %v", s.Aliases, s.Env)
+		}
+	}
+	if len(nets) != 2 || nets[Network(e.p)] != 0 {
+		t.Fatalf("networks = %v, want one per preview", nets)
+	}
+	for host, dep := range map[string]store.Deploy{
+		"app-git-feat.example.test": a[0], "app-docs-git-feat.example.test": a[3], "app-docs-git-other.example.test": b[3],
+	} {
+		if dep.ServiceID != docs.ID && dep.ServiceID != a[0].ServiceID {
+			t.Fatalf("unexpected order: %+v", dep)
+		}
+		if got := served(t, e.d.Router, host); got != containerName(dep) {
+			t.Errorf("%s serves %q, want %q", host, got, containerName(dep))
+		}
+	}
+	for _, h := range []string{"app-api-git-feat.example.test", "app-jobs-git-feat.example.test"} {
+		if e.d.Router.Has(h) {
+			t.Errorf("%s is routed", h)
+		}
+	}
+
+	// Only the cron service that asked runs, once in each preview, at the
+	// same time.
+	e.r.JobBlock = make(chan struct{})
+	e.d.cronTick(context.Background(), time.Now())
+	waitUntil(t, "both runs", func() bool { return len(e.r.Jobs()) == 2 })
+	if j := e.r.Jobs(); j[0].Network == j[1].Network {
+		t.Fatalf("both runs on %s", j[0].Network)
+	}
+	if err := e.d.TeardownPreview(context.Background(), a[0].PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	rs := e.runs(t, digest)
+	ended := map[string]string{}
+	for _, r := range rs {
+		ended[r.PreviewID] = r.Status
+	}
+	if ended[a[0].PreviewID] != store.RunFailed || ended[b[0].PreviewID] != store.RunRunning {
+		t.Fatalf("runs after the teardown = %v", ended)
+	}
+	close(e.r.JobBlock)
+	e.d.cronRuns.Wait()
+	if served(t, e.d.Router, "app-docs-git-feat.example.test") != "" || served(t, e.d.Router, "app-docs-git-other.example.test") == "" || len(e.r.Running()) != 4 {
+		t.Fatalf("after the teardown %d containers run, want the other preview's 4", len(e.r.Running()))
+	}
+	if nets := e.r.Networks(); slices.ContainsFunc(nets, func(n string) bool { return strings.Contains(n, a[0].PreviewID) }) {
+		t.Fatalf("network left behind: %v", nets)
+	}
+
+	// Deleting a service removes it from the live preview as well.
+	if err := e.d.DeleteService(context.Background(), docs, false); err != nil {
+		t.Fatal(err)
+	}
+	if served(t, e.d.Router, "app-docs-git-other.example.test") != "" || len(e.r.Running()) != 3 {
+		t.Fatalf("%d containers run after deleting docs", len(e.r.Running()))
+	}
+}
+
+// A service a later push no longer has stops running in the preview.
+func TestSettlePreview(t *testing.T) {
+	e := setup(t)
+	jobs := e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	first := e.previewStack(t, "feat", "a")
+	only := []store.Deploy{first[0]}
+	if err := e.d.SettlePreview(context.Background(), only); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Store.LiveSlotDeploy(jobs.ID, first[0].PreviewID); !errors.Is(err, store.ErrNotFound) || len(e.r.Running()) != 1 {
+		t.Fatalf("%v, %d running", err, len(e.r.Running()))
+	}
+	if served(t, e.d.Router, "app-git-feat.example.test") != containerName(first[0]) {
+		t.Fatal("the kept service went too")
+	}
+}
+
+// Stopping a preview cancels every build in it.
+func TestStopPreviewCancelsAll(t *testing.T) {
+	e := setup(t)
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	e.b.Block = make(chan struct{})
+	deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	for _, dep := range deps {
+		go func() { _, err := e.d.Execute(context.Background(), dep); done <- err }()
+	}
+	waitUntil(t, "two builds", func() bool { return len(e.b.Requests()) == 2 })
+	if err := e.d.StopPreview(context.Background(), deps[0].PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	for range deps {
+		if err := <-done; err == nil || !strings.Contains(err.Error(), "preview stopped") {
+			t.Fatalf("build: %v", err)
+		}
+	}
+}
+
+// Whatever still holds the disk is stopped before a new container mounts it:
+// a container that is draining, and a failed one that could not be stopped.
+func TestDiskHeldByOlderContainers(t *testing.T) {
+	e := setup(t)
+	e.d.DrainDelay = time.Hour // replaced containers stay until something stops them
+	t.Cleanup(e.d.WaitDrains)
+	svc := e.service(t, "files", store.ServiceConfig{DiskPath: "/data"})
+	set := func(path string) {
+		t.Helper()
+		if err := e.d.Store.SetServiceConfig(svc, store.ServiceConfig{DiskPath: path}); err != nil {
+			t.Fatal(err)
+		}
+		svc, _ = e.d.Store.GetService(e.p.ID, "files")
+	}
+	e.deployService(t, svc)
+	set("")
+	e.deployService(t, svc) // the first container drains, disk still mounted
+	set("/data")
+	e.deployService(t, svc)
+	if e.r.SharedDisk() {
+		t.Fatal("started beside a draining container that holds the disk")
+	}
+
+	e.r.SetHealthErr(errors.New("boom"))
+	e.r.SetStopErr(errors.New("daemon busy"))
+	dep, _ := e.d.PrepareService(svc, "main")
+	if _, err := e.d.Execute(context.Background(), dep); err == nil || e.r.SharedDisk() {
+		t.Fatalf("a deploy that cannot stop the holder: %v, shared %v", err, e.r.SharedDisk())
+	}
+	e.r.SetStopErr(nil)
+	e.r.SetStopErrOnce(errors.New("daemon busy"), 1) // the holder stops, the failed new one does not
+	dep, _ = e.d.PrepareService(svc, "main")
+	_, _ = e.d.Execute(context.Background(), dep)
+	e.r.SetHealthErr(nil)
+	last := e.deployService(t, svc)
+	if e.r.SharedDisk() || served(t, e.d.Router, "app-files.example.test") != containerName(last) {
+		t.Fatal("started beside a failed container that holds the disk")
+	}
+}
+
+// Another team cannot take a deleted service's host until its last deploy has
+// ended and its route is gone, so neither ever serves or unroutes the other.
+func TestDeleteServiceHoldsHost(t *testing.T) {
+	e := setup(t)
+	api := e.service(t, "api", store.ServiceConfig{})
+	e.b.Block, e.b.Uncancellable = make(chan struct{}), true // a build that finishes as it is cancelled
+	dep, err := e.d.PrepareService(api, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _, _ = e.d.Execute(context.Background(), dep); close(done) }()
+	for len(e.b.Requests()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- e.d.DeleteService(context.Background(), api, false) }()
+	for {
+		if _, err := e.d.Store.GetService(e.p.ID, "api"); errors.Is(err, store.ErrNotFound) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	claim := func() (store.Project, error) {
+		return e.d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "app-api", RepoURL: "https://example.com/b.git"})
+	}
+	if _, err := claim(); !errors.Is(err, store.ErrHostTaken) {
+		t.Fatalf("claimed the host during the delete: %v", err)
+	}
+	close(e.b.Block)
+	<-done
+	if err := <-deleted; err != nil {
+		t.Fatal(err)
+	}
+	b, err := claim()
+	if err != nil {
+		t.Fatalf("the host after the delete: %v", err)
+	}
+	e.b.Block = nil
+	live, err := e.d.Deploy(context.Background(), b.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := served(t, e.d.Router, "app-api.example.test"); got != "hanrel-app-api-"+live.ID {
+		t.Fatalf("the new owner's host serves %q", got)
+	}
+}
+
+// A delete that was cut off is finished by the next start.
+func TestDeleteServiceResumes(t *testing.T) {
+	e := setup(t)
+	api := e.service(t, "api", store.ServiceConfig{})
+	dep := e.deployService(t, api)
+	if err := e.d.Store.MarkServiceDeleting(api.ID); err != nil { // and then a crash
+		t.Fatal(err)
+	}
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.r.Running()) != 0 || e.d.Router.Has("app-api.example.test") || !slices.Contains(e.r.RemovedImages(), dep.Image) {
+		t.Fatalf("%d running, removed %v", len(e.r.Running()), e.r.RemovedImages())
+	}
+	if left, err := e.d.Store.DeletingServices(); err != nil || len(left) != 0 {
+		t.Fatalf("left = %+v %v", left, err)
+	}
+}
+
+// Dropping the disk, deploying and rolling back starts at once, while the
+// first container still drains with the disk mounted.
+func TestRollbackToDiskWhileDraining(t *testing.T) {
+	e := setup(t)
+	e.d.DrainDelay = 2 * time.Second
+	t.Cleanup(e.d.WaitDrains)
+	svc := e.service(t, "files", store.ServiceConfig{DiskPath: "/data"})
+	d1 := e.deployService(t, svc)
+	if err := e.d.Store.SetServiceConfig(svc, store.ServiceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	svc, _ = e.d.Store.GetService(e.p.ID, "files")
+	e.deployService(t, svc)
+	back, err := e.d.Rollback(context.Background(), d1.ID)
+	if err != nil || e.r.SharedDisk() || served(t, e.d.Router, "app-files.example.test") != containerName(back) {
+		t.Fatalf("rollback: %v, shared %v", err, e.r.SharedDisk())
+	}
+}
+
+// A closed preview's disk that its teardown could not remove goes at the next
+// start; the volumes of previews this database does not know stay.
+func TestSweepDisks(t *testing.T) {
+	e := setup(t)
+	web, _ := e.d.Store.PrimaryService(e.p.ID)
+	pv, err := e.d.Store.EnsurePreview(store.Preview{ProjectID: e.p.ID, Branch: "feat", Label: "app-git-feat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, unknown, prod := slot{svc: web, pv: pv}.disk(), "hanrel-disk-"+web.ID+"-pv_elsewhere", slot{svc: web}.disk()
+	for i, name := range []string{closed, unknown, prod} {
+		if _, err := e.r.Run(context.Background(), runtime.RunSpec{Name: string(rune('a' + i)), Volume: &runtime.Volume{Name: name, Path: "/data"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := func() []string { v, _ := e.r.Volumes(context.Background()); return v }
+	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 3 {
+		t.Fatalf("open preview: %v %v", left(), err)
+	}
+	if err := e.d.Store.RetirePreview(pv.ID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 2 || slices.Contains(left(), closed) {
+		t.Fatalf("closed preview: %v %v", left(), err)
+	}
+}
+
+// A fork's containers never share a network with a branch preview's or
+// production's, and the network goes with the preview.
+func TestForkPreviewOwnNetwork(t *testing.T) {
+	e := setup(t)
+	e.previewStack(t, "feat", "a")
+	dep, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat", PR: 7, Fork: true}, SHA: strings.Repeat("b", 40), FetchRef: "refs/pull/7/head"})
+	if err == nil {
+		dep, err = e.d.Execute(context.Background(), dep)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := e.r.Specs()
+	fork := specs[1].Network
+	if fork == specs[0].Network || fork == Network(e.p) || !strings.HasSuffix(fork, dep.PreviewID) {
+		t.Fatalf("fork network %s, branch network %s", fork, specs[0].Network)
+	}
+	if err := e.d.TeardownPreview(context.Background(), dep.PreviewID); err != nil || slices.Contains(e.r.Networks(), fork) || !slices.Contains(e.r.Networks(), specs[0].Network) {
+		t.Fatalf("networks after the fork's teardown: %v %v", e.r.Networks(), err)
 	}
 }

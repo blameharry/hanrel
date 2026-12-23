@@ -572,6 +572,44 @@ func TestStaticBuildSecret(t *testing.T) {
 	}
 }
 
+// A static service serves its publish path, whatever else the repo holds.
+func TestStaticPublishPath(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "docs", "site"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"Dockerfile":             "FROM scratch\n",
+		"docs/package.json":      `{"scripts":{"build":"mkdir -p out-dir && cp site/index.html out-dir/"}}`,
+		"docs/site/index.html":   "published",
+		"docs/site/unbuilt.html": "source",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(t, dir, "git", "init", "-q", "-b", "main")
+	commit(t, dir)
+	for name, tc := range map[string]struct{ root, publish, unbuilt string }{
+		"built": {"docs", "out-dir", "published"}, // the SPA fallback, not the source file
+		"as is": {"", "docs/site", "source"},
+	} {
+		img := tag(t)
+		var log bytes.Buffer
+		b := &build.Builder{AllowLocal: true}
+		if _, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: "t-" + randHex(t), SecretsHash: randHex(t), RootDir: tc.root, Static: true, PublishDir: tc.publish, Log: &log}); err != nil {
+			t.Fatalf("%s: %v\n%s", name, err, log.String())
+		}
+		get := serveStatic(t, img)
+		if code, body := get("/"); code != 200 || body != "published" {
+			t.Fatalf("%s: / = %d %q", name, code, body)
+		}
+		if _, body := get("/unbuilt.html"); body != tc.unbuilt {
+			t.Fatalf("%s: /unbuilt.html = %q", name, body)
+		}
+	}
+}
+
 func TestDetectBuildPlainStatic(t *testing.T) {
 	dir := fixtureRepo(t, "plain-static")
 	// A symlink to a dotfile must not serve it under another name.

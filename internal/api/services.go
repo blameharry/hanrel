@@ -5,13 +5,17 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 
+	"github.com/blameharry/hanrel/internal/blueprint"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
 func (s *Server) serviceRoutes() {
+	s.route("POST /api/projects/{name}/releases", "deploys:create", s.createRelease)
+	s.route("GET /api/projects/{name}/blueprint", "projects:read", s.exportBlueprint)
 	const base = "/api/projects/{name}/services"
 	s.route("GET "+base, "projects:read", s.listServices)
 	s.route("POST "+base, "projects:update", s.createService)
@@ -20,6 +24,10 @@ func (s *Server) serviceRoutes() {
 	s.route("DELETE "+base+"/{service}", "projects:update", s.deleteService)
 	s.route("POST "+base+"/{service}/deploys", "deploys:create", s.createDeploy)
 	s.route("GET "+base+"/{service}/deploys", "deploys:read", s.listDeploys)
+	s.route("POST "+base+"/{service}/runs", "deploys:create", s.createRun)
+	s.route("GET "+base+"/{service}/runs", "deploys:read", s.listRuns)
+	s.route("GET /api/runs/{id}", "deploys:read", s.getRun)
+	s.route("GET /api/runs/{id}/logs", "logs:read", s.runLogs)
 	s.route("PUT "+base+"/{service}/env/{key}", "env:write", s.setEnv)
 }
 
@@ -49,13 +57,98 @@ func (s *Server) service(w http.ResponseWriter, r *http.Request, tok store.Token
 	return p, svc, true
 }
 
-// editable refuses a change to a service hanrel.yaml declares.
+// editable refuses a change to a service hanrel.yaml declares, on the
+// production branch or on another one.
 func editable(w http.ResponseWriter, svc store.Service) bool {
 	if svc.ManagedBy != "" {
 		writeErr(w, http.StatusConflict, "this service is declared in hanrel.yaml; change it there")
 		return false
 	}
 	return true
+}
+
+// inProduction refuses to deploy a service only a branch declares so far.
+func inProduction(w http.ResponseWriter, svc store.Service) bool {
+	if svc.ManagedBy == store.ManagedPreview {
+		writeErr(w, http.StatusConflict, "this service exists only in previews until the production branch's hanrel.yaml declares it")
+		return false
+	}
+	return true
+}
+
+// createRelease applies hanrel.yaml at a ref and deploys every service of the
+// project from it. Applying the file changes services, so it needs
+// projects:update as well.
+func (s *Server) createRelease(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	if !slices.Contains(tok.Actions, "projects:update") {
+		writeErr(w, http.StatusForbidden, "token lacks projects:update")
+		return
+	}
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	var in struct {
+		Ref string `json:"ref"`
+	}
+	if !decode(w, r, &in, true) {
+		return
+	}
+	if in.Ref == "" {
+		in.Ref = p.Branch
+	}
+	if err := validate.Ref(in.Ref); err != nil {
+		writeErr(w, http.StatusBadRequest, "ref: "+err.Error())
+		return
+	}
+	if err := s.audit(r, tok, "releases:create", p.Name+" ref="+in.Ref); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	deps, err := s.d.PrepareRelease(r.Context(), p.ID, in.Ref, "", nil)
+	if err != nil {
+		slog.Error("api", "op", "prepare release", "project", p.Name, "err", err)
+	}
+	for i := range deps { // whatever was prepared runs, even if a later one could not be
+		if deps[i].Status != "failed" && !s.background(deps[i]) {
+			deps[i].Status, deps[i].Error = "failed", "server shutting down"
+			if err := s.st.UpdateDeploy(deps[i]); err != nil {
+				slog.Warn("record deploy refused at shutdown", "deploy", deps[i].ID, "err", err)
+			}
+		}
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"deploys": deps})
+}
+
+// exportBlueprint answers the project's services as a hanrel.yaml, with env
+// keys but never a value.
+func (s *Server) exportBlueprint(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	svcs, err := s.st.ListServices(p.ID)
+	if err != nil {
+		internal(w, "list services", err)
+		return
+	}
+	svcs = slices.DeleteFunc(svcs, func(svc store.Service) bool { return svc.ManagedBy == store.ManagedPreview })
+	keys, err := s.st.EnvKeys(p.ID)
+	if err != nil {
+		internal(w, "env keys", err)
+		return
+	}
+	out, err := blueprint.Export(svcs, keys)
+	if err != nil {
+		internal(w, "export blueprint", err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml")
+	_, _ = w.Write(out) // client went away; nothing to do
 }
 
 // auditName names svc in audit targets: the project alone for its primary
@@ -104,9 +197,9 @@ func (s *Server) createService(w http.ResponseWriter, r *http.Request, tok store
 		return
 	}
 	switch in.Type {
-	case store.TypeWeb, store.TypePrivate, store.TypeWorker:
+	case store.TypeWeb, store.TypePrivate, store.TypeWorker, store.TypeCron, store.TypeStatic:
 	default:
-		writeErr(w, http.StatusBadRequest, "type: must be web, private or worker")
+		writeErr(w, http.StatusBadRequest, "type: must be web, private, worker, cron or static")
 		return
 	}
 	if err := in.Config.Validate(in.Type); err != nil {
@@ -164,7 +257,7 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, tok store
 
 func (s *Server) deleteService(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, svc, ok := s.service(w, r, tok)
-	if !ok || !editable(w, svc) {
+	if !ok || (svc.ManagedBy != store.ManagedPreview && !editable(w, svc)) {
 		return
 	}
 	if svc.Primary {
@@ -192,7 +285,7 @@ func (s *Server) deleteService(w http.ResponseWriter, r *http.Request, tok store
 	}
 	if err != nil {
 		slog.Error("api", "op", "delete service", "service", svc.ID, "err", err)
-		writeErr(w, http.StatusInternalServerError, "the service may be deleted with its containers or images left behind (see the hanrel serve log); serve stops leftover containers when it restarts")
+		writeErr(w, http.StatusInternalServerError, "the service no longer runs, but its deletion did not finish (see the hanrel serve log); its name and host stay taken until serve restarts and finishes it")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
