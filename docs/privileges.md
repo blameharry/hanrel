@@ -148,7 +148,11 @@ setuid helpers the daemon needs.
 
 Owned by `hanrel`, mode 0700, created on first start. It holds:
 
-- `builds/` (0700): one temp directory per running build, removed when it ends
+- `serve.lock`: empty; `serve` holds a lock on it, so a second one on the same
+  directory refuses to start
+- `builds/` (0700): one temp directory per running build, removed when it
+  ends. It never holds a secret (see Build checkouts). If hanrel is killed
+  during a build, `serve` clears it at its next start, before anything builds
 - the SQLite database (mode 0600): projects, services, deploys, sealed env values,
   token hashes, argon2id password hashes, session id hashes, sealed
   TOTP secrets, passkey public keys, and the append-only audit log
@@ -322,8 +326,20 @@ directory is 0700 and owned by `hanrel`, so the checkout is private to the
 `hanrel` uid. It cannot live in `/tmp`: under the unit's `PrivateTmp=true` that
 is a mount namespace only hanrel serve sees, and the Railpack planner
 bind-mounts the checkout through rootless dockerd, which runs in a different
-mount namespace. The temp directory (checkout, secret files, generated files,
-planner output) is removed after each build, on every path.
+mount namespace. The temp directory (checkout, generated files, planner
+output) is removed when the build ends, however it ends. Only if hanrel itself
+is killed (out of memory, a power cut) it stays, until `serve` clears
+`builds/` at its next start.
+
+So no secret goes there. Env values reach the build as BuildKit secrets, and
+buildx reads each from a variable of its own process
+(`--secret id=<KEY>,env=HANREL_SECRET_<n>`): they exist in the memory of
+hanrel, buildx and the step that mounts them, never in a file or in argv. Only
+the `hanrel` user and root can read a process's environment. Files on a tmpfs
+would outlive a killed hanrel; a process's environment goes with the process.
+Like any memory, both can reach the disk through swap, if the server has it.
+Versions before this wrote them to files under `builds/`; the first start of
+this one removes what is left of them, but not from backups of the disk.
 
 Only https repository URLs are fetched; ssh is refused, because OpenSSH would
 offer the `hanrel` user's own keys and config to any host a tenant names.
@@ -356,6 +372,25 @@ CPU, three quarters of the memory, 8192 processes per service), on any other
 branch by what the same service has in production, or the defaults. A
 branch's file is applied to that branch's preview only and writes nothing
 production reads.
+
+**Secrets in plain text on the disk.** Every secret in `hanrel.db` is sealed or
+hashed. These are not, each readable by `hanrel` and root only:
+
+- the env of every container that exists, app or database, in Docker's own
+  `containers/<id>/config.v2.json` under the `hanrel` user's home. Docker
+  needs it to restart them, and it goes with the container;
+- database backups (`backups/`), and what the databases and disks hold;
+- the private keys in `certs/`, and `master.key` itself;
+- images: Next.js puts its server action key into the server files, and a build
+  can put any value it reads into its output;
+- the cache volume of a builder, which keeps the layers of those builds, and
+  Next's draft mode keys (`.previewinfo`);
+- container logs, at most 30 MB each, with whatever the app prints. hanrel
+  redacts them when it shows them, not in Docker's file.
+
+The copies of the database that `hanrel update` keeps
+(`hanrel.db.before-*`, `hanrel.db.failed-*`) hold sealed values, as the database
+does, those deleted since included.
 
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
@@ -392,7 +427,10 @@ stays on the daemon's `default` builder. Flags, all set by
 - `CapDrop: ALL`, `CapAdd: SETUID, SETGID` (rootlesskit's `newuidmap` and
   `newgidmap` need them). Never `Privileged`.
 - Read-only rootfs; tmpfs (64 MB, 0700, uid 1000) on `/run/user/1000`,
-  `/home/user/.local/tmp` and `/tmp`.
+  `/home/user/.local/tmp`, `/tmp`, and on `runc-*/executor` in the state
+  volume: BuildKit writes each running step's environment there, build secrets
+  included, and leaves it if the builder is killed. On a tmpfs it never reaches
+  the disk.
 - 2 CPUs, 2 GiB memory (no extra swap), 4096 PIDs.
 - Mounts: the volume `<name>-state` on
   `/home/user/.local/share/buildkit` (the scope's cache and image store, no
@@ -401,7 +439,10 @@ stays on the daemon's `default` builder. Flags, all set by
   reads them; they hold no secrets). Their contents are part of the
   builder's spec hash, so a changed config recreates the container. The state volume is handed to uid 1000
   by a one shot `chown` container: no network, `CapDrop: ALL` plus `CHOWN`,
-  `no-new-privileges`, the default seccomp profile.
+  `no-new-privileges`, the default seccomp profile. A second one, as uid 1000
+  with no capability at all, empties `runc-*/executor` of what older versions
+  of hanrel left there. Both run when the container is made, so a builder made
+  by an older version is cleaned at its first build with this one.
 - No Docker socket, no host network, no other mounts.
 - `buildkitd.toml`: `insecure-entitlements = []` (the daemon itself refuses
   `RUN --security=insecure` and `--network=host`, whatever the client asks),
