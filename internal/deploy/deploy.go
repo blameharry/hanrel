@@ -662,6 +662,9 @@ func (d *Deployer) Restore(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if err := d.resumeDeletes(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	// Superseded and failed deploys whose stop never ran (a crash during the
 	// drain delay, a failed stop). Stop tolerates containers already gone.
 	retired, err := d.Store.RetiredWithContainer()

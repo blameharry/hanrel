@@ -94,7 +94,7 @@ hanrel service delete myapp api
 - Another web service is served at `<project>-<service>.<base-domain>`. Project names and service hosts are one namespace: a host that is already taken is refused with 409. The combined label is at most 48 characters and follows the project name rules.
 - Env belongs to one service. A service never sees another's.
 - A push to the production branch deploys every service of the project. Previews run the primary service only for now.
-- `service set` changes only what it names, and applies at the next deploy. `service delete` stops the service and removes its route, env and images; its deploys stay listed. The primary service cannot be deleted.
+- `service set` changes only what it names, and applies at the next deploy. `service delete` stops the service and removes its route, env and images; its deploys stay listed. The name and host stay taken until its last deploy has ended. The primary service cannot be deleted.
 - API: `GET` and `POST /api/projects/{name}/services`, `GET`, `PATCH` and `DELETE /api/projects/{name}/services/{service}`, and under the latter `deploys` (`GET`, `POST`) and `env/{key}` (`PUT`), with the same actions as the project's own routes. Changes are audited as `services:create`, `services:update` and `services:delete`.
 - Upgrading: each existing project becomes one primary service with the same port, host, env and deploys the first time the new version starts. Running containers are not restarted. The database cannot be opened by an older hanrel afterwards, so back it up first.
 
@@ -119,7 +119,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 |---|---|
 | `projects:create` | create projects (team wide tokens only) |
 | `projects:read` | list projects and their services |
-| `projects:update` | change project settings (private egress, GitHub link), and create, change and delete services |
+| `projects:update` | change project settings (private egress, GitHub link), and create, change and delete services. With `deploys:create` it can run any command in a service (`command`), so the two together can read its env values |
 | `deploys:create` | deploy a project's services |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |

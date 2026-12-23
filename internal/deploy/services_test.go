@@ -151,3 +151,70 @@ func TestDeleteServiceDuringBuild(t *testing.T) {
 		t.Fatalf("deploy = %+v", got)
 	}
 }
+
+// Another team cannot take a deleted service's host until its last deploy has
+// ended and its route is gone, so neither ever serves or unroutes the other.
+func TestDeleteServiceHoldsHost(t *testing.T) {
+	e := setup(t)
+	api := e.service(t, "api", store.ServiceConfig{})
+	e.b.Block, e.b.Uncancellable = make(chan struct{}), true // a build that finishes as it is cancelled
+	dep, err := e.d.PrepareService(api, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _, _ = e.d.Execute(context.Background(), dep); close(done) }()
+	for len(e.b.Requests()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- e.d.DeleteService(context.Background(), api) }()
+	for {
+		if _, err := e.d.Store.GetService(e.p.ID, "api"); errors.Is(err, store.ErrNotFound) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	claim := func() (store.Project, error) {
+		return e.d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "app-api", RepoURL: "https://example.com/b.git"})
+	}
+	if _, err := claim(); !errors.Is(err, store.ErrHostTaken) {
+		t.Fatalf("claimed the host during the delete: %v", err)
+	}
+	close(e.b.Block)
+	<-done
+	if err := <-deleted; err != nil {
+		t.Fatal(err)
+	}
+	b, err := claim()
+	if err != nil {
+		t.Fatalf("the host after the delete: %v", err)
+	}
+	e.b.Block = nil
+	live, err := e.d.Deploy(context.Background(), b.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := served(t, e.d.Router, "app-api.example.test"); got != "hanrel-app-api-"+live.ID {
+		t.Fatalf("the new owner's host serves %q", got)
+	}
+}
+
+// A delete that was cut off is finished by the next start.
+func TestDeleteServiceResumes(t *testing.T) {
+	e := setup(t)
+	api := e.service(t, "api", store.ServiceConfig{})
+	dep := e.deployService(t, api)
+	if err := e.d.Store.MarkServiceDeleting(api.ID); err != nil { // and then a crash
+		t.Fatal(err)
+	}
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.r.Running()) != 0 || e.d.Router.Has("app-api.example.test") || !slices.Contains(e.r.RemovedImages(), dep.Image) {
+		t.Fatalf("%d running, removed %v", len(e.r.Running()), e.r.RemovedImages())
+	}
+	if left, err := e.d.Store.DeletingServices(); err != nil || len(left) != 0 {
+		t.Fatalf("left = %+v %v", left, err)
+	}
+}
