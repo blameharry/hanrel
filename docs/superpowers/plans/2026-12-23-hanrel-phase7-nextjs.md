@@ -8,7 +8,7 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md` ("Next.js fidelity on
 
 1. **Cache, action key, skew** (branch `next-cache`): the filesystem cache handler, a cache volume per service, a stable server action key, old static files kept for old clients.
 2. **Images, monorepos, test matrix** (`next-matrix`): sharp that always loads, workspace layouts, fixture apps for 14, 15 and 16 and their CI job.
-3. **Redis** (`next-redis`), only once managed Redis (#22) is in main: the same handler with the project's Redis as its store.
+3. **Redis** (`next-redis`), only once managed Redis (#22) is in main: the same handler with a Redis as its store, for a service that asks for it.
 
 ## How it works
 
@@ -45,6 +45,8 @@ A page missing from the store falls back to the one prerendered in the image, un
 
 8. **A Next.js app in a workspace is built from the workspace's directory**, not only from its `rootDir`. An app with its own lockfile keeps building alone. Cost: an edit in another package of the workspace reaches the build context, so it can cost a rebuild.
 9. **hanrel adds a pinned sharp only when the app has none that loads**, checked in the final image. Cost: about 0.3 s per build, and a download for such an app.
+
+10. **Redis is opt in** (`nextCacheRedis`, decided after the review of its PR). When on, it holds entries, never invalidations, and only entries that passed probation, so anything wrong with it is a miss. The bound is the handler's own count, a quarter of `maxmemory` read again every 5 minutes, never eviction, which would take the app's keys as well. Even so a full Redis loses keys of the app to that quarter, so the setting and the README recommend one of its own. The client is about 100 lines on `node:net`, since the image must not depend on what the app installed. Cost: a second place for entries, of little use on one box.
 
 ## Tests
 

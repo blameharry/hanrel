@@ -178,3 +178,14 @@ func TestSleepConfig(t *testing.T) {
 		t.Error("a cron service took sleep")
 	}
 }
+
+func TestNextCacheRedisName(t *testing.T) {
+	for _, tc := range []struct {
+		typ, name string
+		ok        bool
+	}{{TypeWeb, "", true}, {TypeWeb, "pages", true}, {TypePrivate, "pages", true}, {TypeWorker, "pages", false}, {TypeStatic, "pages", false}, {TypeWeb, "Pages!", false}, {TypeWeb, "redis://x", false}} {
+		if err := (ServiceConfig{NextCacheRedis: tc.name}).Validate(tc.typ); (err == nil) != tc.ok {
+			t.Errorf("%s with %q: %v", tc.typ, tc.name, err)
+		}
+	}
+}
