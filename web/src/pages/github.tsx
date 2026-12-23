@@ -52,7 +52,9 @@ export function GitHubSettings() {
     if (!code || code === returned) return
     returned = code
     go('/settings/github', { replace: true })
-    if (q.get('state') !== sessionStorage.getItem('github-app')) { setError('GitHub’s answer does not belong to this browser. Start again.'); return }
+    // Both must be there: a link with no state must not pass when none is stored.
+    const expected = sessionStorage.getItem('github-app')
+    if (!expected || q.get('state') !== expected) { setError('GitHub’s answer does not belong to this browser. Start again.'); return }
     sessionStorage.removeItem('github-app')
     finish.current(code)
   }, [go])

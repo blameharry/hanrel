@@ -165,7 +165,7 @@ function Audit() {
   )
 }
 
-const who = (e: AuditEntry) => e.actorName || (e.actor.startsWith('t_') ? 'API token' : e.actor === 'local' ? 'Someone on the box' : e.actor || 'hanrel')
+const who = (e: AuditEntry) => e.actorName || (e.action === 'auth:failed' && !e.actor ? 'Unknown account' : '') || (e.actor.startsWith('t_') ? 'API token' : e.actor === 'local' ? 'Someone on the box' : e.actor || 'hanrel')
 
 function BoxSettings({ me }: { me: Me }) {
   const box = useBox()

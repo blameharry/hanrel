@@ -147,3 +147,44 @@ test('a member sees no owner controls', async () => {
   expect(screen.queryByRole('button', { name: 'Invite Someone' })).toBeNull()
   expect(screen.queryByRole('link', { name: 'Audit log' })).toBeNull()
 })
+
+// GitHub's code is only ever used by the browser that asked for it. A crafted
+// link must not connect the box to someone else's App.
+test.each([
+  ['no state at all', '?code=evil0', null], ['a state nobody asked for', '?code=evil1&state=x', null], ['the wrong state', '?code=evil2&state=x', 'mine'], ['an empty state', '?code=evil3&state=', ''],
+])('connecting GitHub refuses %s', async (_, query, stored) => {
+  if (stored !== null) sessionStorage.setItem('github-app', stored)
+  open(`/settings/github${query}`)
+  await screen.findByText(/does not belong to this browser/)
+  expect(sent).toEqual([])
+})
+
+test('connecting GitHub finishes with the state it started with', async () => {
+  routes['POST /github/app'] = { installUrl: 'https://github.com/apps/h/installations/new' }
+  sessionStorage.setItem('github-app', 'mine')
+  open('/settings/github?code=good&state=mine')
+  await waitFor(() => expect(sent).toEqual(['POST /github/app']))
+  await screen.findByText(/GitHub is connected/)
+})
+
+test('an invite works for a new person, and for one who signs in first', async () => {
+  let signedIn = false
+  routes['GET /me'] = () => (signedIn ? me : Response.json({ error: 'not signed in' }, { status: 401 }))
+  routes['POST /auth/invite'] = { team: 'Design', email: 'olive@acme.dev', role: 'member' }
+  routes['POST /auth/login'] = () => { signedIn = true; return me }
+  const bodies: unknown[] = []
+  routes['POST /auth/invite/accept'] = (b: unknown) => { bodies.push(b); return me }
+  open('/invite#tok')
+  await screen.findByLabelText('Your name')
+  await accessible()
+  await userEvent.click(screen.getByRole('button', { name: 'I already have an account here' }))
+  await userEvent.type(await screen.findByLabelText('Email'), 'olive@acme.dev')
+  await userEvent.type(screen.getByLabelText('Password'), 'right password!')
+  await userEvent.click(screen.getByRole('button', { name: 'Sign In' }))
+  await screen.findByRole('heading', { name: 'Join Design' })
+  await waitFor(() => expect(screen.queryByLabelText('Your name')).toBeNull())
+  await userEvent.click(screen.getByRole('button', { name: 'Join Design' }))
+  await screen.findByRole('heading', { name: 'Projects' })
+  expect(bodies).toEqual([{ token: 'tok', name: '', password: '' }])
+  expect(sessionStorage.getItem('invite')).toBeNull()
+})

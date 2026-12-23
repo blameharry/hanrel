@@ -126,27 +126,40 @@ const useLink = <T,>(path: string, token: string) => useQuery({
   queryKey: [path, token], queryFn: () => call<T>('POST', path, { token }), retry: false, staleTime: Infinity, refetchOnWindowFocus: false,
 })
 
+/** An invite survives a trip to the sign in page, for people who have an account. */
+const inviteToken = () => location.hash.slice(1) || sessionStorage.getItem('invite') || ''
+
 export function InvitePage() {
-  const token = useLinkToken()
+  const [token] = useState(inviteToken)
   const arrive = useArrive()
-  const link = useLink<{ team: string; email: string; role: string; account: boolean }>('/auth/invite', token)
+  const [, go] = useLocation()
+  const link = useLink<{ team: string; email: string; role: string }>('/auth/invite', token)
+  // Who is signed in here, if anyone. Being signed out is a normal answer.
+  const me = useQuery({ queryKey: ['invite-me'], queryFn: () => fetch('/api/me').then((r) => (r.ok ? r.json() as Promise<Me> : null)), staleTime: 0 })
   const [name, setName] = useState('')
   const [password, setPassword] = useState('')
-  const accept = useAction(() => call<Me>('POST', '/auth/invite/accept', { token, name, password }), { inline: true, onDone: (m) => arrive(m) })
+  const accept = useAction(() => call<Me>('POST', '/auth/invite/accept', { token, name, password }), {
+    inline: true, onDone: (m) => { sessionStorage.removeItem('invite'); arrive(m) },
+  })
+  const signIn = () => { sessionStorage.setItem('invite', token); go('/login?next=/invite') }
   return (
     <Wall title={link.data ? `Join ${link.data.team}` : 'Your invite'} look={link.error ? 'up' : 'ahead'}>
-      <Loaded q={link} rows={2}>{(i) => (
-        <form onSubmit={(e) => { e.preventDefault(); accept.mutate() }}>
-          <p>You are invited as {i.role === 'owner' ? 'an owner' : 'a member'}, for <strong translate="no">{i.email}</strong>.</p>
-          <Problem>{problem(accept.error)}</Problem>
-          {i.account
-            ? <p>That address already has an account. <Link href="/login">Sign in with it</Link>, then open this link again and accept.</p>
-            : <><Field label="Your name" name="name" autoComplete="name" maxLength={100} required value={name} onChange={(e) => setName(e.target.value)} />
-                <input type="text" name="username" autoComplete="username" value={i.email} readOnly hidden />
-                <NewPassword value={password} onChange={setPassword} /></>}
-          <Button kind="main" type="submit" busy={accept.isPending}>Join {i.team}</Button>
-        </form>
-      )}</Loaded>
+      <Loaded q={link} rows={2}>{(i) => {
+        const already = me.data?.user.email === i.email
+        return (
+          <form onSubmit={(e) => { e.preventDefault(); accept.mutate() }}>
+            <p>You are invited as {i.role === 'owner' ? 'an owner' : 'a member'}, for <strong translate="no">{i.email}</strong>.</p>
+            <Problem>{problem(accept.error)}</Problem>
+            {!already && <>
+              <Field label="Your name" name="name" autoComplete="name" maxLength={100} required value={name} onChange={(e) => setName(e.target.value)} />
+              <input type="text" name="username" autoComplete="username" value={i.email} readOnly hidden />
+              <NewPassword value={password} onChange={setPassword} />
+            </>}
+            <Button kind="main" type="submit" busy={accept.isPending}>Join {i.team}</Button>
+            {!already && <Button kind="quiet" onClick={signIn}>I already have an account here</Button>}
+          </form>
+        )
+      }}</Loaded>
     </Wall>
   )
 }
