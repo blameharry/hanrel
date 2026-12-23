@@ -35,6 +35,8 @@ export interface ServiceConfig {
   schedule: string; timeoutSeconds: number; publishPath: string; previews: boolean
   /** Run once in a new preview that has a database, before the service starts there. */
   previewSeed: string[]
+  /** The Redis a Next.js app keeps its cache in; '' is on disk. It needs a link to it with the URL or password. */
+  nextCacheRedis: string
   /** '' sleeps in previews only, 'on' in production too, 'off' never. */
   sleep: '' | 'on' | 'off'
 }

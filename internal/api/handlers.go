@@ -2,10 +2,12 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,6 +30,17 @@ const (
 
 func (s *Server) audit(r *http.Request, tok store.Token, action, target string) error {
 	return s.st.Audit(store.AuditEntry{TeamID: tok.TeamID, Actor: tok.ID, Action: action, Target: target, IP: remoteIP(r)})
+}
+
+// changes names the settings a patch sets, for the audit log. The patch was read
+// into a config before, so these are only names hanrel knows; no values, since a
+// command can hold a secret.
+func changes(patch json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(patch, &fields) != nil || len(fields) == 0 {
+		return ""
+	}
+	return " changes=" + strings.Join(slices.Sorted(maps.Keys(fields)), ",")
 }
 
 // project resolves the {name} path value inside tok's team and project scope.

@@ -106,6 +106,11 @@ func Run(ctx context.Context, o Options) error {
 	if err := os.Chmod(o.DataDir, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
 		return err
 	}
+	unlock, err := lockDataDir(o.DataDir)
+	if err != nil {
+		return err
+	}
+	defer unlock() // last: after everything that writes there
 	st, err := store.Open(filepath.Join(o.DataDir, "hanrel.db"))
 	if err != nil {
 		return err
@@ -178,6 +183,9 @@ func Run(ctx context.Context, o Options) error {
 			slog.Warn("pull the helper image; it is tried again when it is needed", "err", err)
 		}
 	}()
+	if err := auditServer(st, key, o.running()); err != nil {
+		return fmt.Errorf("audit log: %w", err)
+	}
 	if has, err := st.HasValidToken(); err != nil {
 		return err
 	} else if !has {
@@ -248,11 +256,19 @@ func Run(ctx context.Context, o Options) error {
 	if o.Deployer != nil {
 		o.Deployer(d)
 	}
+	// Before anything can build. The lock on the data directory says that no
+	// other serve is building there.
+	if n, err := build.SweepWorkDir(filepath.Join(o.DataDir, "builds")); err != nil {
+		slog.Error("clear what killed builds left behind", "err", err)
+	} else if n > 0 {
+		slog.Info("cleared what killed builds left behind", "builds", n)
+	}
 	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: d.CheckEgress, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
 	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
+	dbs.MemoryFree = d.MemoryFree
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
 	if _, err := dbs.Restore(); err != nil {

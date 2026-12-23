@@ -421,7 +421,7 @@ func TestPollPrunesDeliveries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db, err := sql.Open("sqlite", filepath.Join(f.dir, "hanrel.db"))
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(f.dir, "hanrel.db")+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
