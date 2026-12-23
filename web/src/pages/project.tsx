@@ -5,6 +5,7 @@ import { commitUrl, running, scheduleWords, shortSha, spans, when } from '../for
 import { useAction, useDeploys, useOnChange, useOverview, useProject } from '../queries.ts'
 import type { Deploy, Overview, Service } from '../types.ts'
 import { Ago, Button, Confirm, Empty, External, Loaded, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
+import { DomainsTab } from './domains.tsx'
 import { PreviewsTab } from './previews.tsx'
 import { ProjectSettings } from './projectSettings.tsx'
 import { kinds, NewService, ServicePage } from './service.tsx'
@@ -19,13 +20,14 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
     <>
       <div className="head">
         <div className="row"><h1 className="clip" translate="no">{name}</h1>{p && <ReleaseButton project={p} />}</div>
-        <Tabs label="Project" items={[[base, 'Overview'], [`${base}/previews`, 'Previews'], [`${base}/variables`, 'Variables'], [`${base}/settings`, 'Settings']]} />
+        <Tabs label="Project" items={[[base, 'Overview'], [`${base}/previews`, 'Previews'], [`${base}/variables`, 'Variables'], [`${base}/domains`, 'Domains'], [`${base}/settings`, 'Settings']]} />
       </div>
       <Loaded q={{ ...q, data: p }}>{(project) => {
         switch (tab) {
           case '': return <OverviewTab project={project} />
           case 'previews': return <PreviewsTab project={project} />
           case 'variables': return <VariablesTab key={project.id} project={project} />
+          case 'domains': return <DomainsTab key={project.id} project={project} />
           case 'new-service': return <NewService project={project} />
           case 'settings': return <ProjectSettings project={project} />
           default: return <Empty title="Nothing at this address" />

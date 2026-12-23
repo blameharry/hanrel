@@ -3,12 +3,17 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
+
+	"github.com/caddyserver/certmagic"
+	"github.com/mholt/acmez/v3/acme"
 )
 
 // An alias follows its target through swaps, gives way to a real route, and
@@ -99,4 +104,46 @@ func TestCustomDomainCertificates(t *testing.T) {
 	if _, err := plain.TLSConfig().GetCertificate(hello); err == nil || hits.Load() != before {
 		t.Fatalf("a dns-01 domain fell back to on demand: %v, %d CA requests", err, hits.Load()-before)
 	}
+}
+
+// The reason of a failure is one of a few words, and goes with the next
+// certificate or with the domain.
+func TestCertificateStatus(t *testing.T) {
+	certs, err := NewCerts(NewRouter(), Config{DataDir: t.TempDir(), Email: "a@ex.com", CA: "https://ca.test/dir"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer certs.Stop()
+	ctx := context.Background()
+	fail := func(err error) {
+		_ = certs.demand.OnEvent(ctx, "cert_failed", map[string]any{"identifier": "WWW.shop.org", "error": err})
+	}
+	want := func(failed string, active bool) {
+		t.Helper()
+		if exp, got := certs.Certificate(ctx, "www.shop.org"); got != failed || exp.IsZero() == active {
+			t.Errorf("%v %q, want %q, active %v", exp, got, failed, active)
+		}
+	}
+	want("", false)
+	for typ, reason := range map[string]string{
+		acme.ProblemTypeDNS: "dns", acme.ProblemTypeConnection: "connection", acme.ProblemTypeUnauthorized: "unauthorized",
+		acme.ProblemTypeCAA: "caa", acme.ProblemTypeRateLimited: "rateLimited", acme.ProblemTypeMalformed: "other",
+	} {
+		fail(fmt.Errorf("solving: %w", acme.Problem{Type: typ, Detail: "secret-zone.example"}))
+		want(reason, false)
+	}
+	fail(errors.New("zone secret-zone.example: 401"))
+	want("other", false)
+
+	c, _ := selfSigned(t, "www.shop.org")
+	key := certmagic.StorageKeys.SiteCert(certs.http.IssuerKey(), "www.shop.org")
+	if err := certs.demand.Storage.Store(ctx, key, c); err != nil {
+		t.Fatal(err)
+	}
+	want("other", true) // a renewal can fail while the old one still works
+	_ = certs.demand.OnEvent(ctx, "cert_obtained", map[string]any{"identifier": "www.shop.org"})
+	want("", true)
+	fail(errors.New("x"))
+	certs.Forget("www.shop.org")
+	want("", true)
 }
