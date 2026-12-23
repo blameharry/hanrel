@@ -467,27 +467,39 @@ func (c *Client) Pull(ctx context.Context, r Repo, n int) (Pull, error) {
 	return out.pull(), nil
 }
 
-// BranchHead returns the commit branch name points at, "" when the branch
-// does not exist.
-func (c *Client) BranchHead(ctx context.Context, r Repo, name string) (string, error) {
+// Head is the commit a branch points at.
+type Head struct {
+	SHA string
+	// Author is the name the commit gives itself: a claim, and any text.
+	Author string
+}
+
+// BranchHead returns the commit branch name points at, with no SHA when the
+// branch does not exist.
+func (c *Client) BranchHead(ctx context.Context, r Repo, name string) (Head, error) {
 	segs := strings.Split(name, "/")
 	for i, s := range segs {
 		if err := segment(s); err != nil {
-			return "", err
+			return Head{}, err
 		}
 		segs[i] = url.PathEscape(s)
 	}
 	var out struct {
 		Commit struct {
-			SHA string `json:"sha"`
+			SHA    string `json:"sha"`
+			Commit struct {
+				Author struct {
+					Name string `json:"name"`
+				} `json:"author"`
+			} `json:"commit"`
 		} `json:"commit"`
 	}
 	err := c.repoCall(ctx, r, permContents, http.MethodGet, "/branches/"+strings.Join(segs, "/"), nil, &out)
 	var se *statusError
 	if errors.As(err, &se) && se.status == http.StatusNotFound {
-		return "", nil
+		return Head{}, nil
 	}
-	return out.Commit.SHA, err
+	return Head{out.Commit.SHA, out.Commit.Commit.Author.Name}, err
 }
 
 // Branches lists every branch. With etag from a previous call it returns

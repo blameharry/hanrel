@@ -137,7 +137,7 @@ Picked: 1. Reason: gets both capability sets smooth soonest; speed comes from bu
   - Expire after 90 days by default.
   - The bootstrap token is created by `hanrel token bootstrap` (run as the database owner), printed once by that command, and never written to disk or to serve's output.
 - **Authorization:** every resource has a `team_id` from day one. Every endpoint checks authorization, not just authentication. Tests prove that cross-team and cross-project access is denied for every resource type. A resource from another team returns 404, so its existence isn't leaked.
-- **Audit log:** an append-only table, enforced by SQLite triggers that reject UPDATE and DELETE. Each entry records who, what, when, and from which IP. It covers logins, deploys, rollbacks, env changes, token create and revoke, and permission changes.
+- **Audit log:** an append-only table, enforced by SQLite triggers that reject UPDATE and DELETE. Each entry records who, what, when, and from which IP. It covers logins, deploys (those a GitHub push starts included), rollbacks, env changes, token create and revoke, permission changes, and updates and settings of the server.
 - **HTTP:**
   - Request bodies are limited (1 MiB on the API).
   - Headers on every response: CSP, HSTS, `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff`.
@@ -169,6 +169,9 @@ Public and internal (firewalled) VMs are both supported with one setup:
   - *Cost:* up to 768 MB for a project's awake previews and 128 MB for each awake preview with a Redis, a few seconds more when a preview wakes from stopped, and one more volume per project.
 - **Next.js support matrix:** 15 and 16 are required and tested; 14 is best effort. hanrel may inject config at build time (`output: "standalone"`, the cache handler) by wrapping `next.config` without editing the repo.
 - **Blueprint wins:** resources declared in `hanrel.yaml` are read-only in the dashboard (Render's model). Dashboard-created resources are editable and can be exported to the file.
+- **Functions beside a static page:** a repo with `api/` and an `index.html` at its root does not build until the page and its assets are in `public/`. Vercel serves such a page from the root. hanrel never publishes the repo root, since it holds the functions' source.
+- **Updates:** an admin of the box runs `sudo hanrel update`. The dashboard shows the release and has no update button: replacing the binary needs root, which `hanrel serve` does not have and must not get.
+- **Git URLs are https only for now.** The code refuses ssh, because it would offer the host's keys to any server a tenant names. Private repos come through the GitHub App.
 - **No development environment for variables** in this version (Harshit). hanrel runs nothing in development, so the values would only be there to be downloaded, and that needs secrets to be shown again after they were stored.
 
 ## Phase 2 decisions (2026-12-21)

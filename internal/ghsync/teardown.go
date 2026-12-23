@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/github"
@@ -36,13 +37,13 @@ func (c *Controller) branchDeleted(ctx context.Context, p store.Project, ev gith
 	if err != nil {
 		return err
 	}
-	if head, err := gh.BranchHead(ctx, repoOf(p), ev.Branch); err != nil || head != "" {
+	if head, err := gh.BranchHead(ctx, repoOf(p), ev.Branch); err != nil || head.SHA != "" {
 		if err == nil {
 			slog.Info("github branch delete skipped: the branch exists", "project", p.Name, "branch", ev.Branch)
 		}
 		return err
 	}
-	if err := c.teardown(ctx, p, pv, "branch deleted"); err != nil {
+	if err := c.teardown(ctx, p, pv, who(ev), "branch deleted"); err != nil {
 		return err
 	}
 	if pv, err = c.Store.PreviewByID(pv.ID); err != nil {
@@ -102,7 +103,7 @@ func (c *Controller) prClosed(ctx context.Context, p store.Project, ev github.Ev
 	if slices.ContainsFunc(prs, func(x store.PreviewPR) bool { return x.Open }) {
 		return nil
 	}
-	if err := c.teardown(ctx, p, pv, fmt.Sprintf("pr %d closed", ev.PR)); err != nil {
+	if err := c.teardown(ctx, p, pv, who(ev), fmt.Sprintf("pr %d closed", ev.PR)); err != nil {
 		return err
 	}
 	return c.markRemoved(ctx, p, pv.ID, ev.PR)
@@ -139,7 +140,7 @@ func (c *Controller) installation(ctx context.Context, team string, ev github.Ev
 		on := ev.Kind == github.EventInstallSuspended
 		action := map[bool]string{true: "github:suspend", false: "github:unsuspend"}[on]
 		return errors.Join(c.Store.SetInstallationSuspended(ev.InstallationID, on),
-			c.record(team, "github", action, fmt.Sprintf("installation=%d", ev.InstallationID)))
+			c.record(team, who(ev), action, fmt.Sprintf("installation=%d", ev.InstallationID)))
 	case github.EventInstallGone, github.EventReposRemoved:
 	default:
 		return nil
@@ -156,23 +157,45 @@ func (c *Controller) installation(ctx context.Context, team string, ev github.Ev
 		if ev.Kind == github.EventReposRemoved && !slices.Contains(ev.RepoIDs, p.GitHubRepoID) {
 			continue
 		}
-		errs = append(errs, c.teardownAll(ctx, p, string(ev.Kind)))
+		// The entries first, and nothing without them: the event is tried
+		// again, and then has to find the project and its previews as they are.
+		if err := c.recordUnlink(p, who(ev), string(ev.Kind)); err != nil {
+			errs = append(errs, err)
+			continue
+		}
 		// Unlinked even if a teardown failed: the state is closed already,
 		// so nothing routes it again, and Restore stops what is left.
-		errs = append(errs, c.Store.UnlinkProject(p.ID),
-			c.record(p.TeamID, "github", "github:unlink", fmt.Sprintf("%s repo=%s reason=%s", p.Name, p.GitHubRepo, ev.Kind)))
+		errs = append(errs, c.closeAll(ctx, p), c.Store.UnlinkProject(p.ID))
 	}
 	return errors.Join(errs...)
 }
 
-// teardownAll tears down every preview of p that is not closed yet.
-func (c *Controller) teardownAll(ctx context.Context, p store.Project, reason string) error {
+// openPreviews are the previews of p that are not closed yet.
+func (c *Controller) openPreviews(p store.Project) ([]store.Preview, error) {
 	pvs, err := c.Store.ListPreviews(p.ID)
+	return slices.DeleteFunc(pvs, func(pv store.Preview) bool { return pv.State == "closed" }), err
+}
+
+// recordUnlink writes the entries of p losing its repo and its previews with
+// it: all of them, or none.
+func (c *Controller) recordUnlink(p store.Project, actor, reason string) error {
+	pvs, err := c.openPreviews(p)
+	if err != nil {
+		return err
+	}
+	var es []store.AuditEntry
+	for _, pv := range pvs {
+		es = append(es, entry(p.TeamID, actor, "previews:teardown", teardownTarget(p, pv, reason)))
+	}
+	return c.Store.AuditAll(append(es, entry(p.TeamID, actor, "github:unlink", fmt.Sprintf("%s repo=%s reason=%s", p.Name, p.GitHubRepo, reason))))
+}
+
+// closeAll tears down every preview of p.
+func (c *Controller) closeAll(ctx context.Context, p store.Project) error {
+	pvs, err := c.openPreviews(p)
 	errs := []error{err}
 	for _, pv := range pvs {
-		if pv.State != "closed" {
-			errs = append(errs, c.teardown(ctx, p, pv, reason))
-		}
+		errs = append(errs, c.Deployer.TeardownPreview(ctx, pv.ID))
 	}
 	return errors.Join(errs...)
 }
@@ -199,8 +222,7 @@ func (c *Controller) Reassign(ctx context.Context, id int64, team, account strin
 		}
 		// The assignment stands even if a teardown failed: the state is
 		// closed already, and Restore stops what is left.
-		if err := errors.Join(c.teardownAll(ctx, p, "installation reassigned"),
-			c.record(p.TeamID, "github", "github:unlink", fmt.Sprintf("%s repo=%s reason=installation reassigned", p.Name, p.GitHubRepo))); err != nil {
+		if err := errors.Join(c.recordUnlink(p, boxOwner, "installation reassigned"), c.closeAll(ctx, p)); err != nil {
 			slog.Warn("installation reassigned", "project", p.Name, "err", err)
 		}
 	}
@@ -274,9 +296,9 @@ func (c *Controller) stopIdle(ctx context.Context) {
 	}
 }
 
-// teardown tears pv down for a GitHub event and audits it (actor github).
-func (c *Controller) teardown(ctx context.Context, p store.Project, pv store.Preview, reason string) error {
-	return errors.Join(c.record(p.TeamID, "github", "previews:teardown", fmt.Sprintf("%s preview=%s reason=%s", p.Name, pv.Label, reason)),
+// teardown tears pv down for actor and audits it.
+func (c *Controller) teardown(ctx context.Context, p store.Project, pv store.Preview, actor, reason string) error {
+	return errors.Join(c.record(p.TeamID, actor, "previews:teardown", teardownTarget(p, pv, reason)),
 		c.Deployer.TeardownPreview(ctx, pv.ID))
 }
 
@@ -286,7 +308,28 @@ func (c *Controller) stop(ctx context.Context, p store.Project, pv store.Preview
 		c.Deployer.StopPreview(ctx, pv.ID))
 }
 
-// record appends one audit entry for a change hanrel made on its own.
+const (
+	// fromGitHub stands where an address would: the request came from GitHub's
+	// servers, and nobody told hanrel the user's.
+	fromGitHub = "github"
+	// boxOwner is the actor another team sees, not the owner's token.
+	boxOwner = "box owner"
+)
+
+func teardownTarget(p store.Project, pv store.Preview, reason string) string {
+	return fmt.Sprintf("%s preview=%s reason=%s", p.Name, pv.Label, reason)
+}
+
+// record appends one audit entry for what GitHub, the box owner or hanrel on
+// its own changed.
 func (c *Controller) record(team, actor, action, target string) error {
-	return c.Store.Audit(store.AuditEntry{TeamID: team, Actor: actor, Action: action, Target: target})
+	return c.Store.Audit(entry(team, actor, action, target))
+}
+
+func entry(team, actor, action, target string) store.AuditEntry {
+	e := store.AuditEntry{TeamID: team, Actor: actor, Action: action, Target: target}
+	if strings.HasPrefix(actor, "github:") {
+		e.IP = fromGitHub
+	}
+	return e
 }
