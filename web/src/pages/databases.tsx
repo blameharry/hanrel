@@ -41,7 +41,7 @@ export function DatabasesTab({ project }: { project: Overview }) {
               <li key={d.id}>
                 <div>
                   <div className="row"><h3 translate="no"><Link href={`/projects/${project.name}/databases/${d.name}`}>{d.name}</Link></h3><DatabaseState db={d} />{d.managedBy && <span className="pill">From hanrel.yaml</span>}</div>
-                  {d.error && <p className="note bad">{d.status === 'available' ? 'It runs, but something went wrong. Open it to see what.' : 'Open it to see what went wrong.'}</p>}
+                  {d.error && <p className="note bad">{d.status === 'available' ? 'It runs, but there is something to know about it. Open it to see what.' : 'Open it to see what went wrong.'}</p>}
                   {used && <p className="muted">{used.length ? <>Used by <span translate="no">{names([...new Set(used.map((l) => l.service))])}</span></> : 'No service uses it yet'}</p>}
                 </div>
                 <div className="end"><span className="muted">{engines[d.engine].name} {d.version}</span></div>
@@ -81,7 +81,7 @@ function DatabasePage({ project, name }: { project: Overview; name: string }) {
             <div className="row"><h1 className="clip" translate="no">{db.name}</h1></div>
             <div className="row facts"><DatabaseState db={db} /><span className="muted">{engines[db.engine].name} {db.version}, created <Ago at={db.createdAt} /></span>{db.managedBy && <span className="pill">From hanrel.yaml</span>}</div>
           </div>
-          <Trouble db={db} />
+          <Trouble project={project} db={db} />
           {!going && <Connection project={project} db={db} />}
           {!going && <Backups key={`${db.id} backups`} project={project} db={db} />}
           {!going && <Retention key={`${db.id} kept`} project={project} db={db} />}
@@ -95,15 +95,22 @@ function DatabasePage({ project, name }: { project: Overview; name: string }) {
   )
 }
 
-/** What is wrong, and whether the data is still being served. */
-function Trouble({ db }: { db: Database }) {
+const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).replace(/[.\s]*$/, '.')
+/**
+ * What is wrong, in the server's words. An available database can have a
+ * notice too, and it need not be harmless: its backup may not have loaded.
+ */
+function Trouble({ project, db }: { project: Overview; db: Database }) {
+  const put = usePutDatabase(project.name)
+  const again = useAction(() => call<Database>('PATCH', at(project.name, db.name), {}), { refresh: ['databases'], done: 'Trying again.', onDone: put })
   if (!db.error) return null
-  const error = db.error.charAt(0).toUpperCase() + db.error.slice(1).replace(/[.\s]*$/, '.')
-  // Made from a backup that did not load: it answers, but does not hold what it should.
-  const empty = db.error.includes('created from backup')
-  return db.status === 'available' && !empty
-    ? <p className="notice"><strong>It runs on as before.</strong> The last change did not work: {error}</p>
-    : <Problem>{error}{db.status === 'failed' && ' Save its settings, or restart hanrel, to try again.'}</Problem>
+  if (db.status === 'available') return <p className="notice">{sentence(db.error)}</p>
+  return (
+    <>
+      <Problem>{sentence(db.error)}</Problem>
+      {db.status === 'failed' && <div className="row" style={{ marginTop: 14 }}><Button busy={again.isPending} onClick={() => again.mutate()}>Try Again</Button><span className="muted">hanrel also tries when it restarts.</span></div>}
+    </>
+  )
 }
 
 function Connection({ project, db }: { project: Overview; db: Database }) {
@@ -177,26 +184,28 @@ function DatabaseSize({ size, set, refusal }: { size: Size; set: (s: Size) => vo
 
 function DatabaseSettings({ project, db }: { project: Overview; db: Database }) {
   const put = usePutDatabase(project.name)
-  const [edited, edit] = useState<Size | null>(null)
-  const size = edited ?? sizeOf(db.config)
-  const next = limitsOf(size)
-  const dirty = next.cpuMillis !== db.config.cpuMillis || next.memoryMB !== db.config.memoryMB
-  const save = useAction(() => call<Database>('PATCH', `${at(project.name, db.name)}`, next), {
-    inline: true, refresh: ['databases'], done: dirty ? 'Saved. The database restarts with its new size.' : 'Trying again.', onDone: (d) => { put(d); edit(null) },
+  // Only what was edited here, as for a service: saving never undoes a change
+  // someone else made meanwhile.
+  const [edits, setEdits] = useState<Partial<Size>>({})
+  const base = sizeOf(db.config)
+  const size = { ...base, ...edits }
+  const changed = Object.fromEntries(Object.entries(limitsOf(size)).filter(([k, v]) => k in edits && v !== db.config[k as keyof Size]))
+  const dirty = Object.keys(changed).length > 0
+  const save = useAction(() => call<Database>('PATCH', at(project.name, db.name), changed), {
+    inline: true, refresh: ['databases'], done: 'Saved. The database restarts with its new size.', onDone: (d) => { put(d); setEdits({}) },
   })
   const refusal = fieldProblem(save.error, ['cpuMillis', 'memoryMB'])
   const form = useShowRefusal(refusal)
-  const failed = db.status === 'failed'
   if (db.managedBy) {
     return <Section title="Settings"><p className="muted">These come from <code>hanrel.yaml</code>: {db.config.cpuMillis ? db.config.cpuMillis / 1000 : 1} CPU and {megabytes(db.config.memoryMB || 1024)}. Change them there: the next push to {project.branch} applies them.</p></Section>
   }
   return (
     <Section title="Settings">
       <form ref={form} className="narrow" onSubmit={(e) => { e.preventDefault(); save.mutate() }}>
-        <DatabaseSize size={size} set={(s) => { save.reset(); edit(s) }} refusal={refusal} />
+        <DatabaseSize size={size} set={(s) => { save.reset(); setEdits(Object.fromEntries(Object.entries(s).filter(([k, v]) => v !== base[k as keyof Size]))) }} refusal={refusal} />
         <p className="note">{db.engine === 'redis' ? 'Its data may use half of the memory. ' : ''}A new size restarts the database: its connections are cut, and it is away for a few seconds.</p>
         <Problem>{!refusal && problem(save.error)}</Problem>
-        <div className="row"><Button kind="main" type="submit" busy={save.isPending} disabled={!dirty && !failed}>{!dirty && failed ? 'Try Again' : 'Save and Restart'}</Button>{dirty && <Button onClick={() => { edit(null); save.reset() }}>Undo Changes</Button>}</div>
+        <div className="row"><Button kind="main" type="submit" busy={save.isPending} disabled={!dirty}>Save and Restart</Button>{dirty && <Button onClick={() => { setEdits({}); save.reset() }}>Undo Changes</Button>}</div>
       </form>
     </Section>
   )
@@ -263,7 +272,7 @@ function DeleteDatabase({ project, db }: { project: Overview; db: Database }) {
   const [open, setOpen] = useState(false)
   const [typed, setTyped] = useState('')
   const [skip, setSkip] = useState(false)
-  const used = useAllLinks(project.name, project.services)?.filter((l) => l.database.id === db.id) ?? []
+  const used = useAllLinks(project.name, project.services)?.filter((l) => l.database.id === db.id)
   const stuck = db.status === 'deleting' && !!db.error
   // Any later step can fail too, and then some of the data may be gone.
   const noBackup = stuck && db.error.includes('final backup')
@@ -271,17 +280,18 @@ function DeleteDatabase({ project, db }: { project: Overview; db: Database }) {
   const remove = useAction(() => call('DELETE', `${at(project.name, db.name)}?confirm=${enc(db.name)}${skip ? '&skipFinalBackup=true' : ''}`), {
     inline: true, refresh: ['databases', 'links', 'backups'], done: skip ? `Deleting ${db.name}, without a last backup.` : `Backing up ${db.name}, then deleting it.`, onDone: close,
   })
-  if (db.status === 'deleting' && !stuck) return <p className="muted">hanrel takes a last backup, then deletes it. If the backup fails, nothing is deleted.</p>
+  if (db.status === 'deleting' && !stuck) return <p className="muted">hanrel is deleting it. This page says so if something stops that.</p>
   if (db.managedBy) return <Section title="Delete this database"><p className="muted"><code>hanrel.yaml</code> declares it. Take it out of the file first: that deletes nothing, and then you can delete it here.</p></Section>
   return (
     <Section title={stuck ? 'Not finished' : 'Delete this database'}>
-      <p style={{ marginBottom: 12 }}>{noBackup ? 'The last backup failed, so the data is still there, but its links to services are gone. hanrel tries again when it restarts. Try again now, or go on without a backup.' : stuck ? 'hanrel could not finish deleting it, and tries again when it restarts. You can also try again now.' : 'Its data goes for good. hanrel takes a last backup first, and keeps that until you delete it.'}</p>
+      <p style={{ marginBottom: 12 }}>{noBackup ? 'The last backup failed, so the data is still there, but its links to services are gone. hanrel tries again when it restarts. Try again now, or go on without a backup.' : stuck ? 'hanrel could not finish deleting it, and tries again when it restarts. You can also try again now, or go on without a backup if that is what stops it.' : 'Its data goes for good. hanrel takes a last backup first, and keeps that until you delete it.'}</p>
       <OwnerOnly>{(owner) => <Button kind="danger" disabled={!owner} onClick={() => setOpen(true)}>Delete {db.name}</Button>}</OwnerOnly>
       <Dialog title={`Delete ${db.name}?`} open={open} onClose={close}>
         <form onSubmit={(e) => { e.preventDefault(); remove.mutate() }}>
           <p>This deletes everything in <strong translate="no">{db.name}</strong>, and the old volumes it set aside. It cannot be undone.</p>
-          {used.length > 0 && <p><strong translate="no">{names([...new Set(used.map((l) => l.service))])}</strong> {new Set(used.map((l) => l.service)).size === 1 ? 'uses' : 'use'} it. What is running loses its connection, and {names([...new Set(used.map((l) => l.key))])} at the next deploy.</p>}
-          {noBackup && <label className="check"><input type="checkbox" checked={skip} onChange={(e) => setSkip(e.target.checked)} /><span>Go on without a last backup<br /><span className="muted">Only the backups you already have are left then.</span></span></label>}
+          {!used && <p><strong>hanrel could not tell yet which services use it.</strong> Look under Used by first.</p>}
+          {!!used?.length && <p><strong translate="no">{names([...new Set(used.map((l) => l.service))])}</strong> {new Set(used.map((l) => l.service)).size === 1 ? 'uses' : 'use'} it. What is running loses its connection, and {names([...new Set(used.map((l) => l.key))])} at the next deploy.</p>}
+          {stuck && <label className="check"><input type="checkbox" checked={skip} onChange={(e) => setSkip(e.target.checked)} /><span>Go on without a last backup<br /><span className="muted">Only the backups you already have are left then.</span></span></label>}
           <Problem>{problem(remove.error)}</Problem>
           <Field label={`Type ${db.name} to confirm`} name="confirm" autoComplete="off" spellCheck={false} autoFocus required value={typed} onChange={(e) => setTyped(e.target.value)} />
           <div className="actions"><Button onClick={close}>Cancel</Button><Button kind="danger" type="submit" busy={remove.isPending} disabled={typed !== db.name}>{skip ? 'Delete Without a Backup' : 'Back Up and Delete'}</Button></div>
