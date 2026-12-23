@@ -77,6 +77,7 @@ func (d *Deployer) deleteSlot(ctx context.Context, s slot) error {
 	if err := d.Store.SupersedeSlot(s.svc.ID, s.pv.ID); err != nil { // one promoted just after the mark
 		return err
 	}
+	d.settle(s)
 	deps, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
 	if err != nil || len(deps) == 0 {
 		return err

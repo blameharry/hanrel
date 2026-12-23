@@ -12,6 +12,7 @@
 package e2e
 
 import (
+	"context"
 	"encoding/pem"
 	"io"
 	"net/http"
@@ -194,7 +195,8 @@ func containerStarted(t *testing.T, deployID string) time.Time {
 func TestWarmNextDeploy(t *testing.T) {
 	budget := benchBudget(t)
 	dir := t.TempDir()
-	h, stopServe := startServe(t, dir)
+	var d *deploy.Deployer
+	h, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
 	t.Cleanup(func() {
 		if err := stopServe(); err != nil {
 			t.Errorf("serve: %v", err)
@@ -232,6 +234,28 @@ func TestWarmNextDeploy(t *testing.T) {
 	t.Logf("cold=%v warm=%v load=%v budget=%v", cold.served.Round(10*time.Millisecond), warm.served.Round(10*time.Millisecond), warm.load.Round(10*time.Millisecond), budget)
 	if warm.served > budget {
 		t.Fatalf("warm deploy took %v, over the %v budget (%v)", warm.served, budget, warm)
+	}
+
+	// The design's wake target for a stopped Next.js app is 1 to 2 s.
+	h.call(t, "PATCH", "/api/projects/"+project+"/services/web", map[string]any{"sleep": "on"}, nil)
+	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]any{})
+	wake := func(tier string) time.Duration {
+		start := time.Now()
+		if code, _, err := h.get(); err != nil || code != http.StatusOK {
+			t.Fatalf("wake from %s: %d %v", tier, code, err)
+		}
+		took := time.Since(start)
+		t.Logf("wake time, Next.js, %s: %v", tier, took.Round(time.Millisecond))
+		return took
+	}
+	for range 3 {
+		d.SleepTick(context.Background(), time.Now().Add(6*time.Minute))
+		wake("paused")
+		d.SleepTick(context.Background(), time.Now().Add(6*time.Minute))
+		d.SleepTick(context.Background(), time.Now().Add(time.Hour))
+		if took := wake("stopped"); took > 5*time.Second { // runners are slower than the reference box
+			t.Errorf("a stopped Next.js app took %v to wake", took)
+		}
 	}
 }
 

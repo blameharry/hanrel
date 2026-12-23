@@ -121,6 +121,14 @@ would lock serve out), writes only the token's hash and an audit entry, and
 prints the token to its own stdout. `hanrel serve` never prints one, because
 its output goes to journald.
 
+## Sleeping services
+
+Pausing, stopping and waking user containers uses the same Docker socket and
+adds no privilege. A stopped container starts only after the egress policy
+check that every container start passes; a paused one never lost its place
+behind the table. To leave memory for services that do not sleep, serve reads
+`/proc/meminfo`, which every local user can.
+
 ## Service disks and helper containers
 
 A service with a disk mounts one named volume, `hanrel-disk-<service ID>` (or

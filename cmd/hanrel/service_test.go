@@ -39,6 +39,8 @@ func TestServiceCommands(t *testing.T) {
 		"service set shop digest --previews":     `PATCH /api/projects/shop/services/digest {"previews":true}`,
 		"deploy shop --all --ref v2":             `POST /api/projects/shop/releases {"ref":"v2"}`,
 		"blueprint export shop":                  "GET /api/projects/shop/blueprint",
+		"service set shop api --sleep on":        `PATCH /api/projects/shop/services/api {"sleep":"on"}`,
+		"service set shop api --sleep auto":      `PATCH /api/projects/shop/services/api {"sleep":""}`,
 		"service delete shop api":                "DELETE /api/projects/shop/services/api",
 		"deploy shop --service api":              "POST /api/projects/shop/services/api/deploys {}",
 		"deploy shop":                            "POST /api/projects/shop/deploys {}",
