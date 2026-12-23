@@ -57,20 +57,11 @@ func (s *Server) service(w http.ResponseWriter, r *http.Request, tok store.Token
 	return p, svc, true
 }
 
-// editable refuses a change to a service hanrel.yaml declares, on the
-// production branch or on another one.
+// editable refuses a change to a service the production branch's hanrel.yaml
+// declares.
 func editable(w http.ResponseWriter, svc store.Service) bool {
 	if svc.ManagedBy != "" {
 		writeErr(w, http.StatusConflict, "this service is declared in hanrel.yaml; change it there")
-		return false
-	}
-	return true
-}
-
-// inProduction refuses to deploy a service only a branch declares so far.
-func inProduction(w http.ResponseWriter, svc store.Service) bool {
-	if svc.ManagedBy == store.ManagedPreview {
-		writeErr(w, http.StatusConflict, "this service exists only in previews until the production branch's hanrel.yaml declares it")
 		return false
 	}
 	return true
@@ -105,7 +96,8 @@ func (s *Server) createRelease(w http.ResponseWriter, r *http.Request, tok store
 		internal(w, "audit", err)
 		return
 	}
-	deps, err := s.d.PrepareRelease(r.Context(), p.ID, in.Ref, "", nil)
+	rel, err := s.d.PrepareRelease(r.Context(), p.ID, in.Ref, "", nil)
+	deps := rel.Deploys
 	if err != nil {
 		slog.Error("api", "op", "prepare release", "project", p.Name, "err", err)
 	}
@@ -121,7 +113,15 @@ func (s *Server) createRelease(w http.ResponseWriter, r *http.Request, tok store
 		writeErr(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"deploys": deps})
+	if deps == nil {
+		deps = []store.Deploy{}
+	}
+	left := rel.Left
+	if left == nil {
+		left = []string{}
+	}
+	// left: the file stopped declaring these; they run on and are editable now.
+	writeJSON(w, http.StatusAccepted, map[string]any{"deploys": deps, "left": left})
 }
 
 // exportBlueprint answers the project's services as a hanrel.yaml, with env
@@ -136,7 +136,16 @@ func (s *Server) exportBlueprint(w http.ResponseWriter, r *http.Request, tok sto
 		internal(w, "list services", err)
 		return
 	}
-	svcs = slices.DeleteFunc(svcs, func(svc store.Service) bool { return svc.ManagedBy == store.ManagedPreview })
+	// The placeholder every project starts with is not part of what it runs,
+	// unless there is nothing else to export.
+	if len(svcs) > 1 {
+		if used, err := s.st.EverDeployed(svcs[0].ID); err != nil { // the primary comes first
+			internal(w, "export blueprint", err)
+			return
+		} else if !used {
+			svcs = svcs[1:]
+		}
+	}
 	keys, err := s.st.EnvKeys(p.ID)
 	if err != nil {
 		internal(w, "env keys", err)
@@ -257,7 +266,7 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, tok store
 
 func (s *Server) deleteService(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, svc, ok := s.service(w, r, tok)
-	if !ok || (svc.ManagedBy != store.ManagedPreview && !editable(w, svc)) {
+	if !ok || !editable(w, svc) {
 		return
 	}
 	if svc.Primary {

@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS services (
   host       TEXT NOT NULL DEFAULT '',  -- first label of the public host; '' is not public
   is_primary INTEGER NOT NULL DEFAULT 0,
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.ServiceConfig
-  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' (declared in hanrel.yaml, read only in the API) or 'preview' (only a branch declares it)
+  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' (declared in the production branch's hanrel.yaml) makes it read only in the API
+  left_commit TEXT NOT NULL DEFAULT '',  -- the commit whose hanrel.yaml no longer declares it; that commit never redeploys it
   deleting   INTEGER NOT NULL DEFAULT 0, -- being deleted: hidden, but still holding its name and host
   created_at INTEGER NOT NULL,
   UNIQUE (project_id, name)
@@ -110,6 +111,20 @@ CREATE TABLE IF NOT EXISTS env (
   sealed      BLOB NOT NULL,
   generated   INTEGER NOT NULL DEFAULT 0, -- hanrel made the value up (generate: true) and nobody replaced it
   PRIMARY KEY (service_id, environment, key)
+);
+
+-- Services only a branch's hanrel.yaml declares, each in that branch's preview
+-- alone. They are never read for production: no name, type, host, env or
+-- limit of theirs can get in its way. IDs share the form of services' IDs.
+CREATE TABLE IF NOT EXISTS preview_services (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  preview_id TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  type       TEXT NOT NULL CHECK (type IN ('web', 'private', 'worker', 'cron', 'static')),
+  is_primary INTEGER NOT NULL DEFAULT 0, -- serves the preview's own host
+  created_at INTEGER NOT NULL,
+  UNIQUE (preview_id, name)
 );
 
 -- The values the production branch's hanrel.yaml sets. They never touch env: a

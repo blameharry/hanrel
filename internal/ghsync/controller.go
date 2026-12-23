@@ -361,9 +361,6 @@ func (c *Controller) pushProduction(ctx context.Context, gh *github.Client, p st
 	due := func(svc store.Service) (bool, error) { return c.due(p, svc, ev) }
 	any := false
 	for _, svc := range svcs {
-		if svc.ManagedBy == store.ManagedPreview {
-			continue
-		}
 		ok, err := due(svc)
 		if err != nil {
 			return err
@@ -376,9 +373,9 @@ func (c *Controller) pushProduction(ctx context.Context, gh *github.Client, p st
 	if ok, err := isHead(ctx, gh, p, ev); !ok {
 		return err
 	}
-	deps, err := c.Deployer.PrepareRelease(ctx, p.ID, ev.SHA, ev.SHA, due)
+	rel, err := c.Deployer.PrepareRelease(ctx, p.ID, ev.SHA, ev.SHA, due)
 	errs := []error{err}
-	for _, dep := range deps { // whatever was prepared deploys, even if a later one could not be
+	for _, dep := range rel.Deploys { // whatever was prepared deploys, even if a later one could not be
 		errs = append(errs, c.start(ctx, &job{key: dep.ServiceID, sha: ev.SHA, deps: []store.Deploy{dep}, p: p}))
 	}
 	return errors.Join(errs...)
@@ -386,6 +383,9 @@ func (c *Controller) pushProduction(ctx context.Context, gh *github.Client, p st
 
 // due reports whether svc still has to deploy ev's commit to production.
 func (c *Controller) due(p store.Project, svc store.Service, ev github.Event) (bool, error) {
+	if svc.LeftBlueprint == ev.SHA {
+		return false, nil // this commit's hanrel.yaml let go of it: it runs on as it was
+	}
 	deps, err := c.Store.ListServiceDeploys(svc.ID, "")
 	if err != nil {
 		return false, err

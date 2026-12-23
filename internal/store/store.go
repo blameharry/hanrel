@@ -158,6 +158,7 @@ func migrate(db *sql.DB) error {
 	}
 	if err := addColumns(db, []column{
 		{"env", "generated", "INTEGER NOT NULL DEFAULT 0"},
+		{"services", "left_commit", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "plain_env", "TEXT NOT NULL DEFAULT '[]'"},
 	}); err != nil {
 		return err
@@ -377,6 +378,10 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 		}
 		d.ServiceID, d.Config = svc.ID, svc.Config
 	}
+	return insertDeploy(s.db, d)
+}
+
+func insertDeploy(q querier, d Deploy) (Deploy, error) {
 	d.Config = d.Config.normalize()
 	cfg, err := json.Marshal(d.Config)
 	if err != nil {
@@ -400,7 +405,7 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 		return Deploy{}, err
 	}
 	d.ID, d.CreatedAt = newID("d_"), time.Now()
-	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = q.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano(), d.PreviewID, d.ServiceID, string(cfg), string(plain))
 	if err != nil {
 		return Deploy{}, fmt.Errorf("create deploy: %w", err)

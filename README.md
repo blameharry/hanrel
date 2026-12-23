@@ -145,6 +145,9 @@ services:
         previewValue: debug    # optional, for previews
       - key: STRIPE_KEY
         sync: false            # set with hanrel env set; production refuses to deploy without it
+      - key: DEBUG_TOKEN
+        sync: false
+        previewOnly: true      # production does without it
       - key: SESSION_SECRET
         generate: true         # 32 random bytes, made once for production and once for previews
   - name: api
@@ -160,12 +163,14 @@ services:
 ```
 
 - Every setting has the name it has in the JSON column of the table above. Unknown keys, repeated keys and wrong types are errors: check a file with `hanrel blueprint check`, which needs no server.
-- `hanrel blueprint export NAME` (`GET /api/projects/{name}/blueprint`, `projects:read`) prints the file for the project as it is. It lists env keys as `sync: false`, never values.
+- `hanrel blueprint export NAME` (`GET /api/projects/{name}/blueprint`, `projects:read`) prints the file for the project as it is. It lists env keys as `sync: false`, never values, and marks the ones only previews have with `previewOnly: true`. Committing it changes nothing about the project.
 - **The file wins.** Services and env values it declares are read only through the API (409). A key that already has a value set through the API cannot also get one in the file: the deploy fails and names the key, and the API's value is never touched. Mark the key `sync: false` to use it. Env vars it does not mention, and `sync: false` and generated ones, are still set through the API. Services made through the API stay editable and deploy along with the declared ones.
-- The first `web` or `static` service takes the project's own host, unless another declared service already has the primary service's name.
-- Removing a service from the file does not delete it: it keeps running and becomes editable, and `hanrel service delete` removes it. Changing a type is refused, except between `web` and `static`.
+- **A file manages only what it names.** A service of the same name and type made through the API is adopted: it keeps its host and variables and takes its settings from the file. The same name with another type is refused, and nothing of the file is applied.
+- **The project's own host** (`<project>.<base-domain>`) is the primary service's, called `web`, so name your main service `web`. Under another name it gets that host only if the primary was never used (never deployed, no variables or disk set) or is in the file already, and only if it is the file's one new `web` or `static` service. Otherwise it is a service of its own, at `<project>-<service>.<base-domain>`.
+- **Removing a service from the file does not touch it.** It is not deployed or deleted by that commit: it runs on as it is, becomes editable, and keeps the file's last values as its own variables. The release lists it under `left`, and the service says which commit dropped it in `leftBlueprint`. Later pushes deploy it like any service made through the API; `hanrel service delete` removes it.
+- A file cannot give a service more than the box has room for: every CPU, three quarters of the memory, 8192 processes. A service that already has more, set through the API, keeps it.
 - A file that is wrong, or that cannot be read, changes nothing. It shows up as a failed deploy of the primary service, or as a failed check run on a branch.
-- **Previews** run the file of their own commit, so a branch that adds a service previews it. Such a service is listed with `"managedBy": "preview"` and never runs in production until the production branch declares it. A fork pull request's `hanrel.yaml` is not read: forks run the project's own services and settings.
+- **Previews** run the file of their own commit, and a branch's file reaches nothing but that branch's preview. Services it adds or gives another type exist only there and never get in production's way; they start without variables set through the API. Each preview gets its own generated values, the same on every push. CPU, memory, processes and cron timeouts are lowered to what the same service has in production, or to the defaults if it has none, and the build log says so. A preview has at most five services more than the project, or ten. A fork pull request's `hanrel.yaml` is not read: forks run the project's own services and settings.
 - Services start side by side, in no set order. Make a service that needs another retry.
 
 ## Private network egress

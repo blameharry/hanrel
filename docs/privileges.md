@@ -185,8 +185,12 @@ refused redirects, in a fresh 0700 directory under `builds/` that is removed
 right after. It asks for the commit's tree and that one file only
 (`--filter=blob:none`), refuses anything but a regular file of at most 256 KiB,
 and parses it strictly. A fork's file is never read. The file can only set what
-the API can set, within the same limits: it cannot add a privilege, a
-capability, a host path or a network.
+the API can set: it cannot add a privilege, a capability, a host path or a
+network. Its limits are bounded: on the production branch by the box (every
+CPU, three quarters of the memory, 8192 processes per service), on any other
+branch by what the same service has in production, or the defaults. A
+branch's file is applied to that branch's preview only and writes nothing
+production reads.
 
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.

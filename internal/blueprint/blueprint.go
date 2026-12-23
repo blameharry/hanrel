@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 
@@ -24,8 +23,8 @@ const Name = "hanrel.yaml"
 const (
 	// MaxSize is the most hanrel reads of the file.
 	MaxSize     = 256 << 10
-	maxServices = 50
-	maxEnv      = 200
+	maxServices = store.MaxServices
+	maxEnv      = 1000
 	maxValue    = 32 << 10
 )
 
@@ -45,13 +44,14 @@ type Service struct {
 
 // EnvVar declares one env var, in exactly one of three ways: Value (not a
 // secret: it is in the repo) with an optional PreviewValue, Sync false (set
-// through the API, required in production), or Generate (hanrel makes a
+// through the API; required in production unless PreviewOnly), or Generate (hanrel makes a
 // random value once per environment).
 type EnvVar struct {
 	Key          string  `yaml:"key"`
 	Value        *string `yaml:"value,omitempty"`
 	PreviewValue *string `yaml:"previewValue,omitempty"`
 	Sync         *bool   `yaml:"sync,omitempty"`
+	PreviewOnly  bool    `yaml:"previewOnly,omitempty"`
 	Generate     bool    `yaml:"generate,omitempty"`
 }
 
@@ -70,7 +70,7 @@ func Parse(data []byte) (File, error) {
 	if err := dec.Decode(&f); errors.Is(err, io.EOF) {
 		return File{}, bad("is empty")
 	} else if err != nil {
-		return File{}, bad("%s", strings.TrimPrefix(err.Error(), "yaml: "))
+		return File{}, bad("%s", plainErr(err))
 	}
 	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
 		return File{}, bad("must hold one document")
@@ -99,6 +99,14 @@ func Parse(data []byte) (File, error) {
 	}
 	return f, nil
 }
+
+var goTypes = strings.NewReplacer(
+	"[]blueprint.Service", "a list of services", "[]blueprint.EnvVar", "a list of entries with a key and a value",
+	"blueprint.Service", "a service", "blueprint.EnvVar", "an env entry with a key and a value", "blueprint.File", "the file",
+	"[]string", "a list of strings", "yaml: ", "", "unmarshal errors:\n  ", "", "\n  ", "; ")
+
+// plainErr is a YAML error without the names of Go types.
+func plainErr(err error) string { return goTypes.Replace(err.Error()) }
 
 // reason is err without the shared "invalid input: " prefix.
 func reason(err error) string {
@@ -131,6 +139,8 @@ func checkEnv(env []EnvVar) error {
 			return fmt.Errorf("env %s: needs exactly one of value, sync: false and generate: true", e.Key)
 		case e.Sync != nil && *e.Sync:
 			return fmt.Errorf("env %s: sync can only be false (set the value with hanrel env set)", e.Key)
+		case e.PreviewOnly && e.Sync == nil:
+			return fmt.Errorf("env %s: previewOnly goes with sync: false only", e.Key)
 		case e.PreviewValue != nil && e.Value == nil:
 			return fmt.Errorf("env %s: previewValue needs a value", e.Key)
 		}
@@ -157,22 +167,20 @@ func (s Service) Values(environment string) map[string]string {
 	return out
 }
 
-// Export writes the file that declares svcs as they are, with every key in
-// env (by service ID) as sync: false: values never leave the store.
-func Export(svcs []store.Service, env map[string][]string) ([]byte, error) {
+// Export writes the file that declares svcs as they are. env has the keys that
+// have a value, by service ID and environment. Each is written as sync: false,
+// since values never leave the store, and as previewOnly if production has
+// none. Applying the file to the same project changes nothing it runs with.
+func Export(svcs []store.Service, env map[string]map[string][]string) ([]byte, error) {
 	var f File
 	for _, svc := range svcs {
 		s := Service{Name: svc.Name, Type: svc.Type, ServiceConfig: svc.Config}
 		no := false
-		keys := maps.Collect(func(yield func(string, bool) bool) {
-			for _, k := range env[svc.ID] {
-				if !yield(k, true) {
-					return
-				}
-			}
-		})
-		for _, k := range slices.Sorted(maps.Keys(keys)) {
-			s.Env = append(s.Env, EnvVar{Key: k, Sync: &no})
+		prod := env[svc.ID][store.EnvProduction]
+		keys := slices.Concat(prod, env[svc.ID][store.EnvPreview])
+		slices.Sort(keys)
+		for _, k := range slices.Compact(keys) {
+			s.Env = append(s.Env, EnvVar{Key: k, Sync: &no, PreviewOnly: !slices.Contains(prod, k)})
 		}
 		f.Services = append(f.Services, s)
 	}

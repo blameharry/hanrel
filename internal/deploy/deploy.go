@@ -64,6 +64,7 @@ type Runner interface {
 	WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error
 	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
 	WaitUp(ctx context.Context, id string, d time.Duration) error
+	Capacity() (cpuMillis, memoryMB int64)
 	VolumeExists(ctx context.Context, name string) (bool, error)
 	Volumes(ctx context.Context) ([]string, error)
 	RemoveVolume(ctx context.Context, name string) error
@@ -246,8 +247,22 @@ func (d *Deployer) PrepareService(svc store.Service, ref string) (store.Deploy, 
 	return d.prepare(svc, ref, "")
 }
 
-// prepare is PrepareService of exactly commit, unless that is "".
+// prepare is PrepareService of exactly commit, unless that is "". If a
+// hanrel.yaml changes svc at the same moment, the deploy is of what svc is
+// after it.
 func (d *Deployer) prepare(svc store.Service, ref, commit string) (store.Deploy, error) {
+	for {
+		dep, err := d.prepareAs(svc, ref, commit)
+		if !errors.Is(err, store.ErrServiceChanged) {
+			return dep, err
+		}
+		if svc, err = d.Store.GetService(svc.ProjectID, svc.ID); err != nil {
+			return store.Deploy{}, err
+		}
+	}
+}
+
+func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deploy, error) {
 	// The sealed env is snapshotted (ciphertext only): a deploy is immutable,
 	// so later env and config changes only affect later deploys.
 	snap, err := d.Store.Env(svc.ID, store.EnvProduction)
@@ -261,7 +276,7 @@ func (d *Deployer) prepare(svc store.Service, ref, commit string) (store.Deploy,
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: svc.ProjectID, ServiceID: svc.ID, Config: svc.Config, Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: slices.Sorted(maps.Keys(file))})
+	dep, err := d.Store.CreateServiceDeploy(svc, store.Deploy{Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: slices.Sorted(maps.Keys(file))})
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -294,6 +309,16 @@ func createLog(path string) error {
 	return f.Close()
 }
 
+// appendLog adds text to a log createLog made.
+func appendLog(path, text string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0) //nolint:gosec // path is DataDir plus a store generated ID
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(f, text)
+	return errors.Join(err, f.Close())
+}
+
 // PrepareRollback records a starting deploy that reuses the image of deployID.
 func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	target, err := d.Store.GetDeploy(deployID)
@@ -303,7 +328,7 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	if target.Image == "" {
 		return store.Deploy{}, ErrImagePruned
 	}
-	if _, err := d.Store.GetService(target.ProjectID, target.ServiceID); errors.Is(err, store.ErrNotFound) {
+	if _, err := d.Store.DeployService(target); errors.Is(err, store.ErrNotFound) {
 		return store.Deploy{}, ErrServiceDeleted
 	} else if err != nil {
 		return store.Deploy{}, err
