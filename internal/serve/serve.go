@@ -106,6 +106,11 @@ func Run(ctx context.Context, o Options) error {
 	if err := os.Chmod(o.DataDir, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
 		return err
 	}
+	unlock, err := lockDataDir(o.DataDir)
+	if err != nil {
+		return err
+	}
+	defer unlock() // last: after everything that writes there
 	st, err := store.Open(filepath.Join(o.DataDir, "hanrel.db"))
 	if err != nil {
 		return err
@@ -240,8 +245,8 @@ func Run(ctx context.Context, o Options) error {
 	if o.Deployer != nil {
 		o.Deployer(d)
 	}
-	// Before anything can build, and only with the ports held: a second serve
-	// started by mistake must not clear the running one's builds.
+	// Before anything can build. The lock on the data directory says that no
+	// other serve is building there.
 	if n, err := build.SweepWorkDir(filepath.Join(o.DataDir, "builds")); err != nil {
 		slog.Error("clear what killed builds left behind", "err", err)
 	} else if n > 0 {

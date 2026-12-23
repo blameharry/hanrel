@@ -427,7 +427,8 @@ func (b *Builder) mkTemp(pattern string) (string, error) {
 
 // SweepWorkDir removes what builds left under dir when hanrel was killed: repo
 // checkouts, and from versions before this one env values in plain text. Call
-// it before the first build of a process, never while builds run.
+// it before the first build of a process, never while builds run. Anything not
+// named hanrel- is not a build's and stays: dir may be a link to somewhere else.
 func SweepWorkDir(dir string) (removed int, err error) {
 	left, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -438,6 +439,9 @@ func SweepWorkDir(dir string) (removed int, err error) {
 	}
 	var errs []error
 	for _, e := range left {
+		if !strings.HasPrefix(e.Name(), "hanrel-") {
+			continue
+		}
 		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
 			errs = append(errs, err)
 			continue
@@ -459,6 +463,9 @@ func buildxArgs(builder, tag, dockerfile, ctxDir string, secretVars map[string]s
 	return append(args, ctxDir)
 }
 
+// maxEnvVar is Linux's limit for one NAME=value and its NUL (MAX_ARG_STRLEN).
+const maxEnvVar = 128 << 10
+
 // secretEnv puts env into variables for the buildx process: vars are its
 // NAME=value entries, ids which NAME holds each key. In memory only, never a
 // file: not even a tmpfs one, which could be swapped out or outlive a kill.
@@ -471,6 +478,12 @@ func secretEnv(env map[string]string) (ids map[string]string, vars []string, err
 			return nil, nil, err
 		}
 		name := "HANREL_SECRET_" + strconv.Itoa(i)
+		if strings.ContainsRune(env[k], 0) {
+			return nil, nil, fmt.Errorf("env var %s holds a NUL byte, which no process can be given", k)
+		}
+		if len(name)+len(env[k])+2 > maxEnvVar {
+			return nil, nil, fmt.Errorf("env var %s is too large (Linux allows 128 KiB for one); the app's own container could not start with it either", k)
+		}
 		ids[k] = name
 		vars = append(vars, name+"="+env[k])
 	}
@@ -538,7 +551,7 @@ func buildxOnce(ctx context.Context, log io.Writer, env, args []string) error {
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	err := cmd.Run()
 	if errors.Is(err, syscall.E2BIG) {
-		return errors.New("docker buildx build: the env vars are too large (Linux allows 128 KiB for one, about 2 MiB for all); the app's own container could not start with them either")
+		return errors.New("docker buildx build: the env vars are too large together (Linux allows about 2 MiB); the app's own container could not start with them either")
 	}
 	if err != nil {
 		return fmt.Errorf("docker buildx build: %w", err)

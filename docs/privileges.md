@@ -148,6 +148,8 @@ setuid helpers the daemon needs.
 
 Owned by `hanrel`, mode 0700, created on first start. It holds:
 
+- `serve.lock`: empty; `serve` holds a lock on it, so a second one on the same
+  directory refuses to start
 - `builds/` (0700): one temp directory per running build, removed when it
   ends. It never holds a secret (see Build checkouts). If hanrel is killed
   during a build, `serve` clears it at its next start, before anything builds
@@ -361,7 +363,13 @@ hashed. These are not, each readable by `hanrel` and root only:
   `containers/<id>/config.v2.json` under the `hanrel` user's home. Docker
   needs it to restart them, and it goes with the container;
 - database backups (`backups/`), and what the databases and disks hold;
-- the private keys in `certs/`, and `master.key` itself.
+- the private keys in `certs/`, and `master.key` itself;
+- images: Next.js puts its server action key into the server files, and a build
+  can put any value it reads into its output;
+- the cache volume of a builder, which keeps the layers of those builds, and
+  Next's draft mode keys (`.previewinfo`);
+- container logs, at most 30 MB each, with whatever the app prints. hanrel
+  redacts them when it shows them, not in Docker's file.
 
 The copies of the database that `hanrel update` keeps
 (`hanrel.db.before-*`, `hanrel.db.failed-*`) hold sealed values, as the database
@@ -402,7 +410,10 @@ stays on the daemon's `default` builder. Flags, all set by
 - `CapDrop: ALL`, `CapAdd: SETUID, SETGID` (rootlesskit's `newuidmap` and
   `newgidmap` need them). Never `Privileged`.
 - Read-only rootfs; tmpfs (64 MB, 0700, uid 1000) on `/run/user/1000`,
-  `/home/user/.local/tmp` and `/tmp`.
+  `/home/user/.local/tmp`, `/tmp`, and on `runc-*/executor` in the state
+  volume: BuildKit writes each running step's environment there, build secrets
+  included, and leaves it if the builder is killed. On a tmpfs it never reaches
+  the disk.
 - 2 CPUs, 2 GiB memory (no extra swap), 4096 PIDs.
 - Mounts: the volume `<name>-state` on
   `/home/user/.local/share/buildkit` (the scope's cache and image store, no
@@ -411,7 +422,10 @@ stays on the daemon's `default` builder. Flags, all set by
   reads them; they hold no secrets). Their contents are part of the
   builder's spec hash, so a changed config recreates the container. The state volume is handed to uid 1000
   by a one shot `chown` container: no network, `CapDrop: ALL` plus `CHOWN`,
-  `no-new-privileges`, the default seccomp profile.
+  `no-new-privileges`, the default seccomp profile. A second one, as uid 1000
+  with no capability at all, empties `runc-*/executor` of what older versions
+  of hanrel left there. Both run when the container is made, so a builder made
+  by an older version is cleaned at its first build with this one.
 - No Docker socket, no host network, no other mounts.
 - `buildkitd.toml`: `insecure-entitlements = []` (the daemon itself refuses
   `RUN --security=insecure` and `--network=host`, whatever the client asks),

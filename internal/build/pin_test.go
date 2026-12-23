@@ -187,6 +187,14 @@ func TestSecretEnv(t *testing.T) {
 	if _, _, err := secretEnv(map[string]string{"1BAD": "v"}); !errors.Is(err, validate.ErrInvalid) {
 		t.Errorf("1BAD: got %v, want ErrInvalid", err)
 	}
+	for _, v := range []string{"value\x00rest", strings.Repeat("v", maxEnvVar)} {
+		if _, _, err := secretEnv(map[string]string{"OK": "v", "BROKEN": v}); err == nil || !strings.Contains(err.Error(), "BROKEN") || strings.Contains(err.Error(), "value") {
+			t.Errorf("%d bytes: %.200v", len(v), err)
+		}
+	}
+	if _, _, err := secretEnv(map[string]string{"BIG": strings.Repeat("v", 120<<10)}); err != nil {
+		t.Errorf("120 KiB: %v", err)
+	}
 }
 
 func TestSweepWorkDir(t *testing.T) {
@@ -201,10 +209,15 @@ func TestSweepWorkDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(left, "API_KEY"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := SweepWorkDir(dir); n != 1 || err != nil {
+	for _, d := range []string{"hanrel-file-2", "hanrel-planner-3", "photos"} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := SweepWorkDir(dir); n != 3 || err != nil {
 		t.Fatalf("sweep: %d, %v", n, err)
 	}
-	if e, err := os.ReadDir(dir); err != nil || len(e) != 0 {
+	if e, err := os.ReadDir(dir); err != nil || len(e) != 1 || e[0].Name() != "photos" {
 		t.Fatalf("left behind: %v, %v", e, err)
 	}
 }
