@@ -19,13 +19,18 @@ type Upload struct {
 
 func (u Upload) ref() string { return "from a local directory by " + u.Who }
 
+const uploadBranches = ".local/"
+
+// IsUploadBranch reports whether a preview of branch is of uploads.
+func IsUploadBranch(branch string) bool { return strings.HasPrefix(branch, uploadBranches) }
+
 var notBranchRe = regexp.MustCompile(`[^a-z0-9]+`)
 
 // branch is the name of u's preview: each person has one in a project. Git has
 // no branch with a part that starts with a dot, so no push ever takes it over.
 func (u Upload) branch() string {
 	name, _, _ := strings.Cut(strings.ToLower(u.Who), "@")
-	return ".local/" + strings.Trim(notBranchRe.ReplaceAllString(name, "-"), "-") + "-" + u.WhoID
+	return uploadBranches + strings.Trim(notBranchRe.ReplaceAllString(name, "-"), "-") + "-" + u.WhoID
 }
 
 // PrepareUpload is PrepareService of a directory. Run it with ExecuteUpload.

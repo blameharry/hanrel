@@ -353,9 +353,10 @@ directory there too, and deleted when the last of its builds ends, on every
 error, and at the next start if hanrel was killed; that sweep also removes what
 such a start finds of git checkouts. The archive is untrusted: files,
 directories and symlinks only, relative names without `..`, no symlink that
-could lead out and nothing written through one, no setuid bit, at most 200 MB
-compressed, 1 GB unpacked and 50,000 entries, and 4 uploads on the box at a
-time. All writes go through Go's `os.Root`, which holds even if a check misses
+could lead out and nothing written through one, no sparse file, no setuid bit,
+at most 200 MB compressed, 50,000 entries, 64 directories deep, and 1 GB counted
+by what is written to the disk. Sending and unpacking share one limit of 15
+minutes. The box holds 4 uploads at a time, a team 2. All writes go through Go's `os.Root`, which holds even if a check misses
 something.
 
 Besides the data directory and these build checkouts, hanrel writes nowhere

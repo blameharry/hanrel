@@ -95,7 +95,7 @@ type Server struct {
 
 	ctx        context.Context
 	cancel     context.CancelFunc
-	uploads    chan struct{} // one place for each upload on the box
+	uploads    map[string]int // uploads on the box by team, under mu
 	d          *deploy.Deployer
 	st         *store.Store
 	logs       LogSource
@@ -121,7 +121,7 @@ type Server struct {
 // paths are accepted, come from d.Builder when it is a *build.Builder (the
 // production one never allows local paths; only the e2e test does).
 func New(d *deploy.Deployer, logs LogSource) *Server {
-	s := &Server{GitHubWeb: "https://github.com", d: d, st: d.Store, logs: logs, uploads: make(chan struct{}, maxUploads), resolve: validate.SystemResolver, authRecheck: 30 * time.Second}
+	s := &Server{GitHubWeb: "https://github.com", d: d, st: d.Store, logs: logs, resolve: validate.SystemResolver, authRecheck: 30 * time.Second}
 	s.loginIPs.burst, s.loginAccounts.burst = loginIPBurst, loginAccountBurst
 	s.totpTries.per = 15 * time.Minute
 	s.ctx, s.cancel = context.WithCancel(context.Background())

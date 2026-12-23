@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
@@ -137,7 +139,7 @@ func TestUploadPreviewAndProduction(t *testing.T) {
 	if back, err := f.st.LiveDeploy(f.depA.ServiceID); err != nil || back.Image != live.Image || back.Ref != live.Ref {
 		t.Errorf("rolled back to %+v %v", back, err)
 	}
-	if w := f.req(t, "GET", "/api/audit", f.tokA, ""); strings.Count(w.Body.String(), `"deploys:upload"`) != 3 || !strings.Contains(w.Body.String(), "alpha environment=production") {
+	if w := f.req(t, "GET", "/api/audit", f.tokA, ""); strings.Count(w.Body.String(), `"deploys:upload"`) != 3 || !strings.Contains(w.Body.String(), "alpha environment=production deploys="+prod.Deploys[0].ID) {
 		t.Errorf("audit: %s", w.Body)
 	}
 }
@@ -233,17 +235,83 @@ func TestUploadRefused(t *testing.T) {
 	if f.s.ServeHTTP(w, r); w.Code != 413 {
 		t.Errorf("too large: %d %s", w.Code, w.Body)
 	}
-	for range maxUploads {
-		f.s.uploads <- struct{}{}
+	// One team never takes every place, and the box has only so many.
+	for i, want := range []string{"", "", "your team"} {
+		if why := f.s.takeUpload("t1"); !strings.HasPrefix(why, want) || (want == "") != (why == "") {
+			t.Errorf("place %d of t1: %q", i+1, why)
+		}
+	}
+	upload := func(token string) int {
+		return f.reqBody(t, "POST", "/api/projects/alpha/uploads", token, strings.NewReader("not an archive"))
+	}
+	if code := upload(f.tokA); code != 400 { // it got a place, and gave it back
+		t.Errorf("another team while t1 has two: %d", code)
+	}
+	for range 2 {
+		if why := f.s.takeUpload("t2"); why != "" {
+			t.Errorf("t2 got no place: %s", why)
+		}
 	}
 	if code := f.reqBody(t, "POST", "/api/projects/alpha/uploads", f.tokA, failReader{t}); code != 429 {
-		t.Errorf("busy: %d", code)
+		t.Errorf("busy box: %d", code)
 	}
-	for range maxUploads {
-		<-f.s.uploads
+	for _, team := range []string{"t1", "t1", "t2", "t2"} {
+		f.s.endUpload(team)
+	}
+	if code := upload(f.tokA); code != 400 {
+		t.Errorf("after they ended: %d", code)
 	}
 	after, err := f.st.ListDeploys(f.a.ID, "", -1)
 	if err != nil || len(after) != len(before) || len(f.uploadsLeft(t)) != 0 || len(f.s.uploads) != 0 {
 		t.Errorf("%d deploys, before %d (%v); left %v, %d places taken", len(after), len(before), err, f.uploadsLeft(t), len(f.s.uploads))
+	}
+}
+
+// A client that sends too little, or nothing, loses its place, and learns no
+// address of the box.
+func TestSlowUpload(t *testing.T) {
+	window, minimum := uploadWindow, uploadMinimum
+	uploadWindow, uploadMinimum = 50*time.Millisecond, 1<<20
+	t.Cleanup(func() { uploadWindow, uploadMinimum = window, minimum })
+	f := setup(t)
+	srv := httptest.NewServer(f.s)
+	defer srv.Close()
+	for name, body := range map[string]func(w io.Writer){
+		"nothing": func(io.Writer) {}, // the client waits for an answer, and must get one
+		"drops": func(w io.Writer) {
+			for range 200 {
+				if _, err := w.Write([]byte{0x1f}); err != nil {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		},
+	} {
+		r, w := io.Pipe()
+		go body(w)
+		req, err := http.NewRequest("POST", srv.URL+"/api/projects/alpha/uploads", r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+f.tokA)
+		resp, err := http.DefaultClient.Do(req)
+		_ = w.Close()
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if name == "nothing" && (resp.StatusCode != 408 || strings.Contains(string(b), "127.0.0.1")) {
+			t.Errorf("%s: %d %s", name, resp.StatusCode, b)
+		}
+		if resp.StatusCode < 400 || strings.Contains(string(b), "tcp") {
+			t.Errorf("%s: %d %s", name, resp.StatusCode, b)
+		}
+	}
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	if len(f.s.uploads) != 0 || len(f.uploadsLeft(t)) != 0 {
+		t.Errorf("places %v, left %v", f.s.uploads, f.uploadsLeft(t))
 	}
 }

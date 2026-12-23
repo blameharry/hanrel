@@ -49,7 +49,7 @@ func TestUploadFiles(t *testing.T) {
 		".dockerignore": "docs\nDockerfile\nhanrel.yaml\n**/*.md\n!README.md\n",
 		"Dockerfile":    "FROM x", "hanrel.yaml": "services: []", "README.md": "", "CHANGES.md": "",
 		"index.js": "", "debug.log": "", "keep.log": "", "dist/out.js": "", "docs/a.txt": "", "app/main.js": "", "app/local": "",
-		".env": "SECRET=1", "app/.env.production": "SECRET=2", "node_modules/x/index.js": "", "app/node_modules/y.js": "", "with space\tand é.txt": "",
+		".env": "SECRET=1", ".envrc": "export SECRET=3", "app/.env.production": "SECRET=2", "node_modules/x/index.js": "", "app/node_modules/y.js": "", "with space\tand é.txt": "",
 	}
 	want := []string{".dockerignore", ".gitignore", "Dockerfile", "README.md", "app/.gitignore", "app/main.js", "hanrel.yaml", "index.js", "keep.log", "with space\tand é.txt"}
 	check := func(t *testing.T, dir string, want []string) {
@@ -59,7 +59,13 @@ func TestUploadFiles(t *testing.T) {
 		if err != nil || !slices.Equal(got, want) {
 			t.Errorf("files = %q, %v\nwant    %q", got, err, want)
 		}
-		if n := strings.Join(notes, "\n"); !strings.Contains(n, ".env") || strings.Contains(n, "SECRET") {
+		n := strings.Join(notes, "\n")
+		for _, say := range []string{".env, .envrc, app/.env.production", "2 files in node_modules", "2 files that .dockerignore names"} {
+			if !strings.Contains(n, say) {
+				t.Errorf("no word of %q in %q", say, n)
+			}
+		}
+		if strings.Contains(n, "SECRET") {
 			t.Errorf("notes: %q", n)
 		}
 	}
@@ -106,7 +112,7 @@ func TestDeployDir(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = append(got, r.Method+" "+r.URL.String()+" "+r.Header.Get("Content-Type"))
-		up, err := build.Unpack(work, r.Body) // what the server does
+		up, err := build.Unpack(r.Context(), work, r.Body) // what the server does
 		if err != nil {
 			t.Error(err)
 		}

@@ -449,7 +449,7 @@ func TestDatabaseSessions(t *testing.T) {
 }
 
 func rawExec(f fixture, query string) (sql.Result, error) {
-	raw, err := sql.Open("sqlite", "file:"+filepath.Join(f.d.DataDir, "hanrel.db"))
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(f.d.DataDir, "hanrel.db")+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}

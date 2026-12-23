@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -27,10 +29,78 @@ const (
 	// byte to the end of the last build, so at most this many times the unpacked
 	// limit is on disk.
 	maxUploads = 4
+	// maxTeamUploads of those are one team's at most.
+	maxTeamUploads = 2
 )
 
-// uploadTimeout is how long a client may take to send a directory.
-var uploadTimeout = 15 * time.Minute
+// uploadTimeout bounds sending and unpacking a directory together. A client must
+// also send uploadMinimum bytes in every uploadWindow, so that a slow one does
+// not hold a place for all of that time.
+var (
+	uploadTimeout       = 15 * time.Minute
+	uploadWindow        = 30 * time.Second
+	uploadMinimum int64 = 256 << 10
+)
+
+// refusedGrace is how long a refused client may still send, so that it reads
+// the answer rather than a reset connection.
+const refusedGrace = 2 * time.Second
+
+// takeUpload takes one of the box's places for team, and says why not.
+func (s *Server) takeUpload(team string) (why string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all := 0
+	for _, n := range s.uploads {
+		all += n
+	}
+	switch {
+	case s.uploads[team] >= maxTeamUploads:
+		return "your team has two uploads going already, try again when one is built"
+	case all >= maxUploads:
+		return "the box is busy with other uploads, try again shortly"
+	}
+	if s.uploads == nil {
+		s.uploads = map[string]int{}
+	}
+	s.uploads[team]++
+	return ""
+}
+
+func (s *Server) endUpload(team string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uploads[team]--; s.uploads[team] <= 0 {
+		delete(s.uploads, team)
+	}
+}
+
+var errSlowUpload = errors.New("the upload was too slow: it has to send 256 KB in 30 seconds, and all of it in 15 minutes")
+
+// pacedReader reads an upload's body, and fails with errSlowUpload when the
+// client is too slow. The connection's read deadline ends a read that waits.
+type pacedReader struct {
+	r   io.Reader
+	rc  *http.ResponseController
+	end time.Time // of the current window
+	got int64     // in it
+}
+
+func (p *pacedReader) Read(b []byte) (int, error) {
+	if now := time.Now(); p.end.IsZero() || now.After(p.end) {
+		if !p.end.IsZero() && p.got < uploadMinimum {
+			return 0, errSlowUpload
+		}
+		p.end, p.got = now.Add(uploadWindow), 0
+		_ = p.rc.SetReadDeadline(p.end.Add(time.Second)) // a recorder in a test has none
+	}
+	n, err := p.r.Read(b)
+	p.got += int64(n)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		err = errSlowUpload // the original names a socket of the box
+	}
+	return n, err
+}
 
 func isUpload(r *http.Request) bool {
 	return r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/projects/") && strings.HasSuffix(r.URL.Path, "/uploads")
@@ -43,6 +113,9 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, uploadTooLarge)
 		return
 	}
+	// Before it answers, the server reads what is left of a body, for as long as
+	// the client likes. A deadline stays on until an upload is in.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(uploadWindow))
 	r.Body = http.MaxBytesReader(w, r.Body, build.MaxUpload)
 	authed, ok := s.authenticate(w, r)
 	if !ok {
@@ -56,7 +129,8 @@ const uploadTooLarge = "upload: over 200 MB compressed; leave out what the build
 // createUpload deploys an uploaded directory: every service of it to the
 // caller's own preview, or one service to production.
 func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	if _, ok := s.project(w, r, tok); !ok {
+	p, ok := s.project(w, r, tok)
+	if !ok {
 		return
 	}
 	prod := false
@@ -73,11 +147,10 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 		writeErr(w, http.StatusBadRequest, "service: a preview deploys every service; name one only with environment=production")
 		return
 	}
-	select {
-	case s.uploads <- struct{}{}:
-	default:
+	team := p.TeamID
+	if why := s.takeUpload(team); why != "" {
 		w.Header().Set("Retry-After", "30")
-		writeErr(w, http.StatusTooManyRequests, "the box is busy with other uploads, try again shortly")
+		writeErr(w, http.StatusTooManyRequests, why)
 		return
 	}
 	dir := ""
@@ -87,7 +160,7 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 				slog.Warn("remove upload", "err", err)
 			}
 		}
-		<-s.uploads
+		s.endUpload(team)
 	})
 	running := false
 	defer func() {
@@ -97,13 +170,25 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 	}()
 
 	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Now().Add(uploadTimeout))
+	ctx, cancel := context.WithTimeout(r.Context(), uploadTimeout)
+	defer cancel()
 	var err error
-	dir, err = build.Unpack(filepath.Join(s.d.DataDir, "builds"), r.Body)
-	_ = rc.SetReadDeadline(time.Time{})
+	dir, err = build.Unpack(ctx, filepath.Join(s.d.DataDir, "builds"), &pacedReader{r: r.Body, rc: rc})
+	if err != nil {
+		_ = rc.SetReadDeadline(time.Now().Add(refusedGrace)) // see upload
+	} else {
+		_ = rc.SetReadDeadline(time.Time{}) // it would cut off the connection's next request
+	}
 	if _, big := errors.AsType[*http.MaxBytesError](err); big {
 		writeErr(w, http.StatusRequestEntityTooLarge, uploadTooLarge)
 		return
+	}
+	if errors.Is(err, errSlowUpload) || errors.Is(err, context.DeadlineExceeded) {
+		writeErr(w, http.StatusRequestTimeout, errSlowUpload.Error())
+		return
+	}
+	if r.Context().Err() != nil {
+		return // the client left; what it sent is gone
 	}
 	if errors.Is(err, validate.ErrInvalid) {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -115,16 +200,14 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 	}
 
 	// The caller may have lost its rights, or the project gone, meanwhile.
-	r, ok := s.authenticate(w, r)
-	if !ok {
+	if r, ok = s.authenticate(w, r); !ok {
 		return
 	}
 	tok, _ = r.Context().Value(tokenKey{}).(store.Token)
 	if lacks(w, tok, uploadAction) {
 		return
 	}
-	p, ok := s.project(w, r, tok)
-	if !ok {
+	if p, ok = s.project(w, r, tok); !ok {
 		return
 	}
 	u := deploy.Upload{Dir: dir, Who: "token " + tok.ID, WhoID: tok.ID}
@@ -145,10 +228,6 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 		}
 		target, environment = auditName(p, svc), store.EnvProduction
 	}
-	if err := s.audit(r, tok, uploadAction, target+" environment="+environment); err != nil {
-		internal(w, "audit", err)
-		return
-	}
 	var deps []store.Deploy
 	host := ""
 	if prod {
@@ -165,17 +244,30 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 		internal(w, "prepare upload", err)
 		return
 	}
+	refuse := func(why string) {
+		for _, dep := range deps {
+			dep.Status, dep.Error = "failed", why
+			if err := s.st.UpdateDeploy(dep); err != nil {
+				slog.Warn("record a deploy that did not run", "deploy", dep.ID, "err", err)
+			}
+		}
+	}
+	ids := make([]string, len(deps))
+	for i, dep := range deps {
+		ids[i] = dep.ID
+	}
+	// Nothing runs without its audit entry.
+	if err := s.audit(r, tok, uploadAction, target+" environment="+environment+" deploys="+strings.Join(ids, ",")); err != nil {
+		refuse("audit write failed")
+		internal(w, "audit", err)
+		return
+	}
 	running = s.spawn(func() {
 		defer done()
 		s.runUpload(p, slices.Clone(deps), !prod)
 	})
 	if !running {
-		for _, dep := range deps {
-			dep.Status, dep.Error = "failed", "server shutting down"
-			if err := s.st.UpdateDeploy(dep); err != nil {
-				slog.Warn("record deploy refused at shutdown", "deploy", dep.ID, "err", err)
-			}
-		}
+		refuse("server shutting down")
 		writeErr(w, http.StatusServiceUnavailable, "server shutting down")
 		return
 	}

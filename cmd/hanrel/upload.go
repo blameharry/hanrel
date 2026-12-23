@@ -95,10 +95,13 @@ func uploadFiles(dir string, note func(string)) ([]string, error) {
 		return nil, err
 	}
 	var files, secret []string
+	var packages, dockerignored int
 	for _, name := range names {
 		if build.NeverUploaded(name) {
-			if base := path.Base(name); strings.HasPrefix(strings.ToLower(base), ".env") {
+			if strings.HasPrefix(strings.ToLower(path.Base(name)), ".env") {
 				secret = append(secret, name)
+			} else {
+				packages++
 			}
 			continue
 		}
@@ -117,10 +120,17 @@ func uploadFiles(dir string, note func(string)) ([]string, error) {
 			if skip, err := ignored(name); err != nil {
 				return nil, fmt.Errorf(".dockerignore: %w", err)
 			} else if skip {
+				dockerignored++
 				continue
 			}
 		}
 		files = append(files, name)
+	}
+	if packages > 0 {
+		note(fmt.Sprintf("left out %d files in node_modules: the build installs its own", packages))
+	}
+	if dockerignored > 0 {
+		note(fmt.Sprintf("left out %d files that .dockerignore names", dockerignored))
 	}
 	if len(secret) > 0 {
 		note("left out " + strings.Join(secret, ", ") + ": set the values with hanrel env set")

@@ -3,6 +3,7 @@ package build
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -29,14 +30,17 @@ var (
 const (
 	tmpPrefix     = "hanrel-" // of every directory made under WorkDir
 	maxUploadPath = 1024
+	maxUploadDeep = 64  // directories in one path
+	maxUploadName = 255 // bytes of one part, what file systems take
 )
 
 // Unpack streams r, a tar.gz of a directory someone uploaded, into a fresh
 // 0700 directory under workDir and returns it. The caller removes it. The
 // archive is untrusted: it holds regular files, directories and symlinks that
 // stay inside, within the limits, or all of it is refused with ErrInvalid and
-// nothing is left behind.
-func Unpack(workDir string, r io.Reader) (dir string, err error) {
+// nothing is left behind. ctx bounds the work as well as the reading: an archive
+// can be small and still long to unpack.
+func Unpack(ctx context.Context, workDir string, r io.Reader) (dir string, err error) {
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return "", err
 	}
@@ -60,8 +64,8 @@ func Unpack(workDir string, r io.Reader) (dir string, err error) {
 	if err != nil {
 		return dir, badArchive(err)
 	}
-	in := &cappedReader{r: gz, left: maxUnpacked}
-	u := unpacker{root: root}
+	in := &cappedReader{ctx: ctx, r: gz, left: maxUnpacked}
+	u := unpacker{root: root, dirs: map[string]bool{}, left: maxUnpacked}
 	tr := tar.NewReader(in)
 	for {
 		h, err := tr.Next()
@@ -70,6 +74,9 @@ func Unpack(workDir string, r io.Reader) (dir string, err error) {
 		}
 		if err != nil {
 			return dir, badArchive(err)
+		}
+		if err := ctx.Err(); err != nil {
+			return dir, err
 		}
 		if err := u.entry(h, tr); err != nil {
 			return dir, err
@@ -85,16 +92,26 @@ func Unpack(workDir string, r io.Reader) (dir string, err error) {
 	return dir, nil
 }
 
+var errTooBig = errors.New("unpacks to more than 1 GB")
+
+func tooBig() error { return badArchive(errTooBig) }
+
 func badArchive(err error) error {
 	return fmt.Errorf("%w: archive: %w", validate.ErrInvalid, err)
 }
 
 type unpacker struct {
 	root           *os.Root
+	dirs           map[string]bool // made so far, so no path is walked twice
+	left           int64           // bytes that may still be written
 	entries, files int
 }
 
 func (u *unpacker) entry(h *tar.Header, r io.Reader) error {
+	// Every header counts, also one that adds nothing: each costs work.
+	if err := u.count(); err != nil {
+		return err
+	}
 	if h.Typeflag == tar.TypeXGlobalHeader { // git archive writes one; it is no file
 		return nil
 	}
@@ -108,8 +125,23 @@ func (u *unpacker) entry(h *tar.Header, r io.Reader) error {
 	if !fs.ValidPath(name) || name == "." || len(name) > maxUploadPath || !utf8.ValidString(name) || strings.ContainsAny(name, "\\\x00") {
 		return bad("must be a relative path inside the directory, without \"..\"")
 	}
+	if strings.Count(name, "/") > maxUploadDeep {
+		return bad(fmt.Sprintf("is more than %d directories deep", maxUploadDeep))
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if len(part) > maxUploadName {
+			return bad(fmt.Sprintf("has a name over %d bytes", maxUploadName))
+		}
+	}
 	if NeverUploaded(name) {
 		return bad(".git, node_modules and .env files are never part of an upload")
+	}
+	// A sparse file is a few bytes that unpack to any size: archive/tar gives
+	// its holes as zeros, which no count of the archive's own bytes sees.
+	for k := range h.PAXRecords {
+		if strings.HasPrefix(k, "GNU.sparse.") {
+			return bad("sparse files cannot be uploaded")
+		}
 	}
 	if err := u.parents(path.Dir(name)); err != nil {
 		return err
@@ -118,9 +150,11 @@ func (u *unpacker) entry(h *tar.Header, r io.Reader) error {
 	case tar.TypeDir:
 		return u.dir(name)
 	case tar.TypeReg:
-		if err := u.count(); err != nil {
-			return err
+		// What it will take on the disk, before any of it is written.
+		if h.Size < 0 || h.Size > u.left {
+			return tooBig()
 		}
+		u.left -= h.Size
 		mode := fs.FileMode(0o644)
 		if h.Mode&0o100 != 0 {
 			mode = 0o755
@@ -140,9 +174,6 @@ func (u *unpacker) entry(h *tar.Header, r io.Reader) error {
 		// As a git checkout has it, whatever the umask: a build copies the mode.
 		return errors.Join(cerr, f.Chmod(mode), f.Close())
 	case tar.TypeSymlink:
-		if err := u.count(); err != nil {
-			return err
-		}
 		if !linkStays(name, h.Linkname) {
 			return bad("a symlink must be relative and stay inside the directory")
 		}
@@ -180,6 +211,9 @@ func (u *unpacker) parents(dir string) error {
 }
 
 func (u *unpacker) dir(name string) error {
+	if u.dirs[name] {
+		return nil
+	}
 	p := filepath.FromSlash(name)
 	fi, err := u.root.Lstat(p)
 	switch {
@@ -196,6 +230,7 @@ func (u *unpacker) dir(name string) error {
 	if err := u.root.Mkdir(p, 0o700); err != nil {
 		return err
 	}
+	u.dirs[name] = true
 	return u.root.Chmod(p, 0o755) //nolint:gosec // G302: as in a git checkout; the directory around it is 0700
 }
 
@@ -204,7 +239,7 @@ func (u *unpacker) dir(name string) error {
 // file with secrets.
 func NeverUploaded(name string) bool {
 	for part := range strings.SplitSeq(strings.ToLower(name), "/") {
-		if part == ".git" || part == "node_modules" || part == ".env" || strings.HasPrefix(part, ".env.") {
+		if part == ".git" || part == "node_modules" || part == ".env" || part == ".envrc" || strings.HasPrefix(part, ".env.") {
 			return true
 		}
 	}
@@ -245,14 +280,18 @@ func isWriteError(err error) bool {
 // cappedReader fails once more than left bytes were read, where a LimitedReader
 // would report the end of the file.
 type cappedReader struct {
+	ctx  context.Context
 	r    io.Reader
 	left int64
 }
 
 func (c *cappedReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := c.r.Read(p)
 	if c.left -= int64(n); c.left < 0 {
-		return 0, fmt.Errorf("unpacks to more than %d MB", maxUnpacked>>20)
+		return 0, errTooBig
 	}
 	return n, err
 }

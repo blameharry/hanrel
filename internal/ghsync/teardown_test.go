@@ -260,6 +260,45 @@ func TestIdleStop(t *testing.T) {
 	}
 }
 
+// The preview of an upload has no branch whose end could close it, so being idle
+// does, and the next upload opens it again.
+func TestIdleUploadCloses(t *testing.T) {
+	f := setup(t)
+	f.c.IdleStop = 7 * 24 * time.Hour
+	upload := func() store.Preview {
+		t.Helper()
+		deps, err := f.c.Deployer.PreparePreview(context.Background(), f.p.ID, deploy.PreviewDeploy{Upload: &deploy.Upload{Dir: t.TempDir(), Who: "ana@example.test", WhoID: "u_1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.c.Deployer.ExecuteUpload(context.Background(), deps[0]); err != nil {
+			t.Fatal(err)
+		}
+		pv, err := f.c.Store.PreviewByID(deps[0].PreviewID)
+		if err != nil || pv.State != "active" || !deploy.IsUploadBranch(pv.Branch) {
+			t.Fatalf("preview %+v %v", pv, err)
+		}
+		return pv
+	}
+	pv := upload()
+	f.c.stopIdle(context.Background())
+	if got, _ := f.c.Store.PreviewByID(pv.ID); got.State != "active" {
+		t.Fatalf("closed at once: %q", got.State)
+	}
+	pv.LastPushAt = time.Now().Add(-8 * 24 * time.Hour)
+	if err := f.c.Store.UpdatePreview(pv); err != nil {
+		t.Fatal(err)
+	}
+	f.c.stopIdle(context.Background())
+	if got, _ := f.c.Store.PreviewByID(pv.ID); got.State != "closed" {
+		t.Fatalf("idle: %q", got.State)
+	}
+	f.gone(t, pv)
+	if again := upload(); again.ID != pv.ID {
+		t.Errorf("another preview: %+v", again)
+	}
+}
+
 func TestInstallationRemoved(t *testing.T) {
 	for _, ev := range []github.Event{
 		{Kind: github.EventReposRemoved, RepoIDs: []int64{42}},

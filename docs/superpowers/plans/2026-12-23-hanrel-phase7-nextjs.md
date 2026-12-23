@@ -64,12 +64,12 @@ A page missing from the store falls back to the one prerendered in the image, un
 
 The design's "deploy a local directory". `hanrel deploy myapp --dir .` uploads the directory and deploys it as a preview, with `--prod` to production. Nothing goes through git.
 
-**CLI.** `git ls-files` (tracked and untracked, `--exclude-standard`) names the files, so `.gitignore` means exactly what it means to git, in a directory that is no repo too. The root's `.dockerignore` is applied on top, except to Dockerfiles, `.dockerignore` files and `hanrel.yaml`, which the build itself needs. `.git`, `node_modules`, `.env` and `.env.*` never go, even when tracked. The files are streamed as tar and gzip, never held in memory or on disk.
+**CLI.** `git ls-files` (tracked and untracked, `--exclude-standard`) names the files, so `.gitignore` means exactly what it means to git, in a directory that is no repo too. The root's `.dockerignore` is applied on top, except to Dockerfiles, `.dockerignore` files and `hanrel.yaml`, which the build itself needs. `.git`, `node_modules`, `.env`, `.env.*` and `.envrc` never go, even when tracked, and the command says so. The files are streamed as tar and gzip, never held in memory or on disk.
 
 **API.** `POST /api/projects/{name}/uploads[?environment=production][&service=S]`, answered with the deploys it made. It is authorized before the body is read, and again after it, like every request.
 
 **Unpacking** the untrusted archive, streamed into a fresh 0700 directory under `<data dir>/builds`:
-- 200 MB compressed, 1 GB unpacked, 50,000 entries, 15 minutes, and 4 uploads on the box at a time, building ones included.
+- 200 MB compressed, 1 GB unpacked, 50,000 entries, 15 minutes for sending and unpacking together, a minimum speed, and 4 uploads on the box at a time, 2 for one team, building ones included. The size is counted by what is written, since a sparse file is a few bytes that unpack to any size.
 - Regular files, directories and symlinks only. No hard links, devices or anything else; no absolute path, `..`, repeated name, `.git`, `node_modules` or `.env`. A symlink must be relative, with `..` only at its start, and stay in the tree; nothing is written through one. Anything else refuses the whole upload.
 - Removed when the last of its builds ends, on every error, and at the next start after a crash. That sweep covers the leftovers of git builds too, which nothing removed until now.
 
