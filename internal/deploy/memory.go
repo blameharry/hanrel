@@ -220,7 +220,7 @@ func (d *Deployer) reclaim(ctx context.Context, until time.Time) bool {
 			})
 		}
 		wg.Wait()
-		if stopped.Load() {
+		if stopped.Load() || d.free(10) { // park is false for one failed stop, though the others may do
 			return true
 		}
 		victims = victims[n:]

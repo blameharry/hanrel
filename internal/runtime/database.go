@@ -233,7 +233,7 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 		data = mount.Mount{Type: mount.TypeVolume, Source: s.Volume.Name, Target: s.Volume.Path, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}
 	}
 	pids, grace := s.Limits.PIDs, int(s.StopGrace.Seconds())
-	created, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+	created, err := r.create(ctx, client.ContainerCreateOptions{
 		Name: s.Name,
 		Config: &container.Config{
 			Image: s.Image, User: s.User, Entrypoint: s.Entrypoint, Cmd: s.Cmd, Env: slices.Clone(s.Env), StopTimeout: &grace,

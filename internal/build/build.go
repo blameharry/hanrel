@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/netip"
@@ -464,6 +465,56 @@ func writeSecrets(dir string, env map[string]string) (map[string]string, error) 
 // it cancel the BuildKit solve itself instead of relying on the daemon to
 // notice a killed client; WaitDelay still bounds the wait and then kills it.
 func buildx(ctx context.Context, log io.Writer, env, args []string) error {
+	once := func() (raced bool, err error) {
+		last := &lastLines{w: log}
+		err = buildxOnce(ctx, last, env, args)
+		return err != nil && ctx.Err() == nil && unpackFailed.MatchString(last.line()), err
+	}
+	raced, err := once()
+	if !raced {
+		return err
+	}
+	// Only the default builder (the planner image, and tests) fails for this.
+	// Every step is cached by now: only the export runs again.
+	slog.Warn("unpack race: a layer was removed while an image was unpacked, trying again", "for", "build")
+	_, _ = io.WriteString(log, "hanrel: Docker removed a layer the image needs while unpacking it; exporting it again\n")
+	if raced, err = once(); raced {
+		return fmt.Errorf("%w (%w)", runtime.ErrUnpackRace, err)
+	}
+	return err
+}
+
+// unpackFailed is all of the line buildx ends with after an unpack race (see
+// runtime.IsUnpackRace). Nothing less will do: that line quotes the command of
+// a step that failed, which is the repo's.
+var unpackFailed = regexp.MustCompile(`^ERROR: (failed to build: )?failed to solve: failed to prepare extraction snapshot "extract-[^" ]+ sha256:[0-9a-f]{64}": (NotFound: )?parent snapshot sha256:[0-9a-f]{64} does not exist: not found$`)
+
+// lastLines passes writes on to w and keeps the last few KB.
+type lastLines struct {
+	w    io.Writer
+	tail []byte
+	cut  bool // something before tail was dropped
+}
+
+func (l *lastLines) Write(p []byte) (int, error) {
+	l.tail = append(l.tail, p...)
+	if n := len(l.tail) - 4<<10; n > 0 {
+		l.tail, l.cut = append(l.tail[:0], l.tail[n:]...), true
+	}
+	return l.w.Write(p)
+}
+
+// line is the last line written, "" if its start is no longer kept.
+func (l *lastLines) line() string {
+	s := strings.TrimRight(string(l.tail), "\r\n")
+	i := strings.LastIndexByte(s, '\n')
+	if i < 0 && l.cut {
+		return ""
+	}
+	return s[i+1:]
+}
+
+func buildxOnce(ctx context.Context, log io.Writer, env, args []string) error {
 	//nolint:gosec // G204: fixed binary, no shell; args come from buildxArgs with a checked tag, hanrel's own paths and validated env keys.
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = env, log, log, waitDelay

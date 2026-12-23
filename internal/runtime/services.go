@@ -203,7 +203,7 @@ func (r *Runtime) helper(ctx context.Context, networkMode, user string, cmd []st
 		return "", err
 	}
 	pids := int64(32)
-	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+	res, err := r.create(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{Image: helperImage, User: user, Entrypoint: cmd, Labels: map[string]string{"hanrel": "1", "hanrel.role": "helper"}},
 		HostConfig: &container.HostConfig{
 			LogConfig:      logLimit(),
@@ -433,7 +433,7 @@ func (r *Runtime) RunJob(ctx context.Context, s RunSpec, log io.Writer) (exit in
 	}
 	defer r.dropScratch(ctx, s.Name, hc.Mounts) // runs after the discard below
 	hc.RestartPolicy = container.RestartPolicy{Name: container.RestartPolicyDisabled}
-	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc, NetworkingConfig: nc})
+	res, err := r.create(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc, NetworkingConfig: nc})
 	if err != nil {
 		return 0, fmt.Errorf("create container: %w", err)
 	}

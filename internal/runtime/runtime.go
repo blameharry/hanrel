@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -330,7 +331,7 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 			}
 			hc.PortBindings = network.PortMap{port: {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: strconv.Itoa(hp)}}}
 		}
-		res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc, NetworkingConfig: nc})
+		res, err := r.create(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc, NetworkingConfig: nc})
 		if err != nil {
 			return Container{}, fmt.Errorf("create container: %w", err)
 		}
@@ -359,6 +360,55 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 	r.addrs[got.Addr] = id
 	r.mu.Unlock()
 	return got, nil
+}
+
+// unpackRace matches one containerd error. Unpacking an image finds a layer
+// another image has unpacked, and garbage collection removes it, with that
+// image, before the next layer is put on top. dockerd does not fail a docker
+// load for it; the image is then unpacked when a container is created, and
+// BuildKit's own exporter in dockerd fails the build. Trying again unpacks what
+// is missing.
+var unpackRace = regexp.MustCompile(`failed to prepare extraction snapshot .*parent snapshot sha256:[0-9a-f]{64} does not exist: not found`)
+
+// ErrUnpackRace is what a deploy reports when that happened twice in a row.
+var ErrUnpackRace = errors.New("Docker removed a layer this image needs while unpacking it, twice in a row; deploy again") //nolint:staticcheck // ST1005: Docker is a name
+
+// IsUnpackRace reports whether msg, an error of the daemon, is that error.
+func IsUnpackRace(msg string) bool { return unpackRace.MatchString(msg) }
+
+// create is ContainerCreate, tried once more after an unpack race.
+func (r *Runtime) create(ctx context.Context, o client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+	return onceMore(func() (client.ContainerCreateResult, error) { return r.cli.ContainerCreate(ctx, o) },
+		func() { r.dropCreated(ctx, o.Name) })
+}
+
+// dropCreated removes the container a failed create may have left under name,
+// so that the name is free. One that ever ran, or is not hanrel's, stays.
+func (r *Runtime) dropCreated(ctx context.Context, name string) {
+	if name == "" {
+		return
+	}
+	res, err := r.cli.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+	if err != nil {
+		return // there is none: dockerd cleaned up itself
+	}
+	c := res.Container
+	if c.Config != nil && c.Config.Labels["hanrel"] == "1" && c.State != nil && c.State.Status == container.StateCreated {
+		r.discard(ctx, c.ID)
+	}
+}
+
+// onceMore calls f, and after an unpack race between and then f again.
+func onceMore[T any](f func() (T, error), between func()) (T, error) {
+	v, err := f()
+	if err != nil && IsUnpackRace(err.Error()) {
+		slog.Warn("unpack race: a layer was removed while an image was unpacked, trying again", "for", "container create", "err", err)
+		between()
+		if v, err = f(); err != nil && IsUnpackRace(err.Error()) {
+			err = fmt.Errorf("%w (%w)", ErrUnpackRace, err)
+		}
+	}
+	return v, err
 }
 
 // freePort returns a loopback TCP port that was free a moment ago.
@@ -601,7 +651,7 @@ func (r *Runtime) RunOnce(ctx context.Context, s OnceSpec, log io.Writer) (exit 
 		Resources:      container.Resources{NanoCPUs: lim.NanoCPUs, Memory: lim.MemoryBytes, MemorySwap: lim.MemoryBytes, PidsLimit: &pids},
 	}
 	cfg := &container.Config{Image: s.Image, Cmd: s.Cmd, Env: s.Env, Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"}}
-	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Config: cfg, HostConfig: hc})
+	res, err := r.create(ctx, client.ContainerCreateOptions{Config: cfg, HostConfig: hc})
 	if err != nil {
 		return 0, fmt.Errorf("once: create container: %w", err)
 	}
