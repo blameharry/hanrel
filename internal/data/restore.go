@@ -99,108 +99,197 @@ func (m *Manager) perform(ctx context.Context, r store.Restore) error {
 	if err != nil {
 		return errUnchanged{fmt.Errorf("the backup: %w", err)}
 	}
-	// Nothing to save in a database just created for this restore, or in one
-	// whose volume is lost: on a new box that is every database.
-	save := !r.Fresh || r.Tries > 1
-	if err = m.start(ctx, db); errors.Is(err, runtime.ErrVolumeMissing) {
-		save, db.Volume, db.Initialized = false, newVolume(db.ID), false
-		if err = m.Store.StartOver(db.ID, db.Volume); err == nil {
-			err = m.start(ctx, db)
-		}
-	}
-	if err != nil {
+	// On a new box every database's volume is missing. Then there is nothing to
+	// save, and no failure leaves it "unchanged": it stays failed.
+	err = up(m.start(ctx, db))
+	lost := errors.Is(err, runtime.ErrVolumeMissing)
+	if err != nil && !lost {
 		return err
 	}
-	db.Initialized = true
-	if save {
-		before, err := m.Store.CreateBackup(db, store.BackupRestore)
-		if err == nil {
-			before, err = m.dump(ctx, before)
+	missing := err
+	unchanged := func(err error) error {
+		if lost {
+			return fmt.Errorf("%s; the database is as it was: %w", err, missing) // not %w: err may say "unchanged"
 		}
-		if err != nil {
-			return errUnchanged{fmt.Errorf("back up the current data first: %w (a new database can still be created from the backup)", err)}
+		return errUnchanged{err}
+	}
+	if !lost {
+		db.Initialized = true
+		if !r.Fresh || r.Tries > 1 { // else it was just created for this restore, and is empty
+			before, err := m.Store.CreateBackup(db, store.BackupRestore)
+			if err == nil {
+				before, err = m.dump(ctx, before)
+			}
+			if err != nil {
+				return errUnchanged{fmt.Errorf("back up the current data first: %w (a new database can still be created from the backup)", err)}
+			}
+			m.once("copy "+before.ID, func(ctx context.Context) { m.copyOut(ctx, before) })
 		}
-		m.once("copy "+before.ID, func(ctx context.Context) { m.copyOut(ctx, before) })
 	}
 	f, done, err := m.open(ctx, b)
 	if err != nil {
-		return errUnchanged{err}
+		return unchanged(err)
 	}
 	defer done()
 	if err := m.room(4 * b.Size); err != nil { // a dump is compressed
-		return errUnchanged{err}
+		return unchanged(err)
 	}
-	if db.Engine == store.Redis {
-		return m.loadRedis(ctx, r, db, f)
+	if db.Engine == store.Redis { // loads into a new volume in any case
+		if err := m.loadRedis(ctx, r, db, f); lost && errors.As(err, new(errUnchanged)) {
+			return unchanged(err)
+		} else {
+			return err
+		}
 	}
-	return m.loadPostgres(ctx, r, db, f)
+	if !lost {
+		return m.loadPostgres(ctx, r, db, b, f)
+	}
+	// Only now, with a good backup in hand, does an empty server take the lost
+	// one's place, and only until the restore has ended.
+	r.OldVolume = db.Volume
+	db.Volume, db.Initialized = newVolume(db.ID), false
+	if err := m.Store.StartOver(r, db.Volume); err != nil {
+		return unchanged(err)
+	}
+	if err = m.start(ctx, db); err == nil {
+		db.Initialized = true
+		err = m.loadPostgres(ctx, r, db, b, f)
+	}
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	err = unchanged(err)
+	if uerr := m.undoStartOver(ctx, r, db.Volume, err.Error()); uerr != nil {
+		return errors.Join(err, uerr)
+	}
+	return err
 }
 
-// resume settles the restore a database still has on record, if any, after an
-// attempt to start it that ended in upErr. What the server holds decides: a
-// restore whose data is in place is done, whatever was recorded last; one that
-// changed nothing yet is run (if it was never claimed, or has a database of
-// its own to fill) or else marked failed.
-func (m *Manager) resume(ctx context.Context, db store.Database, upErr error) {
-	if ctx.Err() != nil || errors.Is(upErr, store.ErrDeleting) {
-		return
+// up is err unless the server runs, if only as it was before a change that
+// could not be made.
+func up(err error) error {
+	if still := (*runtime.ErrStillRunning)(nil); errors.As(err, &still) {
+		return nil
 	}
-	all, err := m.Store.ListRestores(db.ID)
+	return err
+}
+
+// undoStartOver ends a restore into a new, empty server that took a lost one's
+// place, and removes that server: the database waits for its lost volume again.
+func (m *Manager) undoStartOver(ctx context.Context, r store.Restore, volume, why string) error {
+	if err := m.Store.UndoStartOver(r, why); err != nil {
+		return err
+	}
+	if err := m.Runner.Stop(ctx, Container(r.DatabaseID)); err != nil {
+		return err
+	}
+	return m.Runner.RemoveVolume(ctx, volume) // it only ever held part of a backup
+}
+
+// undoLost does that for a restore a restart cut off, before its empty server
+// is started again. It reports whether r was one.
+func (m *Manager) undoLost(ctx context.Context, r store.Restore) bool {
+	if r.Status != store.RestoreRunning || r.OldVolume == "" {
+		return false
+	}
+	defer m.lock(r.DatabaseID)()
+	db, err := m.Store.GetDatabase(r.ProjectID, r.DatabaseID)
+	if err == nil {
+		err = m.undoStartOver(ctx, r, db.Volume, "a restart of hanrel cut it off; restore again")
+	}
 	if err != nil {
-		slog.Error("read restores", "database", db.ID, "err", err)
-		return
+		slog.Error("undo a restore that was cut off", "restore", r.ID, "err", err)
 	}
-	if len(all) == 0 || !unfinished(all[0]) {
-		return
-	}
-	r := all[0]
-	if upErr != nil && !errors.Is(upErr, runtime.ErrVolumeMissing) {
-		m.resumeBroken(ctx, r, upErr)
-		return
-	}
-	if r.Status == store.RestoreRunning {
-		unlock := m.lock(db.ID)
-		swapped, err := m.settlePostgres(ctx, db)
-		unlock()
-		switch {
-		case ctx.Err() != nil:
-			return
-		case err != nil:
-			m.endRestore(r, fmt.Errorf("a restart cut it off, and looking at what it did failed: %w", err))
-			return
-		case swapped:
-			r.Status = store.RestoreSwitched
-		case !r.Fresh:
-			m.endRestore(r, errUnchanged{errors.New("a restart of hanrel cut it off; restore again")})
-			return
-		default:
-			if err := m.Store.RequeueRestore(r.ID); err != nil {
-				slog.Error("requeue restore", "restore", r.ID, "err", err)
-				return
-			}
-		}
-	}
-	if r.Status == store.RestoreSwitched {
-		m.endRestore(r, nil)
-		return
-	}
-	m.runRestore(ctx, r)
+	return true
 }
 
-// resumeBroken ends the restore of a database that does not start. If it had
-// moved to a new volume, the database goes back to the old one.
-func (m *Manager) resumeBroken(ctx context.Context, r store.Restore, upErr error) {
-	if r.Status == store.RestoreSwitched && r.OldVolume != "" {
-		if err := m.Store.SetDatabaseVolume(r.DatabaseID, r.OldVolume); err != nil {
-			slog.Error("go back to the old volume", "database", r.DatabaseID, "err", err)
-			return
-		}
-		if m.bringUp(ctx, r.DatabaseID, r.ProjectID) == nil {
-			m.endRestore(r, errUnchanged{fmt.Errorf("the database did not start on the restored data: %w", upErr)})
-			return
-		}
+// resume settles r, a restore that was not finished when its database was last
+// started, which ended in upErr; before is the volume its row named until then. What the server holds decides: a restore whose
+// data is in place is done, whatever was recorded last; one that changed nothing
+// yet is run (if it was never claimed, or has a database of its own to fill) or
+// else marked failed.
+func (m *Manager) resume(ctx context.Context, r store.Restore, before string, upErr error) {
+	if ctx.Err() != nil || errors.Is(upErr, store.ErrDeleting) || !unfinished(r) {
+		return
 	}
-	if ctx.Err() == nil {
-		m.endRestore(r, fmt.Errorf("the database did not start: %w", upErr))
+	upErr = up(upErr)
+	db, err := m.Store.GetDatabase(r.ProjectID, r.DatabaseID)
+	if err != nil {
+		slog.Error("resume restore", "restore", r.ID, "err", err)
+		return
+	}
+	switch {
+	case r.Status == store.RestorePending:
+		if upErr == nil || errors.Is(upErr, runtime.ErrVolumeMissing) {
+			m.runRestore(ctx, r)
+			return
+		}
+	case r.Status == store.RestoreSwitched && upErr == nil:
+		unlock := m.lock(db.ID)
+		if _, err := m.settleSwap(ctx, r, db); err != nil {
+			slog.Warn("clean up after a restore", "restore", r.ID, "err", err)
+		}
+		m.setAside(ctx, r.OldVolume, db)
+		unlock()
+		if ctx.Err() == nil {
+			m.endRestore(r, nil)
+		}
+		return
+	case r.Status == store.RestoreSwitched && r.OldVolume != "" && r.OldVolume != db.Volume:
+		unlock := m.lock(db.ID)
+		defer unlock()
+		state, err := m.Runner.InspectVolume(ctx, r.OldVolume)
+		if err == nil && state != runtime.VolumeInitialized {
+			// The old data was lost before the restore, so the restored one stays,
+			// whatever keeps it from starting now.
+			if err := m.Store.FinishRestore(r.ID, ""); err != nil {
+				slog.Error("record restore", "restore", r.ID, "err", err)
+			}
+			m.record(db.ID, "", upErr)
+			return
+		}
+		if err == nil {
+			err = m.goBack(ctx, r, db, upErr)
+		}
+		if ctx.Err() == nil {
+			m.endRestore(r, err)
+		}
+		return
+	case r.Status == store.RestoreRunning && upErr == nil:
+		m.resumeRunning(ctx, r, before, db)
+		return
+	}
+	m.endRestore(r, fmt.Errorf("the database did not start: %w", upErr))
+}
+
+func (m *Manager) resumeRunning(ctx context.Context, r store.Restore, before string, db store.Database) {
+	unlock := m.lock(db.ID)
+	swapped, err := m.settleSwap(ctx, r, db)
+	if err == nil && db.Engine == store.Redis {
+		// Loaded and marked, but not recorded. If the old volume was lost, the
+		// database has found the new one by its mark; else it is not needed.
+		swapped = db.Volume != before
+		err = m.eachVolume(ctx, db.ID, func(name string, state runtime.VolumeState) error {
+			if name != db.Volume && state == runtime.VolumeInitialized {
+				return m.Runner.RetireVolume(ctx, name)
+			}
+			return nil
+		})
+	}
+	unlock()
+	switch {
+	case ctx.Err() != nil:
+	case err != nil:
+		m.endRestore(r, fmt.Errorf("a restart cut it off, and looking at what it did failed: %w", err))
+	case swapped:
+		m.endRestore(r, nil)
+	case !r.Fresh:
+		m.endRestore(r, errUnchanged{errors.New("a restart of hanrel cut it off; restore again")})
+	default:
+		if err := m.Store.RequeueRestore(r.ID); err != nil {
+			slog.Error("requeue restore", "restore", r.ID, "err", err)
+			return
+		}
+		m.runRestore(ctx, r)
 	}
 }

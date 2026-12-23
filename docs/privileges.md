@@ -177,10 +177,11 @@ env value is, readable by whoever holds the Docker socket: the `hanrel` user.
 
 A restore of Redis uses a second container of the same kind,
 `hanrel-<database ID>-load`, with no network, on a new volume that becomes
-the database's own once it has loaded. The old one stays until the database is
-deleted. A restore of Postgres runs in the
+the database's own once it has loaded. The old one is set aside until the next
+restore. A restore of Postgres runs in the
 database's container as the app's role, never as the superuser, because a dump
-can run the app's own functions while it loads.
+can run the app's own functions while it loads. The text of a dump is never given
+to `psql`, which obeys shell commands in its input.
 
 Copies of backups go to an S3 compatible bucket a user names, straight from
 `hanrel serve`. It connects to https on public addresses only, checked on the

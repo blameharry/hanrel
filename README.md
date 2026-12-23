@@ -135,7 +135,7 @@ hanrel db delete myapp main                               # asks for the name; t
 - Redis keeps an append only file. Its data may use half the memory limit; past that it evicts keys that have a TTL, never others.
 - Defaults are 1 CPU, 1024 MB and 512 processes (`--cpu-millis`, `--memory-mb`, `--pids`).
 - `status` is `creating`, `available`, `restoring`, `failed` (with `error`) or `deleting`. Changing a limit or restarting hanrel tries a failed one again. An `available` one with an `error` could not be changed (its new image could not be pulled, for example) and runs on as before.
-- A database whose volume is gone becomes `failed`; restore a backup into it. hanrel never starts an empty one in its place, and never removes a database's volume except when you delete the database. If the very first start was cut off, it begins again in a new volume and `error` names the old one.
+- A database whose volume is gone becomes `failed`; restore a backup into it. hanrel never starts an empty one in its place, and never removes a database's volume except when you delete the database. A volume that holds a database carries a mark, so the right one is found even if `hanrel.db` is older than it. If the very first start was cut off, it begins again in a new volume and `error` names the old one; after three such volumes it stops trying.
 - A project has at most 10 databases. When hanrel starts, databases and apps come back side by side, so an app may have to retry its first connection.
 - API: `GET` and `POST /api/projects/{name}/databases`, `GET`, `PATCH` and `DELETE /api/projects/{name}/databases/{db}` (`DELETE` needs `?confirm=<name>`), `GET /api/projects/{name}/services/{service}/links`, and `PUT` (`{"database", "property"}`) and `DELETE` on `links/{key}`. Create, change and delete answer 202 and finish in the background. Audited as `databases:create`, `databases:update`, `databases:delete`, `databases:link` and `databases:unlink`.
 
@@ -157,7 +157,8 @@ hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region
 - If the file on the box is lost or damaged, the copy in the bucket is used. Size and SHA-256 are checked either way.
 - A backup restores into the same engine at the same or a newer major version. That is also how you upgrade: back up, create a database of the new version `--from-backup`, link it, deploy.
 - **Delete** takes a final backup first. If that fails nothing is deleted; repeat the delete, with `--skip-final-backup` to go on without one.
-- A Redis restore leaves the volume it replaced on the disk, as every volume that held a database's data stays until that database is deleted.
+- A Redis restore leaves the volume it replaced on the disk, until the next restore or the deletion of the database.
+- A restore into a database whose volume is lost checks the backup first. If it fails, the database stays `failed` and waits for its volume as before: nothing empty takes its place.
 
 #### Moving to a new box
 

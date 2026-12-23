@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,8 +29,9 @@ type Runner interface {
 	Exec(ctx context.Context, name string, s runtime.ExecSpec) error
 	Stop(ctx context.Context, name string) error
 	RemoveVolume(ctx context.Context, name string) error
-	Volumes(ctx context.Context) ([]string, error)
-	InspectVolume(ctx context.Context, name string) (exists, marked bool, err error)
+	VolumeNames(ctx context.Context) ([]string, error)
+	InspectVolume(ctx context.Context, name string) (runtime.VolumeState, error)
+	RetireVolume(ctx context.Context, name string) error
 }
 
 const (
@@ -171,7 +173,14 @@ func (m *Manager) Create(by store.Token, db store.Database, services []string) (
 	if db, err = m.Store.CreateDatabase(by, db, services); err != nil {
 		return store.Database{}, err
 	}
-	m.background(func(ctx context.Context) { m.resume(ctx, db, m.bringUp(ctx, db.ID, db.ProjectID)) })
+	m.background(func(ctx context.Context) {
+		err := m.bringUp(ctx, db.ID, db.ProjectID)
+		if all, lerr := m.Store.ListRestores(db.ID); lerr != nil {
+			slog.Error("read restores", "database", db.ID, "err", lerr)
+		} else if len(all) > 0 { // the one it was created for
+			m.resume(ctx, all[0], db.Volume, err)
+		}
+	})
 	return db, nil
 }
 
@@ -209,6 +218,15 @@ func (m *Manager) Restore() (<-chan struct{}, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Read now, before the API can add one: these are what a restart cut off.
+	cut := map[string]store.Restore{}
+	for _, db := range dbs {
+		if all, err := m.Store.ListRestores(db.ID); err != nil {
+			return nil, err
+		} else if len(all) > 0 && unfinished(all[0]) {
+			cut[db.ID] = all[0]
+		}
+	}
 	done := make(chan struct{})
 	m.background(func(ctx context.Context) {
 		defer close(done)
@@ -221,7 +239,14 @@ func (m *Manager) Restore() (<-chan struct{}, error) {
 				if db.Status == store.DBDeleting {
 					m.remove(ctx, db.ID, db.ProjectID)
 				} else {
-					m.resume(ctx, db, m.bringUp(ctx, db.ID, db.ProjectID))
+					r, was := cut[db.ID]
+					if was && m.undoLost(ctx, r) {
+						was = false
+					}
+					err := m.bringUp(ctx, db.ID, db.ProjectID)
+					if was {
+						m.resume(ctx, r, db.Volume, err)
+					}
 				}
 			})
 		}
@@ -263,6 +288,9 @@ func (m *Manager) bringUp(ctx context.Context, id, projectID string) error {
 	if notice == "" {
 		notice = unfilled(all)
 	}
+	if still := (*runtime.ErrStillRunning)(nil); errors.As(err, &still) && !db.Initialized {
+		err = errors.New(still.Error()) // what runs on never finished its first start
+	}
 	m.record(id, notice, err)
 	return err
 }
@@ -276,6 +304,9 @@ func (m *Manager) record(id, notice string, err error) {
 		slog.Error("change database", "database", id, "err", err)
 	} else if err != nil {
 		status, text = store.DBFailed, err.Error()
+		if notice != "" {
+			text += "; " + notice
+		}
 		slog.Error("start database", "database", id, "err", err)
 	}
 	if err := m.Store.SetDatabaseStatus(id, status, text); err != nil && !errors.Is(err, store.ErrDeleting) {
@@ -292,31 +323,86 @@ func newName() string {
 	return hex.EncodeToString(b)
 }
 
-// settleVolume decides what a database that its row calls uninitialized does
-// with a volume that is there already. The row can be older than the volume: a
-// reverted update or a restored hanrel.db goes back in time. So the volume has
-// the last word: one marked as initialized holds the data and is used. One
-// without the mark is what a first start that was cut off left, which Postgres
-// can refuse to start on. It is never emptied or removed, only left aside: the
-// database moves to a new volume, and notice says so.
+// maxAside is how many volumes a database may have set aside.
+const maxAside = 3
+
+// settleVolume finds the volume db's data is in, for this PR and every later
+// one by the same rule: the volume that carries the mark is the database. The
+// row can be older than its volumes, since a reverted update or a restored
+// hanrel.db goes back in time, so it decides only where no mark does.
+//
+// A database that was never initialized and finds a volume without the mark,
+// which a first start that was cut off leaves and Postgres can refuse to start
+// on, moves to a new one. The old one is set aside: never emptied, removed only
+// with the database, named in notice, and at most maxAside of them.
 func (m *Manager) settleVolume(ctx context.Context, db store.Database) (_ store.Database, notice string, err error) {
-	if db.Initialized {
-		return db, "", nil
-	}
-	exists, marked, err := m.Runner.InspectVolume(ctx, db.Volume)
-	if err != nil || !exists {
+	names, err := m.volumes(ctx, db.ID)
+	if err != nil {
 		return db, "", err
 	}
-	if marked {
-		db.Initialized = true
-		return db, "", m.Store.SetDatabaseInitialized(db.ID)
+	here := slices.Contains(names, db.Volume)
+	if len(names) == 0 || (len(names) == 1 && here && db.Initialized) {
+		return db, "", nil // nothing to choose from; a missing one is start's to report
 	}
-	old := db.Volume
+	var marked, unknown []string
+	err = m.eachVolume(ctx, db.ID, func(name string, state runtime.VolumeState) error {
+		switch state {
+		case runtime.VolumeInitialized:
+			marked = append(marked, name)
+		case runtime.VolumeUnmarked:
+			unknown = append(unknown, name)
+		case runtime.VolumeMissing, runtime.VolumeReplaced:
+		}
+		return nil
+	})
+	if err != nil {
+		return db, "", err
+	}
+	switch {
+	case db.Initialized && (slices.Contains(marked, db.Volume) || (len(marked) == 0 && slices.Contains(unknown, db.Volume))):
+		return db, "", nil
+	case len(marked) == 1:
+		db.Volume, db.Initialized = marked[0], true
+		return db, "", errors.Join(m.Store.SetDatabaseVolume(db.ID, db.Volume), m.Store.SetDatabaseInitialized(db.ID))
+	case len(marked) > 1:
+		return db, "", fmt.Errorf("volumes %s all hold data of this database, and nothing says which is current; hanrel leaves that choice to you", strings.Join(marked, ", "))
+	case db.Initialized:
+		return db, "", fmt.Errorf("%w: %s; these are there, but none is known to hold it: %s", runtime.ErrVolumeMissing, db.Volume, strings.Join(names, ", "))
+	case len(unknown) >= maxAside:
+		return db, "", fmt.Errorf("its first start failed %d times; it does not try again while the volumes that left are there: %s. Look at them, or delete the database", len(unknown), strings.Join(unknown, ", "))
+	case !here:
+		return db, "", nil
+	}
 	db.Volume = newVolume(db.ID)
 	if err := m.Store.SetDatabaseVolume(db.ID, db.Volume); err != nil {
 		return db, "", err
 	}
-	return db, "its first start did not finish, so it began again in a new volume; the old volume " + old + " was left as it is and goes when this database is deleted", nil
+	return db, "its first start did not finish, so it began again in a new volume; left as they are, until this database is deleted: " + strings.Join(unknown, ", "), nil
+}
+
+// eachVolume calls f with every volume of a database and its state.
+func (m *Manager) eachVolume(ctx context.Context, id string, f func(name string, state runtime.VolumeState) error) error {
+	names, err := m.volumes(ctx, id)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range names {
+		state, err := m.Runner.InspectVolume(ctx, name)
+		if err == nil {
+			err = f(name, state)
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// volumes returns the names of every volume of a database.
+func (m *Manager) volumes(ctx context.Context, id string) ([]string, error) {
+	all, err := m.Runner.VolumeNames(ctx)
+	return slices.DeleteFunc(slices.Clone(all), func(name string) bool {
+		return name != Container(id) && !strings.HasPrefix(name, Container(id)+"-")
+	}), err
 }
 
 // start makes db's container run with its current config and waits until it
@@ -470,15 +556,13 @@ func (m *Manager) final(ctx context.Context, db store.Database) error {
 // removeVolumes removes every volume of a database that is being deleted, the
 // ones set aside included. Nothing else removes a database's volume.
 func (m *Manager) removeVolumes(ctx context.Context, id string) error {
-	names, err := m.Runner.Volumes(ctx)
+	names, err := m.volumes(ctx, id)
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, name := range names {
-		if name == Container(id) || strings.HasPrefix(name, Container(id)+"-") {
-			errs = append(errs, m.Runner.RemoveVolume(ctx, name))
-		}
+		errs = append(errs, m.Runner.RemoveVolume(ctx, name))
 	}
 	return errors.Join(errs...)
 }

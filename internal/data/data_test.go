@@ -116,7 +116,7 @@ func TestCreateFails(t *testing.T) {
 	f.m.Wait()
 	db = f.get(t, db.ID)
 	spec, _ := f.r.Running(Container(db.ID))
-	if db.Status != store.DBAvailable || !strings.Contains(db.Error, "left as it is") || spec.Limits.MemoryBytes != 512<<20 || !slices.Contains(spec.Cmd, "shared_buffers=128MB") {
+	if db.Status != store.DBAvailable || !strings.Contains(db.Error, "left as they are") || spec.Limits.MemoryBytes != 512<<20 || !slices.Contains(spec.Cmd, "shared_buffers=128MB") {
 		t.Fatalf("after the change: %+v %+v", db, spec)
 	}
 
@@ -272,13 +272,13 @@ func (f fixture) forget(t *testing.T, db store.Database) {
 		t.Fatal(err)
 	}
 	defer func() { _ = raw.Close() }()
-	if _, err := raw.Exec(`UPDATE databases SET initialized = 0 WHERE id = ?`, db.ID); err != nil {
+	if _, err := raw.Exec(`UPDATE databases SET initialized = 0, volume = ? WHERE id = ?`, db.Volume, db.ID); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func volumes(r *datatest.Runner) []string {
-	names, _ := r.Volumes(context.Background()) // the fake never fails
+	names, _ := r.VolumeNames(context.Background()) // the fake never fails
 	return names
 }
 
@@ -312,11 +312,78 @@ func TestRowOlderThanVolume(t *testing.T) {
 	if cut.Status != store.DBAvailable || cut.Volume == raw.Volume || !strings.Contains(cut.Error, raw.Volume) || !slices.Contains(volumes(f.r), raw.Volume) {
 		t.Fatalf("an unmarked volume was not set aside: %+v, volumes %v", cut, volumes(f.r))
 	}
+	// A row from before the move names the volume set aside. The marked one is
+	// found all the same, and no third one is made.
+	older := cut
+	older.Volume = raw.Volume
+	f.forget(t, older)
+	done, err = f.m.Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if got := f.get(t, cut.ID); got.Volume != cut.Volume || got.Status != store.DBAvailable || got.Error != "" || len(volumes(f.r)) != 3 {
+		t.Fatalf("with a row from before the move: %+v, volumes %v", got, volumes(f.r))
+	}
 	if err := f.m.Delete(f.tok, cut, true); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()
 	if v := volumes(f.r); len(v) != 1 || v[0] != db.Volume {
 		t.Fatalf("after deleting it: %v", v)
+	}
+}
+
+// Two marked volumes and a row that names neither: a person decides.
+func TestAmbiguousVolumes(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Redis)
+	for _, name := range []string{Container(db.ID) + "-a", Container(db.ID) + "-b"} {
+		f.r.AddVolume(name)
+		f.r.MarkVolume(name)
+	}
+	f.r.LoseVolume(db.Volume)
+	f.forget(t, db)
+	done, err := f.m.Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if db = f.get(t, db.ID); db.Status != store.DBFailed || !strings.Contains(db.Error, "-a, ") || !strings.Contains(db.Error, "-b") || len(volumes(f.r)) != 2 {
+		t.Fatalf("%s %q %v", db.Status, db.Error, volumes(f.r))
+	}
+}
+
+// A first start that keeps failing stops making volumes, and names them.
+func TestFirstStartCap(t *testing.T) {
+	f := setup(t)
+	f.r.OnExec = func(e datatest.Exec, _ io.Writer) error {
+		if e.Cmd[0] == "psql" {
+			return errors.New("refused")
+		}
+		return nil
+	}
+	db := f.create(t, "main", store.Postgres)
+	for range 10 {
+		if err := f.m.Configure(f.tok, db, db.Config); err != nil {
+			t.Fatal(err)
+		}
+		f.m.Wait()
+	}
+	db = f.get(t, db.ID)
+	left := volumes(f.r)
+	if len(left) != maxAside || db.Status != store.DBFailed {
+		t.Fatalf("%d volumes after 11 tries: %s", len(left), db.Status)
+	}
+	for _, name := range left {
+		if !strings.Contains(db.Error, name) {
+			t.Errorf("error does not name %s: %s", name, db.Error)
+		}
+	}
+	// One that never came up is failed, also if only a change could not be made.
+	f.r.Fail("StartDatabase", &runtime.ErrStillRunning{Err: errors.New("pull")})
+	young := f.create(t, "young", store.Redis)
+	if young.Status != store.DBFailed {
+		t.Fatalf("never initialized, and %s", young.Status)
 	}
 }

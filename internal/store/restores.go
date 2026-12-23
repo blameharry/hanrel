@@ -30,7 +30,8 @@ type Restore struct {
 	Fresh bool `json:"fresh"`
 	// Tries counts claims: over one means a restart cut the first off.
 	Tries int `json:"-"`
-	// OldVolume is where the data was before the switch, if it moved.
+	// OldVolume is the volume the database had before the switch, or, while the
+	// restore is running, the lost one it is to replace.
 	OldVolume  string     `json:"-"`
 	CreatedAt  time.Time  `json:"createdAt"`
 	FinishedAt *time.Time `json:"finishedAt"`
@@ -106,10 +107,54 @@ func (s *Store) SwitchRestore(r Restore, volume string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
-	if err := mustAffect(tx.Exec(`UPDATE restores SET status = 'switched', old_volume = (SELECT volume FROM databases WHERE id = database_id) WHERE id = ? AND status = 'running'`, r.ID)); err != nil {
+	if err := mustAffect(tx.Exec(`UPDATE restores SET status = 'switched', old_volume = CASE WHEN old_volume = '' THEN (SELECT volume FROM databases WHERE id = database_id) ELSE old_volume END WHERE id = ? AND status = 'running'`, r.ID)); err != nil {
 		return err
 	}
 	if err := mustAffect(tx.Exec(`UPDATE databases SET volume = ? WHERE id = ?`, volume, r.DatabaseID)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UndoSwitch takes back SwitchRestore, and ends the restore as failed, in one
+// transaction: killed at any point, the two never disagree.
+func (s *Store) UndoSwitch(r Restore, errText string) error {
+	return s.undo(r, errText, `UPDATE databases SET volume = (SELECT old_volume FROM restores WHERE id = ?1) WHERE id = ?2`)
+}
+
+// StartOver gives a database whose volume is lost a new, empty one for the
+// restore r to fill, and remembers the lost one's name with r.
+func (s *Store) StartOver(r Restore, volume string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if err := mustAffect(tx.Exec(`UPDATE restores SET old_volume = (SELECT volume FROM databases WHERE id = database_id) WHERE id = ? AND status = 'running'`, r.ID)); err != nil {
+		return err
+	}
+	if err := mustAffect(tx.Exec(`UPDATE databases SET volume = ?, initialized = 0 WHERE id = ?`, volume, r.DatabaseID)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UndoStartOver points the database back at its lost volume, so that is what it
+// waits for again, and ends the restore as failed, in one transaction.
+func (s *Store) UndoStartOver(r Restore, errText string) error {
+	return s.undo(r, errText, `UPDATE databases SET volume = (SELECT old_volume FROM restores WHERE id = ?1), initialized = 1 WHERE id = ?2`)
+}
+
+func (s *Store) undo(r Restore, errText, query string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if err := mustAffect(tx.Exec(`UPDATE restores SET status = 'failed', error = ?, finished_at = ? WHERE id = ? AND old_volume != '' AND status IN ('running', 'switched')`, errText, now(), r.ID)); err != nil {
+		return err
+	}
+	if err := mustAffect(tx.Exec(query, r.ID, r.DatabaseID)); err != nil {
 		return err
 	}
 	return tx.Commit()

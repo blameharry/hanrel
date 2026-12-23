@@ -360,6 +360,6 @@ func TestBackupAPI(t *testing.T) {
 }
 
 func volumes(r *datatest.Runner) []string {
-	names, _ := r.Volumes(context.Background()) // the fake never fails
+	names, _ := r.VolumeNames(context.Background()) // the fake never fails
 	return names
 }

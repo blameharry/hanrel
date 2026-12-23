@@ -1,14 +1,19 @@
 package data
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/runtime"
+	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -30,22 +35,56 @@ func dumpCommand(db store.Database, password string) runtime.ExecSpec {
 // replicas. It is constant text.
 const redisDump = `redis-cli -e CONFIG SET repl-diskless-sync no >/dev/null && exec redis-cli -e --rdb -`
 
-// restoreScript loads a dump from stdin into database app_restore as the app's
-// role, never the superuser: a dump runs the app's own functions while it
-// loads. psql, unlike pg_restore, can report an error by its code alone.
-// A dump that is cut short fails pg_restore, and so the script, even though
-// psql has committed what came before: app_restore is then dropped.
-const restoreScript = `set -o pipefail
-pg_restore --no-owner --no-acl -f - | psql -X -q -w -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -U app -d app_restore --single-transaction -f - >/dev/null`
+// setting is one row of pg_db_role_setting for the app's database: what ALTER
+// DATABASE app SET (Role "") or ALTER ROLE app IN DATABASE app SET gave it.
+type setting struct {
+	Role   string   `json:"role"`
+	Config []string `json:"config"`
+}
 
-// settingsScript applies the settings ALTER DATABASE gave the dumped database
-// (timezone, search_path and the like) to app_restore, as the app's role. One
-// that role may not set is left out.
-const settingsScript = `{ pg_restore -C -s -f - 2>/dev/null; cat >/dev/null; } | grep '^ALTER DATABASE app SET ' | sed 's/^ALTER DATABASE app SET /ALTER DATABASE app_restore SET /' | psql -X -q -w -U app -d app_restore -f - >/dev/null 2>&1
-exit 0`
+// settings reads them from the server's catalog, sealed: a setting can hold an
+// app's secret. nil is none. They are not taken from a dump: its text is the
+// app's, and never reaches psql, which runs a shell for whoever writes to it.
+func (m *Manager) settings(ctx context.Context, db store.Database) ([]byte, error) {
+	if db.Engine != store.Postgres {
+		return nil, nil
+	}
+	var out bytes.Buffer
+	q := psql(`\pset format unaligned
+\pset tuples_only on
+SELECT json_agg(json_build_object('role', coalesce(r.rolname, ''), 'config', s.setconfig))
+FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles r ON r.oid = s.setrole
+WHERE d.datname = 'app' AND (s.setrole = 0 OR r.rolname = 'app');
+`)
+	q.Stdout = &out
+	if err := m.exec(ctx, Container(db.ID), q); err != nil {
+		return nil, err
+	}
+	raw := bytes.TrimSpace(out.Bytes())
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var check []setting
+	if err := json.Unmarshal(raw, &check); err != nil {
+		return nil, errors.New("the server's answer is not the settings")
+	}
+	return secrets.Seal(m.Key, raw)
+}
 
-// keepSettings gives app_restore the settings app has now, exactly, and leaves
-// those of the dump if app has none.
+// settingsSQL gives database, one of hanrel's own names, the settings in raw.
+// They go in as base64 of JSON, so nothing in them is ever read as SQL or as a
+// psql command, and into the catalog as the values they are.
+func settingsSQL(database string, raw []byte) string {
+	return `INSERT INTO pg_db_role_setting (setdatabase, setrole, setconfig)
+SELECT d.oid, CASE x.role WHEN '' THEN 0 ELSE r.oid END, ARRAY(SELECT json_array_elements_text(x.config))
+FROM json_to_recordset(convert_from(decode('` + base64.StdEncoding.EncodeToString(raw) + `', 'base64'), 'UTF8')::json) AS x(role text, config json)
+JOIN pg_database d ON d.datname = '` + database + `' LEFT JOIN pg_roles r ON r.rolname = x.role
+WHERE x.role IN ('', 'app');
+`
+}
+
+// keepSettings gives app_restore the settings app has now instead, if it has
+// any.
 const keepSettings = `DELETE FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = 'app_restore')
   AND EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = 'app'));
 INSERT INTO pg_db_role_setting (setdatabase, setrole, setconfig)
@@ -53,12 +92,33 @@ INSERT INTO pg_db_role_setting (setdatabase, setrole, setconfig)
   FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = 'app');
 `
 
+// loadDump loads a dump into an empty database, all of it or nothing, and then
+// the backup's settings. pg_restore sends the dump to the server itself, as
+// the database's owner and never the superuser: a dump runs the app's own
+// functions while it loads. role and database are hanrel's own names.
+func (m *Manager) loadDump(ctx context.Context, container, role, database string, b store.Backup, dump io.Reader) error {
+	if err := m.exec(ctx, container, runtime.ExecSpec{
+		Cmd:   []string{"pg_restore", "-w", "-U", role, "-d", database, "--no-owner", "--no-acl", "--exit-on-error", "--single-transaction"},
+		Stdin: dump,
+	}); err != nil {
+		return err
+	}
+	if len(b.Settings) == 0 {
+		return nil
+	}
+	raw, err := secrets.Open(m.Key, b.Settings)
+	if err != nil {
+		return fmt.Errorf("the backup's settings: %w", err)
+	}
+	return m.exec(ctx, container, psql(settingsSQL(database, raw)))
+}
+
 // loadPostgres restores a dump into a new database beside the current one, and
 // only then swaps their names, in one transaction. Until that commits the
 // current data is untouched.
-func (m *Manager) loadPostgres(ctx context.Context, r store.Restore, db store.Database, dump io.ReadSeeker) error {
+func (m *Manager) loadPostgres(ctx context.Context, r store.Restore, db store.Database, b store.Backup, dump io.Reader) error {
 	name := Container(db.ID)
-	wctx, moved, stop := m.watch(ctx, dumpTimeout)
+	wctx, p, stop := m.watch(ctx, restoreTimeout)
 	defer stop()
 	err := m.exec(wctx, name, psql(`DROP DATABASE IF EXISTS app_old WITH (FORCE);
 DROP DATABASE IF EXISTS app_restore WITH (FORCE);
@@ -66,13 +126,7 @@ CREATE DATABASE app_restore OWNER app;
 REVOKE ALL ON DATABASE app_restore FROM PUBLIC;
 `))
 	if err == nil {
-		err = m.exec(wctx, name, runtime.ExecSpec{Cmd: []string{"sh", "-c", restoreScript}, Stdin: movingReader{dump, moved}})
-	}
-	if err == nil {
-		_, err = dump.Seek(0, io.SeekStart)
-	}
-	if err == nil {
-		err = m.exec(wctx, name, runtime.ExecSpec{Cmd: []string{"sh", "-c", settingsScript}, Stdin: movingReader{dump, moved}})
+		err = m.loadDump(wctx, name, deploy.PostgresApp, "app_restore", b, restoreInput{dump, p})
 	}
 	if err == nil {
 		err = m.exec(wctx, name, psql(keepSettings))
@@ -93,7 +147,7 @@ COMMIT;
 		return ctx.Err()
 	}
 	// Whatever the answer was, or if it was lost, the server knows.
-	swapped, serr := m.settlePostgres(ctx, db)
+	swapped, serr := m.settleSwap(ctx, r, db)
 	switch {
 	case serr != nil:
 		return errors.Join(err, fmt.Errorf("after the restore: %w", serr))
@@ -102,14 +156,14 @@ COMMIT;
 	case !swapped:
 		return errUnchanged{err}
 	}
-	return m.Store.SwitchRestore(r, db.Volume)
+	return nil
 }
 
-// settlePostgres reports whether a restore's swap is in place, lets
-// connections in again and drops whichever of the two databases is not in
-// use: app_old exists only between a swap and this. It does nothing for Redis,
-// whose switch is recorded with the volume.
-func (m *Manager) settlePostgres(ctx context.Context, db store.Database) (swapped bool, err error) {
+// settleSwap finds out whether r's swap is in place, records it at once if so,
+// and only then drops app_old: that database is the only proof of the swap, and
+// dropping a large one takes a while. It lets connections in again either way.
+// Redis has no swap; its switch is one with the volume in the row.
+func (m *Manager) settleSwap(ctx context.Context, r store.Restore, db store.Database) (swapped bool, err error) {
 	if db.Engine != store.Postgres {
 		return false, nil
 	}
@@ -123,10 +177,20 @@ SELECT 'swapped' FROM pg_database WHERE datname = 'app_old';
 	if err := m.exec(ctx, name, q); err != nil {
 		return false, err
 	}
-	return strings.Contains(out.String(), "swapped"), m.exec(ctx, name, psql(`ALTER DATABASE app WITH ALLOW_CONNECTIONS true;
+	if swapped = strings.Contains(out.String(), "swapped"); swapped && r.Status != store.RestoreSwitched {
+		if err := m.Store.SwitchRestore(r, db.Volume); err != nil {
+			return true, err
+		}
+	}
+	err = m.exec(ctx, name, psql(`ALTER DATABASE app WITH ALLOW_CONNECTIONS true;
 DROP DATABASE IF EXISTS app_restore WITH (FORCE);
 DROP DATABASE IF EXISTS app_old WITH (FORCE);
 `))
+	if swapped && err != nil && ctx.Err() == nil {
+		slog.Warn("drop the data a restore replaced; the next restore tries again", "database", db.ID, "err", err)
+		err = nil
+	}
+	return swapped, err
 }
 
 // redisLoad fills an empty /data from an RDB file on stdin, the way a server
@@ -158,8 +222,9 @@ func loaderContainer(databaseID string) string { return Container(databaseID) + 
 
 // loadRedis loads an RDB file into a new volume, in a container without a
 // network, and only then moves the database to that volume. If the server does
-// not come up on it, the database goes back. The old volume is left aside: a
-// volume that holds a database's data goes only when the database is deleted.
+// not come up on it, the database goes back. The volume it leaves is set aside
+// and marked as replaced; the one of the restore before is removed then, so one
+// full copy of older data stays at most.
 func (m *Manager) loadRedis(ctx context.Context, r store.Restore, db store.Database, dump io.Reader) error {
 	old := db.Volume
 	db.Volume = newVolume(db.ID)
@@ -169,16 +234,21 @@ func (m *Manager) loadRedis(ctx context.Context, r store.Restore, db store.Datab
 	}
 	spec.Name, spec.Alias, spec.Env, spec.StopGrace, spec.NewVolume = loaderContainer(db.ID), "", nil, 0, true
 	spec.Entrypoint = []string{"sleep", "86400"}
-	wctx, moved, stop := m.watch(ctx, dumpTimeout)
+	wctx, p, stop := m.watch(ctx, restoreTimeout)
 	defer stop()
 	if err = m.Runner.Stop(ctx, spec.Name); err == nil { // of a restore a crash cut off
 		err = m.Runner.StartDatabase(wctx, spec)
 	}
 	if err == nil {
-		err = m.exec(wctx, spec.Name, runtime.ExecSpec{Cmd: []string{"sh", "-c", redisLoad}, Stdin: movingReader{dump, moved}})
+		err = m.exec(wctx, spec.Name, runtime.ExecSpec{Cmd: []string{"sh", "-c", redisLoad}, Stdin: restoreInput{dump, p}})
 		if x := (*EngineError)(nil); errors.As(err, &x) && x.Exit == 4 {
 			err = errors.New("Redis refused the backup file") //nolint:staticcheck // ST1005: a name
 		}
+	}
+	if err == nil {
+		// Marked before the row names it: the server that filled it answered, and
+		// from the switch on this volume is the database, whatever the row says.
+		err = m.exec(wctx, spec.Name, runtime.ExecSpec{Cmd: []string{"touch", spec.Volume.Path + "/" + runtime.InitializedMark}})
 	}
 	err = cause(wctx, err)
 	bg := context.WithoutCancel(ctx)
@@ -192,15 +262,58 @@ func (m *Manager) loadRedis(ctx context.Context, r store.Restore, db store.Datab
 		// Made here a moment ago, never used by the database.
 		return errUnchanged{errors.Join(err, m.Runner.RemoveVolume(bg, db.Volume))}
 	}
+	r.OldVolume = old
+	db.Initialized = true
 	if err := m.start(ctx, db); err != nil {
 		if ctx.Err() != nil {
 			return err // the row names the loaded volume; resume takes it from there
 		}
-		db.Volume = old
-		if berr := errors.Join(m.Store.SetDatabaseVolume(db.ID, old), m.start(ctx, db)); berr != nil {
-			return errors.Join(err, fmt.Errorf("go back to the old data: %w", berr))
-		}
-		return errUnchanged{err}
+		return m.goBack(ctx, r, db, err)
 	}
+	m.setAside(ctx, old, db)
 	return nil
+}
+
+// goBack returns a Redis that does not start on its restored data to the volume
+// it had. The row and the end of the restore change together, before anything is
+// started, so a restart in between finds the two agreeing. The volume it leaves
+// is set aside.
+func (m *Manager) goBack(ctx context.Context, r store.Restore, db store.Database, why error) error {
+	why = fmt.Errorf("the database did not start on the restored data: %w", why)
+	if err := m.Store.UndoSwitch(r, why.Error()); err != nil {
+		return errors.Join(why, err)
+	}
+	if err := m.Runner.Stop(ctx, Container(db.ID)); err != nil {
+		return errors.Join(why, err)
+	}
+	unused := db.Volume
+	db.Volume = r.OldVolume
+	if err := m.start(ctx, db); err != nil {
+		return errors.Join(why, fmt.Errorf("go back to the old data: %w", err))
+	}
+	m.setAside(ctx, unused, db)
+	return errUnchanged{why}
+}
+
+// setAside marks volume, which a restore moved db away from, as replaced, and
+// removes those that earlier restores left. What fails is only a leftover, which
+// the next restore, or the deletion of the database, removes.
+func (m *Manager) setAside(ctx context.Context, volume string, db store.Database) {
+	if volume == "" || volume == db.Volume {
+		return
+	}
+	err := m.eachVolume(ctx, db.ID, func(name string, state runtime.VolumeState) error {
+		switch {
+		case name == db.Volume || state == runtime.VolumeMissing:
+			return nil
+		case name == volume:
+			return m.Runner.RetireVolume(ctx, name)
+		case state == runtime.VolumeReplaced:
+			return m.Runner.RemoveVolume(ctx, name)
+		}
+		return nil
+	})
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("set aside a volume", "database", db.ID, "volume", volume, "err", err)
+	}
 }

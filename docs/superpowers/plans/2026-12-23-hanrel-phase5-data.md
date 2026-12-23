@@ -85,7 +85,7 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 - Scheduled once a day after 03:00 UTC. A missed night runs when hanrel is back. Retention is 7 scheduled backups by default; manual and final ones stay until deleted.
 - S3: one request per object, signed with Signature V4. https only, redirects refused, and the address is checked at dial time against the same non-public ranges as git URLs, so DNS cannot be swapped between check and use.
 - Restore, Postgres: into a new database beside the current one, in one transaction with exit on first error. Only then are the two renamed, also in one transaction. Until that commit the current data is untouched.
-- Restore, Redis: into a new volume, loaded by a server that is not on any network. Only then does the database switch volumes. The old one is kept until the database is deleted.
+- Restore, Redis: into a new volume, loaded by a server that is not on any network. Only then does the database switch volumes. The old one is set aside until the next restore.
 - A restore first takes a backup of what it replaces.
 - A restore is a job row, claimed once. Starting a database never loads a backup. After a restart, what the server holds decides: a swap that is in place is finished, anything else is failed with the old data untouched; only a database still being filled from a backup is run again, after a backup of what it has.
 - Errors carry the engine's error code only. Client output quotes rows.
@@ -100,7 +100,8 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 | New actions `databases:read`, `databases:write`, `databases:delete` | Deleting and overwriting data deserve their own grant | Tokens made before the upgrade need replacing to manage databases |
 | Major version fixed at creation; move with a backup and a new database | A major upgrade in place can lose data | Upgrades take minutes of downtime by hand |
 | Minor versions change only when hanrel's pins do; the container is recreated at the next start | Pinned digests; security fixes arrive with hanrel releases | A restart of each database per hanrel upgrade that moves a pin |
-| Volumes that held data are only removed with their database | `hanrel.db` can go back in time and point at any of them | Each Redis restore leaves one volume behind |
+| The volume that carries the mark is the database, whatever the row says; others are set aside, at most three plus one a restore replaced | `hanrel.db` can go back in time and point at any of them | Up to four unused volumes per database |
+| Settings of a database are read from the catalog and stored sealed with the backup; dump text never reaches `psql` | `psql` runs shell commands found in its input, as a system user who may become the superuser | A backup file restored by hand brings no settings |
 | `backups:target` is an action of its own, for owners | Whoever sets the bucket receives all data | Members ask an owner |
 | Backups are not encrypted | They must restore with stock tools when the box and its master key are gone | Anyone who reads the bucket reads the data; the README says to use a private bucket |
 | Signature V4 by hand | About 80 lines over `crypto/hmac`; the SDKs are dozens of modules | No multipart upload, so one object is at most 5 GiB; a larger backup stays local and says so |

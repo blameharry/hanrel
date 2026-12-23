@@ -277,12 +277,6 @@ func (s *Store) SetDatabaseVolume(id, volume string) error {
 	return mustAffect(s.db.Exec(`UPDATE databases SET volume = ? WHERE id = ?`, volume, id))
 }
 
-// StartOver gives a database whose volume is lost a new, empty one, for a
-// restore to fill.
-func (s *Store) StartOver(id, volume string) error {
-	return mustAffect(s.db.Exec(`UPDATE databases SET volume = ?, initialized = 0 WHERE id = ?`, volume, id))
-}
-
 // SetDatabaseInitialized records that a database has answered once.
 func (s *Store) SetDatabaseInitialized(id string) error {
 	return mustAffect(s.db.Exec(`UPDATE databases SET initialized = 1 WHERE id = ?`, id))

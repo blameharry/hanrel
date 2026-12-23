@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS backups (
   sha256        TEXT NOT NULL DEFAULT '',
   local         INTEGER NOT NULL DEFAULT 0,
   remote        TEXT NOT NULL DEFAULT '',
+  settings      BLOB,                      -- sealed ALTER DATABASE settings; NULL is none
   started_at    INTEGER NOT NULL,
   finished_at   INTEGER
 );

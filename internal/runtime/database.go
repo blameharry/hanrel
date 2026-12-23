@@ -61,27 +61,79 @@ func (s DatabaseSpec) hash() (string, error) {
 // once the database has answered: proof that the volume holds real data.
 const InitializedMark = ".hanrel-initialized"
 
-// InspectVolume reports whether volume name exists, and whether it carries
-// InitializedMark. It mounts the volume read only.
-func (r *Runtime) InspectVolume(ctx context.Context, name string) (exists, marked bool, err error) {
-	if exists, err = r.VolumeExists(ctx, name); err != nil || !exists {
-		return false, false, err
-	}
-	id, err := r.helper(ctx, "none", "0:0", []string{"sh", "-c", "[ -e /disk/" + InitializedMark + " ] && exit 0; exit 3"},
-		[]mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/disk", ReadOnly: true, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}})
+const replacedMark = ".hanrel-replaced"
+
+// RetireVolume marks a volume whose data another one has taken the place of,
+// so it is never taken for the database again. Nothing else in it changes.
+func (r *Runtime) RetireVolume(ctx context.Context, name string) error {
+	id, err := r.helper(ctx, "none", "0:0", []string{"sh", "-c", "touch /disk/" + replacedMark + " && rm -f /disk/" + InitializedMark},
+		[]mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/disk", VolumeOptions: &mount.VolumeOptions{NoCopy: true}}})
 	if err != nil {
-		return true, false, fmt.Errorf("look into volume %s: %w", name, err)
+		return fmt.Errorf("retire volume %s: %w", name, err)
 	}
 	defer r.discard(ctx, id)
 	wait := r.cli.ContainerWait(ctx, id, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
 	select {
 	case w := <-wait.Result:
-		if w.Error != nil || (w.StatusCode != 0 && w.StatusCode != 3) {
-			return true, false, fmt.Errorf("look into volume %s: exit code %d", name, w.StatusCode)
+		if w.Error != nil || w.StatusCode != 0 {
+			return fmt.Errorf("retire volume %s: exit code %d", name, w.StatusCode)
 		}
-		return true, w.StatusCode == 0, nil
+		return nil
 	case err := <-wait.Error:
-		return true, false, fmt.Errorf("look into volume %s: %w", name, err)
+		return fmt.Errorf("retire volume %s: %w", name, err)
+	}
+}
+
+// VolumeNames returns the names of every volume hanrel made. Unlike Volumes it
+// removes nothing: a service's scratch volume has no container yet while that
+// service starts, and databases look at their volumes at any time.
+func (r *Runtime) VolumeNames(ctx context.Context) ([]string, error) {
+	res, err := r.cli.VolumeList(ctx, client.VolumeListOptions{Filters: client.Filters{}.Add("label", "hanrel=1")})
+	if err != nil {
+		return nil, fmt.Errorf("list volumes: %w", err)
+	}
+	names := make([]string, len(res.Items))
+	for i, v := range res.Items {
+		names[i] = v.Name
+	}
+	return names, nil
+}
+
+// VolumeState is what a database's volume is known to be.
+type VolumeState int
+
+const (
+	VolumeMissing     VolumeState = iota
+	VolumeUnmarked                // it exists, without proof that it holds a database's data
+	VolumeInitialized             // it carries InitializedMark
+	VolumeReplaced                // it held a database's data until a restore moved that to another
+)
+
+// InspectVolume looks for InitializedMark in volume name, on a read only mount.
+func (r *Runtime) InspectVolume(ctx context.Context, name string) (VolumeState, error) {
+	if ok, err := r.VolumeExists(ctx, name); err != nil || !ok {
+		return VolumeMissing, err
+	}
+	id, err := r.helper(ctx, "none", "0:0", []string{"sh", "-c", "[ -e /disk/" + InitializedMark + " ] && exit 0; [ -e /disk/" + replacedMark + " ] && exit 4; exit 3"},
+		[]mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/disk", ReadOnly: true, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}})
+	if err != nil {
+		return VolumeUnmarked, fmt.Errorf("look into volume %s: %w", name, err)
+	}
+	defer r.discard(ctx, id)
+	wait := r.cli.ContainerWait(ctx, id, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	select {
+	case w := <-wait.Result:
+		switch {
+		case w.Error == nil && w.StatusCode == 0:
+			return VolumeInitialized, nil
+		case w.Error == nil && w.StatusCode == 3:
+			return VolumeUnmarked, nil
+		case w.Error == nil && w.StatusCode == 4:
+			return VolumeReplaced, nil
+		}
+		return VolumeUnmarked, fmt.Errorf("look into volume %s: exit code %d", name, w.StatusCode)
+	case err := <-wait.Error:
+		return VolumeUnmarked, fmt.Errorf("look into volume %s: %w", name, err)
 	}
 }
 
@@ -176,7 +228,7 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 }
 
 // prepareDatabase does what needs no stopped container: it checks the network
-// and the volume, and pulls the image.
+// and the volume, and pulls the images.
 func (r *Runtime) prepareDatabase(ctx context.Context, s DatabaseSpec) (container.NetworkMode, *network.NetworkingConfig, error) {
 	mode := container.NetworkMode("none")
 	var nc *network.NetworkingConfig
@@ -193,6 +245,9 @@ func (r *Runtime) prepareDatabase(ctx context.Context, s DatabaseSpec) (containe
 		} else if !ok {
 			return "", nil, fmt.Errorf("%w: %s", ErrVolumeMissing, s.Volume.Name)
 		}
+	}
+	if err := r.ensureImage(ctx, helperImage); err != nil { // ensureVolume runs it, after the old server stopped
+		return "", nil, err
 	}
 	return mode, nc, r.ensureImage(ctx, s.Image)
 }
