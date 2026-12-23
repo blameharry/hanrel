@@ -737,8 +737,12 @@ one per deploy.
   of it with a TXT record at `_hanrel.<host>`, and at most one project on
   the box holds a host.
 - **DNS** through the host's resolver, for `_hanrel.<host>` TXT lookups when
-  a project verifies a custom domain. The name is looked up fully qualified,
-  so the host's search domains cannot answer for it.
+  a project verifies a custom domain or someone who can read the project
+  checks on it, and for the addresses of the project's own host and of its
+  verified domains. A custom domain's addresses are never looked up before
+  its owner is proven, and are never told, only whether they are the box's:
+  the resolver may know internal names. Names are looked up fully
+  qualified, so the host's search domains cannot answer for them.
 - **The Cloudflare API** (`api.cloudflare.com`) when a DNS provider is set,
   to create and delete `_acme-challenge` TXT records. See The Cloudflare DNS
   token below.

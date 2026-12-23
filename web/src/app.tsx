@@ -8,13 +8,14 @@ import { AccountPage } from './pages/account.tsx'
 import { GitHubReturn, InvitePage, LoginPage, ResetPage, SetupPage } from './pages/auth.tsx'
 import { DeployPage } from './pages/deploy.tsx'
 import { NewPage } from './pages/new.tsx'
-import { ProjectPage } from './pages/project.tsx'
+import { ProjectPage, ProjectService } from './pages/project.tsx'
 import { ProjectsPage } from './pages/projects.tsx'
+import { RunPage } from './pages/run.tsx'
 import { SettingsPage } from './pages/settings.tsx'
-import { problem, useAction, useMe, useOverview, usePasskeys } from './queries.ts'
+import { useBox, useNetwork, problem, useAction, useMe, useOverview, usePasskeys } from './queries.ts'
 import { useReachable } from './reach.ts'
 import type { Me, Team } from './types.ts'
-import { Button, Dialog, Empty, Field, Loaded, Mark, Menu, Problem, Toasts, useNow } from './ui.tsx'
+import { Copy, Button, Dialog, Empty, Field, Loaded, Mark, Menu, Problem, Toasts, useNow } from './ui.tsx'
 
 /** The last resort: a page that breaks says so instead of going blank. */
 class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -87,11 +88,14 @@ function Frame({ me }: { me: Me }) {
       <a className="skip" href="#main">Skip to content</a>
       <Top me={me} team={team} choose={choose} />
       <Down />
+      <Paused />
       <main id="main" ref={main} tabIndex={-1} key={team.id}>
         <Switch>
           <Route path="/" component={ProjectsPage} />
           <Route path="/new" component={NewPage} />
           <Route path="/projects/:name/deploys/:id">{(p) => <DeployPage name={p.name} id={p.id} />}</Route>
+          <Route path="/projects/:name/runs/:id">{(p) => <RunPage name={p.name} id={p.id} />}</Route>
+          <Route path="/projects/:name/services/:service">{(p) => <ProjectService name={p.name} service={p.service} />}</Route>
           <Route path="/projects/:name/:tab?">{(p) => <ProjectPage name={p.name} tab={p.tab ?? ''} />}</Route>
           <Route path="/settings/:tab?">{(p) => <SettingsPage tab={p.tab ?? ''} team={team} me={me} />}</Route>
           <Route path="/account"><AccountPage me={me} /></Route>
@@ -146,6 +150,27 @@ function Down() {
     return () => { clearInterval(t); void qc.refetchQueries({ type: 'active' }) }
   }, [down, qc])
   return <div role="status">{down && <p className="down">hanrel is not answering. This page shows what it said {ago(new Date(at).toISOString())}; your apps may still be running. Trying again…</p>}</div>
+}
+
+/** hanrel starts nothing while the network protection of its server is not in place. */
+function Paused() {
+  const net = useNetwork().data
+  const box = useBox().data
+  const { down } = useReachable()
+  if (down || net?.egress !== 'failing') return <div role="status" />
+  const repair = /run: (.+)$/.exec(net.egressError ?? '')?.[1]
+  const log = /journalctl [\w -]+?(?= on the server|$)/.exec(net.egressError ?? '')?.[0]
+  const command = repair ?? log
+  return (
+    <div role="status">
+      <div className="paused">
+        <p><strong>Deploys are paused.</strong> Apps that are running stay up. {box?.boxOwner
+          ? <>The network protection of this server is not in place, so hanrel starts nothing new until it is repaired. {repair ? 'Run this on the server:' : log ? 'The reason is in its log. On the server, run:' : net.egressError}</>
+          : 'The server needs a repair first: ask an owner of this box.'}</p>
+        {box?.boxOwner && command && <div className="row"><code translate="no">{command}</code><Copy text={command} label="Copy command" /></div>}
+      </div>
+    </div>
+  )
 }
 
 function Theme() {
@@ -239,7 +264,7 @@ function PaletteList({ close, owner }: { close: () => void; owner: boolean }) {
   const [at, setAt] = useState(0)
   const projects = useOverview().data ?? []
   const all: [string, string, string][] = [
-    ...projects.flatMap((p): [string, string, string][] => [[p.name, 'Project', `/projects/${p.name}`], [`${p.name} variables`, 'Project', `/projects/${p.name}/variables`], [`${p.name} previews`, 'Project', `/projects/${p.name}/previews`]]),
+    ...projects.flatMap((p): [string, string, string][] => [[p.name, 'Project', `/projects/${p.name}`], [`${p.name} variables`, 'Project', `/projects/${p.name}/variables`], [`${p.name} previews`, 'Project', `/projects/${p.name}/previews`], ...(p.services.length > 1 ? p.services.map((s): [string, string, string] => [`${p.name} ${s.name}`, 'Service', `/projects/${p.name}/services/${s.name}`]) : [])]),
     ['Projects', 'Page', '/'], ['New project', 'Page', '/new'], ['Members', 'Settings', '/settings'], ['API tokens', 'Settings', '/settings/tokens'],
     ...(owner ? [['Audit log', 'Settings', '/settings/audit'] as [string, string, string]] : []),
     ['GitHub', 'Settings', '/settings/github'], ['Account and security', 'Account', '/account'],

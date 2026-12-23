@@ -217,7 +217,7 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
-	dom := &domains.Manager{Store: st, Router: router, BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, LookupTXT: net.DefaultResolver.LookupTXT}
+	dom := &domains.Manager{Store: st, Router: router, BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, LookupTXT: net.DefaultResolver.LookupTXT, LookupHost: net.DefaultResolver.LookupHost}
 	dom.Internal = o.Internal
 	if certs != nil {
 		dom.Certs, dom.DNS = certs, dns != nil

@@ -207,21 +207,27 @@ func (d *Deployer) reclaim(ctx context.Context, until time.Time) bool {
 	slices.SortFunc(victims, func(a, b victim) int {
 		return cmp.Or(cmp.Compare(a.rank, b.rank), a.used.Compare(b.used))
 	})
-	var stopped atomic.Bool
-	var wg sync.WaitGroup
-	for i, v := range victims {
-		if i == reclaimBatch || v.rank != victims[0].rank {
-			break
+	// A batch is of one rank. If none of it can be stopped, the next one is
+	// tried: a preview that never stops must not shield the others.
+	for len(victims) > 0 && ctx.Err() == nil {
+		n := 1
+		for n < min(len(victims), reclaimBatch) && victims[n].rank == victims[0].rank {
+			n++
 		}
-		wg.Go(func() {
-			if d.park(ctx, v.k, v.g) {
-				stopped.Store(true)
-			}
-		})
-	}
-	wg.Wait()
-	if stopped.Load() {
-		return true
+		var stopped atomic.Bool
+		var wg sync.WaitGroup
+		for _, v := range victims[:n] {
+			wg.Go(func() {
+				if d.park(ctx, v.k, v.g) {
+					stopped.Store(true)
+				}
+			})
+		}
+		wg.Wait()
+		if stopped.Load() {
+			return true
+		}
+		victims = victims[n:]
 	}
 	d.mu.Lock()
 	for _, v := range waking {
