@@ -85,6 +85,10 @@ func (d *Deployer) free(nth uint64) bool {
 	return avail >= total/nth
 }
 
+// MemoryFree reports whether a preview may start something without making room
+// first.
+func (d *Deployer) MemoryFree() bool { return d.free(10) }
+
 // room makes sure a tenth of the box's memory is free before a container of k
 // starts, so that waking services cannot push the ones that never sleep out of
 // memory. A preview may stop paused previews for that, the longest idle first.
@@ -340,6 +344,7 @@ func (d *Deployer) park(ctx context.Context, k groupKey, g *group, remove bool) 
 		if !g.asleep { // halt found one routed after all
 			return false
 		}
+		g.holdBack(time.Now())
 		if err := d.removeContainers(ctx, ms); err != nil {
 			slog.Warn("remove the containers of a preview for disk space", "project", k.projectID, "preview", k.previewID, "err", err)
 			return false

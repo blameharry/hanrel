@@ -22,7 +22,16 @@ import (
 
 const (
 	// DiskFloor is more than one container is likely to write between two looks.
-	DiskFloor  = 5 << 30
+	DiskFloor = 5 << 30
+	// DiskEnough is when previews and builds go on: a fifth more, so that nothing
+	// stops and starts around the floor.
+	DiskEnough = DiskFloor + DiskFloor/5
+	// A preview that comes back by itself (its worker does, without a visitor)
+	// after it was stopped for the disk waits this long, and twice as long each
+	// time it did not last, like the previews' Postgres (data.reviveAfter).
+	diskBack     = 5 * time.Minute
+	diskBackMost = 4 * time.Hour
+
 	diskEvery  = time.Second // a look is one statfs
 	sizesLimit = 5 * time.Second
 
@@ -51,6 +60,7 @@ type diskState struct {
 // it is not low.
 type DiskStatus struct {
 	Low         bool
+	Unknown     bool // Free could not be read, which counts as low
 	Free, Floor uint64
 	Detail      string
 }
@@ -65,7 +75,7 @@ func (d *Deployer) Disk() (s DiskStatus, ok bool) {
 	s.Floor = cmp.Or(d.DiskFloor, DiskFloor)
 	enough := s.Floor + s.Floor/5
 	free, err := d.DiskFree()
-	s.Free = free
+	s.Free, s.Unknown = free, err != nil
 	d.disk.mu.Lock()
 	was := d.disk.low
 	s.Low = err != nil || free < s.Floor || (was && free < enough)
@@ -92,14 +102,15 @@ func size(n uint64) string {
 	return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30))
 }
 
-func (d *Deployer) diskLow() bool {
+// DiskLow reports whether previews and builds have to wait for disk space.
+func (d *Deployer) DiskLow() bool {
 	s, _ := d.Disk()
 	return s.Low
 }
 
 // diskFor refuses a start in a preview while the disk is low.
 func (d *Deployer) diskFor(previewID string) error {
-	if previewID != "" && d.diskLow() {
+	if previewID != "" && d.DiskLow() {
 		return ErrDiskLow
 	}
 	return nil
@@ -216,7 +227,7 @@ func (d *Deployer) CheckDisk(ctx context.Context) {
 		return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(b.size, a.size), a.used.Compare(b.used))
 	})
 	var n atomic.Int32
-	for len(victims) > 0 && ctx.Err() == nil && d.diskLow() {
+	for len(victims) > 0 && ctx.Err() == nil && d.DiskLow() {
 		batch := victims[:min(len(victims), reclaimBatch)]
 		victims = victims[len(batch):]
 		var wg sync.WaitGroup
@@ -232,6 +243,17 @@ func (d *Deployer) CheckDisk(ctx context.Context) {
 	if n.Load() > 0 {
 		slog.Warn("stopped previews because disk space is low", "previews", n.Load())
 	}
+}
+
+// holdBack makes g, just stopped for the disk, wait before it comes back by
+// itself: removing its container gives the space back at once, and a worker
+// that filled it would do so again. g.mu must be held.
+func (g *group) holdBack(now time.Time) {
+	wait := diskBack
+	if now.Before(g.diskNext.Add(g.diskWait)) { // it did not last as long as it had waited
+		wait = min(2*g.diskWait, diskBackMost)
+	}
+	g.diskWait, g.diskNext = wait, now.Add(wait)
 }
 
 // removeContainers removes the stopped containers of ms, and what they wrote

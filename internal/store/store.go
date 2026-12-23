@@ -748,13 +748,20 @@ func (s *Store) HasValidToken() (bool, error) {
 // Audit appends an entry. Triggers reject any UPDATE or DELETE on the table.
 func (s *Store) Audit(e AuditEntry) error { return audit(s.db, e) }
 
+// ErrAudit means an audit entry could not be written, so what it was for did
+// not happen. The database was busy or full: trying again later can work.
+var ErrAudit = errors.New("audit write failed")
+
 func audit(q querier, e AuditEntry) error {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
 	_, err := q.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
 		e.TeamID, e.Actor, e.Action, e.Target, e.IP, e.At.UnixNano())
-	return err
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrAudit, err)
+	}
+	return nil
 }
 
 // ListAudit returns up to limit entries of a team, newest first.

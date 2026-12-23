@@ -10,7 +10,7 @@ import { useNow } from './ui.tsx'
 
 const user = { id: 'u_1', email: 'olive@acme.dev', name: 'Olive', totp: false, githubLogin: '' }
 const me = { user, teams: [{ id: 'default', name: 'Acme', role: 'owner' }] }
-const config: ServiceConfig = { port: 3000, healthPath: '', command: [], cpuMillis: 0, memoryMB: 0, pids: 0, rootDir: '', dockerfile: '', drainSeconds: 0, diskPath: '', schedule: '', timeoutSeconds: 0, publishPath: '', previews: false, sleep: '', previewSeed: [] }
+const config: ServiceConfig = { port: 3000, healthPath: '', command: [], cpuMillis: 0, memoryMB: 0, pids: 0, rootDir: '', dockerfile: '', drainSeconds: 0, diskPath: '', schedule: '', timeoutSeconds: 0, publishPath: '', previews: false, sleep: '', previewSeed: [], nextCacheRedis: '' }
 const deploy = (id: string, o: Partial<Deploy>): Deploy => ({ id, projectId: 'p', serviceId: 's', ref: 'main', commit: `${id}aaaaaaaaaa`, status: 'superseded', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: '2026-12-23T10:00:12Z', finishedAt: '2026-12-23T10:00:14Z', previewId: '', url: 'https://web.acme.dev', canRollback: true, config, ...o })
 const live = deploy('d1', { status: 'live', canRollback: false })
 const service = { id: 's', name: 'web', type: 'web', host: 'web', primary: true, managedBy: '', leftBlueprint: '', config, url: 'https://web.acme.dev', live, latest: live }
@@ -478,7 +478,7 @@ test('a release of one service goes to its deploy', async () => {
 })
 
 test.each([
-  ['Web service', { port: 0, healthPath: '', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0, sleep: '', previewSeed: [] }],
+  ['Web service', { port: 0, healthPath: '', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0, sleep: '', previewSeed: [], nextCacheRedis: '' }],
   ['Worker', { command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0, previewSeed: [] }],
   ['Cron job', { schedule: '0 6 * * *', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', timeoutSeconds: 0, previews: false }],
   ['Static site', { rootDir: '', publishPath: '', cpuMillis: 0, memoryMB: 0, drainSeconds: 0, sleep: '' }],
@@ -1361,4 +1361,75 @@ test('losing the last team, and getting one, does not break an open page', async
     await screen.findByRole('heading', { name: heading })
   }
   expect(screen.queryByText(/This page broke/)).toBeNull()
+})
+
+// ---- the Next.js cache ----
+
+const pages: Database = { ...main, id: 'db_r', name: 'pages', engine: 'redis', version: '8' }
+const cached = { ...service, config: { ...config, nextCacheRedis: 'pages' } }
+
+test('the Next.js cache is on disk unless a Redis is picked, with the risk beside it', async () => {
+  const patches: unknown[] = []
+  routes['GET /projects/web/databases'] = [main, pages]
+  routes['PATCH /projects/web/services/web'] = (b: unknown) => { patches.push(b); return cached }
+  open('/projects/web/services/web')
+  const field = await screen.findByLabelText('Next.js cache')
+  await waitFor(() => expect([...(field as HTMLSelectElement).options].map((o) => o.text)).toEqual(['On disk', 'In the Redis pages'])) // no Postgres
+  expect(field).toHaveProperty('value', '')
+  expect(screen.getByText(/already survives deploys/)).toBeTruthy()
+  expect(screen.queryByText(/push out your app/)).toBeNull()
+  await userEvent.click(screen.getByText('Advanced'))
+  await userEvent.selectOptions(field, 'pages')
+  expect(screen.getByText(/push out your app’s own data, such as login sessions/)).toBeTruthy()
+  await accessible()
+  await userEvent.click(screen.getByRole('button', { name: 'Save Settings' }))
+  await waitFor(() => expect(patches).toEqual([{ nextCacheRedis: 'pages' }]))
+})
+
+test.each([
+  ['none', [], [], true], ['only its host', [{ ...linked, database: pages, property: 'host' }], [], true], ['another database', [linked], [], true],
+  ['one that a variable set by hand hides', [{ ...linked, key: 'REDIS_URL', database: pages }], [{ key: 'REDIS_URL', environment: 'production' }], true],
+  ['its URL', [{ ...linked, key: 'REDIS_URL', database: pages }], [], false], ['its password', [{ ...linked, key: 'PW', property: 'password', database: pages }], [], false],
+])('a cache Redis with a link that gives %s', async (_, links, env, missing) => {
+  const bodies: unknown[] = []
+  routes['GET /overview'] = [{ ...project, services: [cached] }]
+  routes['GET /projects/web/databases'] = [pages]
+  routes['GET /projects/web/services/web/links'] = links
+  routes['GET /projects/web/services/web/env'] = env
+  routes['PUT /projects/web/services/web/links/NEXT_CACHE_REDIS_URL'] = (b: unknown) => { bodies.push(b); return new Response(null, { status: 204 }) }
+  open('/projects/web/services/web')
+  if (!missing) {
+    await screen.findByText(/push out your app/)
+    await new Promise((r) => setTimeout(r, 200))
+    expect(screen.queryByRole('button', { name: 'Link pages' })).toBeNull()
+    return
+  }
+  await userEvent.click(await screen.findByRole('button', { name: 'Link pages' }))
+  await waitFor(() => expect(bodies).toEqual([{ database: 'pages' }]))
+  await accessible()
+})
+
+test('a cache Redis that was deleted stays visible, and can be let go', async () => {
+  routes['GET /overview'] = [{ ...project, services: [cached] }]
+  routes['GET /projects/web/databases'] = [main]
+  open('/projects/web/services/web')
+  await screen.findByText(/This project has no Redis called pages/)
+  const field = screen.getByLabelText('Next.js cache') as HTMLSelectElement
+  expect(field.value).toBe('pages')
+  expect(screen.queryByRole('button', { name: 'Link pages' })).toBeNull()
+  await userEvent.selectOptions(field, 'On disk')
+  expect([...field.options].map((o) => o.text)).toEqual(['On disk'])
+})
+
+test('the read only page lists every setting that is set, also one it does not know', async () => {
+  const c = { ...config, nextCacheRedis: 'pages', someday: 'later', limits: { rps: 5 }, empty: '', none: [] as string[], off: false }
+  for (const [type, cache] of [['web', 'In the Redis pages'], ['private', 'pages']] as const) {
+    routes['GET /overview'] = [{ ...project, services: [service, { ...api, type, config: c }] }]
+    const page = open('/projects/web/services/api')
+    await screen.findByText(/These come from/)
+    const rows = [...document.querySelectorAll('.plain-rows li')].map((l) => [l.querySelector('p')!.textContent, l.querySelector('.end')!.textContent])
+    expect(rows).toEqual([['Next.js cache', cache], ['someday', 'later'], ['limits', '{"rps":5}']])
+    await accessible()
+    page.unmount()
+  }
 })

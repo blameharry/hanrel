@@ -240,6 +240,13 @@ func (m *Manager) makePreviews(ctx context.Context, serverID string, pv store.Pr
 		return nil, err
 	}
 	defer unlock()
+	// Only here, not in startServer: closing a preview starts the server too, and
+	// that is what frees the space.
+	if why := m.lowDisk(true); why != "" {
+		if _, running, err := m.Runner.Inspect(ctx, Container(serverID)); err != nil || !running {
+			return nil, errors.Join(errors.New(why), err)
+		}
+	}
 	if err := m.startServer(ctx, serverID); err != nil {
 		return nil, err
 	}

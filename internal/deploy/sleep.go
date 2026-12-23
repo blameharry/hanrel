@@ -46,6 +46,9 @@ type group struct {
 	parked atomic.Bool
 	halted bool      // its containers are stopped, not only paused
 	since  time.Time // its last use before it fell asleep
+	// After a stop for the disk: when it may come back by itself, see holdBack.
+	diskNext time.Time
+	diskWait time.Duration
 }
 
 // member is one live deploy of a group, or the replaced deploy that is one.
@@ -295,7 +298,7 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 	if g.busy > 0 {
 		return nil
 	}
-	if g.parked.Load() && d.free(5) && !d.diskLow() {
+	if g.parked.Load() && d.free(5) && !now.Before(g.diskNext) && !d.DiskLow() {
 		go d.waker(k)(context.Background()) //nolint:gosec // G118: it outlives this tick on purpose (WaitDrains ends it); takes g.mu once this returns
 		return nil
 	}
