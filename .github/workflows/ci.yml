@@ -339,3 +339,34 @@ jobs:
           uid=$(id -u hanrel)
           sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" HANREL_BENCH_BUDGET=20s \
             /tmp/bench.test -test.v -test.timeout 30m -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes|TestLoadTime'
+
+  # How many awake full-stack previews fit beside production, and what each part
+  # of one costs (TestCapacity). By hand only: it fills the runner on purpose.
+  capacity:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Rootless Docker as hanrel
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
+      - name: Build the bench binary
+        run: go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
+      - name: Fill the runner with previews as hanrel
+        run: |
+          mkdir -p /tmp/bench /tmp/report
+          cp -R test/e2e/testdata /tmp/bench/
+          chmod -R a+rX /tmp/bench /tmp/bench.test
+          chmod 1777 /tmp/report
+          cd /tmp/bench
+          uid=$(id -u hanrel)
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" HANREL_CAPACITY_REPORT=/tmp/report/capacity.md HANREL_CAPACITY_PREVIEWS=40 \
+            /tmp/bench.test -test.v -test.timeout 50m -test.run 'TestCapacity'
+      - name: Report
+        if: always()
+        run: cat /tmp/report/capacity.md >>"$GITHUB_STEP_SUMMARY"

@@ -108,7 +108,7 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request, tok store.Token
 		internal(w, "audit", err)
 		return nil, nil, false
 	}
-	rel, err := s.d.PrepareRelease(r.Context(), p.ID, ref, "", nil)
+	rel, err := s.d.PrepareRelease(deploy.WithBy(r.Context(), deploy.By{Actor: tok.ID, IP: remoteIP(r)}), p.ID, ref, "", nil)
 	deps, left = rel.Deploys, rel.Left
 	if err != nil {
 		slog.Error("api", "op", "prepare release", "project", p.Name, "err", err)
@@ -278,7 +278,7 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, tok store
 		writeErr(w, http.StatusBadRequest, "config: "+err.Error())
 		return
 	}
-	if err := s.audit(r, tok, "services:update", auditName(p, svc)); err != nil {
+	if err := s.audit(r, tok, "services:update", auditName(p, svc)+changes(patch)); err != nil {
 		internal(w, "audit", err)
 		return
 	}

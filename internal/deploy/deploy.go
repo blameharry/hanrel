@@ -439,7 +439,7 @@ func (d *Deployer) execute(ctx context.Context, s slot, dep store.Deploy) (store
 		if err := d.CheckEgress(ctx); err != nil {
 			return d.fail(dep, "egress", err, vals)
 		}
-		if d.diskLow() {
+		if d.DiskLow() {
 			return d.fail(dep, "disk", ErrDiskLow, vals)
 		}
 		tok, err := d.token(ctx, p)

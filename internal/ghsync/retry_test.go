@@ -200,7 +200,7 @@ func TestReassignTearsDownPreviews(t *testing.T) {
 	if got := len(f.runner().Running()); got != running-1 {
 		t.Fatalf("%d containers running, want only production's %d", got, running-1)
 	}
-	if !f.audited(t, "github", "previews:teardown", "reason=installation reassigned") {
+	if !f.audited(t, "box owner", "previews:teardown", "reason=installation reassigned") {
 		t.Fatal("teardown not audited")
 	}
 }

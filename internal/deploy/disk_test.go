@@ -251,6 +251,7 @@ func TestFullDisk(t *testing.T) {
 		// What the preview's container writes, about 10 MiB a second, for as
 		// long as it runs. It is gone with the container.
 		wrote := make(chan bool, 1)
+		var broke atomic.Bool
 		go func() {
 			layer := filepath.Join(dir, "layer")
 			defer func() { _ = os.Remove(layer) }() //nolint:gosec // G703: the test's own directory
@@ -263,11 +264,10 @@ func TestFullDisk(t *testing.T) {
 			full := false
 			for end := time.Now().Add(20 * time.Second); slices.Contains(e.r.Running(), pv.ContainerID) && time.Now().Before(end); {
 				if _, err := f.Write(make([]byte, 1<<20)); errors.Is(err, syscall.ENOSPC) {
-					if full {
-						break // for a while now
-					}
 					full = true
-					time.Sleep(time.Second)
+					if broke.Load() {
+						break // SQLite has felt it: its log has room of its own for a while
+					}
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
@@ -283,6 +283,7 @@ func TestFullDisk(t *testing.T) {
 			case <-time.After(10 * time.Millisecond):
 				if err := st.AuditAll([]store.AuditEntry{{TeamID: store.DefaultTeam, Actor: "test", Action: "test", Target: strings.Repeat("x", 4000)}}); err != nil {
 					failed++
+					broke.Store(true)
 				}
 				if served(t, e.d.Router, e.host) != containerName(prod) {
 					t.Error("production is not served")
@@ -302,5 +303,76 @@ func TestFullDisk(t *testing.T) {
 		if err := os.RemoveAll(dir); err != nil { //nolint:gosec // G703: MkdirTemp made it
 			t.Fatal(err)
 		}
+	}
+}
+
+// A preview whose worker fills the disk gets its space back when it is stopped,
+// so space alone must not bring it back at once, over and over.
+func TestLowDiskDoesNotLoop(t *testing.T) {
+	e := setup(t)
+	free := e.disk(1000)
+	deployOK(t, e)
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	deps := e.previewStack(t, "feat", "a")
+	host := PreviewHost(must(PreviewLabel("app", "feat")), "example.test")
+	k := groupKey{projectID: e.p.ID, previewID: deps[0].PreviewID}
+	up := func() (n int) {
+		for _, x := range deps {
+			if status(t, e, x.ID).ContainerID != "" {
+				n++
+			}
+		}
+		return n
+	}
+	fill := func() {
+		t.Helper()
+		free.Store(50)
+		e.d.CheckDisk(context.Background())
+		free.Store(1000)
+		if up() != 0 {
+			t.Fatal("not stopped")
+		}
+	}
+	look := func(after time.Duration, want int) {
+		t.Helper()
+		if err := e.d.sleepGroup(context.Background(), k, time.Now().Add(after)); err != nil {
+			t.Fatal(err)
+		}
+		if want == 0 {
+			time.Sleep(100 * time.Millisecond) // a wake goes on in the background
+		}
+		for end := time.Now().Add(2 * time.Second); up() != want && time.Now().Before(end) && want > 0; time.Sleep(5 * time.Millisecond) {
+		}
+		if n := up(); n != want {
+			t.Fatalf("after %v: %d containers, want %d", after, n, want)
+		}
+		g := e.d.group(k)
+		g.mu.Lock()   // the wake is over
+		g.mu.Unlock() //nolint:staticcheck // only waiting for it
+	}
+	fill()
+	look(4*time.Minute, 0)
+	look(6*time.Minute, len(deps))
+	fill() // right away again: twice as long
+	look(9*time.Minute, 0)
+	look(11*time.Minute, len(deps))
+	fill()
+	look(19*time.Minute, 0)
+	// A visitor does not wait for that.
+	if code, _ := fetch(e.d.Router, host); code != http.StatusOK {
+		t.Fatalf("a visitor gets %d", code)
+	}
+
+	g, now := &group{}, time.Now()
+	for range 10 {
+		g.holdBack(now)
+		now = g.diskNext
+	}
+	if g.diskWait != diskBackMost {
+		t.Fatalf("waits %v at most", g.diskWait)
+	}
+	g.holdBack(g.diskNext.Add(diskBackMost)) // it lasted
+	if g.diskWait != diskBack {
+		t.Fatalf("after a good run it waits %v", g.diskWait)
 	}
 }
