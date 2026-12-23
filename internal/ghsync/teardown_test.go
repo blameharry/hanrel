@@ -280,7 +280,7 @@ func TestInstallationRemoved(t *testing.T) {
 			if err != nil || p.GitHubRepoID != 0 || p.InstallationID != 0 {
 				t.Fatalf("project still linked: %+v %v", p, err)
 			}
-			if _, err := f.c.Store.LiveDeploy(f.p.ID); err != nil {
+			if _, err := f.c.Store.LiveDeploy(primary(t, f.c.Store, f.p.ID)); err != nil {
 				t.Fatalf("production touched: %v", err)
 			}
 			if !f.audited(t, "github", "previews:teardown", "web preview=web-git-feat") || !f.audited(t, "github", "github:unlink", "web repo=acme/web") {

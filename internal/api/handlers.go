@@ -112,27 +112,20 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request, tok store
 		bad("port", "must be 1 to 65535")
 		return
 	}
-	if p, ok := s.newProject(w, r, tok, store.Project{TeamID: tok.TeamID, Name: in.Name, RepoURL: in.RepoURL, Branch: in.Branch, Port: in.Port}); ok {
-		writeJSON(w, http.StatusCreated, p)
-	}
-}
-
-// newProject audits and creates a validated project.
-func (s *Server) newProject(w http.ResponseWriter, r *http.Request, tok store.Token, p store.Project) (store.Project, bool) {
-	if err := s.audit(r, tok, "projects:create", p.Name); err != nil {
+	if err := s.audit(r, tok, "projects:create", in.Name); err != nil {
 		internal(w, "audit", err)
-		return p, false
+		return
 	}
-	p, err := s.st.CreateProject(p)
-	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
+	p, err := s.st.CreateProject(store.Project{TeamID: tok.TeamID, Name: in.Name, RepoURL: in.RepoURL, Branch: in.Branch, Port: in.Port})
+	if errors.Is(err, store.ErrHostTaken) || (err != nil && strings.Contains(err.Error(), "UNIQUE")) {
 		writeErr(w, http.StatusConflict, "name: already taken")
-		return p, false
+		return
 	}
 	if err != nil {
 		internal(w, "create project", err)
-		return p, false
+		return
 	}
-	return p, true
+	writeJSON(w, http.StatusCreated, p)
 }
 
 func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request, tok store.Token) {
@@ -246,7 +239,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, tok store.Token, 
 }
 
 func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, ok := s.project(w, r, tok)
+	p, svc, ok := s.service(w, r, tok)
 	if !ok {
 		return
 	}
@@ -263,35 +256,60 @@ func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.
 		writeErr(w, http.StatusBadRequest, "ref: "+err.Error())
 		return
 	}
-	dep, err := s.d.Prepare(p.ID, in.Ref)
+	dep, err := s.d.PrepareService(svc, in.Ref)
 	if err != nil {
 		internal(w, "prepare deploy", err)
 		return
 	}
-	s.start(w, r, tok, "deploys:create", p.Name+"/"+dep.ID, dep)
+	s.start(w, r, tok, "deploys:create", auditName(p, svc)+"/"+dep.ID, dep)
 }
 
+// listDeploys lists the newest deploys, previews included, of the project or
+// of the one service the route names.
 func (s *Server) listDeploys(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, ok := s.project(w, r, tok)
+	p, svc, ok := s.service(w, r, tok)
 	if !ok {
 		return
 	}
-	ds, err := s.st.ListDeploys(p.ID, 50)
+	id := ""
+	if r.PathValue("service") != "" {
+		id = svc.ID
+	}
+	ds, err := s.st.ListDeploys(p.ID, id, 50)
 	if err != nil {
 		internal(w, "list deploys", err)
 		return
 	}
+	svcs, err := s.st.ListServices(p.ID)
+	if err != nil {
+		internal(w, "list services", err)
+		return
+	}
+	byID := map[string]*store.Service{}
+	for i := range svcs {
+		byID[svcs[i].ID] = &svcs[i]
+	}
 	out := []deployView{}
 	for _, d := range ds {
-		out = append(out, s.viewDeploy(p, d))
+		out = append(out, s.viewDeploy(p, byID[d.ServiceID], d))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) getDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	if dep, p, ok := s.deploy(w, r, tok); ok {
-		writeJSON(w, http.StatusOK, s.viewDeploy(p, dep))
+	dep, p, ok := s.deploy(w, r, tok)
+	if !ok {
+		return
 	}
+	view := s.viewDeploy(p, nil, dep)
+	svc, err := s.st.GetService(p.ID, dep.ServiceID)
+	if err == nil {
+		view = s.viewDeploy(p, &svc, dep)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		internal(w, "get service", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Token) {
@@ -302,6 +320,10 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Toke
 	dep, err := s.d.PrepareRollback(target.ID)
 	if errors.Is(err, deploy.ErrImagePruned) {
 		writeErr(w, http.StatusConflict, "the image of this deploy was pruned; only the newest 10 are kept")
+		return
+	}
+	if errors.Is(err, deploy.ErrServiceDeleted) {
+		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
 	if err != nil {
@@ -325,7 +347,7 @@ func environmentOf(w http.ResponseWriter, r *http.Request) (string, bool) {
 }
 
 func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, ok := s.project(w, r, tok)
+	p, svc, ok := s.service(w, r, tok)
 	if !ok {
 		return
 	}
@@ -354,11 +376,11 @@ func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token)
 		return
 	}
 	// The audit entry names the key only, never the value.
-	if err := s.audit(r, tok, "env:write", p.Name+"/"+key+" environment="+environment); err != nil {
+	if err := s.audit(r, tok, "env:write", auditName(p, svc)+"/"+key+" environment="+environment); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetEnv(p.ID, environment, key, sealed); err != nil {
+	if err := s.st.SetEnv(svc.ID, environment, key, sealed); err != nil {
 		internal(w, "set env", err)
 		return
 	}

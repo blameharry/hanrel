@@ -45,6 +45,7 @@ func body(kv ...string) string {
 func userRoutes(p store.Project) []route {
 	return []route{
 		{"POST", "/api/projects/" + p.Name + "/env/KEY/reveal", ""},
+		{"POST", "/api/projects/" + p.Name + "/services/web/env/KEY/reveal", ""},
 		{"GET", "/api/members", ""},
 		{"PATCH", "/api/members/u_m@example.test", `{"role":"owner"}`},
 		{"DELETE", "/api/members/u_m@example.test", ""},
@@ -103,6 +104,7 @@ func TestTeamsAreSeparate(t *testing.T) {
 	b.reauth(t)
 	for _, rt := range []route{
 		{"POST", "/api/projects/alpha/env/KEY/reveal", ""},
+		{"POST", "/api/projects/alpha/services/web/env/KEY/reveal", ""},
 		{"PATCH", "/api/members/u_m@example.test", `{"role":"owner"}`},
 		{"DELETE", "/api/members/u_m@example.test", ""},
 		{"DELETE", "/api/invites/" + inv, ""},
@@ -417,4 +419,42 @@ func TestPasswordChangeCancelsReset(t *testing.T) {
 	own.reauth(t)
 	own.want(t, 204, "PUT", "/api/me/password", `{"password":"another good password"}`)
 	own.want(t, 404, "POST", "/api/auth/reset/accept", body("token", tok, "password", "attacker password"))
+}
+
+// Each service has its own env. The project's routes are its primary
+// service's, and a service is only found inside its own project.
+func TestEnvPerService(t *testing.T) {
+	f := setup(t)
+	own := f.setupOwner(t)
+	if _, err := f.st.CreateService(store.Service{ProjectID: f.a.ID, Name: "api", Type: store.TypeWeb}); err != nil {
+		t.Fatal(err)
+	}
+	const alpha, api = "/api/projects/alpha", "/api/projects/alpha/services/api"
+	own.want(t, 204, "PUT", alpha+"/env/KEY", `{"value":"for-web"}`)
+	own.want(t, 204, "PUT", api+"/env/KEY", `{"value":"for-api"}`)
+	own.want(t, 204, "PUT", api+"/env/ONLY_API", `{"value":"x"}`)
+	list := func(path string) string { return strings.TrimSpace(own.want(t, 200, "GET", path, "").Body.String()) }
+	const webKeys = `[{"key":"KEY","environment":"production"}]`
+	if a, b := list(alpha+"/env"), list(alpha+"/services/web/env"); a != webKeys || b != webKeys {
+		t.Fatalf("primary: %s, by name: %s", a, b)
+	}
+	if s := list(api + "/env"); s != `[{"key":"KEY","environment":"production"},{"key":"ONLY_API","environment":"production"}]` {
+		t.Fatalf("api: %s", s)
+	}
+	own.reauth(t)
+	for path, want := range map[string]string{alpha: "for-web", alpha + "/services/web": "for-web", api: "for-api"} {
+		if v := field(t, own.want(t, 200, "POST", path+"/env/KEY/reveal", ""), "value"); v != want {
+			t.Errorf("%s reveals %q", path, v)
+		}
+	}
+	own.want(t, 404, "POST", alpha+"/env/ONLY_API/reveal", "")
+	own.want(t, 404, "GET", "/api/projects/alpha2/services/api/env", "")
+	if s := own.want(t, 200, "GET", "/api/audit", "").Body.String(); !strings.Contains(s, "alpha/api/KEY environment=production") {
+		t.Fatalf("the audit log should name the service: %s", s)
+	}
+	own.want(t, 204, "DELETE", api+"/env/KEY", "")
+	if s := list(alpha + "/env"); s != webKeys {
+		t.Fatalf("deleting one service's key changed another's: %s", s)
+	}
+	own.want(t, 404, "DELETE", api+"/env/KEY", "")
 }

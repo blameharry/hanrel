@@ -185,17 +185,21 @@ INSERT INTO deploys (id, project_id, ref, status, created_at) VALUES ('d_old', '
 	s, err := Open(path)
 	require(t, err == nil, "open: %v", err)
 	t.Cleanup(func() { _ = s.Close() })
-	d, err := s.LiveDeploy("p_old")
+	svc, err := s.PrimaryService("p_old")
+	require(t, err == nil, "primary service: %v", err)
+	d, err := s.LiveDeploy(svc.ID)
 	require(t, err == nil && d.BuiltAt == nil && d.FinishedAt == nil, "old deploy: %+v %v", d, err)
 	d.Status = "superseded"
 	require(t, s.UpdateDeploy(d) == nil, "update")
 	d, err = s.GetDeploy("d_old")
 	require(t, err == nil && d.FinishedAt == nil, "an old deploy's end is unknown, not now: %+v %v", d, err)
 
-	n, err := s.CreateDeploy(Deploy{ProjectID: "p_old", Ref: "main"})
+	n, err := s.CreateDeploy(Deploy{ProjectID: "p_old", ServiceID: svc.ID, Ref: "main"})
 	require(t, err == nil && n.BuiltAt == nil, "create: %v", err)
 	n.Status = "starting"
 	require(t, s.UpdateDeploy(n) == nil && s.PromoteDeploy(n.ID, "") == nil, "go live")
 	n, err = s.GetDeploy(n.ID)
+	latest, lerr := s.LatestDeploy(svc.ID)
+	require(t, lerr == nil && latest.ID == n.ID, "latest: %+v %v", latest, lerr)
 	require(t, err == nil && n.BuiltAt != nil && n.FinishedAt != nil && !n.FinishedAt.Before(*n.BuiltAt), "times: %+v %v", n, err)
 }

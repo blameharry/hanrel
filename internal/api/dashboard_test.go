@@ -199,3 +199,72 @@ func TestImportChecksActorLate(t *testing.T) {
 		t.Fatal("project created")
 	}
 }
+
+// Every service shows its own address and deploys, never another's, and the
+// project shows its primary service's.
+func TestOverviewServices(t *testing.T) {
+	f := setup(t)
+	api, err := f.st.CreateService(store.Service{ProjectID: f.a.ID, Name: "api", Type: store.TypeWeb})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type dep struct {
+		ID, ServiceID, URL, Status string
+		CanRollback                bool
+	}
+	type svc struct {
+		Name, URL    string
+		Live, Latest *dep
+	}
+	get := func() (out []struct {
+		Name, URL string
+		Live      *dep
+		Services  []svc
+	}) {
+		w := f.req(t, "GET", "/api/overview", f.tokA, "")
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		return out
+	}
+	p := get()[0]
+	if len(p.Services) != 2 || p.Services[0].Name != "web" || p.Services[0].Live == nil || p.Services[0].Live.ID != f.depA.ID || p.Live == nil || p.Live.ID != f.depA.ID {
+		t.Fatalf("primary: %+v", p)
+	}
+	if s := p.Services[1]; s.Name != "api" || s.URL != "https://alpha-api.example.test" || s.Live != nil || s.Latest != nil {
+		t.Fatalf("a service that never deployed: %+v", s)
+	}
+	for range 2 {
+		if w := f.req(t, "POST", "/api/projects/alpha/services/api/deploys", f.tokA, `{}`); w.Code != 202 {
+			t.Fatal(w.Body)
+		}
+		f.s.Wait()
+	}
+	p = get()[0]
+	if s := p.Services[1]; s.Live == nil || s.Live.ServiceID != api.ID || s.Live.URL != "https://alpha-api.example.test" || p.Live.ID != f.depA.ID {
+		t.Fatalf("after its deploy: %+v, project live %+v", s, p.Live)
+	}
+	deploys := func(path string) (ds []dep) {
+		w := f.req(t, "GET", path, f.tokA, "")
+		if err := json.Unmarshal(w.Body.Bytes(), &ds); err != nil {
+			t.Fatal(w.Body)
+		}
+		return ds
+	}
+	ds := deploys("/api/projects/alpha/deploys")
+	if len(ds) != 3 || ds[0].URL != "https://alpha-api.example.test" || !ds[1].CanRollback || ds[2].URL != "https://alpha.example.test" {
+		t.Fatalf("%+v", ds)
+	}
+	// A deleted service's deploys stay listed, with no address and no rollback.
+	if w := f.req(t, "DELETE", "/api/projects/alpha/services/api", f.tokA, ""); w.Code != 204 {
+		t.Fatal(w.Body)
+	}
+	for _, d := range deploys("/api/projects/alpha/deploys")[:2] {
+		if d.URL != "" || d.CanRollback {
+			t.Errorf("deploy of a deleted service: %+v", d)
+		}
+	}
+	if w := f.req(t, "GET", "/api/deploys/"+ds[0].ID, f.tokA, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"url":""`) {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}

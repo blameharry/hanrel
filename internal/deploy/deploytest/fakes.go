@@ -153,7 +153,7 @@ func (r *Runner) Inspect(_ context.Context, id string) (runtime.Container, bool,
 
 // WaitHealthy returns the error set by SetHealthErr, else nil if a running
 // container serves addr.
-func (r *Runner) WaitHealthy(_ context.Context, addr string, _ time.Duration) error {
+func (r *Runner) WaitHealthy(_ context.Context, addr, _ string, _ time.Duration) error {
 	r.mu.Lock()
 	r.inHealth++
 	r.maxInHealth = max(r.maxInHealth, r.inHealth)
