@@ -268,6 +268,24 @@ environment, never in an argument list, which every local user could read in
 its container. The password is in the container's environment, as every user
 env value is, readable by whoever holds the Docker socket: the `hanrel` user.
 
+**Accepted exception (Harshit): the environment of existing containers is on
+the disk in plain text.** Docker writes the environment of every container,
+an app's env values and a database's password included, to its own
+`containers/<id>/config.v2.json` under the `hanrel` user's home (0700). This is
+the one place where the rule "encrypt all secrets at rest" does not hold for a
+value hanrel seals itself.
+
+- Why: Docker has to be able to start the container again after a crash or a
+  reboot, and has no way to encrypt that file. An app expects its settings in
+  its environment.
+- Who can read it: the `hanrel` user and root on the server, and whoever gets
+  hold of the disk or a copy of it. No app, build or other user can.
+- How long: as long as the container exists. The file goes with it, when a
+  deploy replaces it or its service, preview, database or project is deleted.
+- What to do: **encrypt the server's disk** (LUKS, or your provider's volume
+  encryption). That protects a stolen or discarded disk and its snapshots, not
+  a server that is running.
+
 Previews never reach a server that holds production's data. A project's
 previews share a Postgres container of their own (`hanrel-ps_<id>`), built like
 the ones above with a volume of its own. It is on a network of its own and on
