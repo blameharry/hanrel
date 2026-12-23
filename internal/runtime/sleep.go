@@ -40,8 +40,16 @@ func (r *Runtime) Unpause(ctx context.Context, id string) (bool, error) {
 }
 
 // Halt stops container id, paused or not, killing it grace after SIGTERM, and keeps it, with its log and
-// filesystem, for Start. A missing one is not an error.
+// filesystem, for Start. A missing one is not an error. With a grace of 0 it is
+// killed at once: anything else lets a paused container run again until it ends.
 func (r *Runtime) Halt(ctx context.Context, id string, grace time.Duration) error {
+	if grace == 0 {
+		_, err := r.cli.ContainerKill(ctx, id, client.ContainerKillOptions{Signal: "SIGKILL"})
+		if err != nil && !cerrdefs.IsNotFound(err) && !cerrdefs.IsConflict(err) { // conflict: it does not run
+			return fmt.Errorf("kill container: %w", err)
+		}
+		return nil
+	}
 	secs := int(grace.Seconds())
 	_, err := r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &secs})
 	if err != nil && !cerrdefs.IsNotFound(err) {

@@ -331,7 +331,7 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 }
 
 // halt stops the containers ids of the members ms of the sleeping group g, one
-// with a disk with at least haltGrace to write what it has.
+// with a disk with at least haltGrace to write what it has. A grace of 0 kills all.
 // g.mu must be held. If one of them is routed after all, the group is awake and
 // nothing is stopped: a route must not outlive its container.
 func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string, grace time.Duration) error {
@@ -339,11 +339,16 @@ func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string
 		g.asleep = false
 		return nil
 	}
+	// A preview's containers are killed while the disk is low. SIGTERM would
+	// unfreeze them, and one that ignores it writes on for its whole grace.
+	kill := grace == 0 || (len(ms) > 0 && d.diskFor(ms[0].s.pv.ID) != nil)
 	errs := make([]error, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		grace := grace
-		if slices.ContainsFunc(ms, func(m member) bool { return m.dep.ContainerID == id && m.dep.Config.DiskPath != "" }) {
+		if kill {
+			grace = 0
+		} else if slices.ContainsFunc(ms, func(m member) bool { return m.dep.ContainerID == id && m.dep.Config.DiskPath != "" }) {
 			grace = max(grace, haltGrace)
 		}
 		wg.Go(func() { errs[i] = d.Runner.Halt(ctx, id, grace) })
