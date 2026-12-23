@@ -145,6 +145,9 @@ trap '[ $? -eq 0 ] || journalctl --no-pager -n 80 _UID="$uid" >&2' EXIT
 stamp=$( (echo "$docker_version $containerd_version"; cat "$here/crun.sh" "$here/egress/egress.nft" "$here/egress/dockerd-egress" "$here/egress/hanrel-egress.conf" "$here/egress/daemon.json" "$here/rootless/apparmor-rootlesskit") | sha256sum)
 if [ "$(cat /etc/hanrel/docker.stamp 2>/dev/null)" != "$stamp" ] || ! as_hanrel systemctl --user is-active --quiet docker; then
 	say "starting rootless Docker"
+	# No stamp until Docker is known to run with these files: if this fails,
+	# whoever runs next (a revert, for one) has to restart it again.
+	rm -f /etc/hanrel/docker.stamp
 	as_hanrel dockerd-rootless-setuptool.sh install
 	as_hanrel systemctl --user restart docker
 	echo "$stamp" >/etc/hanrel/docker.stamp
