@@ -225,7 +225,7 @@ func serveCmd(args []string) error {
 		DataDir: *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
-		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain, Internal: *internal,
+		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain, Internal: *internal, Version: version,
 	})
 }
 
