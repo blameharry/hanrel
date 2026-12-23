@@ -40,7 +40,7 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md` (Networking, Security
 - **A reboot after install:** workflow `reboot`, a real VM (Ubuntu's cloud image and kernel under QEMU with KVM, x86_64). A clean reboot, and a power cut with `ufw` and `nftables.service` enabled, both bring back the app, its disk and both egress layers with nobody logging in; the first run served the app about 12 s after boot. Without the egress table neither Docker, nor a container, nor hanrel starts. Not covered: arm64, whose runners were not checked for KVM.
 - **DNS-01:** the `acme` job issues the wildcard and a custom domain against Pebble with an in-memory DNS server. Not covered: Cloudflare's real API, which takes a real zone, a token limited to it and Let's Encrypt's staging CA (`serve.Options.CA`), so a go-ahead.
 
-**Found by the reboot test, and fixed:** without the host egress floor (Layer 2) hanrel stayed down, but rootless Docker started and brought the app containers back behind Layer 1 alone. hanrel's user manager now requires the floor at boot. A floor that root removes later is still noticed by nothing until the next boot (docs/privileges.md).
+**Found by the reboot test, and fixed:** without the host egress floor (Layer 2) hanrel stayed down, but rootless Docker started and brought the app containers back behind Layer 1 alone. hanrel's user manager now requires the floor at boot. A floor lost later is noticed by testing what it does, before every build and container start and every 30 s (docs/privileges.md).
 
 ### 1. A power cut during an update
 

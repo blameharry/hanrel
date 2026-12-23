@@ -591,19 +591,53 @@ opt-in. It is also the only layer that knows the host's own addresses: without
 it a container can reach whatever listens on a public address of the host,
 and an opted-in project the host's private ones.
 
-**Layer 2 is required at boot, and only checked there.** A drop-in for
-hanrel's user manager, `user@<uid of hanrel>.service` and no other user's,
-runs `require-host-floor` as root first. If the floor is not loaded, the user
+**Layer 2 is required at boot.** A drop-in for hanrel's user manager,
+`user@<uid of hanrel>.service` and no other user's, runs
+`require-host-floor` as root first. If the floor is not loaded, the user
 manager does not start, and with it neither rootless Docker nor any
 container; `hanrel.service` needs `hanrel-egress.service` anyway. The journal
-(`journalctl -u user@<uid>`) says what is missing and how to repair it.
-Nothing notices a floor removed later: `hanrel serve` checks Layer 1 before
-every build and container start, but cannot see Layer 2, because listing the
-host's tables takes root. Only root can remove it, and it is back at the next
-boot, or after `systemctl reload hanrel-egress`. The drop-in
-uses `Wants=`, not `Requires=`: systemd would otherwise stop every app
-whenever `nftables.service` restarts. An update installs the drop-in on
-servers that lack it, without restarting anything for it.
+(`journalctl -u user@<uid>`) says what is missing and how to repair it. The
+drop-in uses `Wants=`, not `Requires=`: systemd would otherwise stop every app
+whenever `hanrel-egress.service` restarts. An update installs it on servers
+that lack it, without restarting anything for it.
+
+**Layer 2 is tested while hanrel runs.** Listing the host's tables takes
+root, so hanrel serve tests what the floor does instead: it is the uid the
+floor matches, so it listens on one of the host's own addresses for a moment
+and dials it, for IPv4 and for IPv6 as far as the host has them
+(`internal/egress/floor.go`). Refused means the floor works, on a private
+address or behind NAT as well, because the rule matches every address the
+host itself has. This runs with every Layer 1 check (startup, before every
+build and every container start) and every 30 s. If the connection succeeds
+twice, a second apart, or times out because something else filters it:
+
+- builds, deploys and other container starts are refused, and private egress
+  can be turned off but not on. For any failed egress check, Layer 1's too,
+  what a team can see (the stored error of a deploy, a cron run or a database,
+  the API's answer, and the GitHub check run and comment, which can be public)
+  is one plain sentence. The reason and the repair are in the server's log;
+- hanrel serve logs `EGRESS POLICY NOT ENFORCED` every 30 s, and
+  `GET /api/network` says `"egress": "failing"` to signed in users, and the
+  repair in `egressError` to the box owner only;
+- running apps keep running: hanrel does not stop them by itself. An app that
+  is only paused counts as running, so a request still resumes it; starting a
+  stopped one goes through the check and is refused.
+
+The test covers the rule for the host's own addresses, which is loaded and
+lost together with the rest of the table. It would not notice somebody
+editing single rules out of it, which takes root.
+
+**To restore the floor:** `sudo systemctl reload-or-restart hanrel-egress`.
+If `/etc/hanrel/host-egress.nft` itself is gone, first run
+`sudo sh /usr/local/lib/hanrel/current/install/setup.sh --offline`.
+
+**Other firewalls.** Ubuntu's `nftables.service` runs `flush ruleset` when it
+starts, reloads and stops, which removes the floor. A drop-in for it loads
+the floor again right after, without restarting anything. ufw, firewalld and
+`iptables -F` touch only their own tables. The `reboot` workflow does all of
+these on a running server. What is left is root running `nft flush ruleset`
+or `nft -f /etc/nftables.conf` by hand: the test above notices that within
+about 30 s.
 
 **Files** (shipped in `install/egress/`, installed by the installer as root,
 once):
@@ -617,6 +651,7 @@ once):
 | `host-egress.nft` | `/etc/hanrel/host-egress.nft`, loaded by `hanrel-egress.service` | root:root 0644 |
 | `require-host-floor` | `/usr/local/libexec/hanrel/require-host-floor` | root:root 0755 |
 | `../systemd/hanrel-user-floor.conf` | `/etc/systemd/system/user@<uid>.service.d/hanrel-floor.conf` | root:root 0644 |
+| `../systemd/nftables-floor.conf` | `/etc/systemd/system/nftables.service.d/hanrel-floor.conf` | root:root 0644 |
 
 What the installer does as root, once: installs the `nftables`,
 `slirp4netns` and `util-linux` (`nsenter`) packages; writes the files above;
@@ -680,7 +715,7 @@ the check like a missing table. It checks this once at startup and refuses to st
 without it, then again before every build and every container start
 (deploys, rollbacks, restoring live deploys after a restart). A missing table
 (a docker restart outside the wrapper, a flush) fails the build or deploy
-with `egress policy is not loaded`, starts nothing, and leaves the live
+with a plain `Deploys are paused` sentence, starts nothing, and leaves the live
 deploy serving. Running containers keep running; `systemctl --user restart
 docker` reloads the table through the wrapper. On a rootful daemon
 (`--allow-rootful`, CI only) and on dev Macs serve does not check it and logs

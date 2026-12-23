@@ -82,6 +82,8 @@ power_cut
 power_on
 booted
 guest back "after a power cut, with ufw and nftables.service enabled"
+guest firewalls
+guest lost
 
 vm 'mv /etc/hanrel/egress.nft /root/ && sync'
 reboot_vm

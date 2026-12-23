@@ -49,7 +49,7 @@ func (d *Deployer) inTurn(ctx context.Context, k groupKey, start func(context.Co
 			return ctx.Err()
 		}
 	}
-	if err := d.egress(ctx); err != nil {
+	if err := d.CheckEgress(ctx); err != nil {
 		return fmt.Errorf("%w: egress: %w", errRefused, err)
 	}
 	if err := d.room(ctx, k); err != nil {
