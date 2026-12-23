@@ -6,12 +6,15 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/blameharry/hanrel/internal/blueprint"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
 func (s *Server) serviceRoutes() {
+	s.route("POST /api/projects/{name}/releases", "deploys:create", s.createRelease)
+	s.route("GET /api/projects/{name}/blueprint", "projects:read", s.exportBlueprint)
 	const base = "/api/projects/{name}/services"
 	s.route("GET "+base, "projects:read", s.listServices)
 	s.route("POST "+base, "projects:update", s.createService)
@@ -53,13 +56,116 @@ func (s *Server) service(w http.ResponseWriter, r *http.Request, tok store.Token
 	return p, svc, true
 }
 
-// editable refuses a change to a service hanrel.yaml declares.
+// editable refuses a change to a service the production branch's hanrel.yaml
+// declares.
 func editable(w http.ResponseWriter, svc store.Service) bool {
 	if svc.ManagedBy != "" {
 		writeErr(w, http.StatusConflict, "this service is declared in hanrel.yaml; change it there")
 		return false
 	}
 	return true
+}
+
+// createRelease applies hanrel.yaml at a ref and deploys every service of the
+// project from it. Applying the file changes services, so it needs
+// projects:update as well.
+func (s *Server) createRelease(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	if lacks(w, tok, "projects:update") {
+		return
+	}
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	var in struct {
+		Ref string `json:"ref"`
+	}
+	if !decode(w, r, &in, true) {
+		return
+	}
+	if in.Ref == "" {
+		in.Ref = p.Branch
+	}
+	if err := validate.Ref(in.Ref); err != nil {
+		writeErr(w, http.StatusBadRequest, "ref: "+err.Error())
+		return
+	}
+	deps, left, ok := s.release(w, r, tok, p, in.Ref)
+	if !ok {
+		return
+	}
+	// left: the file stopped declaring these; they run on and are editable now.
+	writeJSON(w, http.StatusAccepted, map[string]any{"deploys": deps, "left": left})
+}
+
+// release applies hanrel.yaml of ref, if it has one, to p and starts the
+// production deploys. It writes the error response and returns ok false on
+// failure. Neither list is nil.
+func (s *Server) release(w http.ResponseWriter, r *http.Request, tok store.Token, p store.Project, ref string) (deps []store.Deploy, left []string, ok bool) {
+	if err := s.audit(r, tok, "releases:create", p.Name+" ref="+ref); err != nil {
+		internal(w, "audit", err)
+		return nil, nil, false
+	}
+	rel, err := s.d.PrepareRelease(r.Context(), p.ID, ref, "", nil)
+	deps, left = rel.Deploys, rel.Left
+	if err != nil {
+		slog.Error("api", "op", "prepare release", "project", p.Name, "err", err)
+	}
+	for i := range deps { // whatever was prepared runs, even if a later one could not be
+		if deps[i].Status != "failed" && !s.background(deps[i]) {
+			deps[i].Status, deps[i].Error = "failed", "server shutting down"
+			if err := s.st.UpdateDeploy(deps[i]); err != nil {
+				slog.Warn("record deploy refused at shutdown", "deploy", deps[i].ID, "err", err)
+			}
+		}
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return nil, nil, false
+	}
+	if deps == nil {
+		deps = []store.Deploy{}
+	}
+	if left == nil {
+		left = []string{}
+	}
+	return deps, left, true
+}
+
+// exportBlueprint answers the project's services as a hanrel.yaml, with env
+// keys but never a value.
+func (s *Server) exportBlueprint(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	svcs, err := s.st.ListServices(p.ID)
+	if err != nil {
+		internal(w, "list services", err)
+		return
+	}
+	// The placeholder every project starts with is not part of what it runs,
+	// unless there is nothing else to export.
+	if len(svcs) > 1 {
+		if used, err := s.st.EverDeployed(svcs[0].ID); err != nil { // the primary comes first
+			internal(w, "export blueprint", err)
+			return
+		} else if !used {
+			svcs = svcs[1:]
+		}
+	}
+	keys, err := s.st.EnvKeys(p.ID)
+	if err != nil {
+		internal(w, "env keys", err)
+		return
+	}
+	out, err := blueprint.Export(svcs, keys)
+	if err != nil {
+		internal(w, "export blueprint", err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml")
+	_, _ = w.Write(out) // client went away; nothing to do
 }
 
 // auditName names svc in audit targets: the project alone for its primary

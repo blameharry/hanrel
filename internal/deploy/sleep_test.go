@@ -779,3 +779,40 @@ func TestRestoreRacesWake(t *testing.T) {
 		}
 	}
 }
+
+// After a restart a sleeping preview does not wait for its turn behind
+// production, or answer 503 until then: its next request wakes it. One that
+// does not sleep still waits.
+func TestSleepingPreviewWakesBeforeItsTurn(t *testing.T) {
+	for _, sleep := range []string{"", store.SleepOff} {
+		e := setup(t)
+		e.productionSleeps(t, sleep)
+		prod := deployOK(t, e)
+		pv, branch := e.preview(t, "a")
+		for _, id := range e.r.Running() {
+			e.r.Kill(id)
+		}
+		e.d = &Deployer{Store: e.d.Store, Builder: e.b, Runner: e.r, Router: proxy.NewRouter(), Key: e.d.Key, BaseDomain: "example.test", DataDir: e.dataDir}
+		e.calls()
+		previews, err := e.d.RestoreProduction(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := e.calls(); strings.Contains(got, pv.ID) || !strings.Contains(got, prod.ID) {
+			t.Fatalf("sleep %q: restored with production: %q", sleep, got)
+		}
+		code, body := fetch(e.d.Router, branch)
+		if sleep == "" && (code != http.StatusOK || body != containerName(pv)) {
+			t.Fatalf("a sleeping preview answers %d %q before its turn", code, body)
+		}
+		if sleep == store.SleepOff && code != http.StatusServiceUnavailable {
+			t.Fatalf("a preview to be restored answers %d before its turn", code)
+		}
+		if err := previews(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if served(t, e.d.Router, branch) != containerName(pv) || len(e.r.Running()) != 2 {
+			t.Fatalf("sleep %q: after its turn: %d containers", sleep, len(e.r.Running()))
+		}
+	}
+}

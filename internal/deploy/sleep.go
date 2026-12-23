@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -231,15 +232,29 @@ func (d *Deployer) RunSleep() {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				d.SleepTick(ctx, now)
+				d.sleepTick(ctx, now)
 			}
 		}
 	})
 }
 
-// SleepTick pauses the groups idle for pauseAfter at now, and stops those
-// idle for haltAfter.
+// SleepTick is one look for idle groups, as RunSleep makes them, at a time of
+// the caller's choosing, for tests. It first lets the wakes in progress end: a
+// wake holds its group a moment longer than the request it answers.
 func (d *Deployer) SleepTick(ctx context.Context, now time.Time) {
+	d.mu.Lock()
+	groups := slices.Collect(maps.Values(d.groups))
+	d.mu.Unlock()
+	for _, g := range groups {
+		g.mu.Lock()
+		g.mu.Unlock() //nolint:staticcheck // only waiting for whoever held it
+	}
+	d.sleepTick(ctx, now)
+}
+
+// sleepTick pauses the groups idle for pauseAfter at now, and stops those
+// idle for haltAfter.
+func (d *Deployer) sleepTick(ctx context.Context, now time.Time) {
 	live, err := d.Store.ListLiveDeploys()
 	if err != nil {
 		slog.Error("sleep", "err", err)

@@ -100,7 +100,7 @@ func (c *Controller) members(p store.Project, pv store.Preview, stack []store.De
 	var out []member
 	for _, d := range stack {
 		m := member{name: d.ServiceID, dep: d}
-		if svc, err := c.Store.GetService(p.ID, d.ServiceID); err == nil { // else deleted meanwhile
+		if svc, err := c.Store.DeployService(d); err == nil { // else deleted meanwhile
 			m.name = svc.Name
 			if store.Public(svc.Type) {
 				if l, err := deploy.BranchLabel(p, svc, pv); err == nil {
@@ -124,6 +124,9 @@ func (c *Controller) checkRun(p store.Project, pv store.Preview, stack []store.D
 	var parts []string
 	if stackStatus(stack) == "live" {
 		cr.Conclusion, cr.DetailsURL, cr.Title = "success", c.url(pv.Label), "Preview ready"
+		if i := slices.IndexFunc(ms, func(m member) bool { return m.branch != "" }); i >= 0 && !slices.ContainsFunc(ms, func(m member) bool { return m.branch == cr.DetailsURL }) {
+			cr.DetailsURL = ms[i].branch // the branch's file has no main service
+		}
 		for _, m := range ms {
 			part := "Branch URL: " + m.branch + "\n\nThis push: " + m.push + "\n"
 			if m.branch == "" {

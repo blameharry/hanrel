@@ -175,8 +175,8 @@ func TestPreviewPruneKeepsThree(t *testing.T) {
 }
 
 type parallelBuilder struct {
+	Builder
 	prodStarted, release chan struct{}
-	inner                Builder
 }
 
 func (b *parallelBuilder) Build(ctx context.Context, r build.Request) (build.Result, error) {
@@ -188,12 +188,12 @@ func (b *parallelBuilder) Build(ctx context.Context, r build.Request) (build.Res
 			return build.Result{}, ctx.Err()
 		}
 	}
-	return b.inner.Build(ctx, r)
+	return b.Builder.Build(ctx, r)
 }
 
 func TestPreviewAndProductionParallel(t *testing.T) {
 	e := setup(t)
-	pb := &parallelBuilder{prodStarted: make(chan struct{}), release: make(chan struct{}), inner: e.b}
+	pb := &parallelBuilder{Builder: e.b, prodStarted: make(chan struct{}), release: make(chan struct{})}
 	e.d.Builder = pb
 	done := make(chan error, 1)
 	go func() {
@@ -504,7 +504,7 @@ func TestStopRacingPush(t *testing.T) {
 
 // prepareOne is PreparePreview of a project with one service.
 func prepareOne(d *Deployer, projectID string, pd PreviewDeploy) (store.Deploy, error) {
-	deps, err := d.PreparePreview(projectID, pd)
+	deps, err := d.PreparePreview(context.Background(), projectID, pd)
 	if err != nil {
 		return store.Deploy{}, err
 	}
