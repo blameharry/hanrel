@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	keepRuns          = 100 // per service, with their logs
+	keepRuns          = 100 // per service in production, and again in all its previews, with their logs
 	defaultRunTimeout = time.Hour
 	maxRunLog         = 10 << 20 // bytes of one run's output that are kept
 	maxJobs           = 5        // production cron runs at a time on the box; the rest wait their turn
@@ -82,6 +82,7 @@ func (d *Deployer) PrepareRun(svc store.Service, trigger string) (store.Run, err
 	return d.prepareRun(dep, trigger)
 }
 
+// runKey is slot.lockKey from the IDs alone.
 func runKey(serviceID, previewID string) string { return serviceID + "/" + previewID }
 
 func (d *Deployer) prepareRun(dep store.Deploy, trigger string) (store.Run, error) {
@@ -172,7 +173,11 @@ func (d *Deployer) ExecuteRun(ctx context.Context, run store.Run) store.Run {
 		run.Status, run.Error = store.RunFailed, fmt.Sprintf("exit code %d", exit)
 	}
 	run = d.finishRun(run)
-	d.pruneRuns(run.ServiceID)
+	environment := store.EnvProduction
+	if run.PreviewID != "" {
+		environment = store.EnvPreview
+	}
+	d.pruneRuns(run.ServiceID, environment)
 	return run
 }
 
@@ -222,9 +227,9 @@ func (d *Deployer) runJob(ctx context.Context, run store.Run) (exit int, ran boo
 }
 
 // pruneRuns drops the runs of a service beyond the newest keepRuns, with
-// their logs.
-func (d *Deployer) pruneRuns(serviceID string) {
-	runs, err := d.Store.ListRuns(serviceID, -1)
+// their logs, in production or in its previews: neither pushes out the other's.
+func (d *Deployer) pruneRuns(serviceID, environment string) {
+	runs, err := d.Store.ListRuns(serviceID, environment, -1)
 	if err != nil {
 		slog.Warn("prune cron runs", "service", serviceID, "err", err)
 		return
@@ -257,27 +262,31 @@ func (d *Deployer) stopRun(key string) {
 	}
 }
 
-// restoreRuns fails the runs a restart cut off and stops their containers.
+// failInterruptedRuns records the runs a restart cut off as failed and returns
+// them, for stopInterruptedRun.
 // ponytail: a run does not survive a hanrel restart; adopting the running
 // container would, if long jobs and upgrades ever collide in practice.
-func (d *Deployer) restoreRuns(ctx context.Context) error {
+func (d *Deployer) failInterruptedRuns() ([]store.Run, error) {
 	runs, err := d.Store.RunningRuns()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var errs []error
 	for _, r := range runs {
-		p, err := d.Store.ProjectByID(r.ProjectID)
-		if err == nil {
-			err = d.Runner.Stop(ctx, runContainer(p, r))
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("stop interrupted run %s: %w", r.ID, err))
-		}
 		r.Status, r.Error = store.RunFailed, "interrupted by restart"
 		d.finishRun(r)
 	}
-	return errors.Join(errs...)
+	return runs, nil
+}
+
+func (d *Deployer) stopInterruptedRun(ctx context.Context, r store.Run) error {
+	p, err := d.Store.ProjectByID(r.ProjectID)
+	if err == nil {
+		err = d.Runner.Stop(ctx, runContainer(p, r))
+	}
+	if err != nil {
+		return fmt.Errorf("stop interrupted run %s: %w", r.ID, err)
+	}
+	return nil
 }
 
 // RunCron starts every due cron service each minute until ctx ends, then

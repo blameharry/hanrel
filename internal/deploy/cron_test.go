@@ -25,7 +25,7 @@ func (e env) cron(t *testing.T, c store.ServiceConfig) store.Service {
 
 func (e env) runs(t *testing.T, svc store.Service) []store.Run {
 	t.Helper()
-	rs, err := e.d.Store.ListRuns(svc.ID, -1)
+	rs, err := e.d.Store.ListRuns(svc.ID, "", -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,4 +282,40 @@ func TestPreviewCronNeverBlocksProduction(t *testing.T) {
 	waitUntil(t, "production's run", func() bool {
 		return slices.ContainsFunc(e.r.Jobs(), func(s runtime.RunSpec) bool { return s.Network == Network(e.p) })
 	})
+}
+
+// Runs in previews never push production's history out, nor the reverse.
+func TestRunRetentionPerEnvironment(t *testing.T) {
+	e := setup(t)
+	svc := e.cron(t, store.ServiceConfig{Previews: true})
+	run := func(dep store.Deploy) store.Run {
+		t.Helper()
+		r, err := e.d.prepareRun(dep, "schedule")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.d.ExecuteRun(context.Background(), r)
+	}
+	live, err := e.d.Store.LiveDeploy(svc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prod := run(live)
+	var pv store.Deploy
+	for _, d := range e.previewStack(t, "feat", "a") {
+		if d.ServiceID == svc.ID {
+			pv = d
+		}
+	}
+	for range keepRuns + 3 {
+		run(pv)
+	}
+	for environment, want := range map[string]int{store.EnvProduction: 1, store.EnvPreview: keepRuns, "": keepRuns + 1} {
+		if rs, err := e.d.Store.ListRuns(svc.ID, environment, -1); err != nil || len(rs) != want {
+			t.Fatalf("%q: %d runs, want %d (%v)", environment, len(rs), want, err)
+		}
+	}
+	if _, err := os.Stat(RunLogPath(e.dataDir, prod.ID)); err != nil {
+		t.Fatalf("production's log: %v", err)
+	}
 }
