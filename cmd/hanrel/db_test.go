@@ -35,6 +35,7 @@ func TestDatabaseCommands(t *testing.T) {
 		"db backups shop":                                                                 "GET " + p + "/backups",
 		"db backups shop main":                                                            "GET " + p + "/databases/main/backups",
 		"db restore shop main bk_1 --confirm main":                                        `POST ` + p + `/databases/main/restore {"backup":"bk_1","confirm":"main"}`,
+		"db restores shop main":                                                           "GET " + p + "/databases/main/restores",
 		"db delete-backup shop bk_1":                                                      "DELETE " + p + "/backups/bk_1",
 		"db bucket shop":                                                                  "GET " + p + "/backup-target",
 		"db bucket shop --remove":                                                         "DELETE " + p + "/backup-target",

@@ -6,12 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
 	"slices"
 
 	"github.com/blameharry/hanrel/internal/deploy"
-	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -129,7 +127,7 @@ func (m *Manager) makePreview(ctx context.Context, db store.Database, pd store.P
 		return err
 	}
 	id := pd.PreviewID
-	if err := m.Runner.Exec(ctx, Container(db.ID), psql(`DROP DATABASE IF EXISTS `+id+` WITH (FORCE);
+	if err := m.exec(ctx, Container(db.ID), psql(`DROP DATABASE IF EXISTS `+id+` WITH (FORCE);
 DROP ROLE IF EXISTS `+id+`;
 CREATE ROLE `+id+` LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 20 PASSWORD `+pw+`;
 CREATE DATABASE `+id+` OWNER `+id+`;
@@ -147,21 +145,26 @@ REVOKE ALL ON DATABASE `+id+` FROM PUBLIC;
 			return fmt.Errorf("copy production's data: %w", err)
 		}
 		defer done()
-		if err := m.Runner.Exec(ctx, Container(db.ID), restoreCommand(id, id, f)); err != nil {
+		err = m.room(4 * b.Size)
+		if err == nil {
+			err = m.loadDump(ctx, Container(db.ID), id, id, f)
+		}
+		if err != nil {
 			return fmt.Errorf("copy production's data: %w", err)
 		}
 	}
 	return m.Store.SetPreviewDatabaseReady(pd, true)
 }
 
-// newest is the latest good backup of db.
+// newest is the latest good backup of db, but not one a restore took of the
+// data it replaced.
 func (m *Manager) newest(db store.Database) (store.Backup, error) {
 	all, err := m.Store.ListBackups(db.ProjectID, db.ID)
 	if err != nil {
 		return store.Backup{}, err
 	}
 	for _, b := range all {
-		if b.Status == store.BackupDone {
+		if b.Status == store.BackupDone && b.Kind != store.BackupRestore {
 			return b, nil
 		}
 	}
@@ -213,7 +216,7 @@ func (m *Manager) dropPreview(ctx context.Context, pd store.PreviewDatabase) err
 	if !slices.ContainsFunc(all, func(x store.PreviewDatabase) bool { return x.PreviewID == pd.PreviewID }) {
 		return nil // dropped meanwhile, or its server was deleted
 	}
-	if err := m.Runner.Exec(ctx, Container(pd.DatabaseID), psql(`DROP DATABASE IF EXISTS `+pd.PreviewID+` WITH (FORCE);
+	if err := m.exec(ctx, Container(pd.DatabaseID), psql(`DROP DATABASE IF EXISTS `+pd.PreviewID+` WITH (FORCE);
 DROP ROLE IF EXISTS `+pd.PreviewID+`;
 `)); err != nil {
 		return err
@@ -247,13 +250,4 @@ func (m *Manager) reconnect(ctx context.Context, db store.Database) error {
 		}
 	}
 	return nil
-}
-
-// restoreCommand loads a dump into database as role, never as the superuser: a
-// dump runs the app's own functions while it loads. All of it, or nothing.
-func restoreCommand(role, database string, dump io.Reader) runtime.ExecSpec {
-	return runtime.ExecSpec{
-		Cmd:   []string{"pg_restore", "-w", "-U", role, "-d", database, "--no-owner", "--no-acl", "--exit-on-error", "--single-transaction"},
-		Stdin: dump,
-	}
 }

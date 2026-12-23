@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS services (
   host       TEXT NOT NULL DEFAULT '',  -- first label of the public host; '' is not public
   is_primary INTEGER NOT NULL DEFAULT 0,
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.ServiceConfig
-  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' (declared in hanrel.yaml, read only in the API) or 'preview' (only a branch declares it)
+  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' (declared in the production branch's hanrel.yaml) makes it read only in the API
+  left_commit TEXT NOT NULL DEFAULT '',  -- the commit whose hanrel.yaml no longer declares it; that commit never redeploys it
   deleting   INTEGER NOT NULL DEFAULT 0, -- being deleted: hidden, but still holding its name and host
   created_at INTEGER NOT NULL,
   UNIQUE (project_id, name)
@@ -79,7 +80,8 @@ CREATE TABLE IF NOT EXISTS deploys (
   created_at   INTEGER NOT NULL,
   preview_id   TEXT NOT NULL DEFAULT '', -- '' is production; migrate adds it to older databases
   service_id   TEXT NOT NULL DEFAULT '', -- kept after its service is deleted
-  config       TEXT NOT NULL DEFAULT '{}' -- the service's config when the deploy was made
+  config       TEXT NOT NULL DEFAULT '{}', -- the service's config when the deploy was made
+  plain_env    TEXT NOT NULL DEFAULT '[]' -- JSON list of the env keys whose value is hanrel.yaml's, so not a secret
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);
@@ -107,7 +109,32 @@ CREATE TABLE IF NOT EXISTS env (
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
-  managed     INTEGER NOT NULL DEFAULT 0, -- the value is hanrel.yaml's, read only in the API
+  generated   INTEGER NOT NULL DEFAULT 0, -- hanrel made the value up (generate: true) and nobody replaced it
+  PRIMARY KEY (service_id, environment, key)
+);
+
+-- Services only a branch's hanrel.yaml declares, each in that branch's preview
+-- alone. They are never read for production: no name, type, host, env or
+-- limit of theirs can get in its way. IDs share the form of services' IDs.
+CREATE TABLE IF NOT EXISTS preview_services (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  preview_id TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  type       TEXT NOT NULL CHECK (type IN ('web', 'private', 'worker', 'cron', 'static')),
+  is_primary INTEGER NOT NULL DEFAULT 0, -- serves the preview's own host
+  created_at INTEGER NOT NULL,
+  UNIQUE (preview_id, name)
+);
+
+-- The values the production branch's hanrel.yaml sets. They never touch env: a
+-- key someone set there is refused in the file, and a generated value is only
+-- covered while the file sets the key.
+CREATE TABLE IF NOT EXISTS blueprint_env (
+  service_id  TEXT NOT NULL REFERENCES services(id),
+  environment TEXT NOT NULL CHECK (environment IN ('production', 'preview')),
+  key         TEXT NOT NULL,
+  sealed      BLOB NOT NULL,
   PRIMARY KEY (service_id, environment, key)
 );
 
@@ -122,11 +149,11 @@ CREATE TABLE IF NOT EXISTS databases (
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.DatabaseConfig
   password   BLOB NOT NULL,              -- sealed
   volume     TEXT NOT NULL,              -- the Docker volume that holds the data now
+  initialized INTEGER NOT NULL DEFAULT 0, -- it has answered once: from then on a missing volume is lost data
   status     TEXT NOT NULL CHECK (status IN ('creating', 'available', 'restoring', 'failed', 'deleting')),
   error      TEXT NOT NULL DEFAULT '',
   managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
   created_at INTEGER NOT NULL,
-  restore_from TEXT NOT NULL DEFAULT '', -- the backup a new database is still to be filled from
   skip_final   INTEGER NOT NULL DEFAULT 0, -- deleting: take no final backup
   UNIQUE (project_id, name)
 );
@@ -170,6 +197,22 @@ CREATE TABLE IF NOT EXISTS preview_seeds (
   service_id TEXT NOT NULL,
   PRIMARY KEY (preview_id, service_id)
 );
+
+-- Requests to put a backup into a database, each consumed once.
+CREATE TABLE IF NOT EXISTS restores (
+  id          TEXT PRIMARY KEY,
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  database_id TEXT NOT NULL,
+  backup_id   TEXT NOT NULL,
+  status      TEXT NOT NULL CHECK (status IN ('pending', 'running', 'switched', 'done', 'failed')),
+  error       TEXT NOT NULL DEFAULT '',
+  fresh       INTEGER NOT NULL DEFAULT 0,  -- into the database created for it
+  tries       INTEGER NOT NULL DEFAULT 0,
+  old_volume  TEXT NOT NULL DEFAULT '',    -- where the data was before the switch
+  created_at  INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS restores_database ON restores(database_id, created_at);
 
 -- The bucket a project's backups are copied to. secret is sealed.
 CREATE TABLE IF NOT EXISTS backup_targets (

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -637,5 +638,61 @@ func TestForkPreviewOwnNetwork(t *testing.T) {
 	}
 	if err := e.d.TeardownPreview(context.Background(), dep.PreviewID); err != nil || slices.Contains(e.r.Networks(), fork) || !slices.Contains(e.r.Networks(), specs[0].Network) {
 		t.Fatalf("networks after the fork's teardown: %v %v", e.r.Networks(), err)
+	}
+}
+
+// Every service of a fork's push builds in one throwaway builder, and the next
+// push gets another.
+func TestForkPreviewOneBuilder(t *testing.T) {
+	e := setup(t)
+	for i := range 9 {
+		e.typed(t, "job"+string(rune('a'+i)), store.TypeWorker, store.ServiceConfig{})
+	}
+	builders := map[string]int{}
+	for _, commit := range []string{"a", "b"} {
+		deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "x", PR: 7, Fork: true}, SHA: strings.Repeat(commit, 40), FetchRef: "refs/pull/7/head"})
+		if err != nil || len(deps) != 10 {
+			t.Fatalf("%d deploys, %v", len(deps), err)
+		}
+		for _, dep := range deps {
+			if _, err := e.d.Execute(context.Background(), dep); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, r := range e.b.Requests() {
+		name, err := r.Scope.Name()
+		if err != nil || r.Scope.Kind != build.ScopeFork {
+			t.Fatalf("scope %+v: %v", r.Scope, err)
+		}
+		builders[name]++
+	}
+	if len(builders) != 2 {
+		t.Fatalf("builders = %v, want one per push", builders)
+	}
+}
+
+// The preview hosts of a deleted service are free again, for a project that
+// takes its name.
+func TestDeleteServiceFreesPreviewHosts(t *testing.T) {
+	e := setup(t)
+	docs := e.service(t, "docs", store.ServiceConfig{})
+	e.previewStack(t, "feat", "a")
+	if err := e.d.DeleteService(context.Background(), docs, false); err != nil {
+		t.Fatal(err)
+	}
+	other, err := e.d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "app-docs", RepoURL: "https://example.com/b.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep, err := prepareOne(e.d, other.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("b", 40)})
+	if err != nil {
+		t.Fatalf("the new owner's preview: %v", err)
+	}
+	if _, err := e.d.Execute(context.Background(), dep); err != nil {
+		t.Fatal(err)
+	}
+	if served(t, e.d.Router, "app-git-feat.example.test") == "" {
+		t.Fatal("the primary's preview host went too")
 	}
 }

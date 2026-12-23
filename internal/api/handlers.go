@@ -245,7 +245,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, tok store.Token, 
 
 func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, svc, ok := s.service(w, r, tok)
-	if !ok || !inProduction(w, svc) {
+	if !ok {
 		return
 	}
 	var in struct {

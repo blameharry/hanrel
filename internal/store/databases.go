@@ -26,6 +26,12 @@ const (
 	DBDeleting  = "deleting" // a restart resumes it
 )
 
+// maxDatabases caps the servers of one project: each holds memory all the time.
+const maxDatabases = 10
+
+// ErrTooMany means the project has as many databases as it may.
+var ErrTooMany = fmt.Errorf("a project may have at most %d databases", maxDatabases)
+
 // ErrDeleting means the database is being deleted.
 var ErrDeleting = errors.New("the database is being deleted")
 
@@ -44,10 +50,14 @@ type Database struct {
 	Error     string         `json:"error"`
 	ManagedBy string         `json:"managedBy"` // "blueprint": read only in the API
 	CreatedAt time.Time      `json:"createdAt"`
-	// RestoreFrom is the backup a new database is still to be filled from.
-	RestoreFrom string `json:"restoreFrom"`
+	// RestoreFrom, given to CreateDatabase only, is the backup to fill a new
+	// database from.
+	RestoreFrom string `json:"-"`
 	// SkipFinal deletes it without a final backup.
 	SkipFinal bool `json:"-"`
+	// Initialized is set once it has answered for the first time. Before that
+	// its volume holds nothing; after, a missing volume is lost data.
+	Initialized bool `json:"-"`
 }
 
 // DatabaseConfig holds a database's limits and how many scheduled backups to
@@ -126,13 +136,13 @@ func (s *Store) write(by Token, projectID string, f func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
-const databaseCols = `d.id, d.project_id, d.name, d.engine, d.version, d.config, d.password, d.volume, d.status, d.error, d.managed_by, d.created_at, d.restore_from, d.skip_final`
+const databaseCols = `d.id, d.project_id, d.name, d.engine, d.version, d.config, d.password, d.volume, d.status, d.error, d.managed_by, d.created_at, d.initialized, d.skip_final`
 
 func scanDatabase(row interface{ Scan(...any) error }, more ...any) (Database, error) {
 	var d Database
 	var cfg string
 	var at int64
-	err := row.Scan(append([]any{&d.ID, &d.ProjectID, &d.Name, &d.Engine, &d.Version, &cfg, &d.Password, &d.Volume, &d.Status, &d.Error, &d.ManagedBy, &at, &d.RestoreFrom, &d.SkipFinal}, more...)...)
+	err := row.Scan(append([]any{&d.ID, &d.ProjectID, &d.Name, &d.Engine, &d.Version, &cfg, &d.Password, &d.Volume, &d.Status, &d.Error, &d.ManagedBy, &at, &d.Initialized, &d.SkipFinal}, more...)...)
 	if err != nil {
 		return d, notFound(err)
 	}
@@ -154,8 +164,9 @@ func nameTaken(q querier, projectID, name string) (bool, error) {
 
 // CreateDatabase records a database in status creating and links its URL to
 // each of services (IDs) under DefaultLinkKey, except where that key is linked
-// already. The caller has checked engine and version. A name a service or
-// database of the project has is ErrExists.
+// already: ServiceLinks tells. The caller has checked engine and version. A
+// name a service or database of the project has is ErrExists; one database
+// over the cap is ErrTooMany.
 func (s *Store) CreateDatabase(by Token, d Database, services []string) (Database, error) {
 	if err := validate.ServiceName(d.Name); err != nil {
 		return Database{}, err
@@ -175,17 +186,20 @@ func (s *Store) CreateDatabase(by Token, d Database, services []string) (Databas
 		} else if taken {
 			return ErrExists
 		}
-		if d.RestoreFrom != "" { // it could have been deleted since the caller read it
-			var ok bool
-			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM backups WHERE id = ? AND project_id = ? AND status = 'done')`, d.RestoreFrom, d.ProjectID).Scan(&ok); err != nil {
-				return err
-			} else if !ok {
-				return ErrNotFound
-			}
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM databases WHERE project_id = ?`, d.ProjectID).Scan(&n); err != nil {
+			return err
+		} else if n >= maxDatabases {
+			return ErrTooMany
 		}
-		if _, err := tx.Exec(`INSERT INTO databases (id, project_id, name, engine, version, config, password, volume, status, managed_by, created_at, restore_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			d.ID, d.ProjectID, d.Name, d.Engine, d.Version, string(cfg), d.Password, d.Volume, d.Status, d.ManagedBy, d.CreatedAt.UnixNano(), d.RestoreFrom); err != nil {
+		if _, err := tx.Exec(`INSERT INTO databases (id, project_id, name, engine, version, config, password, volume, status, managed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			d.ID, d.ProjectID, d.Name, d.Engine, d.Version, string(cfg), d.Password, d.Volume, d.Status, d.ManagedBy, d.CreatedAt.UnixNano()); err != nil {
 			return fmt.Errorf("create database: %w", err)
+		}
+		if d.RestoreFrom != "" {
+			if _, err := insertRestore(tx, d, d.RestoreFrom, true); err != nil {
+				return err
+			}
 		}
 		for _, id := range services {
 			if err := inProject(tx, d.ProjectID, id); err != nil {
@@ -261,6 +275,37 @@ func (s *Store) SetDatabaseStatus(id, status, errText string) error {
 	return err
 }
 
+// SetDatabaseVolume switches a database to the volume that holds its data.
+func (s *Store) SetDatabaseVolume(id, volume string) error {
+	return mustAffect(s.db.Exec(`UPDATE databases SET volume = ? WHERE id = ?`, volume, id))
+}
+
+// StartOver gives a database whose volume is lost a new, empty one, for a
+// restore to fill.
+func (s *Store) StartOver(id, volume string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if err := mustAffect(tx.Exec(`UPDATE databases SET volume = ?, initialized = 0 WHERE id = ?`, volume, id)); err != nil {
+		return err
+	}
+	// The previews' databases were in the lost volume: make and seed them again.
+	if _, err := tx.Exec(`DELETE FROM preview_seeds WHERE preview_id IN (SELECT preview_id FROM preview_databases WHERE database_id = ?)`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE preview_databases SET ready = 0 WHERE database_id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetDatabaseInitialized records that a database has answered once.
+func (s *Store) SetDatabaseInitialized(id string) error {
+	return mustAffect(s.db.Exec(`UPDATE databases SET initialized = 1 WHERE id = ?`, id))
+}
+
 // BeginDeleteDatabase marks a database deleting and drops its links, so no
 // later deploy gets its credentials. From here on it only goes away, after a
 // final backup unless skipFinal. It may be called again to change skipFinal.
@@ -282,6 +327,9 @@ func (s *Store) DeleteDatabase(id string) error {
 	}
 	defer func() { _ = tx.Rollback() }()                                                          // no-op after Commit
 	if _, err := tx.Exec(`DELETE FROM preview_databases WHERE database_id = ?`, id); err != nil { // gone with the server's volume
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE restores SET status = 'failed', error = 'the database was deleted', finished_at = ? WHERE database_id = ? AND status IN ('pending', 'running', 'switched')`, now(), id); err != nil {
 		return err
 	}
 	if err := mustAffect(tx.Exec(`DELETE FROM databases WHERE id = ? AND status = 'deleting'`, id)); err != nil {

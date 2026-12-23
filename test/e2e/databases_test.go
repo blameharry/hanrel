@@ -40,8 +40,11 @@ func TestDatabases(t *testing.T) {
 	t.Cleanup(func() { removeDatabases(t, dir) }) // before the network goes
 	t.Cleanup(func() { _ = stopServe() })
 	base := "/api/projects/" + project + "/databases"
+	var ids []string
 	for name, engine := range map[string]string{"main": store.Postgres, "cache": store.Redis} {
-		h.call(t, "POST", base, map[string]any{"name": name, "engine": engine, "config": map[string]any{"memoryMB": 256}}, nil)
+		var db store.Database
+		h.call(t, "POST", base, map[string]any{"name": name, "engine": engine, "config": map[string]any{"memoryMB": 256}}, &db)
+		ids = append(ids, db.ID)
 	}
 	for _, name := range []string{"main", "cache"} {
 		h.available(t, base+"/"+name)
@@ -120,8 +123,10 @@ func TestDatabases(t *testing.T) {
 			t.Fatalf("still there: %+v", left)
 		}
 	}
-	if left := dockerOut(t, "volume", "ls", "-q", "--filter", "name=hanrel-db_"); left != "" {
-		t.Fatalf("volumes left behind: %s", left)
+	for _, id := range ids {
+		if left := dockerOut(t, "volume", "ls", "-q", "--filter", "name="+id); left != "" {
+			t.Errorf("volumes left behind: %s", left)
+		}
 	}
 }
 

@@ -76,7 +76,7 @@ func (c Conn) Property(name string) (string, error) {
 
 // addLinks puts the env vars of a service's database links into env, sealed.
 // A key env has already keeps its value: setting it by hand overrides a link.
-func (d *Deployer) addLinks(serviceID string, env map[string][]byte) error {
+func (d *Deployer) addLinks(serviceID string, env map[string][]byte) (public []string, err error) {
 	return d.link(serviceID, env, func(db store.Database) (Conn, bool, error) {
 		c, err := ProductionConn(d.Key, db)
 		return c, true, err
@@ -101,9 +101,9 @@ type PreviewData interface {
 // addPreviewLinks is addLinks for a preview: each link leads to the preview's
 // own database, never to production's. Redis links are left out.
 // ponytail: previews get no Redis yet.
-func (d *Deployer) addPreviewLinks(s slot, env map[string][]byte) error {
+func (d *Deployer) addPreviewLinks(s slot, env map[string][]byte) (public []string, err error) {
 	if d.Data == nil {
-		return nil
+		return nil, nil
 	}
 	return d.link(s.svc.ID, env, func(db store.Database) (Conn, bool, error) {
 		if db.Engine != store.Postgres {
@@ -189,11 +189,13 @@ func (d *Deployer) previewData(ctx context.Context, s slot, dep store.Deploy, va
 }
 
 // link sets the env var of each of a service's links to its property of what
-// conn returns, sealed, unless env has the key or conn says to skip it.
-func (d *Deployer) link(serviceID string, env map[string][]byte, conn func(store.Database) (Conn, bool, error)) error {
+// conn returns, sealed, unless env has the key or conn says to skip it. public
+// are the keys it set that hold no secret but a host, port, user or database
+// name: redacting those would blank out words like "main" all over the logs.
+func (d *Deployer) link(serviceID string, env map[string][]byte, conn func(store.Database) (Conn, bool, error)) (public []string, err error) {
 	links, err := d.Store.ServiceLinks(serviceID)
 	if err != nil {
-		return fmt.Errorf("read database links: %w", err)
+		return nil, fmt.Errorf("read database links: %w", err)
 	}
 	for _, l := range links {
 		if _, ok := env[l.Key]; ok {
@@ -201,20 +203,23 @@ func (d *Deployer) link(serviceID string, env map[string][]byte, conn func(store
 		}
 		c, ok, err := conn(l.Database)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !ok {
 			continue
 		}
 		v, err := c.Property(l.Property)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if env[l.Key], err = secrets.Seal(d.Key, []byte(v)); err != nil {
-			return err
+			return nil, err
+		}
+		if l.Property != "url" && l.Property != "password" {
+			public = append(public, l.Key)
 		}
 	}
-	return nil
+	return public, nil
 }
 
 // urlPassword is the password inside a connection string, "" if v is not one.

@@ -143,38 +143,16 @@ func (s *Store) DeleteBackup(id string) error {
 }
 
 // AuthorizeBackup rechecks, in one transaction, that by may still act on b
-// and that b is not running or being restored into a new database.
+// and that b is not running or waiting to be restored.
 func (s *Store) AuthorizeBackup(by Token, b Backup) error {
 	return s.write(by, b.ProjectID, func(tx *sql.Tx) error {
 		var free bool
-		err := tx.QueryRow(`SELECT status != 'running' AND NOT EXISTS (SELECT 1 FROM databases WHERE restore_from = backups.id) FROM backups WHERE id = ? AND project_id = ?`, b.ID, b.ProjectID).Scan(&free)
+		err := tx.QueryRow(`SELECT status != 'running' AND NOT EXISTS (SELECT 1 FROM restores WHERE backup_id = backups.id AND restores.status IN ('pending', 'running')) FROM backups WHERE id = ? AND project_id = ?`, b.ID, b.ProjectID).Scan(&free)
 		if err == nil && !free {
 			return ErrBusy
 		}
 		return notFound(err)
 	})
-}
-
-// BeginRestore marks an available or failed database restoring, else ErrBusy.
-func (s *Store) BeginRestore(by Token, d Database) error {
-	return s.write(by, d.ProjectID, func(tx *sql.Tx) error {
-		err := mustAffect(tx.Exec(`UPDATE databases SET status = 'restoring', error = '' WHERE id = ? AND project_id = ? AND status IN ('available', 'failed')`, d.ID, d.ProjectID))
-		if errors.Is(err, ErrNotFound) {
-			return ErrBusy
-		}
-		return err
-	})
-}
-
-// SetDatabaseVolume switches a database to the volume that holds its data.
-func (s *Store) SetDatabaseVolume(id, volume string) error {
-	return mustAffect(s.db.Exec(`UPDATE databases SET volume = ? WHERE id = ?`, volume, id))
-}
-
-// ClearRestoreFrom records that a new database has the contents of the backup
-// it was created from.
-func (s *Store) ClearRestoreFrom(id string) error {
-	return mustAffect(s.db.Exec(`UPDATE databases SET restore_from = '' WHERE id = ?`, id))
 }
 
 // BackupTarget is the bucket a project's backups are copied to. Secret is

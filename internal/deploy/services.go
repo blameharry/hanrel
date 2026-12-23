@@ -84,6 +84,15 @@ func (d *Deployer) deleteSlot(ctx context.Context, s slot) error {
 	if errs := d.clean(ctx, s, deps, true, false); len(errs) > 0 {
 		return errors.Join(errs...)
 	}
+	if s.pv.ID != "" && store.Public(s.svc.Type) {
+		l, err := BranchLabel(s.p, s.svc, s.pv)
+		if err == nil {
+			err = d.Store.DropServiceRoutes(s.svc.ID, s.pv.ID, l)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	return d.Runner.RemoveVolume(ctx, s.disk())
 }
 

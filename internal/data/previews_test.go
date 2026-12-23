@@ -54,7 +54,7 @@ func TestPreviewDatabase(t *testing.T) {
 		t.Fatal("an ID that is not one reached SQL")
 	}
 	copyData(true)
-	if _, err := ensure(fork, "netf"); err != nil || len(f.r.Execs("pg_restore")) != 0 {
+	if _, err := ensure(fork, "netf"); err != nil || len(f.r.Execs("--single-transaction")) != 0 {
 		t.Fatalf("a fork gets an empty database, never production's data: %v", err)
 	}
 	if _, err := ensure(a, "net"); err == nil || !strings.Contains(err.Error(), "no backup") {
@@ -69,10 +69,10 @@ func TestPreviewDatabase(t *testing.T) {
 	if err != nil || c.User != a.ID || c.Database != a.ID || c.Host != "main" || f.r.Connected(Container(db.ID), "net") != "main" {
 		t.Fatalf("%+v %v", c, err)
 	}
-	if again, err := ensure(a, "net"); err != nil || again != c || len(f.r.Execs("pg_restore")) != 1 {
+	if again, err := ensure(a, "net"); err != nil || again != c || len(f.r.Execs("--single-transaction")) != 1 {
 		t.Fatalf("second time: %v", err)
 	}
-	if e := f.r.Execs("pg_restore"); len(e) != 1 || !strings.Contains(strings.Join(e[0].Cmd, " "), "-U "+a.ID+" -d "+a.ID+" ") {
+	if e := f.r.Execs("--single-transaction"); len(e) != 1 || !strings.Contains(strings.Join(e[0].Cmd, " "), " sh "+a.ID+" "+a.ID) {
 		t.Fatalf("copied with %+v", e)
 	}
 	for _, e := range f.r.Execs("") {
