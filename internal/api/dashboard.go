@@ -57,8 +57,8 @@ type deployView struct {
 	store.Deploy
 	URL         string `json:"url"`
 	CanRollback bool   `json:"canRollback"`
-	// Sleep is "asleep", "waking" or "failed" (asleep, and the last wake did
-	// not work); "" is awake.
+	// Sleep is "asleep", "waking", "failed" (asleep, and the last wake did not
+	// work) or "parked" (stopped to free memory); "" is awake.
 	Sleep string `json:"sleep,omitempty"`
 	// Served: a newer push replaced this preview deploy, and its URL still
 	// serves it.

@@ -5,12 +5,12 @@ import axe from 'axe-core'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { App } from './app.tsx'
 import { makeClient } from './queries.ts'
-import type { Database, Deploy, ServiceConfig } from './types.ts'
+import type { Backup, Database, Deploy, ServiceConfig } from './types.ts'
 import { useNow } from './ui.tsx'
 
 const user = { id: 'u_1', email: 'olive@acme.dev', name: 'Olive', totp: false, githubLogin: '' }
 const me = { user, teams: [{ id: 'default', name: 'Acme', role: 'owner' }] }
-const config: ServiceConfig = { port: 3000, healthPath: '', command: [], cpuMillis: 0, memoryMB: 0, pids: 0, rootDir: '', dockerfile: '', drainSeconds: 0, diskPath: '', schedule: '', timeoutSeconds: 0, publishPath: '', previews: false, sleep: '' }
+const config: ServiceConfig = { port: 3000, healthPath: '', command: [], cpuMillis: 0, memoryMB: 0, pids: 0, rootDir: '', dockerfile: '', drainSeconds: 0, diskPath: '', schedule: '', timeoutSeconds: 0, publishPath: '', previews: false, sleep: '', previewSeed: [] }
 const deploy = (id: string, o: Partial<Deploy>): Deploy => ({ id, projectId: 'p', serviceId: 's', ref: 'main', commit: `${id}aaaaaaaaaa`, status: 'superseded', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: '2026-12-23T10:00:12Z', finishedAt: '2026-12-23T10:00:14Z', previewId: '', url: 'https://web.acme.dev', canRollback: true, config, ...o })
 const live = deploy('d1', { status: 'live', canRollback: false })
 const service = { id: 's', name: 'web', type: 'web', host: 'web', primary: true, managedBy: '', leftBlueprint: '', config, url: 'https://web.acme.dev', live, latest: live }
@@ -26,7 +26,7 @@ beforeEach(() => {
   routes = {
     'GET /auth/state': { setup: false, github: true }, 'GET /me': me, 'GET /overview': [project], 'GET /me/passkeys': [],
     'GET /box': { baseDomain: 'acme.dev', previewDomain: 'acme.dev', boxOwner: true, githubPoll: false, dns: false, github: { slug: 'h', installUrl: 'https://github.com/apps/h/installations/new' } },
-    'GET /projects/web/domains': [], 'GET /projects/web/databases': [], 'GET /projects/web/services/web/links': [], 'GET /projects/web/services/api/links': [],
+    'GET /projects/web/domains': [], 'GET /projects/web/databases': [], 'GET /projects/web/backups': [], 'GET /projects/web/preview-servers': [], 'GET /projects/web/databases/main/restores': [], 'GET /projects/web/databases/main/volumes': [], 'GET /projects/web/services/web/links': [], 'GET /projects/web/services/api/links': [],
     'GET /network': { mode: 'internal', tls: true, dnsProvider: 'cloudflare', github: 'poll', version: 'v1.2.3' },
     'GET /projects/web/deploys': [live, deploy('d2', {}), deploy('d3', { status: 'failed', error: 'build failed', builtAt: null, canRollback: false }), deploy('d4', { status: 'live', previewId: 'pv', ref: 'redesign', canRollback: false })],
     'GET /projects/web/services/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
@@ -478,8 +478,8 @@ test('a release of one service goes to its deploy', async () => {
 })
 
 test.each([
-  ['Web service', { port: 0, healthPath: '', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0, sleep: '' }],
-  ['Worker', { command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0 }],
+  ['Web service', { port: 0, healthPath: '', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0, sleep: '', previewSeed: [] }],
+  ['Worker', { command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0, previewSeed: [] }],
   ['Cron job', { schedule: '0 6 * * *', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', timeoutSeconds: 0, previews: false }],
   ['Static site', { rootDir: '', publishPath: '', cpuMillis: 0, memoryMB: 0, drainSeconds: 0, sleep: '' }],
 ])('a new %s is sent only the settings it takes', async (kind, want) => {
@@ -648,7 +648,7 @@ test('a cron deploy does not talk about traffic', async () => {
 
 test('a cron service shows its runs, when it runs next, and starts one by hand', async () => {
   const digest = { ...api, id: 's_c', name: 'digest', type: 'cron', live: deploy('d9', { serviceId: 's_c' }), nextRun: new Date(Date.now() + 3 * 3600_000 + 60_000).toISOString() }
-  const run = { id: 'r_1', projectId: 'p_1', serviceId: 's_c', deployId: 'd9', previewId: '', trigger: 'schedule', status: 'failed', exitCode: 3, error: 'exit code 3', startedAt: '2026-12-23T06:00:00Z', finishedAt: '2026-12-23T06:01:05Z' }
+  const run = { id: 'r_1', projectId: project.id, serviceId: 's_c', deployId: 'd9', previewId: '', trigger: 'schedule', status: 'failed', exitCode: 3, error: 'exit code 3', startedAt: '2026-12-23T06:00:00Z', finishedAt: '2026-12-23T06:01:05Z' }
   routes['GET /overview'] = [{ ...project, services: [service, digest] }]
   routes['GET /projects/web/services/digest/runs'] = [run]
   routes['POST /projects/web/services/digest/runs'] = { ...run, id: 'r_2', trigger: 'manual', status: 'running', exitCode: null, finishedAt: null }
@@ -803,6 +803,7 @@ test.each([
 ])('a server that starts nothing says so to %s', async (_, boxOwner, egressError, command) => {
   routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress: 'failing', egressError }
   routes['GET /box'] = { ...(routes['GET /box'] as object), boxOwner }
+  if (!boxOwner) routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], role: 'member' }] }
   open('/projects/web')
   await screen.findByText('Deploys are paused.')
   if (command) {
@@ -1033,7 +1034,7 @@ test('a database from hanrel.yaml is neither changed nor deleted here', async ()
   routes['GET /projects/web/databases'] = [{ ...main, managedBy: 'blueprint', config: { ...main.config, memoryMB: 2048 } }]
   open('/projects/web/databases/main')
   await screen.findByText(/1 CPU and 2 GB/)
-  expect(screen.queryByRole('button', { name: /Delete main|Save/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: /Delete main|Save and Restart/ })).toBeNull()
 })
 
 test('the variables of a service show what it gets from databases', async () => {
@@ -1052,4 +1053,284 @@ test('a deletion that stopped after its backup does not claim that the data is s
   await userEvent.click(screen.getByRole('button', { name: 'Delete main' }))
   // Not knowing which volume is current stops every try before the backup.
   expect(within(screen.getByRole('dialog')).getByRole('checkbox', { name: /Go on without a last backup/ })).toBeTruthy()
+})
+
+// ---- backups ----
+
+const backup = (o: Partial<Backup>): Backup => ({ id: 'bk_1', projectId: 'p_1', databaseId: 'db_1', databaseName: 'main', engine: 'postgres', version: '17', kind: 'scheduled', status: 'done', error: '', size: 5_400_000, sha256: 'x', local: true, remote: '', startedAt: '2026-12-22T03:00:00Z', finishedAt: '2026-12-22T03:01:00Z', ...o })
+const asMember = () => { routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], role: 'member' }] } }
+
+test('restoring says what is lost, asks for the name, and sends both', async () => {
+  const bodies: unknown[] = []
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/backups'] = [backup({}), backup({ id: 'bk_0', databaseId: 'db_other' })]
+  routes['POST /projects/web/databases/main/restore'] = (b: unknown) => { bodies.push(b); return Response.json({}, { status: 202 }) }
+  open('/projects/web/databases/main')
+  const restore = await screen.findAllByRole('button', { name: /^Restore the backup of/ })
+  expect(restore).toHaveLength(1) // only this database's
+  expect(screen.getByText(/on the same disk as the database/)).toBeTruthy()
+  await userEvent.click(restore[0]!)
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/Everything written to it since then is gone/)).toBeTruthy()
+  const go = dialog.getByRole('button', { name: 'Replace Its Data' })
+  expect(go).toHaveProperty('disabled', true)
+  await userEvent.type(dialog.getByLabelText('Type main to confirm'), 'main')
+  await accessible()
+  await userEvent.click(go)
+  await waitFor(() => expect(bodies).toEqual([{ backup: 'bk_1', confirm: 'main' }]))
+})
+
+test('a member sees what only an owner may do, and may still back up', async () => {
+  asMember()
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/backups'] = [backup({})]
+  routes['GET /projects/web/databases/main/volumes'] = [{ name: 'hanrel-db-1', reason: 'replaced', sizeBytes: 2048, createdAt: '2026-12-20T10:00:00Z' }, { name: 'hanrel-db-0', reason: 'data', sizeBytes: null, createdAt: '0001-01-01T00:00:00Z' }]
+  open('/projects/web/databases/main')
+  await screen.findByRole('button', { name: 'Delete the volume hanrel-db-1' })
+  for (const name of [/^Restore the backup/, /^Delete the backup/, 'Copy Production', 'Delete the volume hanrel-db-1', 'Delete main']) expect(screen.getByRole('button', { name })).toHaveProperty('disabled', true)
+  expect(screen.getByText('hanrel-db-0').closest('p')!.textContent).toBe('hanrel-db-0, size unknown')
+  expect(screen.getByRole('button', { name: 'Back Up Now' })).toHaveProperty('disabled', false)
+  fireEvent.change(screen.getByLabelText('Nightly backups'), { target: { value: '3' } })
+  expect(await screen.findByText(/keep fewer, because that deletes backups/)).toBeTruthy()
+  fireEvent.change(screen.getByLabelText('Nightly backups'), { target: { value: '30' } })
+  await waitFor(() => expect(screen.getAllByRole('button', { name: 'Save' }).some((b) => !(b as HTMLButtonElement).disabled)).toBe(true))
+  await accessible()
+})
+
+test('keeping fewer backups counts what goes and asks for the name; keeping more does not ask', async () => {
+  const bodies: unknown[] = []
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/backups'] = [...Array(7)].map((_, i) => backup({ id: `bk_${i}` })).concat(backup({ id: 'bk_m', kind: 'manual' }))
+  routes['PATCH /projects/web/databases/main'] = (b: unknown) => { bodies.push(b); const db = { ...main, config: { ...main.config, ...(b as object) } }; routes['GET /projects/web/databases'] = [db]; return db }
+  open('/projects/web/databases/main')
+  const field = await screen.findByLabelText('Nightly backups')
+  await screen.findAllByRole('button', { name: /^Restore the backup/ })
+  fireEvent.change(field, { target: { value: '4' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.getByText(/The 3 oldest backups are/)).toBeTruthy()
+  expect(bodies).toEqual([])
+  await userEvent.type(dialog.getByLabelText('Type main to confirm'), 'main')
+  await userEvent.click(dialog.getByRole('button', { name: 'Keep Fewer' }))
+  await waitFor(() => expect(bodies).toEqual([{ backups: 4 }]))
+  await waitFor(() => expect(field).toHaveProperty('value', '4'))
+  fireEvent.change(field, { target: { value: '30' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(bodies).toEqual([{ backups: 4 }, { backups: 30 }]))
+})
+
+test('giving previews production data is explained first, taking it back is not asked', async () => {
+  const bodies: unknown[] = []
+  routes['GET /projects/web/databases'] = [main]
+  routes['PATCH /projects/web/databases/main'] = (b: unknown) => { bodies.push(b); const db = { ...main, config: { ...main.config, ...(b as object) } }; routes['GET /projects/web/databases'] = [db]; return db }
+  open('/projects/web/databases/main')
+  await userEvent.click(await screen.findByRole('button', { name: 'Copy Production' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/Whoever can push a branch can run code that reads it/)).toBeTruthy()
+  await accessible()
+  await userEvent.click(dialog.getByRole('button', { name: 'Copy Production' }))
+  await userEvent.click(await screen.findByRole('button', { name: 'Start Empty' }))
+  await waitFor(() => expect(bodies).toEqual([{ previewCopy: true }, { previewCopy: false }]))
+})
+
+test('a bucket is set with its secret, and a refusal is shown at its field', async () => {
+  const bodies: Record<string, string>[] = []
+  let refuse = true
+  routes['PUT /projects/web/backup-target'] = (b: unknown) => { bodies.push(b as never); return refuse ? Response.json({ error: 'invalid input: endpoint: must be https://host or https://host:port, without a path' }, { status: 400 }) : new Response(null, { status: 204 }) }
+  open('/projects/web/databases')
+  await userEvent.click(await screen.findByRole('button', { name: 'Set a Bucket' }))
+  const dialog = within(screen.getByRole('dialog'))
+  for (const [label, value] of [['Endpoint', 'https://s3.test/'], ['Region', 'eu'], ['Bucket', 'acme'], ['Access key', 'AK'], ['Secret key', 'not-a-secret']] as const) await userEvent.type(dialog.getByLabelText(label), value)
+  await accessible()
+  await userEvent.click(dialog.getByRole('button', { name: 'Check and Save' }))
+  await dialog.findByText('Must be https://host or https://host:port, without a path.')
+  expect(document.activeElement).toBe(dialog.getByLabelText('Endpoint'))
+  refuse = false
+  await userEvent.type(dialog.getByLabelText('Endpoint'), '/')
+  await userEvent.click(dialog.getByRole('button', { name: 'Check and Save' }))
+  await screen.findByText(/hanrel could write to the bucket/)
+  expect(bodies[1]).toEqual({ endpoint: 'https://s3.test', region: 'eu', bucket: 'acme', prefix: '', accessKey: 'AK', secretKey: 'not-a-secret' })
+})
+
+test('backups of a deleted database are listed, and a new one is made from them in no older version', async () => {
+  const bodies: Record<string, unknown>[] = []
+  routes['GET /projects/web/backups'] = [backup({ databaseId: 'db_gone', databaseName: 'old', kind: 'final', version: '17' })]
+  routes['POST /projects/web/databases'] = (b: unknown) => { bodies.push(b as never); return Response.json({ ...main, name: 'back', notLinked: [] }, { status: 202 }) }
+  open('/projects/web/databases')
+  await screen.findByRole('heading', { name: 'old' })
+  await userEvent.click(screen.getByRole('link', { name: /^New database from the backup of/ }))
+  const versions = await screen.findByLabelText('Version')
+  await waitFor(() => expect([...(versions as HTMLSelectElement).options].map((o) => o.value)).toEqual(['18', '17']))
+  expect((screen.getByLabelText('Start with') as HTMLSelectElement).value).toBe('bk_1')
+  await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), 'back')
+  await accessible()
+  await userEvent.click(screen.getByRole('button', { name: 'Create Database' }))
+  await waitFor(() => expect(bodies[0]).toMatchObject({ name: 'back', engine: 'postgres', restoreFrom: 'bk_1' }))
+})
+
+test('a preview server that was stopped says why', async () => {
+  routes['GET /projects/web/preview-servers'] = [{ version: '18', sizeBytes: 11 * 1024 ** 3, limitBytes: 10 * 1024 ** 3, error: 'it used more than its 10 GiB of disk' }]
+  open('/projects/web/databases')
+  await screen.findByText(/It used more than its 10 GiB of disk\./)
+  expect(screen.getByText('11 GB of 10 GB')).toBeTruthy()
+  await accessible()
+})
+
+test('keeping fewer backups never says that nothing goes while the list is not there', async () => {
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/backups'] = () => Response.json({ error: 'no' }, { status: 500 })
+  open('/projects/web/databases/main')
+  fireEvent.change(await screen.findByLabelText('Nightly backups'), { target: { value: '2' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(within(await screen.findByRole('dialog')).getByText(/What is older is deleted then/)).toBeTruthy()
+})
+
+test.each([
+  ['did not load', () => Response.json({ error: 'no' }, { status: 500 }), /The list of backups did not load/],
+  ['is gone', [], /That backup is not there any more/],
+  ['is still being looked for', () => new Promise<never>(() => {}), /Looking for the backup you chose/],
+])('a backup that %s never becomes an empty database', async (_, answer, words) => {
+  if (typeof answer === 'function' && words.source.startsWith('Looking')) {
+    const base = globalThis.fetch
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => (url.endsWith('/backups') ? new Promise(() => {}) : base(url, init)))
+  } else routes['GET /projects/web/backups'] = answer as never
+  open('/projects/web/new-database?from=bk_1')
+  await screen.findByText(words, {}, { timeout: 12_000 }) // it tries again before it gives up
+  const name = screen.getByRole('textbox', { name: 'Name' })
+  await userEvent.type(name, 'rescue{Enter}')
+  expect(screen.getByRole('button', { name: 'Create Database' })).toHaveProperty('disabled', true)
+  expect(sent).toEqual([])
+  await accessible()
+  await userEvent.selectOptions(screen.getByLabelText('Start with'), 'Nothing in it') // said out loud
+  expect(screen.getByRole('button', { name: 'Create Database' })).toHaveProperty('disabled', false)
+}, 20_000)
+
+test('a restore that runs says that what is written now is lost', async () => {
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'restoring' }]
+  routes['GET /projects/web/databases/main/restores'] = [{ id: 'rs_1', projectId: 'p_1', databaseId: 'db_1', backupId: 'bk_1', status: 'running', error: '', fresh: false, createdAt: '2026-12-23T10:00:00Z', finishedAt: null }]
+  open('/projects/web/databases/main')
+  await screen.findByText('what is written to it now is lost')
+  expect(screen.queryByText(/not available until/)).toBeNull()
+})
+
+test('volumes of a database that does not run are never called unused', async () => {
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'failed', error: 'volumes a, b all hold data of this database, and nothing says which is current' }]
+  routes['GET /projects/web/databases/main/volumes'] = ['a', 'b'].map((name) => ({ name, reason: 'data', sizeBytes: 2048, createdAt: '2026-12-20T10:00:00Z' }))
+  open('/projects/web/databases/main')
+  expect(await screen.findAllByText(/hanrel cannot tell whether it is the current one/)).toHaveLength(2)
+  expect(screen.queryByText(/no longer uses|not the one in use/)).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: 'Delete the volume a' }))
+  expect(within(screen.getByRole('dialog')).getByText(/you lose everything since the last backup/)).toBeTruthy()
+  await accessible()
+})
+
+// ---- leaving, wrong addresses, lists that end ----
+
+test('leaving with unsaved edits asks first: links, the palette, and closing the tab', async () => {
+  const ask = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  const closing = () => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented }
+  open('/projects/web/services/web')
+  const port = await screen.findByLabelText('Port')
+  expect(closing()).toBe(false)
+  fireEvent.change(port, { target: { value: '4000' } })
+  expect(closing()).toBe(true)
+  await userEvent.click(screen.getByRole('link', { name: 'All services of web' }))
+  expect(location.pathname).toBe('/projects/web/services/web')
+  expect(port).toHaveProperty('value', '4000')
+  expect(ask).toHaveBeenCalledTimes(1)
+  await userEvent.click(screen.getByRole('button', { name: 'Deploy web' }))
+  expect(ask.mock.calls[1]![0]).toMatch(/this deploy would not have them/)
+  expect(sent).toEqual([])
+  ask.mockReturnValue(true)
+  await userEvent.click(screen.getByRole('link', { name: 'All services of web' }))
+  await waitFor(() => expect(location.pathname).toBe('/projects/web'))
+  await userEvent.click(await screen.findByRole('link', { name: 'Variables' })) // nothing left to lose
+  expect(ask).toHaveBeenCalledTimes(3)
+  expect(closing()).toBe(false)
+  ask.mockRestore()
+})
+
+test('undoing or saving the edits ends the question', async () => {
+  const ask = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  open('/projects/web/services/web')
+  fireEvent.change(await screen.findByLabelText('Port'), { target: { value: '4000' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Undo Changes' }))
+  await userEvent.click(screen.getByRole('link', { name: 'All services of web' }))
+  await waitFor(() => expect(location.pathname).toBe('/projects/web'))
+  expect(ask).not.toHaveBeenCalled()
+  ask.mockRestore()
+})
+
+test('a run or a deploy is not shown under the name of another project', async () => {
+  routes['GET /overview'] = [project, { ...project, id: 'p_2', name: 'other' }]
+  routes['GET /runs/r_1'] = { id: 'r_1', projectId: project.id, serviceId: 's', deployId: 'd', previewId: '', trigger: 'manual', status: 'succeeded', exitCode: 0, error: '', startedAt: '2026-12-23T06:00:00Z', finishedAt: '2026-12-23T06:01:00Z' }
+  routes['GET /deploys/d3'] = deploy('d3', { projectId: project.id })
+  let page = open('/projects/other/runs/r_1')
+  await screen.findByText('Run not found')
+  page.unmount()
+  page = open('/projects/other/deploys/d3')
+  await screen.findByText('Deploy not found')
+  page.unmount()
+  open('/projects/web/runs/r_1')
+  await screen.findByText(/Started by hand/)
+})
+
+test('a full list of runs says that it is the newest 50', async () => {
+  const digest = { ...api, id: 's_c', name: 'digest', type: 'cron', live: deploy('d9', {}) }
+  const run = (i: number) => ({ id: `r_${i}`, projectId: 'p_1', serviceId: 's_c', deployId: 'd9', previewId: '', trigger: 'schedule', status: 'succeeded', exitCode: 0, error: '', startedAt: '2026-12-23T06:00:00Z', finishedAt: '2026-12-23T06:01:05Z' })
+  routes['GET /overview'] = [{ ...project, services: [service, digest] }]
+  for (const n of [49, 50]) {
+    routes['GET /projects/web/services/digest/runs'] = [...Array(n)].map((_, i) => run(i))
+    const page = open('/projects/web/services/digest')
+    await screen.findAllByText('1m 5s')
+    expect(!!screen.queryByText('These are the newest 50.')).toBe(n === 50)
+    page.unmount()
+  }
+})
+
+test('what was stopped to free memory says that no visit is missing', async () => {
+  const d = deploy('d1', { status: 'live', previewId: 'pv', sleep: 'parked' })
+  routes['GET /overview'] = [{ ...project, services: [service, { ...api, type: 'worker' }] }]
+  for (const [serviceId, more] of [[service.id, true], [api.id, false]] as const) {
+    routes['GET /deploys/d1'] = { ...d, serviceId }
+    const page = open('/projects/web/deploys/d1')
+    await screen.findByText('Stopped for now')
+    expect(screen.getByText(/to free memory for production/).textContent!.includes('or on the next visit')).toBe(more)
+    page.unmount()
+  }
+})
+
+test('an owner of the box in another team is told where the repair is', async () => {
+  routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress: 'failing' }
+  routes['GET /box'] = { ...(routes['GET /box'] as object), boxOwner: false }
+  routes['GET /me'] = { ...me, teams: [{ id: 'team_2', name: 'Side', role: 'owner' }, { id: 'default', name: 'Acme', role: 'owner' }] }
+  open('/projects/web')
+  await screen.findByText(/Switch to the team Acme to see how/)
+  expect(screen.queryByText(/ask an owner/)).toBeNull()
+})
+
+test('the first deploy of a new project is shown while the project list does not have it yet', async () => {
+  routes['GET /overview'] = [project]
+  routes['GET /deploys/d_new'] = deploy('d_new', { projectId: 'p_new', status: 'building', builtAt: null, finishedAt: null, ref: 'first' })
+  const seen = new Set<string>()
+  const watch = new MutationObserver(() => document.querySelectorAll('h1').forEach((h) => seen.add(h.textContent!)))
+  watch.observe(document.body, { childList: true, subtree: true })
+  open('/projects/brand-new/deploys/d_new')
+  await screen.findByText('Building the image')
+  watch.disconnect()
+  expect([...seen].join()).not.toContain('not found')
+})
+
+test('losing the last team, and getting one, does not break an open page', async () => {
+  const none = { ...me, teams: [] }
+  const client = makeClient()
+  history.replaceState(null, '', '/projects/web')
+  render(<QueryClientProvider client={client}><App /></QueryClientProvider>)
+  await screen.findByRole('heading', { name: 'web' })
+  for (const [who, heading] of [[none, 'You are not in a team'], [me, 'web']] as const) {
+    routes['GET /me'] = who
+    await act(() => client.invalidateQueries({ queryKey: ['me'] }))
+    await screen.findByRole('heading', { name: heading })
+  }
+  expect(screen.queryByText(/This page broke/)).toBeNull()
 })

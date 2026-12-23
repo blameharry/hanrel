@@ -7,39 +7,68 @@ import (
 	"strings"
 
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
-// Nap says whether dep, a deploy of svc, sleeps: a proxy.Nap state, or "" when
-// it is awake or not served. It takes no group's lock, so it never waits for
-// a wake.
+// NapParked is the state of what hanrel stopped to free memory for production,
+// in a preview with members that never sleep. It is no visit that is missing:
+// they come back by themselves.
+const NapParked = "parked"
+
+// Nap says whether dep, a deploy of svc, sleeps: a proxy.Nap state, NapParked,
+// or "" when it is awake or not served. It takes no group's lock, so it never
+// waits for a wake.
 func (d *Deployer) Nap(p store.Project, svc store.Service, dep store.Deploy) string {
+	parked := dep.PreviewID != "" && dep.Status == "live" && d.parked(groupKey{projectID: p.ID, previewID: dep.PreviewID})
 	switch {
-	case dep.PreviewID != "" && store.Public(svc.Type):
-		return d.Router.Nap(d.pushHost(p, svc, dep)) // of a replaced deploy too
-	case dep.Status != "live":
-		return ""
 	case store.Public(svc.Type):
-		return d.Router.Nap(svc.Host + "." + d.BaseDomain)
-	case svc.Type != store.TypePrivate:
-		return "" // workers and cron jobs
+		host := svc.Host + "." + d.BaseDomain
+		if dep.PreviewID != "" {
+			host = d.pushHost(p, svc, dep) // of a replaced deploy too
+		} else if dep.Status != "live" {
+			return ""
+		}
+		s := d.Router.Nap(host)
+		if s == proxy.NapAsleep && parked {
+			return NapParked
+		}
+		return s
+	case dep.Status != "live" || svc.Type == store.TypeCron || (svc.Type == store.TypeWorker && !parked):
+		return ""
 	}
-	// A private service has no host: if it sleeps, it does so with the public
-	// ones of its group.
-	ms, err := d.members(groupKey{projectID: p.ID, previewID: dep.PreviewID})
+	// The rest have no host. A private service sleeps with the public ones of
+	// its group, if everything there can; parked, it and the workers stop too.
+	all, err := d.members(groupKey{projectID: p.ID, previewID: dep.PreviewID})
 	if err != nil {
 		return "" // this is only shown
 	}
-	ms = sleepers(ms)
+	ms := all
+	if !parked {
+		ms = sleepers(all)
+	}
 	if !slices.ContainsFunc(ms, func(m member) bool { return m.dep.ID == dep.ID }) {
 		return ""
 	}
 	for _, h := range d.publicHosts(ms) {
-		if s := d.Router.Nap(h); s != "" {
+		if s := d.Router.Nap(h); s == proxy.NapAsleep && parked {
+			return NapParked
+		} else if s != "" {
 			return s
 		}
 	}
+	if parked && svc.Type == store.TypeWorker {
+		return NapParked // the web service is up, but there was no room for this yet
+	}
 	return ""
+}
+
+// parked reports whether group k is, without making one or waiting for it.
+func (d *Deployer) parked(k groupKey) bool {
+	d.mu.Lock()
+	g := d.groups[k]
+	d.mu.Unlock()
+	return g != nil && g.parked.Load()
 }
 
 // pushHost is the host that serves exactly dep, a deploy in a preview.

@@ -5,6 +5,7 @@ import { commitUrl, running, scheduleWords, shortSha, spans, when } from '../for
 import { useAction, useDeploys, useOnChange, useOverview, useProject } from '../queries.ts'
 import type { Deploy, Overview, Service } from '../types.ts'
 import { Ago, Button, Confirm, Empty, External, Loaded, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
+import { goOn } from '../unsaved.ts'
 import { DatabasesTab, NewDatabase } from './databases.tsx'
 import { DomainsTab } from './domains.tsx'
 import { PreviewsTab } from './previews.tsx'
@@ -15,7 +16,7 @@ import { VariablesTab } from './variables.tsx'
 export function ProjectPage({ name, tab }: { name: string; tab: string }) {
   const q = useOverview()
   const { data: p } = useProject(name)
-  if (q.data && !p) return <Empty title="No such project"><p>There is no project called {name} in this team.</p><Link className="button" href="/">Go to projects</Link></Empty>
+  if (q.data && !p) return <Empty page title="No such project"><p>There is no project called {name} in this team.</p><Link className="button" href="/">Go to projects</Link></Empty>
   const base = `/projects/${name}`
   return (
     <>
@@ -44,7 +45,7 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
 export function ProjectService({ name, service }: { name: string; service: string }) {
   const q = useOverview()
   const { data: p } = useProject(name)
-  if (q.data && !p) return <Empty title="No such project"><Link className="button" href="/">Go to projects</Link></Empty>
+  if (q.data && !p) return <Empty page title="No such project"><Link className="button" href="/">Go to projects</Link></Empty>
   return <Loaded q={{ ...q, data: p }}>{(project) => <ServicePage project={project} name={service} />}</Loaded>
 }
 
@@ -54,7 +55,7 @@ export function DeployButton({ project, service, main }: { project: Overview; se
   const deploy = useAction(() => call<Deploy>('POST', `/projects/${enc(project.name)}/services/${enc(service.name)}/deploys`, {}), {
     refresh: ['overview', 'deploys'], onDone: (d) => go(`/projects/${project.name}/deploys/${d.id}`),
   })
-  return <Button kind={main ? 'main' : 'plain'} busy={deploy.isPending} onClick={() => deploy.mutate()} aria-label={`Deploy ${service.name}`}>Deploy</Button>
+  return <Button kind={main ? 'main' : 'plain'} busy={deploy.isPending} onClick={() => { if (goOn('Deploy without your changes? They are not saved, so this deploy would not have them.')) deploy.mutate() }} aria-label={`Deploy ${service.name}`}>Deploy</Button>
 }
 
 const names = (list: string[]) => new Intl.ListFormat('en').format(list)

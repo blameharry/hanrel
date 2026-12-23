@@ -7,7 +7,8 @@ import { External, Section } from '../ui.tsx'
 export function Napping({ deploy: d, type }: { deploy: Deploy | null; type: ServiceType }) {
   if (!d) return null
   const own = d.served ? 'A newer push replaced this deploy. Its own address still serves it' : ''
-  const words = d.sleep === 'waking' ? 'Someone asked for it. It is starting.'
+  const words = d.sleep === 'parked' ? `hanrel stopped this preview to free memory for production. It comes back by itself once there is room${type === 'web' || type === 'static' ? ', or on the next visit' : ''}.`
+    : d.sleep === 'waking' ? 'Someone asked for it. It is starting.'
     : d.sleep === 'failed' ? 'It did not start when someone asked for it. Its runtime log says why. hanrel tries again on the next visit.'
     : d.sleep === 'asleep' ? (type === 'private' ? 'Nobody has visited this project for a while. It wakes together with the web services.' : own ? `${own}, and wakes on the next visit.` : 'Nobody has visited for a while. The next visit wakes it, usually within a second.')
     : own && `${own}.`
