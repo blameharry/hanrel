@@ -12,6 +12,7 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - Several services per project: web services with their own hosts, private services reachable only by name inside the project, background workers, cron jobs and static sites, each with its own deploys, env, command, limits and optional persistent disk (see [Services](#services)).
 - Zero downtime deploys: the new container must pass a health check before traffic moves; the old one finishes its open requests, then gets SIGTERM.
 - Rollback to any of the newest 10 images, without rebuilding.
+- Vercel style functions: files under `api/` in a repo that is not a Next.js app, served next to its static site (see [Functions](#functions)).
 - Scale to zero: previews, and production services that ask for it, are paused after 5 minutes without requests, stopped after 30, and wake on the next request (see [Sleep](#sleep)).
 - GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
 - Push to deploy and previews: the production branch deploys on push, every other branch and pull request gets a preview with a branch URL and per push URLs, a check run and a PR comment (see [Previews](#previews)). Fork pull requests build only after a maintainer approves the exact commit.
@@ -205,9 +206,10 @@ A repo without a Dockerfile still deploys. hanrel picks the first path that fits
 
 1. A `Dockerfile` at the repo root: built as is.
 2. Next.js (`next` in `package.json`): hanrel's cached Next.js template.
-3. A static site or SPA: hanrel's static template.
-4. Railpack, for everything else it can plan.
-5. Otherwise the build fails with a message saying to add a Dockerfile.
+3. Files under `api/`, in a static site, an SPA or a repo with no server of its own: [functions](#functions).
+4. A static site or SPA: hanrel's static template.
+5. Railpack, for everything else it can plan.
+6. Otherwise the build fails with a message saying to add a Dockerfile.
 
 The package manager comes from `packageManager` in `package.json`, else the lockfile (pnpm, yarn, bun, npm), else npm. With the lockfile present the install is frozen (`npm ci`, `--frozen-lockfile`, `--immutable`); without it, a plain install. bun is hanrel's pinned version from its GitHub release, checked against a recorded sha256; pnpm and yarn come through Node's corepack, which checks the npm registry signatures.
 
@@ -227,6 +229,40 @@ Static site and SPA notes:
 - Project env vars the bundler inlines end up in the public files: Vite inlines `VITE_*` and Create React App `REACT_APP_*` (and any value your build config copies in), so anyone who loads the site can read them. Never give a static project a secret under those names.
 - Dotfiles and dot directories (`.env`, `.git`, anything starting with `.`) are never served (404) and symlinks are never followed. `.git` is left out of the image unless your own `.dockerignore` re-adds it (`!.git`); even then nginx never serves it.
 
+### Functions
+
+A web service whose repo has function files under `api/` runs them, and serves the static site next to them, in one container per deploy. It [sleeps](#sleep) like any web service, so previews scale to zero by default and production does with `--sleep on`.
+
+| File | URL |
+|---|---|
+| `api/index.ts` | `/api` |
+| `api/users/me.ts` | `/api/users/me` |
+| `api/users/[id].ts` | `/api/users/42` |
+| `api/docs/[...path].ts` | `/api/docs/a/b` |
+
+```ts
+// api/users/[id].ts: a method per export, Request in, Response out
+export function GET(request: Request, { params }: { params: { id: string } }) {
+  return Response.json({ id: params.id });
+}
+
+// or Node's (req, res), with Vercel's helpers
+import type { VercelRequest, VercelResponse } from "@vercel/node";
+export default function handler(req: VercelRequest, res: VercelResponse) {
+  res.status(200).json({ id: req.query.id, body: req.body });
+}
+```
+
+- `export default { fetch(request) {} }` and `export const config = { runtime: "edge" }` work too; an edge function runs on Node like the others.
+- It applies when nothing else would serve `api/`. A `Dockerfile`, Next.js, another server framework, a `start` script, a root `index.js` or `server.js`, or another language's marker file all win over it. The service type must be `web`: a `static` service ignores `api/`.
+- Function files are `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.jsx` and `.tsx`. Files and directories starting with `_` or `.`, `*.d.ts`, `*.test.*` and `*.spec.*`, and symlinks are not functions. A literal path beats `[param]`, which beats `[...rest]`. Two files for one path fail the build.
+- **Only files under `api/` can run.** The routes are a table made while the image builds, and a request is only looked up in it. Code a function imports from elsewhere in the repo is part of that function, not a route.
+- The build installs dependencies, runs the `build` script if there is one, and bundles each function with esbuild (pinned and checked against a recorded sha256; packages stay in `node_modules`). Types are not checked.
+- The static part is the first of `out`, `dist` or `build` after a build, else `public`, else the repo root when it has an `index.html`, without dotfiles, TypeScript sources, package files and `api/`.
+- Env vars are in `process.env` at run time. The build step sees them as BuildKit secrets, as for static sites.
+- All functions of a deploy share one Node process: one that blocks the CPU slows the others, and an uncaught exception restarts them all. There is no time limit per request. A `(req, res)` function gets bodies up to 4.5 MB.
+- Not supported yet: `vercel.json` (rewrites, headers, crons, function settings) and functions in other languages.
+
 Railpack notes:
 
 - Everything else Railpack can plan builds through Railpack v0.46.1, pinned: Node servers (Express and friends, with a `start` script), Astro, Remix and React Router, SvelteKit, Nuxt, TanStack Start, Angular SSR, Python, Go, Ruby, PHP, Rust, Java (Maven, Gradle), Elixir, Deno, .NET, Gleam, Zig, C++, shell scripts and Procfiles.
@@ -239,7 +275,7 @@ Railpack notes:
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
-node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper (Node 24)
+node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper and the functions runtime (Node 24)
 ```
 
 On a rootful daemon with AppArmor (GitHub's ubuntu runners) the tests that start a rootless BuildKit builder, including every end-to-end test, skip: Docker's default AppArmor profile blocks the builder and hanrel never runs it unconfined. They run on Docker Desktop and in the rootless job.

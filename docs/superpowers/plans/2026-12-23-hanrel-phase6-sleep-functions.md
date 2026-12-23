@@ -44,10 +44,10 @@ The replaced container has no name on the preview's network, so branch traffic n
 
 A web service without a Dockerfile, whose repo has function files under `api/` and is not Next.js, another server framework, or an app with its own `start` script, gets one container that serves the static output and the functions. The runtime is one dependency-free Node file.
 
-- The routes are a table made once by walking `api/` at startup (no symlinks, no names starting with `_` or `.`). A request path is only ever looked up in that table, never joined to a file path, so nothing outside `api/` can run.
+- The routes are a table made once by walking `api/` while the image builds (no symlinks, no names starting with `_` or `.`). A request path is only ever looked up in that table, never joined to a file path, so nothing outside `api/` can run.
 - `[param]` and `[...rest]` segments; a literal segment wins over a parameter.
 - Forms: `export function GET(request)` and the other methods, `export default { fetch }`, and `export default (req, res)` with Vercel's helpers (`req.query`, `req.cookies`, `req.body`, `res.status`, `res.json`, `res.send`, `res.redirect`).
-- TypeScript by Node's own type stripping, no bundler.
+- esbuild bundles each function while the image builds, as an ES module or CommonJS by the same rule as Vercel.
 
 ## Decisions
 
@@ -60,6 +60,7 @@ A web service without a Dockerfile, whose repo has function files under `api/` a
 | Memory guard by free memory, not by adding up limits | Limits are overcommitted on purpose: 20 full-stack previews would never fit a sum | A burst can pass the check before its memory shows; the 10% margin and 8 starts absorb it |
 | Timings are constants | Nobody has asked for others | One config field each |
 | Per-push URLs live for 3 deploys, not forever | Every further one is an image on disk per push | Older links answer 410; raise `keepPreviewImages` |
+| esbuild 0.28.2, a checked binary in the build stage only | Node's own type stripping was the first plan. It keeps `import { VercelRequest } from "@vercel/node"` as a real import and fails, and needs file extensions on imports: most existing functions would break | One pin to bump; it never reaches the running image |
 | Functions run in one process | One container per deploy is what makes them cheap | A function that blocks or crashes the process affects its neighbours |
 
 ## Tests
