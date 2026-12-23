@@ -464,3 +464,43 @@ func TestStopPreviewCancelsAll(t *testing.T) {
 		}
 	}
 }
+
+// Whatever still holds the disk is stopped before a new container mounts it:
+// a container that is draining, and a failed one that could not be stopped.
+func TestDiskHeldByOlderContainers(t *testing.T) {
+	e := setup(t)
+	e.d.DrainDelay = time.Hour // replaced containers stay until something stops them
+	t.Cleanup(e.d.WaitDrains)
+	svc := e.service(t, "files", store.ServiceConfig{DiskPath: "/data"})
+	set := func(path string) {
+		t.Helper()
+		if err := e.d.Store.SetServiceConfig(svc, store.ServiceConfig{DiskPath: path}); err != nil {
+			t.Fatal(err)
+		}
+		svc, _ = e.d.Store.GetService(e.p.ID, "files")
+	}
+	e.deployService(t, svc)
+	set("")
+	e.deployService(t, svc) // the first container drains, disk still mounted
+	set("/data")
+	e.deployService(t, svc)
+	if e.r.SharedDisk() {
+		t.Fatal("started beside a draining container that holds the disk")
+	}
+
+	e.r.SetHealthErr(errors.New("boom"))
+	e.r.SetStopErr(errors.New("daemon busy"))
+	dep, _ := e.d.PrepareService(svc, "main")
+	if _, err := e.d.Execute(context.Background(), dep); err == nil || e.r.SharedDisk() {
+		t.Fatalf("a deploy that cannot stop the holder: %v, shared %v", err, e.r.SharedDisk())
+	}
+	e.r.SetStopErr(nil)
+	e.r.SetStopErrOnce(errors.New("daemon busy"), 1) // the holder stops, the failed new one does not
+	dep, _ = e.d.PrepareService(svc, "main")
+	_, _ = e.d.Execute(context.Background(), dep)
+	e.r.SetHealthErr(nil)
+	last := e.deployService(t, svc)
+	if e.r.SharedDisk() || served(t, e.d.Router, "app-files.example.test") != containerName(last) {
+		t.Fatal("started beside a failed container that holds the disk")
+	}
+}
