@@ -32,7 +32,7 @@ curl -fsSL https://github.com/blameharry/hanrel/releases/latest/download/install
 
 > There is no published release yet, so this command has nothing to download until the first one.
 
-It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed for preview certificates and in internal mode), finds out whether the internet can reach the box (see [Public and internal mode](#public-and-internal-mode)), sets up rootless Docker, crun, the egress policy and the `hanrel` systemd service, and ends with the API's URL and an admin token, printed once. An unattended install (output not a terminal, such as cloud-init) prints the command that creates the token instead, so that no log holds it. `install.sh --help` lists the options: a DNS token file, a separate preview domain, a fixed mode or version.
+It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed for preview certificates and in internal mode), finds out whether the internet can reach the box (see [Public and internal mode](#public-and-internal-mode)), sets up rootless Docker, crun, the egress policy and the `hanrel` systemd service, and ends with the dashboard's URL and an admin token, printed once: the dashboard asks for it on the first visit and creates the owner. An unattended install (output not a terminal, such as cloud-init) prints the command that creates the token instead, so that no log holds it. `install.sh --help` lists the options: a DNS token file, a separate preview domain, a fixed mode or version.
 
 If the install is interrupted, run the same command again.
 
@@ -65,7 +65,7 @@ The new release is verified like a first install, before hanrel is touched. Then
 
 Pushing a tag such as `v1.2.3` on a commit of `main` runs `.github/workflows/release.yml`:
 
-1. **build** makes archives for Linux and macOS (amd64 and arm64), a CycloneDX SBOM for each, `install.sh` and `checksums.txt`, twice, and fails if the two builds differ.
+1. **build** builds the dashboard, then archives for Linux and macOS (amd64 and arm64) with it embedded, CycloneDX SBOMs for each and for the dashboard's npm packages, `install.sh` and `checksums.txt`. It does so twice and fails if the archives differ or the dashboard is missing.
 2. **sign** signs `checksums.txt` with cosign, keyless. It is the only job that can sign as hanrel, and it runs none of the code it signs.
 3. **try** installs those files with `install.sh` on clean amd64 and arm64 runners, with the trust a user gets, and deploys an app.
 4. **publish** creates the GitHub release once all of that passed. A tag with a suffix (`v1.2.3-rc.1`) becomes a pre-release, which `latest` skips.

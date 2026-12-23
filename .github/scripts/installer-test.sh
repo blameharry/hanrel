@@ -97,6 +97,13 @@ grep -qE '^NoNewPrivs:\s*1$' "/proc/$pid/status" || fail "no_new_privs is off"
 [ "$(stat -c '%U %a' /usr/local/lib/hanrel/current/hanrel)" = "root 755" ] || fail "hanrel can replace its own binary"
 pass "runs as hanrel with CAP_NET_BIND_SERVICE only"
 
+# The dashboard is in the binary: its page, and the script that page loads.
+page=$(curl -fsS http://127.0.0.1:7070/) || fail "no dashboard"
+script=$(sed -n 's/.*src="\(\/assets\/[^"]*\.js\)".*/\1/p' <<<"$page" | head -n 1)
+[ -n "$script" ] || fail "the dashboard page loads no script: $page"
+curl -fsS -o /dev/null "http://127.0.0.1:7070$script" || fail "the dashboard's script is missing"
+pass "the dashboard is served"
+
 # A hanrel that was taken over points the files setup.sh needs from it at a
 # secret of root's. Running setup.sh again, as an update does, must neither
 # read it nor pass it on.

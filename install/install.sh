@@ -245,10 +245,10 @@ install_cmd() {
 		die "hanrel did not start; fix the cause and run the installer again"
 	}
 	systemctl enable --quiet hanrel.service
-	url=http://127.0.0.1:7070
+	url=http://localhost:7070
 	[ "$tls" = 0 ] || url=https://api.$domain
 	echo
-	say "hanrel $version is running. API: $url"
+	say "hanrel $version is running. Dashboard and API: $url"
 	[ "$tls" = 0 ] || say "point *.$domain${preview:+ and *.$preview} at this server if you have not yet"
 	# Only ever to a terminal: an unattended install's output is a log file
 	# (cloud-init keeps one).
