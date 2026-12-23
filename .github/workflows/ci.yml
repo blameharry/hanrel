@@ -76,7 +76,15 @@ jobs:
           # holds port 443.
           sudo env PATH="/tmp/acme:$PATH" unshare --net sh -c 'ip link set lo up && exec /tmp/acme/acme.test -test.v -test.run TestACME'
 
+  # Two runners, so two Docker daemons: packages sharing one broke each
+  # other's builds, probably because one removing its images lets containerd
+  # collect a layer another is exporting ("parent snapshot ... not found").
+  # internal/build has a runner to itself, all other packages take turns.
   integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        packages: [build, rest]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -105,7 +113,18 @@ jobs:
       # builder (never run unconfined), so tests that start one (the
       # builder tests and every serve based e2e test) skip here
       # (runtimetest.SkipIfBuildersBlocked); the rootless job runs them.
-      - run: go test -tags integration -timeout 30m ./...
+      - name: Integration tests (${{ matrix.packages }})
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          lists=$(mktemp -d)
+          go list -tags integration ./... >"$lists/all"
+          go list -tags integration ./internal/build/... >"$lists/build"
+          grep -vxFf "$lists/build" "$lists/all" >"$lists/rest"
+          # Every package is in exactly one list, or nothing runs.
+          sort "$lists/build" "$lists/rest" | diff <(sort "$lists/all") -
+          cat "$lists/$PACKAGES"
+          xargs go test -p 1 -tags integration -timeout 30m <"$lists/$PACKAGES"
 
   # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
   # with the egress policy installed as the installer ships it. Gates
