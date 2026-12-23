@@ -133,6 +133,7 @@ form { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 .status.live, .status.succeeded { color: var(--good); } .status.live i, .status.succeeded i { background: currentColor; }
 .status.failed { color: var(--bad); } .status.failed i { border-radius: 1px; background: currentColor; transform: rotate(45deg); }
 .status.building, .status.starting, .status.running { color: var(--link); } .status.building i, .status.starting i, .status.running i { border-right-color: transparent; animation: spin 0.9s linear infinite; }
+.status.asleep { color: var(--muted); } .status.asleep i { border: 0; width: 10px; height: 10px; box-shadow: inset 3px -2px 0 currentColor; }
 .status.stale { color: var(--muted); font-weight: 500; }
 .status.superseded { color: var(--muted); font-weight: 500; }
 
@@ -226,7 +227,7 @@ kbd { font: 12px var(--mono); border: 1px solid var(--rule); border-radius: 4px;
 .toast button { border: 0; background: none; cursor: pointer; font-size: 18px; line-height: 1.2; padding: 0 7px; }
 
 .empty { display: grid; justify-items: start; gap: 12px; padding: 34px 0; max-width: 560px; }
-.empty h2 { font-size: 26px; }
+.empty h1, .empty h2 { font-size: 26px; }
 .waiting { display: grid; gap: 14px; animation: appear 0s 0.25s both; }
 .waiting span { height: 44px; border-radius: 6px; background: var(--sunk); }
 .once { display: grid; gap: 10px; justify-items: start; border: 1px dashed var(--harry); border-radius: 10px; padding: 16px; background: var(--raised); }

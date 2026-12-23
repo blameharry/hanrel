@@ -53,7 +53,9 @@ type Manager struct {
 	Store  *store.Store
 	Runner Runner
 	Key    []byte
-	// Egress is the check every container start passes (deploy.Deployer.Egress).
+	// Egress is the check every container start passes: the deployer's
+	// CheckEgress, whose error is fit for a team to read. A database's stored
+	// error shows it.
 	Egress       func(context.Context) error
 	ReadyTimeout time.Duration // 0 is 3 minutes
 	DataDir      string        // backups go to <DataDir>/backups
@@ -528,7 +530,7 @@ func (m *Manager) startWith(ctx context.Context, db store.Database, password str
 	}
 	if m.Egress != nil {
 		if err := m.Egress(ctx); err != nil {
-			return fmt.Errorf("egress: %w", err)
+			return err
 		}
 	}
 	spec.NewVolume = !db.Initialized

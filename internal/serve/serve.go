@@ -140,9 +140,10 @@ func Run(ctx context.Context, o Options) error {
 		slog.Warn("INSECURE RUNTIME: " + warn)
 	}
 	var egressCheck func(context.Context) error
+	egressNow := &egressState{status: "off"}
 	required, warn := egressMode(goruntime.GOOS, rt.Rootless(), o.AllowRootful)
 	if required {
-		egressCheck = egressSync(egress.Default(), st, rt)
+		egressCheck = egressNow.record(egressSync(egress.Default(), st, rt))
 		if err := egressCheck(ctx); err != nil {
 			return fmt.Errorf("%w (see docs/privileges.md, Egress policy)", err)
 		}
@@ -242,7 +243,7 @@ func Run(ctx context.Context, o Options) error {
 	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
-	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
+	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: d.CheckEgress, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
 	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
 	dbs.MemoryFree = d.MemoryFree
 	// In the background: one broken database must not hold up anyone's apps or
@@ -286,6 +287,7 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv.AppURL = appURL(o.TLS, pc.HTTPListener.Addr().String(), o.HTTPSAddr)
 	apiSrv.Domains = dom
 	apiSrv.Network = network(o, previewDomain, dns != nil)
+	apiSrv.Egress = egressNow.get
 	if o.TLS {
 		// Over HTTPS only (port 80 redirects), so a token never crosses the
 		// network in the clear. GitHub webhooks arrive here.
@@ -542,6 +544,42 @@ func runtimeCheck(goos string, rootless bool, seccomp string, allowRootful bool)
 	return "", errors.New(what + "; hanrel requires rootless Docker with a seccomp profile (see docs/privileges.md), or --allow-rootful for CI")
 }
 
+// egressState is the last egress check's result, for GET /api/network.
+type egressState struct {
+	mu             sync.Mutex
+	status, detail string
+}
+
+// record returns sync, keeping each result.
+func (s *egressState) record(sync func(context.Context) error) func(context.Context) error {
+	return func(ctx context.Context) error {
+		err := sync(ctx)
+		if err != nil && ctx.Err() != nil {
+			return err // cut short: says nothing about the policy
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		switch {
+		case err == nil:
+			if s.status == "failing" {
+				slog.Info("egress policy is enforced again")
+			}
+			s.status, s.detail = "enforced", ""
+		case errors.Is(err, egress.ErrFloor):
+			s.status, s.detail = "failing", egress.ErrFloor.Error()+"; "+egress.FloorRepair
+		default: // the reason can name networks and paths of the host
+			s.status, s.detail = "failing", "the egress policy of builds and containers is not in place; see journalctl -u hanrel on the server"
+		}
+		return err
+	}
+}
+
+func (s *egressState) get() (status, detail string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status, s.detail
+}
+
 // egressSync checks the egress table, then makes @optin hold the bridges
 // of every project that opted in to private ranges (a project whose network
 // does not exist yet has no bridge to add). It runs at startup, before
@@ -552,6 +590,7 @@ func runtimeCheck(goos string, rootless bool, seccomp string, allowRootful bool)
 // revocation could add the bridge back after a later sync removed it.
 func egressSync(ns egress.NS, st *store.Store, rt *runtime.Runtime) func(context.Context) error {
 	var mu sync.Mutex
+	var once sync.Once
 	return func(ctx context.Context) error {
 		mu.Lock()
 		defer mu.Unlock()
@@ -562,7 +601,21 @@ func egressSync(ns egress.NS, st *store.Store, rt *runtime.Runtime) func(context
 		if err != nil {
 			return fmt.Errorf("egress opt-in: %w", err)
 		}
-		return ns.SyncOptIn(ctx, optInBridges(ctx, ps, rt.BridgeName))
+		if err := ns.SyncOptIn(ctx, optInBridges(ctx, ps, rt.BridgeName)); err != nil {
+			return err
+		}
+		// Last, so that an opt-out is applied even without the host floor.
+		tested, err := egress.Floor(ctx)
+		if err != nil && ctx.Err() == nil {
+			// Logged, not returned: the reason names the host's addresses,
+			// and a deploy's error is shown to its team.
+			slog.Error("host egress floor", "err", err, "repair", egress.FloorRepair)
+			return egress.ErrFloor
+		}
+		if err == nil {
+			once.Do(func() { slog.Info("host egress floor works", "tested", tested) })
+		}
+		return err
 	}
 }
 
@@ -606,7 +659,7 @@ func egressResync(ctx context.Context, sync func(context.Context) error, interva
 			return
 		case <-t.C:
 			if err := sync(ctx); err != nil && ctx.Err() == nil {
-				slog.Warn("egress resync", "err", err)
+				slog.Error("EGRESS POLICY NOT ENFORCED: builds and deploys are refused, running apps keep running", "err", err)
 			}
 		}
 	}

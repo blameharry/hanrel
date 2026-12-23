@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
 	"github.com/blameharry/hanrel/internal/domains"
+	"github.com/blameharry/hanrel/internal/egress"
 	"github.com/blameharry/hanrel/internal/ghsync"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
@@ -692,9 +694,10 @@ func TestPrivateEgressSyncsNow(t *testing.T) {
 	var calls int
 	var fail error
 	f.d.Egress = func(context.Context) error { calls++; return fail }
-	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":true}`); w.Code != 200 || calls != 1 {
+	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":true}`); w.Code != 200 || calls != 2 { // one before saving, one after
 		t.Fatalf("patch: %d %s, %d syncs", w.Code, w.Body, calls)
 	}
+	calls = 1
 	fail = errors.New("nft: boom")
 	w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":false}`)
 	if w.Code != 500 || calls != 2 || !strings.Contains(w.Body.String(), "saved but not yet applied") || strings.Contains(w.Body.String(), "boom") {
@@ -706,6 +709,43 @@ func TestPrivateEgressSyncsNow(t *testing.T) {
 	// Refused requests never sync.
 	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokB, `{"privateEgress":true}`); w.Code != 404 || calls != 2 {
 		t.Fatalf("cross team: %d, %d syncs", w.Code, calls)
+	}
+}
+
+// Without the host egress floor private egress can be turned off, never on,
+// not even for the moment of one sync, and a project that has it keeps it.
+func TestPrivateEgressWithoutFloor(t *testing.T) {
+	f := setup(t)
+	var seen []bool // the saved setting at each sync
+	saved := func() bool {
+		p, err := f.st.GetProject(store.DefaultTeam, "alpha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.PrivateEgress
+	}
+	f.d.Egress = func(context.Context) error { seen = append(seen, saved()); return egress.ErrFloor }
+	patch := func(body string) (int, string) {
+		seen = nil
+		w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, body)
+		return w.Code, w.Body.String()
+	}
+	code, body := patch(`{"privateEgress":true,"forkPreviewEnv":true}`)
+	p, err := f.st.GetProject(store.DefaultTeam, "alpha")
+	if err != nil || code != 503 || !strings.Contains(body, deploy.ErrPaused.Error()) || strings.Contains(body, "systemctl") || strings.Contains(body, "floor") || p.PrivateEgress || p.ForkPreviewEnv || slices.Contains(seen, true) {
+		t.Fatalf("turned on: %d %s, saved %+v, syncs saw %v, %v", code, body, p, seen, err)
+	}
+	on := true
+	if _, err := f.st.ChangeProject(store.Actor{TokenID: f.tokAID, TeamID: store.DefaultTeam}, f.a.ID, store.ProjectChange{PrivateEgress: &on}); err != nil {
+		t.Fatal(err)
+	}
+	for _, again := range []string{`{"privateEgress":true}`, `{"privateEgress":true,"forkPreviewEnv":true}`, `{"forkPreviewEnv":false}`} {
+		if code, body := patch(again); code != 200 || !saved() || slices.Contains(seen, false) {
+			t.Fatalf("%s on a project that has it: %d %s, saved %v, syncs saw %v", again, code, body, saved(), seen)
+		}
+	}
+	if code, body := patch(`{"privateEgress":false}`); code != 200 || saved() || !slices.Equal(seen, []bool{false}) {
+		t.Fatalf("turned off: %d %s, saved %v, syncs saw %v", code, body, saved(), seen)
 	}
 }
 

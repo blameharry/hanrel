@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/egress"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
@@ -80,7 +81,7 @@ func TestEgressFailClosed(t *testing.T) {
 			t.Fatalf("POST %s: %d", path, code)
 		}
 		dep = h.settle(t, dep)
-		if dep.Status != "failed" || !strings.Contains(dep.Error, "egress policy is not loaded") {
+		if dep.Status != "failed" || dep.Error != deploy.ErrPaused.Error() {
 			t.Fatalf("POST %s: deploy = %+v, want failed on egress", path, dep)
 		}
 		if got := containersOf(t, dep.ID); len(got) != 0 {

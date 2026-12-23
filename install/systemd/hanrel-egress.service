@@ -9,8 +9,7 @@ DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target user@@UID@.service shutdown.target
 After=local-fs.target nftables.service
-# nftables.service flushes every table when it restarts: load ours again.
-PartOf=nftables.service
+# nftables.service flushes every table; its drop-in loads this one again.
 Conflicts=shutdown.target
 
 [Service]

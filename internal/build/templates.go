@@ -70,6 +70,13 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 			return nil, err
 		}
 	}
+	appDir := ""
+	if d.AppDir != "" {
+		if err := validate.RepoPath(d.AppDir); err != nil {
+			return nil, err
+		}
+		appDir = "/" + d.AppDir
+	}
 	var name string
 	switch {
 	case d.Kind == KindNext:
@@ -101,10 +108,13 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 	if !d.HasBuildScript {
 		// Only Next (standalone or output: "export") gets here without a build script.
 		buildCmd = "node node_modules/next/dist/bin/next build"
+		if appDir != "" { // where next is depends on the package manager
+			buildCmd = `node "$(node -p 'require.resolve("next/dist/bin/next")')" build`
+		}
 	}
 	var buf bytes.Buffer
 	err := dockerfiles.ExecuteTemplate(&buf, name, map[string]any{
-		"Image": nodeImage, "CacheKey": cacheKey, "PM": d.PM, "CacheTarget": p.cacheTarget,
+		"Image": nodeImage, "CacheKey": cacheKey, "PM": d.PM, "App": appDir, "CacheTarget": p.cacheTarget,
 		"Corepack": p.corepack, "PMEnv": p.env, "Install": install, "Setup": p.setup,
 		"BuildCmd": buildCmd, "Secrets": secretKeys, "Build": d.Build, "Publish": d.Publish, "Nginx": nginxImage,
 		"Bun": d.PM == PMBun, "Alpine": alpineImage, "BunVersion": bunVersion, "BunAMD64": bunSHA256["amd64"], "BunARM64": bunSHA256["arm64"],
@@ -127,6 +137,9 @@ func writeGenerated(work, src string, d Detected, r Request) (dockerfile string,
 	// non-regular .dockerignore is skipped (readCapped: no symlinks); an
 	// oversized one is skipped with a log line.
 	ignore := []byte(".git\nnode_modules\n.next\n")
+	if d.AppDir != "" {
+		ignore = append(ignore, "**/node_modules\n**/.next\n"...)
+	}
 	own, ok, err := readCapped(src, ".dockerignore", maxDockerignore)
 	switch {
 	case err != nil:
@@ -159,6 +172,11 @@ func writeGenerated(work, src string, d Detected, r Request) (dockerfile string,
 			return "", nil, err
 		}
 	}
+	if d.AppDir != "" {
+		if err := copyManifests(src, filepath.Join(ctxDir, "manifests")); err != nil {
+			return "", nil, err
+		}
+	}
 	dockerfile = filepath.Join(work, "Dockerfile")
 	if err := os.WriteFile(dockerfile, df, 0o600); err != nil {
 		return "", nil, err
@@ -166,5 +184,9 @@ func writeGenerated(work, src string, d Detected, r Request) (dockerfile string,
 	if err := os.WriteFile(dockerfile+".dockerignore", ignore, 0o600); err != nil {
 		return "", nil, err
 	}
-	return dockerfile, []string{"--build-context", "hanrel=" + ctxDir, "--build-arg", "HANREL_SECRETS_HASH=" + r.SecretsHash}, nil
+	extra = []string{"--build-context", "hanrel=" + ctxDir, "--build-arg", "HANREL_SECRETS_HASH=" + r.SecretsHash}
+	if d.Kind == KindFunctions {
+		extra = append(extra, "--label", functionsLabel(filepath.Join(src, "api")))
+	}
+	return dockerfile, extra, nil
 }

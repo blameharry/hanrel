@@ -254,6 +254,21 @@ func TestParkedPreviewComesBack(t *testing.T) {
 	if n := len(e.r.Running()); n != 1 {
 		t.Fatalf("%d running, want production alone", n)
 	}
+	naps := func(want string) bool {
+		for _, dep := range deps {
+			svc, err := e.d.Store.GetService(e.p.ID, dep.ServiceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.d.Nap(e.p, svc, dep) != want {
+				return false
+			}
+		}
+		return true
+	}
+	if !naps(NapParked) {
+		t.Fatal("a service of the stopped preview does not say so")
+	}
 	e.idle(time.Second) // still no memory: 8 used and production
 	if n := len(e.r.Running()); n != 1 {
 		t.Fatalf("%d running", n)
@@ -261,6 +276,7 @@ func TestParkedPreviewComesBack(t *testing.T) {
 	e.memory(0)
 	e.idle(time.Second)
 	waitUntil(t, "the preview to come back", func() bool { return len(e.r.Running()) == 1+len(deps) })
+	waitUntil(t, "it to be shown as up", func() bool { return naps("") })
 }
 
 // A preview's Redis stops with it when production needs the memory. What
@@ -319,6 +335,7 @@ func TestWakingPreviewGivesWay(t *testing.T) {
 	pv, branch := e.preview(t, "a")
 	e.asleepForLong()
 	hanging := e.hang(func(name string) bool { return name == containerName(pv) })
+	e.d.ReclaimWait = time.Second
 	e.memory(8)
 	answer := make(chan int, 1)
 	go func() { code, _ := fetch(e.d.Router, branch); answer <- code }()
@@ -327,7 +344,7 @@ func TestWakingPreviewGivesWay(t *testing.T) {
 	// reclaim has to wait for this one.
 	idle := e.d.StopIdle
 	e.d.StopIdle = func(ctx context.Context) bool {
-		time.Sleep(reclaimWait)
+		time.Sleep(e.d.ReclaimWait)
 		e.d.StopIdle = idle
 		return false
 	}
@@ -389,32 +406,26 @@ func TestReclaimPassesOverLockedPreviews(t *testing.T) {
 	defer g.mu.Unlock()
 	e.calls()
 
-	e.memory(8) // and two previews: production fits once one is gone
-	start := time.Now()
+	e.d.ReclaimWait = time.Hour // longer than a request is held: it must not wait at all
+	e.memory(8)                 // and two previews: production fits once one is gone
 	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
 		t.Fatalf("production answers %q", got)
-	}
-	if took := time.Since(start); took > reclaimWait/2 {
-		t.Fatalf("waited %v for a preview it did not need", took)
 	}
 	e.want(t, "the free one goes", "halt "+free.ID+", start "+prod.ID)
 
 	// Now only the locked one could give memory. Two wakes at once: each gives
 	// up after a few seconds, and nobody waits for the lock.
 	e.asleepProduction(t)
+	e.d.ReclaimWait = 100 * time.Millisecond
 	e.memory(9)
-	start = time.Now()
 	codes := make(chan int, 2)
 	for _, h := range []string{e.host, other.host} {
 		go func() { code, _ := fetch(e.d.Router, h); codes <- code }()
 	}
 	for range 2 {
 		if code := <-codes; code != http.StatusServiceUnavailable {
-			t.Fatalf("answered %d", code)
+			t.Fatalf("answered %d, want 503; 504 is a wake that waited for the lock", code)
 		}
-	}
-	if took := time.Since(start); took > 3*reclaimWait {
-		t.Fatalf("two production wakes took %v", took)
 	}
 	if got := e.calls(); strings.Contains(got, locked.ID) || strings.Contains(got, otherProd.ID) {
 		t.Fatalf("touched %q", got)
@@ -487,6 +498,42 @@ func TestReclaimGrace(t *testing.T) {
 		if got := grace[containerName(x)]; got != want {
 			t.Errorf("disk %q: %v after SIGTERM, want %v", x.Config.DiskPath, got, want)
 		}
+	}
+}
+
+// A paused preview that stops only in part may still give enough: an awake one
+// is not stopped for nothing.
+func TestReclaimCountsAPartialStop(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	prod := deployOK(t, e)
+	other := e.project(t, "other")
+	awake := previewOK(t, other, PreviewDeploy{Preview: store.Preview{Branch: "awake"}, SHA: sha("b")})
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	partial := e.previewStack(t, "feat", "a")
+	k := groupKey{projectID: e.p.ID, previewID: partial[0].PreviewID}
+	if err := e.d.sleepGroup(context.Background(), k, time.Now().Add(6*time.Minute)); err != nil { // paused, its worker runs
+		t.Fatal(err)
+	}
+	e.asleepProduction(t)
+	web := ""
+	for _, x := range partial {
+		if s, err := e.d.slotOf(x); err == nil && s.svc.Primary {
+			web = containerName(x)
+		}
+	}
+	e.r.SetHalt(func(name string, _ time.Duration) error {
+		if name == web {
+			return errors.New("daemon busy")
+		}
+		return nil
+	})
+	e.memory(7) // and three containers of previews: one must go
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	if got := e.calls(); strings.Contains(got, awake.ID) {
+		t.Fatalf("the awake preview was stopped for nothing: %q", got)
 	}
 }
 

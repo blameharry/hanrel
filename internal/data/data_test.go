@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/data/datatest"
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
@@ -124,9 +125,13 @@ func TestCreateFails(t *testing.T) {
 	if db = f.create(t, "slow", store.Redis); db.Status != store.DBFailed || !strings.Contains(db.Error, "not ready") {
 		t.Fatalf("never ready: %+v", db)
 	}
-	f.m.Egress = func(context.Context) error { return errors.New("no table") }
+	// Through the deployer, as serve wires it: the stored error is the plain
+	// sentence, without the table or the command.
+	f.m.Egress = (&deploy.Deployer{Egress: func(context.Context) error {
+		return errors.New("table inet hanrel_host_egress: run sudo systemctl reload-or-restart hanrel-egress")
+	}}).CheckEgress
 	db = f.create(t, "open", store.Redis)
-	if _, running := f.r.Running(Container(db.ID)); running || db.Status != store.DBFailed || !strings.Contains(db.Error, "egress") {
+	if _, running := f.r.Running(Container(db.ID)); running || db.Status != store.DBFailed || db.Error != deploy.ErrPaused.Error() {
 		t.Fatalf("started without the egress policy: %+v", db)
 	}
 }

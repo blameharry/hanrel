@@ -100,7 +100,7 @@ Apps are then reachable through the proxy by Host header, for example `curl -H '
 
 The API address also serves the dashboard: `https://api.<base-domain>`, or `http://localhost:7070` without TLS (use Chrome or Firefox there: Safari can refuse `Secure` cookies on plain http). The first visit asks for the admin token and creates the owner.
 
-It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, services (web, private, worker, cron and static, with limits and disks), cron runs with their logs and Run Now, previews, variables, custom domains, team, tokens, audit log and account security. **Deploy** on a project is a full release, like `hanrel deploy NAME --all`: it applies `hanrel.yaml` if the repo has one. What that file declares is read only here. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
+It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, services (web, private, worker, cron and static, with limits and disks), databases with their links, backups and restores, cron runs with their logs and Run Now, sleep, functions, previews, variables, custom domains, team, tokens, audit log and account security. **Deploy** on a project is a full release, like `hanrel deploy NAME --all`: it applies `hanrel.yaml` if the repo has one. What that file declares is read only here. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
 
 The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
 
@@ -208,7 +208,7 @@ hanrel service delete myapp api
 | `--cpu-millis`, `cpuMillis` | CPU limit, 1000 is one CPU (50 to 256000) | 1000 |
 | `--memory-mb`, `memoryMB` | memory limit, no extra swap (16 to 1048576) | 1024 |
 | `--pids`, `pids` | process limit (8 to 32768) | 512 |
-| `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build | the repo root |
+| `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build, unless it is a Next.js app in a [workspace](#zero-config-builds) | the repo root |
 | `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
 | `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
 | `--sleep auto\|on\|off`, `sleep` (`""`, `"on"`, `"off"`) | when a web, static or private service [sleeps](#sleep): in previews only, in production too, or never | previews only |
@@ -237,6 +237,7 @@ A service that sleeps is **paused** once none of its hosts has had a request for
 - A preview stopped that way wakes on its next request. Its workers and `--sleep off` services stop too, and come back by themselves once a fifth of the memory is free. **Limit:** a preview that is being deployed, a build and a cron run are never stopped for memory. If they alone hold it, a production wake can still get a `503`.
 - A preview's wake is given up 5 seconds after the last client waiting for it has left, unless one was told by a `504` that it goes on. Production always finishes its wakes.
 - A preview's own Redis sleeps with the preview under the same rule as a private service, and is up before any service of the preview is. It is not persistent: paused it keeps its data, stopped after 30 minutes it **starts empty**. The Postgres the project's previews share sleeps when none of them is awake, and keeps its data. Production databases never sleep.
+- The API and the dashboard say so: a deploy in `GET /api/overview`, `GET /api/deploys/{id}` and the deploy list, and a preview in the preview list, has `sleep`: `asleep`, `waking`, `failed` (the last request could not wake it) or `parked` (stopped to free memory for production, in a preview with a worker or a service that never sleeps), and nothing while awake. `served` marks a replaced preview deploy that its own URL still serves.
 - After hanrel or the box restarts, services that slept, or did not come back by themselves, wait for their next request.
 
 **Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
@@ -454,11 +455,36 @@ The package manager comes from `packageManager` in `package.json`, else the lock
 
 Next.js notes:
 
-- The app is built with `output: "standalone"`. hanrel keeps your `next.config.*` (object, function or async function, ESM, CJS or TypeScript) and wraps it to set `output`; anything else you set still applies. `output: "export"` is built by the static template instead.
-- The image runs `node server.js` as the non-root `node` user, with only the standalone server, `.next/static` and `public`.
+- The app is built with `output: "standalone"`. hanrel keeps your `next.config.*` (object, function or async function, ESM, CJS or TypeScript) and wraps it to set `output`, `distDir` and, unless you have your own, `cacheHandler` and `cacheHandlers`; anything else you set still applies. `output: "export"` is built by the static template instead.
+- Next.js 15 and 16 are tested in CI against real deploys, 14 on a best effort basis. See [Next.js caching and deploys](#nextjs-caching-and-deploys) for what a redeploy keeps.
+- The image runs the standalone server as the non-root `node` user, with only that server, `.next/static`, `public` and hanrel's cache handler.
 - Project env vars are available to `next build` as BuildKit secrets, never as build args or image layers. The dependency install never sees them. Secrets stay out of the image only if the build does not copy them in: `NEXT_PUBLIC_*` values are inlined into the client bundle by design, and any env value a page reads while it is prerendered, or that `next.config` copies into `env`, ends up in the built output and so in the image. Read secrets at request time, never at build time.
 - Dependencies, the install layer and `.next/cache` are cached per project (never shared between projects), so a redeploy that only changes source skips the install.
-- Only apps at the repo root are supported for now; monorepos need a Dockerfile.
+- **Monorepos:** set the service's `rootDir` to the app (`apps/web`). If a directory above it is a pnpm, npm, yarn or bun workspace and the app has no lockfile of its own, hanrel installs and builds from that workspace, so the app can use its other packages. Packages that need a build step of their own must be built by the app's `build` script (or used through `transpilePackages`).
+- **Images:** `next/image` works without setup on x86_64 and arm64. hanrel adds a pinned `sharp` when the app has none that loads (Next 14, or a lockfile made on another system). `remotePatterns` applies as usual. The optimizer's requests are under the [egress policy](#private-network-egress) like the rest of the app: private addresses outside the project are blocked, unless the project opted in to them, but the project's own private services and the app itself on localhost are not. A redirect matters here, because Next checks `remotePatterns` for the first address only:
+  - **Next 14 and 15** follow redirects and have no option against it. If a host in `remotePatterns` redirects where a visitor likes, the visitor can make the app send a GET to any path of the project's private services, see the pictures they answer with, and learn the error status of other answers. Only allow hosts that do not redirect to addresses others choose.
+  - **Next 16** checks every redirect and refuses private addresses. If you set `images.dangerouslyAllowLocalIP`, that check is off, so hanrel sets `images.maximumRedirects` to 0 unless you set it yourself.
+
+### Next.js caching and deploys
+
+Next keeps ISR pages, `fetch` and `unstable_cache` data and `use cache` entries in a cache volume of the service, not in the container, so they survive a restart, and the old and the new container of a deploy share them.
+
+| | After a redeploy |
+|---|---|
+| `fetch` and `unstable_cache` data | kept, until its own `revalidate` time or a `revalidateTag` or `revalidatePath` |
+| `revalidateTag`, `revalidatePath`, `res.revalidate` | reach both containers while they overlap, and pages prerendered in an image built before them |
+| Rendered pages and `use cache` entries | belong to one build: a new build starts from its own prerendered pages, and a rollback finds its old ones |
+| Optimized images | made again when asked for |
+| Browser files of the last 5 builds (128 MB at most) | still served, so a tab opened before the deploy can load its chunks |
+| Server actions | a form opened before the deploy still works, if the action still exists. The key is hanrel's, one per service and per preview; set `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` to bring your own |
+
+- `next build` never reuses `fetch` results of an earlier build: it could bring back what `revalidateTag` removed since.
+- The cache is bounded: 512 MB per service, what was not read for longest goes first. If the volume is full the app renders without it, and if there is none to use Next caches in memory only.
+- **Visitors cannot use it against each other.** Only the app invalidates: a made up `x-prerender-revalidate` header is ignored. A new entry stays in a quarter of the room until it is asked for again a minute later, so a flood of made up paths or queries replaces itself, not what is in use. Pictures from `next/image` have 256 MB of their own in the container; set `images.maximumDiskCacheSize` for another size (Next 15 and 16). A route handler of yours that revalidates whatever path it is given still needs its own check of who calls it.
+- A file of an older build stays downloadable until newer builds push it out. If a secret got into a browser file (`NEXT_PUBLIC_*`), replace the secret: a new deploy alone does not take the file away.
+- The server action key does not change by itself. To replace a leaked one, set `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` (`openssl rand -base64 32`) and deploy.
+- A preview has a cache of its own, deleted when it closes. Nothing is shared between production, previews or projects.
+- Setting the service's `command` to `node server.js` works, but skips the step that keeps older browser files. A disk mounted at `/hanrel-cache` takes the cache's place.
 
 Static site and SPA notes:
 
@@ -502,6 +528,7 @@ export default function handler(req: VercelRequest, res: VercelResponse) {
 - A path with a `..` segment, encoded or not, gets `400` before any function runs.
 - Env vars are in `process.env` at run time. The build step sees them as BuildKit secrets, as for static sites.
 - All functions of a deploy share one Node process: one that blocks the CPU slows the others, and an uncaught exception restarts them all. There is no time limit per request. A `(req, res)` function gets bodies up to 4.5 MB.
+- `GET /api/deploys/{id}/functions` (`deploys:read`) lists the functions of a deploy and their paths, as the dashboard shows them. The list comes from a label the build puts on the image, `hanrel.functions`; images built before this release have none until the next build.
 - Not supported yet: `vercel.json` (rewrites, headers, crons, function settings) and functions in other languages.
 
 Railpack notes:
@@ -516,7 +543,8 @@ Railpack notes:
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
-node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper and the functions runtime (Node 24)
+node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper and cache, and the functions runtime (Node 24)
+(cd test/e2e && HANREL_NEXT=16 go test -tags integration,nextjs -run "^TestNext" -v .)   # the Next.js matrix: 14, 15 or 16
 ```
 
 On a rootful daemon with AppArmor (GitHub's ubuntu runners) the tests that start a rootless BuildKit builder, including every end-to-end test, skip: Docker's default AppArmor profile blocks the builder and hanrel never runs it unconfined. They run on Docker Desktop and in the rootless job.
@@ -680,7 +708,7 @@ This writes to the database directly, works before the first `serve` start, and 
 
 A GitHub App created in internal mode has webhooks switched off. If you later run without `--internal`, turn them on in the App's settings on GitHub, or pushes wait for the reconcile every 10 minutes.
 
-`GET /api/network` (`projects:read`) reports the mode, the domains, whether TLS and a DNS provider are on, and `webhook` or `poll`. To a signed in user, not to a token, it also gives the installed version. The box owner sees both in the dashboard under Settings, Box, with the command that updates hanrel; the dashboard itself cannot update it.
+`GET /api/network` (`projects:read`) reports the mode, the domains, whether TLS and a DNS provider are on, and `webhook` or `poll`. To a signed in user, not to a token, it also gives the installed version. The box owner sees both in the dashboard under Settings, Box, with the command that updates hanrel; the dashboard itself cannot update it. Signed in users also get `egress`: `enforced`, or `failing` when the egress policy of builds and containers is not in place. hanrel then refuses builds and deploys and keeps running apps running. How to repair it is in `egressError`, for the box owner only (docs/privileges.md, Egress policy).
 
 `hanrel detect-mode --base-domain D --email E` prints which one fits. It asks Let's Encrypt's staging CA for a throwaway certificate for `api.<D>` by TLS-ALPN-01, so an outside party has to connect to port 443 of this machine, the way GitHub would. Run it before `serve`, with DNS in place. Anything that keeps the CA out (a firewall, a missing record, a CDN in front) gives `internal`, which also works on a public box. If something else holds port 443 on the machine it fails instead, because then it cannot tell.
 

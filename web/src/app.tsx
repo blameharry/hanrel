@@ -6,10 +6,12 @@ import { ago } from './format.ts'
 import { passkeysWork, withPasskey } from './passkey.ts'
 import { AccountPage } from './pages/account.tsx'
 import { GitHubReturn, InvitePage, LoginPage, ResetPage, SetupPage } from './pages/auth.tsx'
+import { ProjectDatabase } from './pages/databases.tsx'
 import { DeployPage } from './pages/deploy.tsx'
 import { NewPage } from './pages/new.tsx'
 import { ProjectPage, ProjectService } from './pages/project.tsx'
 import { ProjectsPage } from './pages/projects.tsx'
+import { goOn, useLeaveGuard } from './unsaved.ts'
 import { RunPage } from './pages/run.tsx'
 import { SettingsPage } from './pages/settings.tsx'
 import { useBox, useNetwork, problem, useAction, useMe, useOverview, usePasskeys } from './queries.ts'
@@ -76,13 +78,14 @@ function Frame({ me }: { me: Me }) {
     scrollTo(0, 0)
     main.current?.focus({ preventScroll: true })
   }, [path])
+  useLeaveGuard()
 
   if (!team) {
     return (
-      <main><Empty title="You are not in a team"><p>Ask an owner to invite {me.user.email}, then open the link they send you.</p><SignOut /></Empty></main>
+      <main><Empty page title="You are not in a team"><p>Ask an owner to invite {me.user.email}, then open the link they send you.</p><SignOut /></Empty></main>
     )
   }
-  const choose = (t: Team) => { setTeam(t.id); redraw((n) => n + 1); go('/') }
+  const choose = (t: Team) => { if (!goOn()) return; setTeam(t.id); redraw((n) => n + 1); go('/') }
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
@@ -95,11 +98,12 @@ function Frame({ me }: { me: Me }) {
           <Route path="/new" component={NewPage} />
           <Route path="/projects/:name/deploys/:id">{(p) => <DeployPage name={p.name} id={p.id} />}</Route>
           <Route path="/projects/:name/runs/:id">{(p) => <RunPage name={p.name} id={p.id} />}</Route>
+          <Route path="/projects/:name/databases/:db">{(p) => <ProjectDatabase name={p.name} db={p.db} />}</Route>
           <Route path="/projects/:name/services/:service">{(p) => <ProjectService name={p.name} service={p.service} />}</Route>
           <Route path="/projects/:name/:tab?">{(p) => <ProjectPage name={p.name} tab={p.tab ?? ''} />}</Route>
           <Route path="/settings/:tab?">{(p) => <SettingsPage tab={p.tab ?? ''} team={team} me={me} />}</Route>
           <Route path="/account"><AccountPage me={me} /></Route>
-          <Route><Empty title="Nothing at this address"><Link className="button" href="/">Go to projects</Link></Empty></Route>
+          <Route><Empty page title="Nothing at this address"><Link className="button" href="/">Go to projects</Link></Empty></Route>
         </Switch>
       </main>
       <Reauth user={me.user} />
@@ -156,6 +160,8 @@ function Down() {
 function Paused() {
   const net = useNetwork().data
   const box = useBox().data
+  // The first team is the box's. Its owners see the repair there.
+  const own = useMe().data?.teams.find((t) => t.id === 'default' && t.role === 'owner')
   const { down } = useReachable()
   if (down || net?.egress !== 'failing') return <div role="status" />
   const repair = /run: (.+)$/.exec(net.egressError ?? '')?.[1]
@@ -164,9 +170,9 @@ function Paused() {
   return (
     <div role="status">
       <div className="paused">
-        <p><strong>Deploys are paused.</strong> Apps that are running stay up. {box?.boxOwner
+        <p><strong>Deploys are paused.</strong> Apps that are running stay up. {!box ? null : box.boxOwner
           ? <>The network protection of this server is not in place, so hanrel starts nothing new until it is repaired. {repair ? 'Run this on the server:' : log ? 'The reason is in its log. On the server, run:' : net.egressError}</>
-          : 'The server needs a repair first: ask an owner of this box.'}</p>
+          : own ? <>The server needs a repair first. Switch to the team {own.name} to see how.</> : 'The server needs a repair first: ask an owner of this box.'}</p>
         {box?.boxOwner && command && <div className="row"><code translate="no">{command}</code><Copy text={command} label="Copy command" /></div>}
       </div>
     </div>
@@ -264,7 +270,7 @@ function PaletteList({ close, owner }: { close: () => void; owner: boolean }) {
   const [at, setAt] = useState(0)
   const projects = useOverview().data ?? []
   const all: [string, string, string][] = [
-    ...projects.flatMap((p): [string, string, string][] => [[p.name, 'Project', `/projects/${p.name}`], [`${p.name} variables`, 'Project', `/projects/${p.name}/variables`], [`${p.name} previews`, 'Project', `/projects/${p.name}/previews`], ...(p.services.length > 1 ? p.services.map((s): [string, string, string] => [`${p.name} ${s.name}`, 'Service', `/projects/${p.name}/services/${s.name}`]) : [])]),
+    ...projects.flatMap((p): [string, string, string][] => [[p.name, 'Project', `/projects/${p.name}`], [`${p.name} variables`, 'Project', `/projects/${p.name}/variables`], [`${p.name} previews`, 'Project', `/projects/${p.name}/previews`], [`${p.name} databases`, 'Project', `/projects/${p.name}/databases`], [`${p.name} domains`, 'Project', `/projects/${p.name}/domains`], ...(p.services.length > 1 ? p.services.map((s): [string, string, string] => [`${p.name} ${s.name}`, 'Service', `/projects/${p.name}/services/${s.name}`]) : [])]),
     ['Projects', 'Page', '/'], ['New project', 'Page', '/new'], ['Members', 'Settings', '/settings'], ['API tokens', 'Settings', '/settings/tokens'],
     ...(owner ? [['Audit log', 'Settings', '/settings/audit'] as [string, string, string]] : []),
     ['GitHub', 'Settings', '/settings/github'], ['Account and security', 'Account', '/account'],
@@ -272,7 +278,7 @@ function PaletteList({ close, owner }: { close: () => void; owner: boolean }) {
   const words = text.toLowerCase().split(/\s+/)
   const found = all.filter(([n]) => words.every((w) => n.toLowerCase().includes(w))).slice(0, 8)
   const pick = Math.min(at, found.length - 1)
-  const open = (i: number) => { const f = found[i]; if (f) { close(); go(f[2]) } }
+  const open = (i: number) => { const f = found[i]; if (f && goOn()) { close(); go(f[2]) } }
   return (
     <>
       <input

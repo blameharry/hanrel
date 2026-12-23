@@ -60,6 +60,9 @@ func TestBuildFunctions(t *testing.T) {
 			t.Errorf("%s: %d %q, want %q", path, code, body, want)
 		}
 	}
+	if l := run(t, "", "docker", "image", "inspect", "-f", `{{index .Config.Labels "hanrel.functions"}}`, img); strings.TrimSpace(l) != `{"total":2,"files":["api/hello.ts","api/users/[id].ts"]}` {
+		t.Errorf("functions label: %q", l)
+	}
 	if u := run(t, "", "docker", "image", "inspect", "-f", "{{.Config.User}}", img); strings.TrimSpace(u) != "node" {
 		t.Errorf("runs as %q", u)
 	}

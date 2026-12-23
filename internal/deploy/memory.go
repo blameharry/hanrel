@@ -20,11 +20,11 @@ import (
 // memory is production's when that runs short.
 
 const (
-	wakeStarts   = 8               // stopped containers starting at once: production's, and as many of previews
-	projectTurns = 4               // of those, one project's at most
-	reclaimBatch = 4               // previews stopped at once when production needs memory
-	reclaimGrace = time.Second     // for them after SIGTERM: a visitor is waiting
-	reclaimWait  = 3 * time.Second // for previews that are busy changing, in all, before going on without them
+	wakeStarts         = 8               // stopped containers starting at once: production's, and as many of previews
+	projectTurns       = 4               // of those, one project's at most
+	reclaimBatch       = 4               // previews stopped at once when production needs memory
+	reclaimGrace       = time.Second     // for them after SIGTERM: a visitor is waiting
+	defaultReclaimWait = 3 * time.Second // see Deployer.ReclaimWait
 )
 
 // inTurn runs start, which starts a container of k, once k has a turn, the
@@ -49,7 +49,7 @@ func (d *Deployer) inTurn(ctx context.Context, k groupKey, start func(context.Co
 			return ctx.Err()
 		}
 	}
-	if err := d.egress(ctx); err != nil {
+	if err := d.CheckEgress(ctx); err != nil {
 		return fmt.Errorf("%w: egress: %w", errRefused, err)
 	}
 	if err := d.room(ctx, k); err != nil {
@@ -105,7 +105,7 @@ func (d *Deployer) room(ctx context.Context, k groupKey) error {
 			return ctx.Err()
 		}
 	}
-	until := time.Now().Add(reclaimWait)
+	until := time.Now().Add(cmp.Or(d.ReclaimWait, defaultReclaimWait))
 	for !d.free(10) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -224,7 +224,7 @@ func (d *Deployer) reclaim(ctx context.Context, until time.Time) bool {
 			})
 		}
 		wg.Wait()
-		if stopped.Load() {
+		if stopped.Load() || d.free(10) { // park is false for one failed stop, though the others may do
 			return true
 		}
 		victims = victims[n:]
@@ -279,7 +279,7 @@ func (d *Deployer) victim(k groupKey, g *group) (victim, bool) {
 	if err != nil || g.busy > 0 {
 		return victim{}, false
 	}
-	if g.halted && (g.parked || len(sleepers(ms)) == len(ms)) {
+	if g.halted && (g.parked.Load() || len(sleepers(ms)) == len(ms)) {
 		return victim{}, false // all of it is stopped
 	}
 	hosts := d.publicHosts(ms)
@@ -330,7 +330,7 @@ func (d *Deployer) park(ctx context.Context, k groupKey, g *group) bool {
 	}
 	g.asleep, g.since = true, v.used
 	// Before the stops: if one fails, those that worked come back all the same.
-	g.parked = len(sleepers(ms)) != len(ms)
+	g.parked.Store(len(sleepers(ms)) != len(ms))
 	if err := d.halt(ctx, g, ms, ids, reclaimGrace); err != nil {
 		slog.Warn("stop a preview for memory", "project", k.projectID, "preview", k.previewID, "err", err)
 		return false

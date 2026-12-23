@@ -283,6 +283,27 @@ func TestFailureCheckRedacted(t *testing.T) {
 	}
 }
 
+// The check run and the PR comment can be public: a deploy refused for the
+// egress policy shows there as the plain sentence only.
+func TestPausedDeployOnGitHub(t *testing.T) {
+	f := setup(t)
+	f.c.Deployer.Egress = func(context.Context) error {
+		return errors.New("table inet hanrel_host_egress: run sudo systemctl reload-or-restart hanrel-egress")
+	}
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, Branch: "main", HeadRef: "feat", SHA: sha("a")})
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	cr, comments := f.run(t, sha("a")), f.gh.Comments(f.repo, 5)
+	if cr.Conclusion != "failure" || !strings.Contains(cr.Summary, deploy.ErrPaused.Error()) || len(comments) != 1 {
+		t.Fatalf("check run %+v, comments %q", cr, comments)
+	}
+	for _, public := range []string{cr.Title, cr.Summary, comments[0]} {
+		if strings.Contains(public, "egress") || strings.Contains(public, "systemctl") {
+			t.Errorf("public text gives the details away: %s", public)
+		}
+	}
+}
+
 // Each PR from one branch gets and edits its own comment; a closed PR's
 // comment is left alone, and a reopen edits it again.
 func TestTwoPRsOneBranch(t *testing.T) {

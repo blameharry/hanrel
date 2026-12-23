@@ -30,8 +30,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: go vet (including integration, rootless, bench and acme tagged files)
-        run: go vet -tags integration,rootless,bench,acme ./...
+      - name: go vet (including integration, rootless, bench, acme and nextjs tagged files)
+        run: go vet -tags integration,rootless,bench,acme,nextjs ./...
       - name: golangci-lint (gosec, errcheck, staticcheck, bodyclose, sqlclosecheck)
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
@@ -56,6 +56,12 @@ jobs:
           node-version: 24
       # node --test takes files or globs, not a bare directory.
       - run: node --test internal/build/templates/*.test.mjs
+      - name: npm audit of the sharp hanrel adds to Next.js images
+        run: |
+          d=$(mktemp -d)
+          cp internal/build/templates/sharp-package.json "$d/package.json"
+          cp internal/build/templates/sharp-package-lock.json "$d/package-lock.json"
+          cd "$d" && npm audit
 
   # install.sh from start to finish on both architectures, on a runner with
   # its Docker removed: tampered releases are refused, the real one installs,
@@ -134,10 +140,11 @@ jobs:
         run: HANREL_WEB_BUILT=1 go test ./internal/web
         working-directory: .
 
-  # Two runners, so two Docker daemons: packages sharing one broke each
-  # other's builds, probably because one removing its images lets containerd
-  # collect a layer another is exporting ("parent snapshot ... not found").
-  # internal/build has a runner to itself, all other packages take turns.
+  # Two runners, so two Docker daemons: it is faster, and tests that count
+  # containers do not see another package's. internal/build has a runner to
+  # itself, all other packages take turns. (Sharing one was not the cause of
+  # "parent snapshot ... not found": a single build can hit that when an
+  # earlier one gave its tag away. See unpackRace in internal/runtime.)
   integration:
     strategy:
       fail-fast: false
@@ -245,6 +252,47 @@ jobs:
           mapfile -t ci_env </etc/hanrel-ci.env
           sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" "${ci_env[@]}" \
             /tmp/e2e.test -test.v -test.timeout 20m
+
+  # The Next.js matrix (test/e2e/nextjs_test.go): small apps on Next 14, 15 and
+  # 16, deployed by hanrel on the same rootless setup and checked by what they
+  # answer: caches and revalidation while two containers overlap, old tabs after
+  # a deploy, streaming, draft mode, preview isolation, rollback. One runner per
+  # release, since the tests share fixed container names.
+  nextjs:
+    strategy:
+      fail-fast: false
+      matrix:
+        next: ["14", "15", "16"]
+        os: [ubuntu-24.04]
+        # sharp and the image are native code: the newest release on arm64 too.
+        include:
+          - next: "16"
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Rootless Docker as hanrel
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
+      - name: Build the test binary
+        run: go test -c -tags integration,nextjs -o /tmp/next.test ./test/e2e
+      - name: Next.js ${{ matrix.next }} as hanrel
+        env:
+          HANREL_NEXT: ${{ matrix.next }}
+        run: |
+          mkdir -p /tmp/next
+          cp -R test/e2e/testdata /tmp/next/
+          chmod -R a+rX /tmp/next /tmp/next.test
+          cd /tmp/next
+          uid=$(id -u hanrel)
+          mapfile -t ci_env </etc/hanrel-ci.env
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" GITHUB_ACTIONS=true HANREL_NEXT="$HANREL_NEXT" "${ci_env[@]}" \
+            /tmp/next.test -test.v -test.timeout 20m -test.run '^TestNext'
 
   # Warm Next.js deploy benchmarks (test/e2e/bench_test.go) on the same
   # rootless setup: cold deploy, then a one line change with unchanged

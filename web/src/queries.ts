@@ -1,8 +1,8 @@
-import { QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query'
+import { QueryClient, useMutation, useQueries, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AuditEntry, Box, Deploy, Domain, DomainStatus, EnvKey, Environment, Invite, Me, Member, Network, Overview, Passkey, Preview, Repo, Run, Service, Token } from './types.ts'
+import type { AsideVolume, AuditEntry, Backup, BackupTarget, Box, Database, DatabaseLink, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, PreviewServer, Repo, Restore, Run, Service, Token } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -26,11 +26,20 @@ export const useNetwork = () => useQuery({ queryKey: key('network'), queryFn: ge
 const overview = () => ({ queryKey: key('overview'), queryFn: get<Overview[]>('/overview') })
 export const useOverview = () => useQuery({
   ...overview(),
-  refetchInterval: (q) => (q.state.data?.some((p) => p.services.some((s) => s.latest && running(s.latest))) ? 2_000 : 20_000),
+  refetchInterval: (q) => (q.state.data?.some((p) => p.services.some((s) => (s.latest && running(s.latest)) || s.live?.sleep === 'waking')) ? 2_000 : 20_000),
 })
 export function useProject(name: string) {
   const q = useOverview()
   return { ...q, data: q.data?.find((p) => p.name === name) }
+}
+
+/**
+ * Whether projectId is known to be another project than the one called name.
+ * One that is not in the list, as after its first deploy, is not judged.
+ */
+export function useElsewhere(name: string, projectId: string | undefined) {
+  const home = useOverview().data?.find((p) => p.id === projectId)
+  return !!home && home.name !== name
 }
 
 const deploys = (name: string) => ({ queryKey: key('deploys', name), queryFn: get<Deploy[]>(`/projects/${enc(name)}/deploys`) })
@@ -42,7 +51,7 @@ export const useDeploy = (id: string, name: string) => {
   return useQuery({
     queryKey: key('deploy', id), queryFn: get<Deploy>(`/deploys/${enc(id)}`),
     placeholderData: () => qc.getQueryData<Deploy[]>(key('deploys', name))?.find((d) => d.id === id),
-    refetchInterval: (q) => (q.state.data && running(q.state.data) ? 1_000 : false),
+    refetchInterval: (q) => (q.state.data && (running(q.state.data) || q.state.data.sleep === 'waking') ? 1_000 : q.state.data?.status === 'live' || q.state.data?.served ? 15_000 : false),
   })
 }
 export const useRuns = (name: string, service: string, env: Environment) => useQuery({
@@ -58,6 +67,43 @@ export const useDomainStatus = (name: string, host: string, enabled: boolean) =>
   queryKey: key('domain', name, host), queryFn: get<DomainStatus>(`/projects/${enc(name)}/domains/${enc(host)}/status`), enabled,
   refetchInterval: (q) => (q.state.data?.address === 'here' && ['active', 'off'].includes(q.state.data.certificate ?? '') ? 300_000 : 10_000),
 })
+export const useFunctions = (deploy: string, enabled: boolean) => useQuery({ queryKey: key('functions', deploy), queryFn: get<Functions>(`/deploys/${enc(deploy)}/functions`), enabled, staleTime: Infinity })
+const settling = (d: Database) => ['creating', 'restoring', 'deleting'].includes(d.status) && !d.error
+export const useDatabases = (name: string) => useQuery({
+  queryKey: key('databases', name), queryFn: get<Database[]>(`/projects/${enc(name)}/databases`), refetchInterval: (q) => (q.state.data?.some(settling) ? 1_500 : 15_000),
+})
+/** Puts a database hanrel just returned into the loaded list, as usePutService does. */
+export function usePutDatabase(project: string) {
+  const qc = useQueryClient()
+  return (d: Database) => qc.setQueryData<Database[]>(key('databases', project), (all) => all && [...all.filter((x) => x.id !== d.id), d].sort((a, b) => a.name.localeCompare(b.name)))
+}
+/** The backups of a project, those of deleted databases included; newest first. */
+export const useBackups = (name: string) => useQuery({
+  queryKey: key('backups', name), queryFn: get<Backup[]>(`/projects/${enc(name)}/backups`), refetchInterval: (q) => (q.state.data?.some((b) => b.status === 'running') ? 1_500 : 30_000),
+})
+export const unfinished = (r: Restore) => ['pending', 'running', 'switched'].includes(r.status)
+export const useRestores = (name: string, db: string) => useQuery({
+  queryKey: key('restores', name, db), queryFn: get<Restore[]>(`/projects/${enc(name)}/databases/${enc(db)}/restores`), refetchInterval: (q) => (q.state.data?.some(unfinished) ? 1_500 : false),
+})
+export const useVolumes = (name: string, db: string) => useQuery({ queryKey: key('volumes', name, db), queryFn: get<AsideVolume[]>(`/projects/${enc(name)}/databases/${enc(db)}/volumes`) })
+export const usePreviewServers = (name: string) => useQuery({ queryKey: key('preview-servers', name), queryFn: get<PreviewServer[]>(`/projects/${enc(name)}/preview-servers`), refetchInterval: 30_000 })
+/** null when the project has no bucket. */
+export const useBackupTarget = (name: string) => useQuery({
+  queryKey: key('backup-target', name),
+  queryFn: (c) => get<BackupTarget>(`/projects/${enc(name)}/backup-target`)(c).catch((e: Error) => { if (e instanceof ApiError && e.status === 404) return null; throw e }),
+})
+const links = (project: string, service: string) => ({ queryKey: key('links', project, service), queryFn: get<DatabaseLink[]>(`/projects/${enc(project)}/services/${enc(service)}/links`) })
+export const useLinks = (project: string, service: string) => useQuery(links(project, service))
+/** Every link of a project, with the service it belongs to. undefined until all are loaded. */
+export function useAllLinks(project: string, services: { name: string }[]) {
+  const all = useQueries({ queries: services.map((s) => links(project, s.name)) })
+  return all.every((q) => q.data) ? all.flatMap((q, i) => q.data!.map((l) => ({ ...l, service: services[i]!.name }))) : undefined
+}
+/** Whether the signed in user owns the team on screen. The server decides; this only explains. */
+export function useOwner() {
+  const teams = useMe().data?.teams
+  return (teams?.find((t) => t.id === currentTeam()) ?? teams?.[0])?.role === 'owner'
+}
 export const usePreviews = (name: string) => useQuery({ queryKey: key('previews', name), queryFn: get<Preview[]>(`/projects/${enc(name)}/previews`), refetchInterval: 15_000 })
 export const useEnv = (name: string, service: string) => useQuery({ queryKey: key('env', name, service), queryFn: get<EnvKey[]>(`/projects/${enc(name)}/services/${enc(service)}/env`) })
 export const useRepos = (enabled: boolean) => useQuery({ queryKey: key('repos'), queryFn: get<Repo[]>('/github/repos'), enabled, refetchOnWindowFocus: 'always' })
@@ -121,6 +167,7 @@ export function useAction<A = void, R = unknown>(run: (arg: A) => Promise<R>, o:
   const action = useMutation<R, Error, A>({
     mutationFn: async (a) => { try { return await run(a) } finally { busy.current = false } },
     networkMode: 'always',
+    gcTime: 0, // an answer can be a secret: it goes with the page that asked
     // After a failure too: part of it may have happened.
     onSettled: () => {
       for (const name of o.refresh ?? []) void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === name || q.queryKey[1] === name })

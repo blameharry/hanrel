@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/deploy/deploytest"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -351,5 +353,62 @@ func TestOverviewNextRun(t *testing.T) {
 	}
 	if got["web"] != nil || got["idle"] != nil {
 		t.Fatalf("a web service and one that is not deployed: %v", got)
+	}
+}
+
+func TestListFunctionsAPI(t *testing.T) {
+	f := setup(t)
+	f.setupOwner(t)
+	member := f.user(t, "m@example.test", store.DefaultTeam, store.RoleMember)
+	other := f.user(t, "b@example.test", f.teamB, store.RoleOwner)
+	path := "/api/deploys/" + f.depA.ID + "/functions"
+	if w := f.req(t, "GET", path, f.tokA, ""); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"functions":[],"total":0}` {
+		t.Fatalf("none: %d %s", w.Code, w.Body)
+	}
+	dep, err := f.st.GetDeploy(f.depA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.d.Runner.(*deploytest.Runner).SetImageLabel(dep.Image, `{"total":1,"files":["api/users/[id].ts"]}`)
+	if w := member.want(t, 200, "GET", path, ""); !strings.Contains(w.Body.String(), `"path":"/api/users/[id]","file":"api/users/[id].ts"`) {
+		t.Fatalf("member: %s", w.Body)
+	}
+	other.want(t, 404, "GET", path, "")
+	mk := func(project string, actions ...string) string {
+		plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, ProjectID: project, Actions: actions})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plain
+	}
+	for name, tc := range map[string]struct {
+		tok  string
+		want int
+	}{"another team": {f.tokB, 404}, "another project": {mk(f.a2.ID, "deploys:read"), 404}, "no action": {mk("", "projects:read"), 403}, "nobody": {"", 401}, "own project": {f.tokScop, 200}} {
+		if w := f.req(t, "GET", path, tc.tok, ""); w.Code != tc.want {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+}
+
+// Sleep shows wherever the service or the deploy does.
+func TestSleepShows(t *testing.T) {
+	f := setup(t)
+	web, err := f.st.PrimaryService(f.a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) string { return f.req(t, "GET", path, f.tokA, "").Body.String() }
+	paths := []string{"/api/overview", "/api/deploys/" + f.depA.ID, "/api/projects/alpha/deploys"}
+	for _, p := range paths {
+		if s := get(p); strings.Contains(s, `"sleep":"asleep"`) {
+			t.Errorf("awake, %s: %s", p, s)
+		}
+	}
+	f.d.Router.SetAsleep([]string{web.Host + ".example.test"}, func(context.Context) {})
+	for _, p := range paths {
+		if s := get(p); !strings.Contains(s, `"sleep":"asleep"`) {
+			t.Errorf("asleep, %s: %s", p, s)
+		}
 	}
 }

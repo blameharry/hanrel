@@ -244,7 +244,7 @@ func TestPreviewRedactsOnlyPreviewValues(t *testing.T) {
 		t.Fatalf("preview build log = %q", log)
 	}
 	vals, err := e.d.SecretValues(dep)
-	if err != nil || len(vals) != 1 || string(vals[0]) != "previewvalue456" {
+	if err != nil || len(vals) != 2 || string(vals[0]) != actionKey(e.d.Key, dep.ServiceID, dep.PreviewID) || string(vals[1]) != "previewvalue456" {
 		t.Fatalf("preview secret values = %q %v", vals, err)
 	}
 }

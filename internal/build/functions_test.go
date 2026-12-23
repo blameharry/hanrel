@@ -1,8 +1,12 @@
 package build
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -91,6 +95,84 @@ func TestFunctionsTemplateRender(t *testing.T) {
 	for _, sum := range esbuildSHA256 {
 		if !strings.Contains(s, sum+" ;;") {
 			t.Errorf("esbuild is not checked against %s", sum)
+		}
+	}
+}
+
+func TestRoute(t *testing.T) {
+	for file, want := range map[string]string{
+		"api/index.ts": "/api", "api/users/index.js": "/api/users", "api/users/[id].ts": "/api/users/[id]", "api/docs/[...path].mts": "/api/docs/[...path]", "api/v1.2/a.b.ts": "/api/v1.2/a.b",
+	} {
+		if got := Route(file); got != want {
+			t.Errorf("%s = %s, want %s", file, got, want)
+		}
+	}
+}
+
+// The label lists what functions-build.mjs makes a route of, no more and no less.
+func TestFunctionsLabel(t *testing.T) {
+	files := map[string]string{}
+	for _, f := range []string{
+		"api/index.ts", "api/users/index.js", "api/users/[id].ts", "api/docs/[...path].mjs", "api/a.b.cts", "api/x.tsx",
+		"api/_lib.js", "api/.hidden.js", "api/_dir/x.js", "api/node_modules/x/i.js", "api/types.d.ts", "api/types.d.mts", "api/a.test.ts", "api/a.spec.js", "api/README.md", "src/api/no.js",
+	} {
+		files[f] = "module.exports = () => {};"
+	}
+	dir := writeFiles(t, files)
+	raw, ok := strings.CutPrefix(functionsLabel(filepath.Join(dir, "api")), FunctionsLabel+"=")
+	var got Functions
+	if err := json.Unmarshal([]byte(raw), &got); !ok || err != nil {
+		t.Fatalf("%s %v", raw, err)
+	}
+	slices.Sort(got.Files)
+	want := []string{"api/a.b.cts", "api/docs/[...path].mjs", "api/index.ts", "api/users/[id].ts", "api/users/index.js", "api/x.tsx"}
+	if got.Total != len(want) || !slices.Equal(got.Files, want) {
+		t.Fatalf("%+v, want %v", got, want)
+	}
+
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no node to compare with functions-build.mjs")
+	}
+	// The embedded copy: CI also runs this test's binary away from the source.
+	script, err := templateFS.ReadFile("templates/functions-build.mjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(writeFiles(t, map[string]string{"build.mjs": string(script)}), "build.mjs")
+	// "true" stands for esbuild: only the routes matter here.
+	log, err := exec.Command(node, path, dir, t.TempDir(), "true").CombinedOutput() //nolint:gosec // a fixed script on the test's own files
+	if err != nil {
+		t.Fatalf("%v: %s", err, log)
+	}
+	for _, f := range want {
+		if line := "hanrel:   " + Route(f) + " (" + strings.TrimSuffix(f, filepath.Ext(f)) + ")\n"; !strings.Contains(string(log), line) {
+			t.Errorf("functions-build.mjs has no %q:\n%s", line, log)
+		}
+	}
+	if !strings.Contains(string(log), "hanrel: 6 functions") {
+		t.Errorf("functions-build.mjs counts others:\n%s", log)
+	}
+}
+
+func TestFunctionsLabelBound(t *testing.T) {
+	files := map[string]string{}
+	for i := range 600 {
+		files[fmt.Sprintf("api/%03d%s.js", i, strings.Repeat("\u00e9", 60))] = ""
+	}
+	raw := functionsLabel(filepath.Join(writeFiles(t, files), "api"))
+	var got Functions
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(raw, FunctionsLabel+"=")), &got); err != nil || got.Total != 600 || len(got.Files) == 0 || len(got.Files) == 600 || len(raw)-len(FunctionsLabel+"=") > MaxFunctionsLabel {
+		t.Fatalf("%d bytes, %d of %d files, %v", len(raw), len(got.Files), got.Total, err)
+	}
+}
+
+func TestOnlyFunctionsGetTheLabel(t *testing.T) {
+	src := writeFiles(t, map[string]string{"api/a.js": "", "index.html": ""})
+	for kind, want := range map[Kind]bool{KindFunctions: true, KindStatic: false} {
+		_, extra, err := writeGenerated(t.TempDir(), src, Detected{Kind: kind}, Request{CacheKey: "p_abc", SecretsHash: "ab"})
+		if err != nil || slices.Contains(extra, "--label") != want {
+			t.Errorf("%s: %q %v", kind, extra, err)
 		}
 	}
 }

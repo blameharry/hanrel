@@ -31,6 +31,8 @@ case $ip in
 esac
 install -d -m 0755 /run/hanrel-egress-fixture
 echo ok >/run/hanrel-egress-fixture/index.html
+# For the Next.js matrix: a picture next/image may ask for but must not reach.
+install -m 0644 "$repo/test/e2e/testdata/next-matrix/common/public/pic.png" /run/hanrel-egress-fixture/pic.png
 # A private address that is not the host's: a netns behind a veth, so the
 # host floor (which leaves private ranges open) does not cover it and only
 # Layer 1 stands between it and a container, a build step or dockerd.

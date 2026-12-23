@@ -164,9 +164,7 @@ func (m *Manager) readyRedis(ctx context.Context, id string) error {
 func (m *Manager) startPreview(ctx context.Context, db store.Database, spec runtime.DatabaseSpec, password string) error {
 	err := m.Runner.EnsureNetwork(ctx, spec.Network)
 	if err == nil && m.Egress != nil {
-		if err = m.Egress(ctx); err != nil {
-			err = fmt.Errorf("egress: %w", err)
-		}
+		err = m.Egress(ctx)
 	}
 	if err == nil {
 		err = m.Runner.StartDatabase(ctx, spec)

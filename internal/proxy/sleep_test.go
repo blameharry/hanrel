@@ -421,3 +421,34 @@ func TestHeldPreviewsLeaveRoomForProduction(t *testing.T) {
 		t.Fatalf("production: %d", w.Code)
 	}
 }
+
+func TestNap(t *testing.T) {
+	up := upstream(t, "up", nil)
+	r := NewRouter()
+	r.Set("a.test", addr(up))
+	release := make(chan bool)
+	r.SetAsleep([]string{"b.test"}, func(context.Context) {
+		if <-release {
+			r.Set("b.test", addr(up))
+		}
+	})
+	if a, b, c := r.Nap("a.test"), r.Nap("B.test:443"), r.Nap("c.test"); a != "" || b != NapAsleep || c != "" {
+		t.Fatalf("%q %q %q", a, b, c)
+	}
+	for _, step := range []struct {
+		works bool
+		after string
+	}{{false, NapFailed}, {true, ""}} {
+		done := make(chan struct{})
+		go func() { do(t, r, "b.test", nil); close(done) }()
+		eventually(t, "waking", func() bool { return r.Nap("b.test") == NapWaking })
+		release <- step.works
+		<-done
+		eventually(t, "ended as "+step.after, func() bool { return r.Nap("b.test") == step.after })
+		r.mu.Lock() // the next wake need not wait 10 s
+		if n := r.naps["b.test"]; n != nil {
+			n.failed = n.failed.Add(-wakeRetry)
+		}
+		r.mu.Unlock()
+	}
+}

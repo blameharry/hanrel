@@ -30,6 +30,10 @@ import (
 	"github.com/blameharry/hanrel/internal/store"
 )
 
+// ErrPaused is all a team sees of an egress policy that is not in place: a
+// whole sentence, shown as it is.
+var ErrPaused = errors.New("Deploys are paused because this server failed a firewall check. Ask the server owner to repair it.") //nolint:staticcheck // ST1005: not wrapped, shown to users
+
 // ErrImagePruned means a rollback target's image was removed to keep only
 // the newest images.
 var ErrImagePruned = errors.New("image pruned")
@@ -74,6 +78,7 @@ type Runner interface {
 	Halt(ctx context.Context, id string, grace time.Duration) error
 	Start(ctx context.Context, id string) (runtime.Container, error)
 	RemoveImage(ctx context.Context, ref string) error
+	ImageLabel(ctx context.Context, ref, key string) (string, error)
 }
 
 // Deployer runs deploys. Deploys of one service in production, or in one
@@ -91,6 +96,10 @@ type Deployer struct {
 	// it synchronously without waiting.
 	DrainDelay   time.Duration
 	BuildTimeout time.Duration // 0 means 30 minutes
+	// ReclaimWait is how long production, making room, waits in all for
+	// previews that are busy changing before it goes on without them. 0 means
+	// 3 seconds.
+	ReclaimWait time.Duration
 	// Egress checks the egress policy before every build and every
 	// container start (deploys, rollbacks, Restore); an error refuses them.
 	// nil skips it: dev Macs and --allow-rootful CI.
@@ -218,7 +227,7 @@ func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
 			envs = append(envs, own)
 		}
 	}
-	var vals [][]byte
+	vals := [][]byte{[]byte(actionKey(d.Key, dep.ServiceID, dep.PreviewID))}
 	seen := map[string]bool{}
 	for _, sealed := range envs {
 		env, err := d.open(sealed)
@@ -397,7 +406,7 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		// during a long build is not noticed by that build (run checks again
 		// before the container starts). Upgrade path: recheck after build and
 		// fail it, or watch the table while BuildKit runs.
-		if err := d.egress(ctx); err != nil {
+		if err := d.CheckEgress(ctx); err != nil {
 			return d.fail(dep, "egress", err, vals)
 		}
 		tok, err := d.token(ctx, p)
@@ -463,7 +472,8 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 		RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, RootDir: dep.Config.RootDir, Dockerfile: dep.Config.Dockerfile,
 		Static: s.svc.Type == store.TypeStatic, PublishDir: dep.Config.PublishPath, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
-		Scope: s.scope(dep), Log: w,
+		ActionKey: actionKey(d.Key, s.svc.ID, s.pv.ID),
+		Scope:     s.scope(dep), Log: w,
 	})
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
@@ -519,6 +529,9 @@ func secretsHash(key []byte, projectID string, env map[string]string) string {
 // fail marks dep failed with a redacted error and returns that error.
 func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte) (store.Deploy, error) {
 	msg := redact(step+": "+err.Error(), vals)
+	if errors.Is(err, ErrPaused) {
+		msg = ErrPaused.Error()
+	}
 	dep.Status, dep.Error = "failed", msg
 	if uerr := d.Store.UpdateDeploy(dep); uerr != nil {
 		msg += "; record failure: " + uerr.Error()
@@ -526,11 +539,24 @@ func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte)
 	return dep, errors.New(msg)
 }
 
-func (d *Deployer) egress(ctx context.Context) error {
+// CheckEgress checks the policy before a build or a container start, a
+// database's included (data.Manager.Egress). Why it is
+// not in place names tables, networks and commands of the server, and what
+// comes back from here is stored on deploys and runs and shown to teams, on
+// GitHub even to the public: the reason goes to the log, they get ErrPaused.
+func (d *Deployer) CheckEgress(ctx context.Context) error {
 	if d.Egress == nil {
 		return nil
 	}
-	return d.Egress(ctx)
+	err := d.Egress(ctx)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		slog.Error("egress check: build or container start refused", "err", err)
+		return ErrPaused
+	}
+	return nil
 }
 
 // run starts dep's container.
@@ -557,8 +583,8 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 	if err := d.Runner.EnsureNetwork(ctx, s.network()); err != nil {
 		return runtime.RunSpec{}, err
 	}
-	if err := d.egress(ctx); err != nil {
-		return runtime.RunSpec{}, fmt.Errorf("egress: %w", err)
+	if err := d.CheckEgress(ctx); err != nil {
+		return runtime.RunSpec{}, err
 	}
 	// CapAdd stays unset: the runtime drops every capability.
 	spec := runtime.RunSpec{
@@ -570,6 +596,8 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 		Labels:     map[string]string{"hanrel.deploy": dep.ID, "hanrel.service": s.svc.ID},
 		Limits:     limits(c),
 		StopGrace:  time.Duration(c.DrainSeconds) * time.Second,
+
+		CacheVolume: s.nextCache(),
 	}
 	if store.Public(s.svc.Type) {
 		spec.Port = c.Port // published on loopback for the proxy; nothing else is
@@ -758,7 +786,8 @@ func (d *Deployer) switchTo(s slot, dep, prev store.Deploy) (store.Deploy, bool,
 	for _, h := range d.hosts(s, dep) {
 		d.Router.Set(h, dep.Addr)
 	}
-	g.asleep, g.halted, g.parked = false, false, false
+	g.asleep, g.halted = false, false
+	g.parked.Store(false)
 	if prev.ID != "" {
 		// Its per-push URL goes on being served by its container, until
 		// stopReplaced; without one, from now on by the next request's wake.

@@ -84,6 +84,9 @@ type Server struct {
 	Assign func(ctx context.Context, id int64, team, account string) (prevTeam string, unlinked int64, err error)
 	// Network answers GET /api/network.
 	Network Network
+	// Egress is the last egress check's result for GET /api/network; nil is
+	// "off".
+	Egress func() (status, detail string)
 	// Domains manages custom domains; nil answers 503 on their routes.
 	Domains *domains.Manager
 
@@ -130,6 +133,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/projects/{name}/deploys", "deploys:create", s.createDeploy)
 	s.route("GET /api/projects/{name}/deploys", "deploys:read", s.listDeploys)
 	s.route("GET /api/deploys/{id}", "deploys:read", s.getDeploy)
+	s.route("GET /api/deploys/{id}/functions", "deploys:read", s.listFunctions)
 	s.route("POST /api/deploys/{id}/rollback", "deploys:rollback", s.rollback)
 	s.route("PUT /api/projects/{name}/env/{key}", "env:write", s.setEnv)
 	s.route("GET /api/deploys/{id}/logs", "logs:read", s.streamLogs)

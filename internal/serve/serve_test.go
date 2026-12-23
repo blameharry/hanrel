@@ -15,6 +15,7 @@ import (
 	"github.com/libdns/cloudflare"
 	"github.com/libdns/libdns"
 
+	"github.com/blameharry/hanrel/internal/egress"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -334,4 +335,36 @@ func primary(t *testing.T, st *store.Store, projectID string) string {
 		t.Fatal(err)
 	}
 	return svc.ID
+}
+
+// GET /api/network follows the checks, gives the repair for a lost floor,
+// and never passes on the details of any other failure.
+func TestEgressState(t *testing.T) {
+	s := &egressState{status: "off"}
+	var next error
+	check := s.record(func(context.Context) error { return next })
+	for _, c := range []struct {
+		err            error
+		status, detail string
+	}{
+		{nil, "enforced", ""},
+		{fmt.Errorf("%w (10.1.2.3: x)", egress.ErrFloor), "failing", egress.ErrFloor.Error() + "; " + egress.FloorRepair},
+		{fmt.Errorf("%w: /run/user/997", egress.ErrMissing), "failing", "the egress policy of builds and containers is not in place; see journalctl -u hanrel on the server"},
+		{nil, "enforced", ""},
+	} {
+		next = c.err
+		if err := check(context.Background()); !errors.Is(err, c.err) {
+			t.Fatalf("the error is not passed on: %v", err)
+		}
+		if status, detail := s.get(); status != c.status || detail != c.detail {
+			t.Errorf("after %v: %q %q", c.err, status, detail)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	next = context.Canceled
+	_ = check(ctx)
+	if status, _ := s.get(); status != "enforced" {
+		t.Errorf("a cancelled check counted: %s", status)
+	}
 }

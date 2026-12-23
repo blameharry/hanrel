@@ -3,6 +3,8 @@
 #
 #   install DIST VERSION KEY   install hanrel, deploy an app with a disk
 #   back WHAT                  after a boot nobody touched: everything is up
+#   firewalls                  what other firewalls do does not lose the floor
+#   lost                       a floor that is lost anyway is noticed
 #   no-table                   after a boot without Layer 1's table: nothing is
 #   no-floor                   after a boot without the host floor: nothing is
 #   fix-floor                  repair it the way the journal says
@@ -60,6 +62,79 @@ back() {
 	pass "$1"
 }
 
+# firewalls: every way another firewall on the box restarts, reloads or stops,
+# with hanrel running. The floor must be there after each, and nothing of
+# hanrel's restarted.
+firewalls() {
+	local before cmd
+	before=$(systemctl show -p MainPID --value hanrel)
+	export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
+	while read -r cmd; do
+		bash -c "$cmd" >/dev/null 2>&1 </dev/null || fail "$cmd: failed itself"
+		nft list table inet hanrel_host_egress >/dev/null 2>&1 || fail "$cmd: the floor is gone"
+		[ "$(systemctl show -p MainPID --value hanrel)" = "$before" ] || fail "$cmd: restarted hanrel"
+		pass "the floor survives: $cmd"
+	done <<-'CMDS'
+		systemctl reload nftables
+		systemctl restart nftables
+		systemctl stop nftables
+		systemctl start nftables
+		ufw reload
+		ufw disable
+		ufw --force enable
+		iptables -F && ip6tables -F
+		ufw --force reset
+		apt-get install -y -q firewalld
+		firewall-cmd --reload
+		firewall-cmd --complete-reload
+		systemctl restart firewalld
+		systemctl stop firewalld
+		apt-get purge -y -q firewalld
+	CMDS
+	# The check by behaviour ran all along (every 30 s, and once more here).
+	sleep 35
+	if journalctl -b --no-pager -u hanrel | grep 'EGRESS POLICY NOT ENFORCED'; then fail "a false alarm"; fi
+	journalctl -b --no-pager -o cat -u hanrel | grep 'host egress floor works' || fail "the floor was never tested"
+	pass "no false alarm"
+}
+
+# egress_is WANT: GET /api/network says so within 70 s.
+egress_is() {
+	local i net
+	for i in $(seq 70); do
+		net=$(curl -fsS -H "Authorization: Bearer $(cat /root/token)" http://127.0.0.1:7070/api/network)
+		if grep "\"egress\":\"$1\"" <<<"$net" >/dev/null; then
+			echo "egress is $1 after $i s"
+			return
+		fi
+		sleep 1
+	done
+	fail "egress is not $1: $net"
+}
+
+lost() {
+	local out cmd net
+	export HANREL_TOKEN
+	HANREL_TOKEN=$(cat /root/token)
+	egress_is enforced
+	nft delete table inet hanrel_host_egress
+	egress_is failing
+	journalctl -b --no-pager -u hanrel | grep 'EGRESS POLICY NOT ENFORCED' >/dev/null || fail "nothing loud in the journal"
+	if out=$(hanrel deploy demo --wait 2>&1); then fail "deployed without the floor"; fi
+	grep 'failed a firewall check' <<<"$out" >/dev/null || fail "refused for another reason: $out"
+	if grep -E 'systemctl|hanrel_host_egress' <<<"$out"; then fail "a team sees how the server is set up"; fi
+	page | grep -i fork >/dev/null || fail "the running app was stopped"
+	net=$(curl -fsS -H "Authorization: Bearer $HANREL_TOKEN" http://127.0.0.1:7070/api/network)
+	cmd=$(sed -n 's/.*on the server, run: sudo \([^"]*\)".*/\1/p' <<<"$net")
+	[ -n "$cmd" ] || fail "no advice in $net"
+	echo "advice: $cmd"
+	bash -c "$cmd" || fail "the advice does not work"
+	egress_is enforced
+	hanrel deploy demo --wait >/dev/null || fail "no deploy after the repair"
+	as_hanrel docker exec "$(app)" cat /data/probe | grep kept >/dev/null || fail "the disk lost its data"
+	pass "a lost floor is noticed, refuses deploys, stops nothing, and is repaired as advised"
+}
+
 # still_down WHY: for a minute, no app answers and hanrel does not run.
 still_down() {
 	local i
@@ -102,6 +177,8 @@ fix_floor() {
 case $1 in
 install) shift; install_phase "$@" ;;
 back) back "$2" ;;
+firewalls) firewalls ;;
+lost) lost ;;
 no-table) no_table ;;
 no-floor) no_floor ;;
 fix-floor) fix_floor ;;

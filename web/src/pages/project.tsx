@@ -5,6 +5,8 @@ import { commitUrl, running, scheduleWords, shortSha, spans, when } from '../for
 import { useAction, useDeploys, useOnChange, useOverview, useProject } from '../queries.ts'
 import type { Deploy, Overview, Service } from '../types.ts'
 import { Ago, Button, Confirm, Empty, External, Loaded, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
+import { goOn } from '../unsaved.ts'
+import { DatabasesTab, NewDatabase } from './databases.tsx'
 import { DomainsTab } from './domains.tsx'
 import { PreviewsTab } from './previews.tsx'
 import { ProjectSettings } from './projectSettings.tsx'
@@ -14,19 +16,21 @@ import { VariablesTab } from './variables.tsx'
 export function ProjectPage({ name, tab }: { name: string; tab: string }) {
   const q = useOverview()
   const { data: p } = useProject(name)
-  if (q.data && !p) return <Empty title="No such project"><p>There is no project called {name} in this team.</p><Link className="button" href="/">Go to projects</Link></Empty>
+  if (q.data && !p) return <Empty page title="No such project"><p>There is no project called {name} in this team.</p><Link className="button" href="/">Go to projects</Link></Empty>
   const base = `/projects/${name}`
   return (
     <>
       <div className="head">
         <div className="row"><h1 className="clip" translate="no">{name}</h1>{p && <ReleaseButton project={p} />}</div>
-        <Tabs label="Project" items={[[base, 'Overview'], [`${base}/previews`, 'Previews'], [`${base}/variables`, 'Variables'], [`${base}/domains`, 'Domains'], [`${base}/settings`, 'Settings']]} />
+        <Tabs label="Project" items={[[base, 'Overview'], [`${base}/databases`, 'Databases'], [`${base}/previews`, 'Previews'], [`${base}/variables`, 'Variables'], [`${base}/domains`, 'Domains'], [`${base}/settings`, 'Settings']]} />
       </div>
       <Loaded q={{ ...q, data: p }}>{(project) => {
         switch (tab) {
           case '': return <OverviewTab project={project} />
           case 'previews': return <PreviewsTab project={project} />
           case 'variables': return <VariablesTab key={project.id} project={project} />
+          case 'databases': return <DatabasesTab key={project.id} project={project} />
+          case 'new-database': return <NewDatabase key={project.id} project={project} />
           case 'domains': return <DomainsTab key={project.id} project={project} />
           case 'new-service': return <NewService project={project} />
           case 'settings': return <ProjectSettings project={project} />
@@ -41,7 +45,7 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
 export function ProjectService({ name, service }: { name: string; service: string }) {
   const q = useOverview()
   const { data: p } = useProject(name)
-  if (q.data && !p) return <Empty title="No such project"><Link className="button" href="/">Go to projects</Link></Empty>
+  if (q.data && !p) return <Empty page title="No such project"><Link className="button" href="/">Go to projects</Link></Empty>
   return <Loaded q={{ ...q, data: p }}>{(project) => <ServicePage project={project} name={service} />}</Loaded>
 }
 
@@ -51,7 +55,7 @@ export function DeployButton({ project, service, main }: { project: Overview; se
   const deploy = useAction(() => call<Deploy>('POST', `/projects/${enc(project.name)}/services/${enc(service.name)}/deploys`, {}), {
     refresh: ['overview', 'deploys'], onDone: (d) => go(`/projects/${project.name}/deploys/${d.id}`),
   })
-  return <Button kind={main ? 'main' : 'plain'} busy={deploy.isPending} onClick={() => deploy.mutate()} aria-label={`Deploy ${service.name}`}>Deploy</Button>
+  return <Button kind={main ? 'main' : 'plain'} busy={deploy.isPending} onClick={() => { if (goOn('Deploy without your changes? They are not saved, so this deploy would not have them.')) deploy.mutate() }} aria-label={`Deploy ${service.name}`}>Deploy</Button>
 }
 
 const names = (list: string[]) => new Intl.ListFormat('en').format(list)
@@ -116,7 +120,7 @@ function ServiceRow({ project, service: s, many, extra }: { project: Overview; s
       <div className="stack">
         <div className="row">
           {many && <h3 translate="no"><Link href={page}>{s.name}</Link></h3>}
-          {d ? <Status status="live" /> : s.latest ? <Status status={s.latest.status} /> : <span className="muted">Never deployed</span>}
+          {d ? <Status status="live" sleep={d.sleep} /> : s.latest ? <Status status={s.latest.status} /> : <span className="muted">Never deployed</span>}
           <span className="muted">{kinds[s.type].name}</span>
           {s.managedBy && <span className="pill">From hanrel.yaml</span>}
         </div>

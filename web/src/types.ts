@@ -11,12 +11,18 @@ export interface Network {
   /** 'failing' while hanrel refuses builds and deploys; egressError says what to do on the server. */
   egress?: 'enforced' | 'failing' | 'off'; egressError?: string
 }
+/** Of something that sleeps while nobody requests it. failed: the last request could not wake it. parked: stopped to free memory. */
+export type Sleep = 'asleep' | 'waking' | 'failed' | 'parked'
 export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'superseded'
 export interface Deploy {
   id: string; projectId: string; serviceId: string; ref: string; commit: string; status: DeployStatus; error: string
   createdAt: string; builtAt: string | null; finishedAt: string | null
   previewId: string; url: string; canRollback: boolean; config: ServiceConfig
+  sleep?: Sleep
+  /** A replaced preview deploy that its own address still serves. */
+  served?: boolean
 }
+export interface Functions { functions: { path: string; file: string }[]; total: number }
 export interface Project {
   id: string; name: string; repoUrl: string; branch: string; port: number; privateEgress: boolean
   githubRepoId: number; githubRepo: string; forkPreviewEnv: boolean; createdAt: string
@@ -27,6 +33,10 @@ export interface ServiceConfig {
   port: number; healthPath: string; command: string[]; cpuMillis: number; memoryMB: number; pids: number
   rootDir: string; dockerfile: string; drainSeconds: number; diskPath: string
   schedule: string; timeoutSeconds: number; publishPath: string; previews: boolean
+  /** Run once in a new preview that has a database, before the service starts there. */
+  previewSeed: string[]
+  /** '' sleeps in previews only, 'on' in production too, 'off' never. */
+  sleep: '' | 'on' | 'off'
 }
 /** managedBy is 'blueprint' while hanrel.yaml declares it; leftBlueprint is the commit that stopped. */
 export interface Service {
@@ -43,7 +53,7 @@ export interface Run {
 export interface Overview extends Project { url: string; live: Deploy | null; latest: Deploy | null; services: Service[] }
 export interface Preview {
   id: string; branch: string; url: string; state: 'active' | 'stopped' | 'closed'; pr: number; openPrs: number[]
-  fork: boolean; headSha: string; approved: boolean; lastPushAt: string
+  fork: boolean; headSha: string; approved: boolean; lastPushAt: string; sleep?: Sleep
 }
 export interface ForkPull { pr: number; sha: string; headRepo: string; branch: string; user: string; title: string; state: string }
 export type Environment = 'production' | 'preview'
@@ -68,3 +78,29 @@ export interface DomainStatus {
   record?: 'found' | 'missing' | 'different' | 'unknown'; address?: 'here' | 'elsewhere' | 'missing' | 'unknown'; addresses: string[]
   certificate?: 'active' | 'waiting' | 'failed' | 'off'; failure?: 'dns' | 'connection' | 'unauthorized' | 'caa' | 'rateLimited' | 'other'; expiresAt?: string
 }
+
+export type Engine = 'postgres' | 'redis'
+export type DatabaseStatus = 'creating' | 'available' | 'restoring' | 'failed' | 'deleting'
+/** Zero means hanrel's default. */
+export interface DatabaseConfig { cpuMillis: number; memoryMB: number; pids: number; backups: number; previewCopy: boolean }
+/** An available one with an error runs on as before: a change to it did not work. */
+export interface Database {
+  id: string; projectId: string; name: string; engine: Engine; version: string; config: DatabaseConfig
+  status: DatabaseStatus; error: string; managedBy: string; createdAt: string
+}
+export type LinkProperty = 'url' | 'host' | 'port' | 'user' | 'password' | 'database'
+/** An env var of a service that holds one property of a database. managed: hanrel.yaml set it. */
+export interface DatabaseLink { key: string; property: LinkProperty; database: Database; managed: boolean }
+/** error is also set on a done one whose copy to the bucket failed. remote is the address of that copy, or ''. */
+export interface Backup {
+  id: string; projectId: string; databaseId: string; databaseName: string; engine: Engine; version: string
+  kind: 'scheduled' | 'manual' | 'final' | 'restore'; status: 'running' | 'done' | 'failed'; error: string
+  size: number; sha256: string; local: boolean; remote: string; startedAt: string; finishedAt: string | null
+}
+export interface Restore {
+  id: string; projectId: string; databaseId: string; backupId: string; status: 'pending' | 'running' | 'switched' | 'done' | 'failed'
+  error: string; fresh: boolean; createdAt: string; finishedAt: string | null
+}
+export interface BackupTarget { endpoint: string; region: string; bucket: string; prefix: string; accessKey: string }
+export interface AsideVolume { name: string; reason: 'replaced' | 'unfinished' | 'data'; sizeBytes: number | null; createdAt: string }
+export interface PreviewServer { version: string; sizeBytes: number | null; limitBytes: number; error: string }

@@ -34,7 +34,7 @@ export function PreviewsTab({ project }: { project: Overview }) {
                   </div>
                   <div className="end">
                     <span className="muted">{v.headSha && <code>{shortSha(v.headSha)}</code>} <Ago at={v.lastPushAt} /></span>
-                    {latest && <Link href={`/projects/${project.name}/deploys/${latest.id}`}><Status status={latest.status} /></Link>}
+                    {latest && <Link href={`/projects/${project.name}/deploys/${latest.id}`}><Status status={latest.status} sleep={v.sleep} /></Link>}
                     {v.fork && !v.approved && <Button onClick={() => setApproving(v.pr)}>Review and Approve</Button>}
                   </div>
                 </li>
