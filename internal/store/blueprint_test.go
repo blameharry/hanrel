@@ -119,6 +119,17 @@ func TestBlueprintPrimary(t *testing.T) {
 		"a disk": {func(s *Store, _ Project, web Service) error {
 			return s.SetServiceConfig(web, ServiceConfig{DiskPath: "/data"})
 		}, docs, false},
+		"a domain, not verified yet": {func(s *Store, p Project, _ Service) error {
+			_, err := s.AddDomain(p.ID, "www.shop.org", ChallengeHTTP)
+			return err
+		}, docs, false},
+		"another project's domain": {func(s *Store, _ Project, _ Service) error {
+			o, err := s.CreateProject(Project{TeamID: DefaultTeam, Name: "other", RepoURL: "https://github.com/a/c"})
+			if err == nil {
+				_, err = s.AddDomain(o.ID, "www.shop.org", ChallengeHTTP)
+			}
+			return err
+		}, docs, true},
 		"managed already": {func(s *Store, p Project, _ Service) error {
 			_, _, err := s.ApplyBlueprint(p.ID, "c0", []Declared{{Name: "web", Type: TypeWeb}}, nil)
 			return err

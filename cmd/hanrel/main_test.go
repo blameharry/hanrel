@@ -303,3 +303,48 @@ func TestHTTPToTLSAPIExplains(t *testing.T) {
 		t.Fatalf("err = %v, want the HTTPS server message and the HANREL_URL hint", err)
 	}
 }
+
+// owner create reads the password from stdin so it never appears in argv.
+func TestOwnerCreateFromStdin(t *testing.T) {
+	var got map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method+" "+r.URL.Path != "POST /api/setup" || r.Header.Get("Authorization") != "Bearer t" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "t")
+	if err := run([]string{"owner", "create", "a@example.com", "--name", "Ada"}, strings.NewReader("correct horse battery\n"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got["email"] != "a@example.com" || got["name"] != "Ada" || got["password"] != "correct horse battery" {
+		t.Fatalf("sent %v", got)
+	}
+}
+
+// env list and env rm reach the project's primary service or the named one.
+func TestEnvListAndRemovePaths(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.RequestURI())
+		_, _ = io.WriteString(w, `[]`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "t")
+	for _, args := range [][]string{
+		{"env", "list", "shop"}, {"env", "list", "shop", "--service", "api"},
+		{"env", "rm", "shop", "KEY"}, {"env", "rm", "shop", "KEY", "--service", "api", "--preview"},
+	} {
+		if err := run(args, strings.NewReader(""), io.Discard, io.Discard); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	want := []string{"GET /api/projects/shop/env", "GET /api/projects/shop/services/api/env", "DELETE /api/projects/shop/env/KEY", "DELETE /api/projects/shop/services/api/env/KEY?environment=preview"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v", got)
+	}
+}

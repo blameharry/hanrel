@@ -2,9 +2,12 @@ package api
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -30,6 +33,9 @@ func mkCron(t *testing.T, f fixture, p store.Project) (store.Service, store.Run)
 
 func TestRunAuthz(t *testing.T) {
 	f := setup(t)
+	f.setupOwner(t)
+	member := f.user(t, "m@example.test", store.DefaultTeam, store.RoleMember)
+	other := f.user(t, "b@example.test", f.teamB, store.RoleOwner)
 	_, run := mkCron(t, f, f.a2)
 	routes := []route{
 		{"POST", "/api/projects/alpha2/services/digest/runs", ""},
@@ -53,10 +59,48 @@ func TestRunAuthz(t *testing.T) {
 		if w := f.req(t, rt.method, rt.path, f.tokA, rt.body); w.Code >= 300 {
 			t.Errorf("own: %s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
 		}
+		f.s.Wait() // one run of a service at a time
+		other.want(t, 404, rt.method, rt.path, rt.body)
+		if w := member.do(t, rt.method, rt.path, rt.body); w.Code >= 300 {
+			t.Errorf("member: %s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
+		}
+		f.s.Wait()
 	}
-	f.s.Wait()
-	if rs, _ := f.st.ListRuns(run.ServiceID, "", -1); len(rs) != 2 {
-		t.Fatalf("%d runs, want the first and the allowed manual one", len(rs))
+	if rs, _ := f.st.ListRuns(run.ServiceID, "", -1); len(rs) != 3 {
+		t.Fatalf("%d runs, want the first and the two allowed manual ones", len(rs))
+	}
+}
+
+// A followed run log ends with the rights of whoever follows it.
+func TestRunLogStreamEndsWithSession(t *testing.T) {
+	defer func(d time.Duration) { authRecheck = d }(authRecheck)
+	authRecheck = 10 * time.Millisecond
+	f := setup(t)
+	b := f.setupOwner(t)
+	svc, _ := mkCron(t, f, f.a)
+	run, err := f.d.PrepareRun(svc, "manual") // never executed: it stays running
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deploy.RunLogPath(f.d.DataDir, run.ID), []byte("line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x := *b
+		x.do(t, "GET", "/api/runs/"+run.ID+"/logs?follow=1", "")
+	}()
+	select {
+	case <-done:
+		t.Fatal("stream ended while signed in")
+	case <-time.After(100 * time.Millisecond):
+	}
+	b.want(t, 204, "POST", "/api/auth/logout", "")
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream outlived the session")
 	}
 }
 

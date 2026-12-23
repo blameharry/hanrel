@@ -74,8 +74,8 @@ func match(rows []Service, decl []Declared, free bool) []*Service {
 
 // primaryFree reports whether a file may take over the project's primary
 // service: one a file manages already, or the placeholder a project starts
-// with, never deployed and with no variable or disk anyone set.
-// Custom domains, once they exist, belong in this list.
+// with, never deployed and with no variable, disk or custom domain (which
+// serves the primary service, verified or not yet) anyone set.
 func primaryFree(q querier, rows []Service) (bool, error) {
 	i := slices.IndexFunc(rows, func(r Service) bool { return r.Primary })
 	if i < 0 {
@@ -89,7 +89,7 @@ func primaryFree(q querier, rows []Service) (bool, error) {
 		return false, nil
 	}
 	var used bool
-	err := q.QueryRow(`SELECT `+everDeployed+` OR EXISTS (SELECT 1 FROM env WHERE service_id = ? AND generated = 0)`, p.ID, p.ID).Scan(&used)
+	err := q.QueryRow(`SELECT `+everDeployed+` OR EXISTS (SELECT 1 FROM env WHERE service_id = ? AND generated = 0) OR EXISTS (SELECT 1 FROM domains WHERE project_id = ?)`, p.ID, p.ID, p.ProjectID).Scan(&used)
 	return !used, err
 }
 
