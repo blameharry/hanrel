@@ -26,6 +26,8 @@ export interface Functions { functions: { path: string; file: string }[]; total:
 export interface Project {
   id: string; name: string; repoUrl: string; branch: string; port: number; privateEgress: boolean
   githubRepoId: number; githubRepo: string; forkPreviewEnv: boolean; createdAt: string
+  /** With deleteError: partly deleted, and only trying again helps. deleteError alone: nothing was deleted. */
+  deleting?: boolean; deleteError?: string
 }
 export type ServiceType = 'web' | 'private' | 'worker' | 'cron' | 'static'
 /** Zero and empty mean hanrel's default. */

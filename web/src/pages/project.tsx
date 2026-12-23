@@ -4,7 +4,7 @@ import { call, enc } from '../api.ts'
 import { commitUrl, running, scheduleWords, shortSha, spans, when } from '../format.ts'
 import { useAction, useDeploys, useOnChange, useOverview, useProject } from '../queries.ts'
 import type { Deploy, Overview, Service } from '../types.ts'
-import { Ago, Button, Confirm, Empty, External, Loaded, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
+import { Ago, Button, Confirm, Empty, External, Loaded, Problem, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
 import { goOn } from '../unsaved.ts'
 import { DatabasesTab, NewDatabase } from './databases.tsx'
 import { DomainsTab } from './domains.tsx'
@@ -24,6 +24,7 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
         <div className="row"><h1 className="clip" translate="no">{name}</h1>{p && <ReleaseButton project={p} />}</div>
         <Tabs label="Project" items={[[base, 'Overview'], [`${base}/databases`, 'Databases'], [`${base}/previews`, 'Previews'], [`${base}/variables`, 'Variables'], [`${base}/domains`, 'Domains'], [`${base}/settings`, 'Settings']]} />
       </div>
+      {p && <Deletion project={p} />}
       <Loaded q={{ ...q, data: p }}>{(project) => {
         switch (tab) {
           case '': return <OverviewTab project={project} />
@@ -39,6 +40,16 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
       }}</Loaded>
     </>
   )
+}
+
+/** Where a deletion of the project stands. Nothing when none was asked for. */
+export function Deletion({ project: p }: { project: Overview }) {
+  if (p.deleting && !p.deleteError) return <p className="notice" role="status"><strong>hanrel is deleting this project.</strong> It backs up the databases first, and everything runs until that is done. Nothing can be changed any more.</p>
+  if (!p.deleteError) return null
+  const why = p.deleteError.charAt(0).toUpperCase() + p.deleteError.slice(1).replace(/[.\s]*$/, '.')
+  return p.deleting
+    ? <Problem><strong>This project is partly deleted.</strong> {why}</Problem>
+    : <p className="notice"><strong>This project was not deleted, and works as before.</strong> {why}</p>
 }
 
 /** One service of a project, at /projects/NAME/services/SERVICE. */

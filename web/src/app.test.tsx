@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import axe from 'axe-core'
 import { beforeEach, expect, test, vi } from 'vitest'
+import { setTeam } from './api.ts'
 import { App } from './app.tsx'
 import { makeClient } from './queries.ts'
 import type { Backup, Database, Deploy, ServiceConfig } from './types.ts'
@@ -1404,4 +1405,91 @@ test('the read only page lists every setting that is set, also one it does not k
     await accessible()
     page.unmount()
   }
+})
+
+// ---- the production branch, deleting a team, a project on its way out ----
+
+test('an owner changes the production branch, a refusal is shown at the field, and nothing deploys', async () => {
+  const bodies: unknown[] = []
+  let refuse = true
+  routes['PATCH /projects/web'] = (b: unknown) => { bodies.push(b); return refuse ? Response.json({ error: 'branch: acme/web has no branch nxt' }, { status: 400 }) : (routes['GET /overview'] = [{ ...project, branch: 'next' }], { ...project, branch: 'next' }) }
+  open('/projects/web/settings')
+  await userEvent.click(await screen.findByRole('button', { name: 'Change Branch' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/with production’s variables/)).toBeTruthy()
+  const field = dialog.getByLabelText('New production branch')
+  await userEvent.type(field, 'main')
+  expect(dialog.getByRole('button', { name: 'Change Branch' })).toHaveProperty('disabled', true) // it is that already
+  await userEvent.clear(field)
+  await userEvent.type(field, 'nxt{Enter}')
+  await dialog.findByText('Acme/web has no branch nxt.')
+  await accessible()
+  refuse = false
+  await userEvent.clear(field)
+  await userEvent.type(field, ' next ')
+  await userEvent.click(dialog.getByRole('button', { name: 'Change Branch' }))
+  await screen.findByText(/next is the production branch now/)
+  expect(screen.getByRole('button', { name: 'Deploy next' })).toBeTruthy() // shown at once
+  expect(bodies).toEqual([{ branch: 'nxt' }, { branch: 'next' }])
+  expect(sent.filter((x) => x.startsWith('POST'))).toEqual([])
+})
+
+test('a member sees the production branch and who can change it', async () => {
+  asMember()
+  open('/projects/web/settings')
+  expect(await screen.findByRole('button', { name: 'Change Branch' })).toHaveProperty('disabled', true)
+  expect(screen.getByText('Only an owner of this team can change it.')).toBeTruthy()
+  await accessible()
+})
+
+const side = { id: 'tm_2', name: 'Side', role: 'owner' as const }
+test('a team is deleted after its name, and the page goes on as another team', async () => {
+  const asked: string[] = []
+  setTeam('tm_2')
+  routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], id: 'default' }, side] }
+  const base = globalThis.fetch
+  let gone = false
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+    const team = (init.headers as Record<string, string>)['X-Hanrel-Team']
+    if (init.method === 'DELETE') { asked.push(`${url} ${team}`); gone = true; routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], id: 'default' }] }; return Promise.resolve(new Response(null, { status: 204 })) }
+    if (gone && team === 'tm_2') asked.push(`as a deleted team: ${url}`)
+    if (url.includes('/overview') && team === 'tm_2') return Promise.resolve(Response.json([]))
+    return base(url, init)
+  })
+  open('/settings')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete Side' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/nobody can open its audit log any more/)).toBeTruthy()
+  await userEvent.type(dialog.getByLabelText('Type Side to confirm'), 'Side')
+  await accessible()
+  await userEvent.click(dialog.getByRole('button', { name: 'Delete Team' }))
+  await screen.findByRole('heading', { name: 'Projects' })
+  await screen.findByRole('link', { name: 'web' })
+  expect(asked.filter((a) => !a.includes('/me'))).toEqual(['/api/teams/tm_2?confirm=Side tm_2'])
+  setTeam('')
+})
+
+test('a team that cannot be deleted says why', async () => {
+  routes['GET /me'] = { ...me, teams: [side] }
+  const page = open('/settings')
+  await screen.findByText(/It still has a project/)
+  expect(screen.queryByRole('button', { name: 'Delete Side' })).toBeNull()
+  page.unmount()
+  routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], id: 'default' }] }
+  open('/settings')
+  await screen.findByText(/It cannot be deleted/)
+})
+
+test.each([
+  [{ deleting: true }, /everything runs until that is done/, true], [{ deleting: true, deleteError: 'deletion stopped at its databases' }, /partly deleted/, true],
+  [{ deleting: false, deleteError: 'main: pg_dump failed' }, /was not deleted, and works as before/, false],
+])('a project with %o says where it stands', async (state, words, going) => {
+  routes['GET /overview'] = [{ ...project, ...state }]
+  const page = open('/projects/web')
+  await screen.findByText(words)
+  await accessible()
+  page.unmount()
+  open('/')
+  await screen.findByRole('link', { name: 'web' })
+  expect(!!screen.queryByText('Deleting')).toBe(going)
 })
