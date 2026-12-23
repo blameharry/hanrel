@@ -45,10 +45,14 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel rollback DEPLOY_ID
   hanrel logs DEPLOY_ID [--build] [-f]
   hanrel env set NAME KEY [--service S] [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
-  hanrel token create [--project NAME] --actions a,b [--ttl-days N]
+  hanrel env list NAME [--service S]        (keys only)
+  hanrel env rm NAME KEY [--service S] [--preview]
+  hanrel token create [--project NAME] [--name LABEL] --actions a,b [--ttl-days N]
+  hanrel token list
   hanrel token revoke ID
   hanrel audit
   hanrel owner create EMAIL [--name NAME]   (admin token: the box's first user; password read from stdin)
+  hanrel user reset EMAIL                   (admin token: print a one-time link to set a new password)
   hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
   hanrel github link NAME OWNER/REPO
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
@@ -444,14 +448,47 @@ func (c *client) command(args []string) error {
 		project := fs.String("project", "", "")
 		actions := fs.String("actions", "", "")
 		ttl := fs.Int("ttl-days", 0, "")
+		label := fs.String("name", "", "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
 		}
 		if len(pos) != 0 || *actions == "" {
-			return fmt.Errorf("%w: hanrel token create [--project NAME] --actions a,b [--ttl-days N]", errUsage)
+			return fmt.Errorf("%w: hanrel token create [--project NAME] [--name LABEL] --actions a,b [--ttl-days N]", errUsage)
 		}
-		return c.show("POST", "/api/tokens", map[string]any{"projectId": *project, "actions": strings.Split(*actions, ","), "ttlDays": *ttl})
+		return c.show("POST", "/api/tokens", map[string]any{"projectId": *project, "actions": strings.Split(*actions, ","), "ttlDays": *ttl, "name": *label})
+	case name == "token list":
+		return c.show("GET", "/api/tokens", nil)
+	case name == "env list":
+		service := fs.String("service", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "env list NAME [--service S]"); err != nil {
+			return err
+		}
+		return c.show("GET", projectPath(pos[0], *service)+"/env", nil)
+	case name == "env rm":
+		service := fs.String("service", "", "")
+		preview := fs.Bool("preview", false, "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(2, pos, "env rm NAME KEY [--service S] [--preview]"); err != nil {
+			return err
+		}
+		path := projectPath(pos[0], *service) + "/env/" + esc(pos[1])
+		if *preview {
+			path += "?environment=" + store.EnvPreview
+		}
+		return c.call("DELETE", path, nil, nil)
+	case name == "user reset":
+		if len(args) != 3 {
+			return fmt.Errorf("%w: hanrel user reset EMAIL", errUsage)
+		}
+		return c.show("POST", "/api/resets", map[string]string{"email": args[2]})
 	case name == "token revoke":
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {

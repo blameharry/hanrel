@@ -40,7 +40,7 @@ const maxBody = 1 << 20
 var allActions = []string{
 	"projects:create", "projects:read", "projects:update",
 	"deploys:create", "deploys:read", "deploys:rollback",
-	"env:write", "logs:read", "tokens:create", "audit:read",
+	"env:read", "env:write", "logs:read", "tokens:create", "audit:read",
 	"settings:admin", "previews:read", "previews:approve",
 }
 
@@ -57,6 +57,8 @@ type Server struct {
 	// instead of receiving webhooks. Set both before serving.
 	GitHub     *github.Client
 	GitHubPoll bool
+	// GitHubWeb is where users authorize, https://github.com; tests replace it.
+	GitHubWeb string
 	// Enqueue hands a verified webhook event to the event controller; false
 	// means its queue is full. nil answers 503 on the webhook route.
 	Enqueue func(github.Event) bool
@@ -86,6 +88,8 @@ type Server struct {
 	limits     ipLimiter
 	// Login attempts per client and per account.
 	loginIPs, loginAccounts ipLimiter
+	totpTries               ipLimiter // per user, 10 in 15 minutes
+	flows                   flows
 	reauths                 ipLimiter // per user; apart from login, which anyone can use up
 	wg                      sync.WaitGroup
 	mu                      sync.Mutex // guards closed and every wg.Add, so none races wg.Wait
@@ -96,8 +100,9 @@ type Server struct {
 // paths are accepted, come from d.Builder when it is a *build.Builder (the
 // production one never allows local paths; only the e2e test does).
 func New(d *deploy.Deployer, logs LogSource) *Server {
-	s := &Server{d: d, st: d.Store, logs: logs, mux: http.NewServeMux(), authMux: http.NewServeMux(), resolve: validate.SystemResolver}
+	s := &Server{GitHubWeb: "https://github.com", d: d, st: d.Store, logs: logs, mux: http.NewServeMux(), authMux: http.NewServeMux(), resolve: validate.SystemResolver}
 	s.loginIPs.burst, s.loginAccounts.burst = loginIPBurst, loginAccountBurst
+	s.totpTries.per = 15 * time.Minute
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if b, ok := d.Builder.(*build.Builder); ok {
 		s.allowLocal = b.AllowLocal
@@ -131,6 +136,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("DELETE /api/domains/{host}", "settings:admin", owner(s.releaseDomain))
 	s.route("DELETE /api/projects/{name}/domains/{host}", "projects:update", s.removeDomain)
 	s.authRoutes()
+	s.teamRoutes()
 	s.serviceRoutes()
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
@@ -254,8 +260,8 @@ func remoteIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-// ipLimiter allows each client burst attempts (10 failed auths if 0) per
-// minute, refilled evenly.
+// ipLimiter allows each client burst attempts (10 failed auths if 0) every
+// per (a minute if 0), refilled evenly.
 // Clients are keyed by IPv4 address or IPv6 /64, since one host usually
 // holds a whole /64. At most maxLimiters entries are kept: idle ones are
 // swept, and when full the least recently seen entry is evicted.
@@ -263,6 +269,7 @@ func remoteIP(r *http.Request) string {
 // O(n) scan only when the map is full. Use an LRU list if that gets hot.
 type ipLimiter struct {
 	burst int
+	per   time.Duration
 	mu    sync.Mutex
 	m     map[string]*ipEntry
 	swept time.Time
@@ -275,7 +282,7 @@ type ipEntry struct {
 
 const (
 	failedAuthBurst = 10
-	limiterIdle     = 10 * time.Minute
+	limiterIdle     = 20 * time.Minute // longer than any limiter takes to refill
 	maxLimiters     = 10000
 )
 
@@ -332,7 +339,11 @@ func (l *ipLimiter) take(ip string) bool {
 		if burst == 0 {
 			burst = failedAuthBurst
 		}
-		e = &ipEntry{lim: rate.NewLimiter(rate.Every(time.Minute/time.Duration(burst)), burst)}
+		per := l.per
+		if per == 0 {
+			per = time.Minute
+		}
+		e = &ipEntry{lim: rate.NewLimiter(rate.Every(per/time.Duration(burst)), burst)}
 		l.m[key] = e
 	}
 	e.seen = now

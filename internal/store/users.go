@@ -35,6 +35,10 @@ type User struct {
 	Name         string    `json:"name"`
 	PasswordHash string    `json:"-"`
 	CreatedAt    time.Time `json:"createdAt"`
+	// TOTPSecret is sealed; nil means TOTP is off.
+	TOTPSecret  []byte `json:"-"`
+	TOTP        bool   `json:"totp"`
+	GitHubLogin string `json:"githubLogin"`
 }
 
 // Membership is one team of a user.
@@ -52,12 +56,13 @@ type Session struct {
 	ReauthAt  time.Time
 }
 
-const userCols = `id, email, name, password_hash, created_at`
+const userCols = `id, email, name, password_hash, created_at, totp_secret, github_login`
 
 func scanUser(row interface{ Scan(...any) error }) (User, error) {
 	var u User
 	var at int64
-	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &at)
+	err := row.Scan(&u.ID, &u.Email, &u.Name, &u.PasswordHash, &at, &u.TOTPSecret, &u.GitHubLogin)
+	u.TOTP = u.TOTPSecret != nil
 	u.CreatedAt = time.Unix(0, at)
 	return u, notFound(err)
 }
@@ -210,8 +215,8 @@ func (s *Store) EndOtherSessions(userID, keep string) error {
 	return err
 }
 
-// SetPassword replaces the actor's password hash and ends every other
-// session of theirs, in one transaction.
+// SetPassword replaces the actor's password hash, ends every other session of
+// theirs and cancels a pending reset link, in one transaction.
 func (s *Store) SetPassword(a Actor, passwordHash string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -225,6 +230,9 @@ func (s *Store) SetPassword(a Actor, passwordHash string) error {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND hash != ?`, a.UserID, hashToken(a.Session)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM resets WHERE user_id = ?`, a.UserID); err != nil {
 		return err
 	}
 	return tx.Commit()

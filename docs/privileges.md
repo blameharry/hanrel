@@ -99,8 +99,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
 
 - `builds/` (0700): one temp directory per running build, removed when it ends
 - the SQLite database (mode 0600): projects, services, deploys, sealed env values,
-  token hashes, argon2id password hashes, session id hashes, and the
-  append-only audit log
+  token hashes, argon2id password hashes, session id hashes, sealed
+  TOTP secrets, passkey public keys, and the append-only audit log
 - the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if
   it is group or world accessible. It never goes in the database or the repo.
   It is created only while the database holds no sealed values; if it goes
@@ -525,6 +525,9 @@ one per deploy.
   to clone project repos. Hosts must resolve to public IPs: private,
   loopback, link-local and metadata addresses (such as `169.254.169.254`)
   are blocked, and git is pinned to the checked address.
+- **GitHub sign in** (`github.com/login/oauth/access_token` and
+  `api.github.com/user`) when a user signs in with GitHub or links an
+  account. The user token is read once and dropped.
 - **The GitHub API** (`api.github.com`) once a GitHub App is set up: App
   JWT calls (installation tokens, installations), and installation token
   calls for branches, pull requests, check runs, PR comments and

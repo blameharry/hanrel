@@ -67,9 +67,68 @@ INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES ('default', 't
 			require(t, err == nil && tok.UserID == "", "%s: %+v %v", id, tok, err)
 			require(t, slices.Equal(tok.Actions, []string{AdminAction}) == (id == "t_boot"), "%s actions: %v", id, tok.Actions)
 		}
+		list, err := s.ListTokens(DefaultTeam, "", "")
+		require(t, err == nil && len(list) == 4 && list[0].Name == "" && list[0].CreatedAt == nil, "list: %+v %v", list, err)
 		has, err := s.HasUsers()
 		require(t, err == nil && !has, "users: %v %v", has, err)
 		require(t, s.Close() == nil, "close")
+	}
+}
+
+// Two users cannot share a GitHub account, and a reset clears every factor.
+func TestFactorsStore(t *testing.T) {
+	s, _ := open(t)
+	u, err := s.CreateOwner("a@example.test", "A", "h")
+	require(t, err == nil, "owner: %v", err)
+	as := func(u User) Actor { // signed in, with whatever password hash the user has now
+		plain, err := s.CreateSession(u.ID, u.PasswordHash, "")
+		require(t, err == nil, "session: %v", err)
+		return Actor{Session: plain, UserID: u.ID}
+	}
+	ua := as(u)
+	owner := ua
+	owner.TeamID, owner.Role = DefaultTeam, RoleOwner
+	token, _, err := s.CreateInvite(owner, "b@example.test", RoleMember)
+	require(t, err == nil, "invite: %v", err)
+	b, _, err := s.AcceptInvite(token, "", "B", "h", "")
+	require(t, err == nil, "accept: %v", err)
+	ba := as(b)
+
+	require(t, s.SetGitHub(ua, 7, "a") == nil, "link")
+	require(t, errors.Is(s.SetGitHub(ba, 7, "a"), ErrExists), "one GitHub account, two users")
+	require(t, s.SetGitHub(ba, 0, "") == nil && s.SetGitHub(ua, 7, "a2") == nil, "unlinked users do not collide")
+	_, err = s.UserByGitHub(0)
+	require(t, errors.Is(err, ErrNotFound), "github id 0 matched a user: %v", err)
+
+	has, err := s.HasSealedData()
+	require(t, err == nil && !has, "sealed: %v %v", has, err)
+	require(t, s.SetTOTP(ua, []byte{1}, 10) == nil, "totp")
+	has, err = s.HasSealedData()
+	require(t, err == nil && has, "a TOTP secret is sealed data: %v %v", has, err)
+	for step, want := range map[int64]bool{10: false, 9: false} {
+		ok, err := s.UseTOTPStep(u.ID, step)
+		require(t, err == nil && ok == want, "step %d: %v %v", step, ok, err)
+	}
+	ok, err := s.UseTOTPStep(u.ID, 11)
+	require(t, err == nil && ok, "next step: %v %v", ok, err)
+
+	require(t, s.AddPasskey(ua, "k", []byte{1}, []byte("{}")) == nil, "passkey")
+	require(t, errors.Is(s.AddPasskey(ba, "k", []byte{1}, []byte("{}")), ErrExists), "one credential, two users")
+	ps, err := s.Passkeys(u.ID)
+	require(t, err == nil && len(ps) == 1, "passkeys: %v %v", ps, err)
+	require(t, errors.Is(s.DeletePasskey(ba, ps[0].ID), ErrNotFound), "deleted someone else's passkey")
+
+	reset, _, err := s.CreateReset(owner, u.ID)
+	require(t, err == nil && s.UseReset(reset, "h2") == nil, "reset: %v", err)
+	u, err = s.UserByID(u.ID)
+	require(t, err == nil && !u.TOTP && u.GitHubLogin == "" && u.PasswordHash == "h2", "after reset: %+v %v", u, err)
+	ps, err = s.Passkeys(u.ID)
+	require(t, err == nil && len(ps) == 0, "passkeys after reset: %v %v", ps, err)
+	for name, err := range map[string]error{ // the reset ended the session
+		"github": s.SetGitHub(ua, 9, "x"), "totp": s.SetTOTP(ua, []byte{1}, 1),
+		"passkey": s.AddPasskey(ua, "k", []byte{9}, []byte("{}")), "remove": s.DeletePasskey(ua, "pk_x"),
+	} {
+		require(t, errors.Is(err, ErrActor), "%s after sign out: %v", name, err)
 	}
 }
 

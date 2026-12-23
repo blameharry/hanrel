@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -312,6 +313,19 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Toke
 	s.start(w, r, tok, "deploys:rollback", p.Name+"/"+dep.ID+" from "+target.ID, dep)
 }
 
+// environmentOf reads ?environment=, production (the default) or preview;
+// previews read only preview, production reads only production.
+func environmentOf(w http.ResponseWriter, r *http.Request) (string, bool) {
+	switch e := r.URL.Query().Get("environment"); e {
+	case "":
+		return store.EnvProduction, true
+	case store.EnvProduction, store.EnvPreview:
+		return e, true
+	}
+	writeErr(w, http.StatusBadRequest, "environment: must be production or preview")
+	return "", false
+}
+
 func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, svc, ok := s.service(w, r, tok)
 	if !ok {
@@ -322,14 +336,8 @@ func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token)
 		writeErr(w, http.StatusBadRequest, "key: "+err.Error())
 		return
 	}
-	// ?environment= is production (the default) or preview; previews read
-	// only preview, production reads only production.
-	environment := r.URL.Query().Get("environment")
-	if environment == "" {
-		environment = store.EnvProduction
-	}
-	if environment != store.EnvProduction && environment != store.EnvPreview {
-		writeErr(w, http.StatusBadRequest, "environment: must be production or preview")
+	environment, ok := environmentOf(w, r)
+	if !ok {
 		return
 	}
 	var in struct {
@@ -458,11 +466,16 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 		ProjectID string   `json:"projectId"`
 		Actions   []string `json:"actions"`
 		TTLDays   int      `json:"ttlDays"`
+		Name      string   `json:"name"`
 	}
 	if x, ok := sessionOf(r); ok && !freshSession(w, x) {
 		return
 	}
 	if !decode(w, r, &in, false) {
+		return
+	}
+	if in.Name = strings.TrimSpace(in.Name); in.Name != "" && !validName(in.Name) {
+		writeErr(w, http.StatusBadRequest, "name: at most 100 characters")
 		return
 	}
 	if len(in.Actions) == 0 {
@@ -507,7 +520,7 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 		exp = tok.ExpiresAt
 	}
 	plain, saved, err := s.st.CreateTokenAs(actor(r, tok, store.RoleMember), store.Token{
-		UserID: tok.UserID, TeamID: tok.TeamID, ProjectID: projectID, Actions: slices.Compact(slices.Sorted(slices.Values(in.Actions))),
+		Name: in.Name, UserID: tok.UserID, TeamID: tok.TeamID, ProjectID: projectID, Actions: slices.Compact(slices.Sorted(slices.Values(in.Actions))),
 		ExpiresAt: exp,
 	})
 	if errors.Is(err, store.ErrActor) {
@@ -550,12 +563,20 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request, tok store.T
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) listAudit(w http.ResponseWriter, _ *http.Request, tok store.Token) {
+func (s *Server) listAudit(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	if tok.ProjectID != "" {
 		writeErr(w, http.StatusForbidden, "the audit log is team wide; a project scoped token cannot read it")
 		return
 	}
-	es, err := s.st.ListAudit(tok.TeamID, 100)
+	var before int64
+	if q := r.URL.Query().Get("before"); q != "" {
+		var err error
+		if before, err = strconv.ParseInt(q, 10, 64); err != nil || before < 1 {
+			writeErr(w, http.StatusBadRequest, "before: must be an entry id")
+			return
+		}
+	}
+	es, err := s.st.ListAuditBefore(tok.TeamID, before, 100)
 	if err != nil {
 		internal(w, "list audit", err)
 		return

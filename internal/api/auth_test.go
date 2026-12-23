@@ -39,7 +39,7 @@ type browser struct {
 	ip           string
 	origin, site string
 	host, team   string
-	cookie       string
+	cookie, flow string
 }
 
 func (f fixture) browser() *browser {
@@ -56,13 +56,22 @@ func (b *browser) do(t *testing.T, method, path, body string) *httptest.Response
 		}
 	}
 	if b.cookie != "" {
-		r.Header.Set("Cookie", sessionCookie+"="+b.cookie)
+		r.Header.Add("Cookie", sessionCookie+"="+b.cookie)
+	}
+	if b.flow != "" {
+		r.Header.Add("Cookie", flowCookie+"="+b.flow)
 	}
 	w := httptest.NewRecorder()
 	b.f.s.ServeHTTP(w, r)
 	for _, c := range w.Result().Cookies() {
 		if c.Name == sessionCookie {
 			b.cookie = c.Value
+		}
+		if c.Name == flowCookie {
+			b.flow = c.Value
+			if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode {
+				t.Errorf("flow cookie: %+v", c)
+			}
 		}
 	}
 	return w

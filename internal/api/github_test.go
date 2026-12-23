@@ -31,6 +31,7 @@ func ownerRoutes() []route {
 		{"PUT", "/api/github/installations/7/team", `{"team":"default"}`},
 		{"DELETE", "/api/domains/www.shop.org", ""},
 		{"PUT", "/api/settings/dns", `{"provider":"cloudflare","token":"cf-token-1234567890abcdef"}`},
+		{"POST", "/api/resets", `{"email":"owner@example.test"}`},
 		{"POST", "/api/setup", `{"email":"x@example.com","name":"X","password":"correct horse battery"}`},
 	}
 }

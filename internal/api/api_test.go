@@ -154,6 +154,8 @@ func projectRoutes(p store.Project, dep store.Deploy) []route {
 		{"PATCH", "/api/projects/" + p.Name, `{"privateEgress":true}`},
 		{"PATCH", "/api/projects/" + p.Name, `{"forkPreviewEnv":true}`},
 		{"PUT", "/api/projects/" + p.Name + "/env/KEY?environment=preview", `{"value":"x"}`},
+		{"GET", "/api/projects/" + p.Name + "/env", ""},
+		{"DELETE", "/api/projects/" + p.Name + "/env/KEY", ""},
 		{"PUT", "/api/projects/" + p.Name + "/github", `{"repo":"x/` + p.Name + `"}`},
 		{"GET", "/api/projects/" + p.Name + "/previews", ""},
 		{"POST", "/api/projects/" + p.Name + "/previews/6/approve", `{"sha":"` + strings.Repeat("a", 40) + `"}`},

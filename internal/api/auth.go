@@ -42,7 +42,7 @@ const (
 var memberActions = []string{
 	"projects:create", "projects:read", "projects:update",
 	"deploys:create", "deploys:read", "deploys:rollback",
-	"env:write", "logs:read", "tokens:create",
+	"env:read", "env:write", "logs:read", "tokens:create",
 	"previews:read", "previews:approve",
 }
 
@@ -121,6 +121,7 @@ func (s *Server) authRoutes() {
 	s.account("POST /api/auth/reauth", s.reauth)
 	s.account("PUT /api/me/password", s.changePassword)
 	s.account("DELETE /api/me/sessions", s.endOtherSessions)
+	s.factorRoutes()
 	s.route("POST /api/setup", "settings:admin", owner(s.setupOwner))
 }
 
@@ -490,6 +491,11 @@ func validName(s string) bool {
 // is in, so each team's owners see it, or in the default team for a user in
 // none. userID "" is a login to an account that does not exist.
 func (s *Server) auditUser(r *http.Request, userID, action, target string) error {
+	return s.auditAccount(r, userID, userID, action, target)
+}
+
+// auditAccount is auditUser for something actor did to the account.
+func (s *Server) auditAccount(r *http.Request, actor, userID, action, target string) error {
 	ms, err := s.st.Memberships(userID)
 	if err != nil {
 		return err
@@ -499,7 +505,7 @@ func (s *Server) auditUser(r *http.Request, userID, action, target string) error
 	}
 	var es []store.AuditEntry
 	for _, m := range ms {
-		es = append(es, store.AuditEntry{TeamID: m.TeamID, Actor: userID, Action: action, Target: target, IP: remoteIP(r)})
+		es = append(es, store.AuditEntry{TeamID: m.TeamID, Actor: actor, Action: action, Target: target, IP: remoteIP(r)})
 	}
 	return s.st.AuditAll(es)
 }
@@ -546,7 +552,12 @@ func (s *Server) authState(w http.ResponseWriter, _ *http.Request) {
 		internal(w, "auth state", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"setup": !has})
+	_, _, err = s.st.GitHubOAuth(s.d.Key)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		internal(w, "auth state", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"setup": !has, "github": err == nil && s.GitHub != nil})
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
@@ -567,7 +578,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if u, ok := s.checkPassword(w, r, email, in.Password); ok {
-		s.startSession(w, r, u, "password")
+		s.firstFactorDone(w, r, u, "password")
 	}
 }
 
@@ -600,7 +611,8 @@ func (s *Server) writeMe(w http.ResponseWriter, userID string) {
 	writeJSON(w, http.StatusOK, map[string]any{"user": u, "teams": ms})
 }
 
-// reauth confirms the signed in user's password. The session gets a new id,
+// reauth confirms the signed in user's password, and a TOTP code when that
+// is on. The session gets a new id,
 // so a stolen copy of the old one is signed out rather than elevated.
 func (s *Server) reauth(w http.ResponseWriter, r *http.Request, x session) {
 	if !s.takeReauth(w, x) {
@@ -608,6 +620,7 @@ func (s *Server) reauth(w http.ResponseWriter, r *http.Request, x session) {
 	}
 	var in struct {
 		Password string `json:"password"`
+		Code     string `json:"code"`
 	}
 	if !decode(w, r, &in, false) {
 		return
@@ -617,9 +630,17 @@ func (s *Server) reauth(w http.ResponseWriter, r *http.Request, x session) {
 		internal(w, "reauth", err)
 		return
 	}
-	if _, ok := s.checkPassword(w, r, u.Email, in.Password); ok {
-		s.finishReauth(w, r, x, "password")
+	if _, ok := s.checkPassword(w, r, u.Email, in.Password); !ok {
+		return
 	}
+	how := "password"
+	if u.TOTP {
+		if !s.checkTOTP(w, r, u, in.Code) {
+			return
+		}
+		how += "+totp"
+	}
+	s.finishReauth(w, r, x, how)
 }
 
 func (s *Server) finishReauth(w http.ResponseWriter, r *http.Request, x session, how string) {
