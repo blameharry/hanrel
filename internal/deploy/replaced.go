@@ -47,25 +47,30 @@ func (d *Deployer) keepURL(s slot, dep store.Deploy, asleep bool) {
 
 // stopReplaced stops the container of prev, which was replaced and has
 // drained. Its per-push host sleeps from here on, if it has one to keep.
-func (d *Deployer) stopReplaced(ctx context.Context, s slot, prev store.Deploy) {
+func (d *Deployer) stopReplaced(ctx context.Context, s slot, prev store.Deploy) error {
 	k := replacedKey(s, prev)
 	g := d.group(k)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	now, err := d.Store.GetDeploy(prev.ID) // its container may have changed before the lock
+	if err != nil {
+		return err
+	}
 	if ms, err := d.members(k); err == nil && len(ms) == 1 { // else torn down or pruned meanwhile
-		d.keepURL(s, prev, true)
-		d.finishRequests(ctx, prev.Addr) // its URL took new ones during the drain
+		d.keepURL(s, now, true)
+		d.finishRequests(ctx, now.Addr) // its URL took new ones during the drain
 	}
 	g.asleep, g.halted = true, true
-	if err := d.Runner.Stop(ctx, prev.ContainerID); err != nil {
-		slog.Warn("stop superseded container", "deploy", prev.ID, "err", err)
-		return
+	if now.ContainerID == "" {
+		return nil
 	}
-	if s.pv.ID != "" {
-		if err := d.Store.SetContainer(prev.ID, "", ""); err != nil {
-			slog.Warn("record stopped container", "deploy", prev.ID, "err", err)
-		}
+	if err := d.Runner.Stop(ctx, now.ContainerID); err != nil {
+		return err
 	}
+	if s.pv.ID == "" {
+		return nil
+	}
+	return d.Store.SetContainer(now.ID, "", "")
 }
 
 // finishRequests waits a moment for the requests that were sent to addr before

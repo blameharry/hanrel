@@ -241,3 +241,33 @@ func TestReplacedRaces(t *testing.T) {
 		t.Fatalf("%d requests reached a paused container", n)
 	}
 }
+
+// hanrel restarts with the container of a replaced deploy left over, and its
+// URL is requested while the leftovers are cleaned up: one container of it at
+// most, on record, and the URL works.
+func TestReplacedRestoreRacesWake(t *testing.T) {
+	for range 10 {
+		e := setup(t)
+		e.d.DrainDelay = time.Hour // d1's container is still there at the "crash"
+		d1, _ := e.preview(t, "a")
+		d2, branch := e.preview(t, "b")
+		old := e.d
+		t.Cleanup(old.WaitDrains)
+		e.d = &Deployer{Store: old.Store, Builder: e.b, Runner: e.r, Router: proxy.NewRouter(), Key: old.Key, BaseDomain: "example.test", DataDir: e.dataDir}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if err := e.d.Restore(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		waitUntil(t, "the URL known", func() bool { return e.d.Router.Routed(pushHost(d1)) })
+		fetch(e.d.Router, pushHost(d1))
+		wg.Wait()
+		if served(t, e.d.Router, pushHost(d1)) != containerName(d1) || served(t, e.d.Router, branch) != containerName(d2) {
+			t.Fatal("not served after the restart")
+		}
+		if n := len(e.r.Running()); n != 2 || status(t, e, d1.ID).ContainerID == "" {
+			t.Fatalf("%d containers, d1 = %+v", n, status(t, e, d1.ID))
+		}
+	}
+}
