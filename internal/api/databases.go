@@ -2,7 +2,9 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/blameharry/hanrel/internal/data"
 	"github.com/blameharry/hanrel/internal/store"
@@ -225,25 +227,41 @@ func (s *Server) notLinked(projectID, serviceID, key, dbID string) (string, erro
 	return "", nil
 }
 
-// updateDatabase changes the limits the body names and keeps the rest. The
-// database restarts with them.
+// updateDatabase changes the settings the body names and keeps the rest. The
+// database restarts with a changed limit. Of one hanrel.yaml declares only the
+// retention can change here, since a file may raise but never lower it. Lowering
+// it deletes backups, so that needs the action for deleting.
 func (s *Server) updateDatabase(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, db, ok := s.database(w, r, tok)
-	if !ok || !databaseEditable(w, db) {
+	if !ok {
 		return
 	}
 	m, ok := s.manager(w)
 	if !ok {
 		return
 	}
+	was := db.Config
 	if !decode(w, r, &db.Config, false) { // into the current config: absent fields stay
+		return
+	}
+	others := db.Config
+	others.Backups = was.Backups
+	if (db.ManagedBy == "" || others != was || db.Status == store.DBDeleting) && !databaseEditable(w, db) {
 		return
 	}
 	if err := db.Config.Validate(); err != nil {
 		writeErr(w, http.StatusBadRequest, "config: "+err.Error())
 		return
 	}
-	if err := s.audit(r, tok, "databases:update", p.Name+"/"+db.Name); err != nil {
+	target := p.Name + "/" + db.Name
+	if db.Config.Kept() < was.Kept() {
+		if !slices.Contains(tok.Actions, "databases:delete") {
+			writeErr(w, http.StatusForbidden, "token lacks databases:delete: keeping fewer backups deletes the oldest")
+			return
+		}
+		target += fmt.Sprintf(" backups=%d was=%d", db.Config.Kept(), was.Kept())
+	}
+	if err := s.audit(r, tok, "databases:update", target); err != nil {
 		internal(w, "audit", err)
 		return
 	}

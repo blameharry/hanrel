@@ -204,7 +204,8 @@ hanrel db delete myapp main                               # asks for the name; t
 
 ### In hanrel.yaml
 
-- A database made through the API is taken over by the file that names it, with its data, password and settings: a setting the file does not name stays as it is. Its engine and version cannot change there. A link the file repeats is the API's again when its line goes.
+- A database made through the API is taken over by the file that names it, with its data, password and settings: a setting the file does not name stays as it is. Its engine and version cannot change there. A link the file repeats is the API's again when its line goes, and changing the line changes the link.
+- A file can raise how many backups are kept (`backups`), never lower it for a database that exists: that deletes the oldest. The push is refused until an owner lowers it with `hanrel db set myapp main --backups N`, which needs `databases:delete` and works for a database the file declares too.
 - Taking a database out of the file **never deletes it**: it keeps running and becomes editable.
 - A file cannot take a key from a database if that key already has a production value or another link set through the API: the push is refused and says so.
 - A branch that adds a database cannot be previewed until the database runs, since previews use the project's own server: merge that part first, or make the database with `hanrel db create`.
@@ -281,7 +282,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `previews:read` | list a project's previews |
 | `previews:approve` | approve a fork pull request's preview build |
 | `databases:read` | list databases and links (never credentials) |
-| `databases:write` | create databases, change their limits, link them to services, take backups |
+| `databases:write` | create databases, change their limits, link them to services, take backups. Lowering how many are kept needs `databases:delete` too |
 | `databases:delete` | delete databases and backups, and restore over a database |
 | `backups:target` | set or remove the bucket a project's backups are copied to; its holder can send all of the data anywhere |
 

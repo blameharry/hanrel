@@ -79,6 +79,8 @@ func applyDatabase(tx *sql.Tx, projectID string, d DeclaredDatabase) (string, er
 		return "", fmt.Errorf("%w: is %s; to make it %s, use another name", validate.ErrInvalid, cur.Engine, d.Engine)
 	case d.Version != "" && d.Version != cur.Version:
 		return "", fmt.Errorf("%w: is version %s, which cannot change; restore a backup of it into a new database of version %s", validate.ErrInvalid, cur.Version, d.Version)
+	case config.Kept() < cur.Config.Kept():
+		return "", fmt.Errorf("%w: backups: %d is lower than the %d it keeps now, which would delete the oldest; a file can only raise it, so an owner has to lower it first, through the API (hanrel db set --backups %d)", validate.ErrInvalid, config.Kept(), cur.Config.Kept(), config.Kept())
 	}
 	_, err = tx.Exec(`UPDATE databases SET managed_by = ?, config = ?,
   status = CASE WHEN status = 'failed' OR (status = 'available' AND ?) THEN 'creating' ELSE status END WHERE id = ?`, ManagedBlueprint, string(cfg), cur.Config != config, cur.ID)
@@ -96,18 +98,28 @@ const (
 // refused. A preview value set through the API stays, and wins in previews.
 func applyLinks(tx *sql.Tx, serviceID string, d Declared, ids map[string]string) error {
 	// A link the file made goes with its line; one the API made first, and the
-	// file only repeated (linkRepeated), goes back to being the API's.
+	// file only repeated (linkRepeated), is then the API's again. A line that
+	// changed replaces either: the file has spoken for that key since.
 	if _, err := tx.Exec(`DELETE FROM database_links WHERE service_id = ? AND managed = ?`, serviceID, linkOfFile); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE database_links SET managed = 0 WHERE service_id = ?`, serviceID); err != nil {
+	repeated, err := keysWhere(tx, `SELECT key FROM database_links WHERE service_id = ? AND managed = ?`, serviceID, linkRepeated)
+	if err != nil {
 		return err
+	}
+	for _, key := range repeated {
+		if _, ok := d.Links[key]; ok {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE database_links SET managed = 0 WHERE service_id = ? AND key = ?`, serviceID, key); err != nil {
+			return err
+		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(d.Links)) {
 		l := d.Links[key]
 		var value, link bool
 		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM env WHERE service_id = ?1 AND environment = 'production' AND key = ?2 AND generated = 0),
-  EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND key = ?2 AND (database_id != ?3 OR property != ?4))`, serviceID, key, ids[l.Database], l.Property).Scan(&value, &link); err != nil {
+  EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND key = ?2 AND managed = 0 AND (database_id != ?3 OR property != ?4))`, serviceID, key, ids[l.Database], l.Property).Scan(&value, &link); err != nil {
 			return err
 		}
 		if value {
@@ -120,9 +132,28 @@ func applyLinks(tx *sql.Tx, serviceID string, d Declared, ids map[string]string)
 			return err
 		}
 		if _, err := tx.Exec(`INSERT INTO database_links (service_id, key, database_id, property, managed) VALUES (?, ?, ?, ?, ?)
-ON CONFLICT (service_id, key) DO UPDATE SET managed = ?`, serviceID, key, ids[l.Database], l.Property, linkOfFile, linkRepeated); err != nil {
+ON CONFLICT (service_id, key) DO UPDATE SET database_id = excluded.database_id, property = excluded.property,
+  managed = CASE WHEN database_id = excluded.database_id AND property = excluded.property THEN ? ELSE excluded.managed END`,
+			serviceID, key, ids[l.Database], l.Property, linkOfFile, linkRepeated); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func keysWhere(tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
+	var out []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
 }

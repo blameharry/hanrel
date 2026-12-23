@@ -281,6 +281,29 @@ func TestApplyBlueprintDatabases(t *testing.T) {
 	got, _ = s.GetDatabase(p.ID, "main")
 	require(t, got.Config == DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true} && got.Status == DBAvailable, "a file that names no setting reset them: %+v", got)
 
+	// Retention goes up by the file, never down, the default included.
+	keep := func(n int64) DeclaredDatabase { x := main; x.Config.Backups = &n; return x }
+	same := map[string]DeclaredLink{"DATABASE_URL": {"main", "url"}, "REDIS_HOST": {"cache", "host"}}
+	for _, n := range []int64{29, 1, 0} {
+		err := apply(same, keep(n), cache)
+		require(t, errors.Is(err, validate.ErrInvalid) && strings.Contains(err.Error(), "an owner has to lower it"), "retention lowered to %d: %v", n, err)
+	}
+	require(t, apply(same, keep(30), cache) == nil && apply(same, keep(40), cache) == nil, "the same, and raised")
+	got, _ = s.GetDatabase(p.ID, "main")
+	require(t, got.Config.Backups == 40, "raised: %+v", got)
+	require(t, s.SetDatabaseConfig(tok, got, DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil && apply(same, keep(30), cache) == nil, "an owner lowered it first")
+	require(t, s.SetDatabaseStatus(mine.ID, DBAvailable, "") == nil, "status")
+
+	// A line that repeats the API's link can be changed in the file alone, there
+	// and back, and removing it then leaves nothing behind.
+	require(t, apply(map[string]DeclaredLink{"DATABASE_URL": {"cache", "url"}}, main, cache) == nil, "changed a repeated line")
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, len(links) == 1 && links[0].Database.Name == "cache" && links[0].Managed, "changed: %+v", links)
+	require(t, apply(nil, main, cache) == nil, "removed it")
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, len(links) == 0, "left behind: %+v", links)
+	require(t, s.SetLink(tok, web, got, "DATABASE_URL", "url") == nil && apply(same, main, cache) == nil, "the API's again, and repeated")
+
 	// What cannot be is refused, and changes nothing.
 	require(t, s.SetDatabaseStatus(c.ID, DBAvailable, "") == nil, "status")
 	v16, asRedis, big := main, main, main

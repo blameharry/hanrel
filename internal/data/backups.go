@@ -22,7 +22,6 @@ import (
 
 const (
 	backupHour     = 3 // UTC
-	defaultBackups = 7
 	dumpTimeout    = 3 * time.Hour
 	copyTimeout    = 2 * time.Hour
 	retryScheduled = time.Hour
@@ -528,7 +527,7 @@ func (m *Manager) prune(ctx context.Context, db store.Database, at time.Time) {
 // expired picks from a database's backups, newest first, those prune deletes.
 func expired(all []store.Backup, keep int64, at time.Time) []store.Backup {
 	if keep == 0 {
-		keep = defaultBackups
+		keep = store.DefaultBackups
 	}
 	var out []store.Backup
 	kept := map[string]int64{}

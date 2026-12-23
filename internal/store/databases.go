@@ -73,6 +73,17 @@ type DatabaseConfig struct {
 	PreviewCopy bool `json:"previewCopy"`
 }
 
+// DefaultBackups is how many scheduled backups are kept when Backups is 0.
+const DefaultBackups = 7
+
+// Kept is how many scheduled backups c keeps.
+func (c DatabaseConfig) Kept() int64 {
+	if c.Backups == 0 {
+		return DefaultBackups
+	}
+	return c.Backups
+}
+
 // DatabaseChange is the part of a DatabaseConfig a hanrel.yaml names: what it
 // leaves out (nil) stays as it is.
 type DatabaseChange struct {

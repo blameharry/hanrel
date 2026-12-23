@@ -363,3 +363,39 @@ func volumes(r *datatest.Runner) []string {
 	names, _ := r.Volumes(context.Background()) // the fake never fails
 	return names
 }
+
+// Keeping fewer backups deletes some, so it needs the action for that, also for
+// a database hanrel.yaml declares, where nothing else can change here.
+func TestLowerRetention(t *testing.T) {
+	f := setup(t)
+	withData(t, f)
+	mkDatabase(t, f, f.a)
+	member, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"databases:read", "databases:write"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/projects/alpha/databases/main"
+	try := func(tok, body string, want int) {
+		t.Helper()
+		if w := f.req(t, "PATCH", path, tok, body); w.Code != want {
+			t.Errorf("%s: %d %s, want %d", body, w.Code, w.Body, want)
+		}
+		f.s.Data.Wait()
+	}
+	try(member, `{"backups":6}`, 403) // the default is 7
+	try(member, `{"backups":20}`, 202)
+	try(member, `{"backups":0}`, 403)
+	try(member, `{"memoryMB":512}`, 202)
+	try(f.tokA, `{"backups":10}`, 202)
+	db, err := f.st.GetDatabase(f.a.ID, "main")
+	if err != nil || db.Config.Backups != 10 || db.Config.MemoryMB != 512 {
+		t.Fatalf("%+v %v", db.Config, err)
+	}
+	if _, _, err := f.st.ApplyBlueprint(f.a.ID, "c1", []store.Declared{{Name: "web", Type: store.TypeWeb}}, nil, store.DeclaredDatabase{Name: "main", Engine: store.Postgres}); err != nil {
+		t.Fatal(err)
+	}
+	try(f.tokA, `{"memoryMB":1024}`, 409)
+	try(f.tokA, `{"backups":3,"memoryMB":1024}`, 409)
+	try(member, `{"backups":3}`, 403)
+	try(f.tokA, `{"backups":3}`, 202)
+}
