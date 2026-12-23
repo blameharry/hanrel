@@ -165,6 +165,16 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store
 		writeErr(w, http.StatusBadRequest, "privateEgress or forkPreviewEnv: required")
 		return
 	}
+	// Turning private egress on needs the host egress floor, which keeps the
+	// host's own private addresses out of reach. Tested before anything is
+	// saved, so it is never on without the floor for a moment, and a project
+	// that has it already keeps it.
+	if in.PrivateEgress != nil && *in.PrivateEgress && !p.PrivateEgress && s.d.Egress != nil {
+		if err := s.d.Egress(context.WithoutCancel(r.Context())); errors.Is(err, egress.ErrFloor) {
+			writeErr(w, http.StatusServiceUnavailable, "privateEgress was not turned on: "+egress.ErrFloor.Error())
+			return
+		}
+	}
 	target := p.Name
 	if in.PrivateEgress != nil {
 		target += fmt.Sprintf(" privateEgress=%t", *in.PrivateEgress)
@@ -193,25 +203,8 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store
 	}
 	if s.d.Egress != nil {
 		err := s.d.Egress(context.WithoutCancel(r.Context())) // a client that goes away must not cut a sync short
-		if errors.Is(err, egress.ErrFloor) {
-			// The sync itself was done. Turning private egress off counts;
-			// turning it on waits for the floor, which keeps the host's own
-			// private addresses out of reach.
-			if !p.PrivateEgress {
-				writeJSON(w, http.StatusOK, p)
-				return
-			}
-			if _, err := s.st.SetPrivateEgress(tok.TeamID, p.ID, false); err != nil {
-				internal(w, "update project", err)
-				return
-			}
-			if err := s.d.Egress(context.WithoutCancel(r.Context())); err != nil && !errors.Is(err, egress.ErrFloor) {
-				slog.Error("api", "op", "egress sync", "project", p.Name, "err", err)
-			}
-			writeErr(w, http.StatusServiceUnavailable, "privateEgress was not turned on: "+egress.ErrFloor.Error())
-			return
-		}
-		if err != nil {
+		// Without the floor the sync itself is still done: an opt-out counts.
+		if err != nil && !errors.Is(err, egress.ErrFloor) {
 			slog.Error("api", "op", "egress sync", "project", p.Name, "privateEgress", p.PrivateEgress, "err", err)
 			writeErr(w, http.StatusInternalServerError, "privateEgress saved but not yet applied: the egress sync failed (see the hanrel serve log); it applies at the next successful sync (deploy, rollback or serve restart)")
 			return
