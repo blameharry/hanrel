@@ -5,6 +5,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"fmt"
 	goruntime "runtime"
 	"strings"
 	"testing"
@@ -402,5 +403,58 @@ func TestContainerSizes(t *testing.T) {
 		} else if time.Now().After(end) {
 			t.Fatalf("%d bytes, want about 8 MiB", n)
 		}
+	}
+}
+
+// A frozen container that ignores SIGTERM does not write one more byte when it
+// is killed. Stopped with a grace it would run again for all of that.
+func TestHaltFrozenWriter(t *testing.T) {
+	r, id := setup(t, alpineImage)
+	ctx := context.Background()
+	for _, kill := range []bool{true, false} {
+		s := spec(id, alpineImage)
+		s.Name += fmt.Sprint("-", kill)
+		s.Port, s.StopGrace, s.Entrypoint = 0, time.Second, []string{"sh", "-c", `trap "" TERM; n=0; while [ $n -lt 300 ]; do dd if=/dev/zero bs=1M count=2 >>/tmp/x 2>/dev/null; n=$((n+1)); sleep 0.02; done; sleep 60`}
+		c, err := r.Run(ctx, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size := func() int64 {
+			all, err := r.ContainerSizes(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return all[c.ID]
+		}
+		for end := time.Now().Add(20 * time.Second); size() < 4<<20; time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("it writes nothing")
+			}
+		}
+		if err := r.Pause(ctx, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		frozen, grace := size(), time.Second
+		if kill {
+			grace = 0
+		}
+		if err := r.Halt(ctx, c.ID, grace); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Halt(ctx, c.ID, grace); err != nil { // one that is stopped already
+			t.Fatal(err)
+		}
+		if _, running, err := r.Inspect(ctx, c.ID); err != nil || running {
+			t.Fatalf("kill %v: running %v, %v", kill, running, err)
+		}
+		if after := size(); (after == frozen) != kill {
+			t.Fatalf("kill %v: %d bytes when it was frozen, %d after", kill, frozen, after)
+		}
+		if err := r.Stop(ctx, c.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Halt(ctx, "hanrel-test-none-"+id, 0); err != nil {
+		t.Fatalf("a missing one: %v", err)
 	}
 }

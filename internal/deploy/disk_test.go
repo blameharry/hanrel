@@ -86,6 +86,12 @@ func TestLowDiskStopsPreviews(t *testing.T) {
 	sizes[containerName(deps["writer"])] = 500 * mb
 	e.r.SetSizes(sizes)
 	id := func(b string) string { return status(t, e, deps[b].ID).ContainerID }
+	e.r.SetHalt(func(name string, grace time.Duration) error {
+		if grace != 0 {
+			t.Errorf("%s has %v to go on writing", name, grace)
+		}
+		return nil
+	})
 	e.r.Calls() // from here on
 	free.Store(50)
 	e.d.DiskFree = func() (DiskSpace, error) {
@@ -485,8 +491,8 @@ func TestLowDiskDoesNotLoop(t *testing.T) {
 }
 
 // A preview's deploy that is cancelled may take minutes to stop, and so may a
-// cron run: their containers are frozen at once. Production's are not.
-func TestLowDiskFreezesWhatItCancels(t *testing.T) {
+// cron run: their containers are killed at once. Production's are not.
+func TestLowDiskKillsWhatItCancels(t *testing.T) {
 	e := setup(t)
 	free := e.disk(1000)
 	deployOK(t, e)
@@ -511,8 +517,8 @@ func TestLowDiskFreezesWhatItCancels(t *testing.T) {
 	e.r.Calls()
 	free.Store(60)
 	// As the look finds them: the cancelled deploy has not stopped anything yet.
-	e.d.freezeCancelled(ctx)
-	if calls := e.r.Calls(); !slices.Equal(calls, []string{"pause " + containerName(pdep[0])}) {
+	e.d.killCancelled(ctx)
+	if calls := e.r.Calls(); !slices.Equal(calls, []string{"halt " + containerName(pdep[0])}) {
 		t.Fatalf("%v", calls)
 	}
 	e.d.CheckDisk(ctx)
@@ -524,4 +530,66 @@ func TestLowDiskFreezesWhatItCancels(t *testing.T) {
 	}
 	stop()
 	<-out
+}
+
+// A preview with a disk is down while a new deploy takes that over. Cut off then
+// for the disk, it goes back to the version it had, for the next visitor once
+// there is space, and its worker by itself.
+func TestCutOffDeployWithADisk(t *testing.T) {
+	e := setup(t)
+	free := e.disk(1000)
+	deployOK(t, e)
+	web, err := e.d.Store.PrimaryService(e.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Store.SetServiceConfig(web, store.ServiceConfig{DiskPath: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{DiskPath: "/data"})
+	first := e.previewStack(t, "feat", "a")
+	host := PreviewHost(must(PreviewLabel("app", "feat")), "example.test")
+	if served(t, e.d.Router, host) == "" {
+		t.Fatal("not served at first")
+	}
+	next, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dep := range next {
+		hanging := e.hang(func(name string) bool { return strings.HasSuffix(name, dep.ID) })
+		done := make(chan store.Deploy, 1)
+		up := len(e.r.Specs())
+		go func() { dep, _ := e.d.Execute(context.Background(), dep); done <- dep }()
+		waitUntil(t, "the new container", func() bool { return len(e.r.Specs()) > up || hanging() > 0 })
+		free.Store(50)
+		e.d.CheckDisk(context.Background())
+		got := <-done
+		if got.Status == "failed" && got.Error != ErrDiskLow.Error() {
+			t.Fatalf("%+v", got)
+		}
+		e.r.SetHealth(nil)
+		e.d.CheckDisk(context.Background())
+		if code, body := fetch(e.d.Router, host); code != http.StatusServiceUnavailable || !strings.Contains(body, "low on disk space") {
+			t.Fatalf("while it is low: %d %q", code, body)
+		}
+		free.Store(1000)
+		e.d.DiskLow()
+	}
+	if err := e.d.sleepGroup(context.Background(), groupKey{projectID: e.p.ID, previewID: first[0].PreviewID}, time.Now().Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the version it had", func() bool {
+		up := 0
+		for _, x := range append(slices.Clone(first), next...) {
+			if x := status(t, e, x.ID); x.Status == "live" && slices.Contains(e.r.Running(), x.ContainerID) {
+				up++
+			}
+		}
+		return up == len(first)
+	})
+	waitUntil(t, "its host", func() bool { return served(t, e.d.Router, host) != "" })
+	if e.r.SharedDisk() {
+		t.Fatal("two containers had one disk")
+	}
 }

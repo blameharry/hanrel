@@ -234,7 +234,7 @@ func (d *Deployer) CheckDisk(ctx context.Context) {
 		return
 	}
 	var wg sync.WaitGroup
-	wg.Go(func() { d.freezeCancelled(ctx) })
+	wg.Go(func() { d.killCancelled(ctx) })
 	for _, k := range keys {
 		wg.Go(func() { d.freeze(ctx, k) })
 	}
@@ -304,10 +304,10 @@ func (d *Deployer) freeze(ctx context.Context, k groupKey) {
 	g.frozen = !waits && len(ms) > 0
 }
 
-// freezeCancelled pauses the containers of the previews' deploys, seeds and cron
-// runs that were cancelled: they may take their whole stop grace, minutes, and
-// go on writing for as long.
-func (d *Deployer) freezeCancelled(ctx context.Context) {
+// killCancelled kills the containers of the previews' deploys, seeds and cron runs
+// that were cancelled: they may take their whole stop grace, minutes, and go on
+// writing for as long.
+func (d *Deployer) killCancelled(ctx context.Context) {
 	found, err := d.Runner.Containers(ctx)
 	if err != nil {
 		slog.Warn("stop previews for disk space", "err", err)
@@ -324,13 +324,47 @@ func (d *Deployer) freezeCancelled(ctx context.Context) {
 		}
 		if c.Labels["hanrel.run"] != "" || strings.HasSuffix(c.Name, seedSuffix) || x.Status == "building" || x.Status == "starting" {
 			wg.Go(func() {
-				if err := d.Runner.Pause(ctx, c.ID); err != nil {
+				if err := d.Runner.Halt(ctx, c.ID, 0); err != nil {
 					slog.Warn("stop a preview's container for disk space", "container", c.Name, "err", err)
 				}
 			})
 		}
 	}
 	wg.Wait()
+}
+
+// rest puts s to sleep, whose deploy was cut off for the disk: its live deploy, the
+// one before it or, if it had just gone live, itself, may have no running
+// container. The next request once there is space starts it, and a worker comes
+// back by itself.
+func (d *Deployer) rest(s slot) {
+	if s.svc.Type == store.TypeCron {
+		return
+	}
+	g := d.group(s.group())
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ms, err := d.members(s.group())
+	if err != nil {
+		slog.Error("rest a preview", "project", s.p.ID, "preview", s.pv.ID, "err", err)
+		return
+	}
+	i := slices.IndexFunc(ms, func(m member) bool { return m.s.svc.ID == s.svc.ID })
+	if i < 0 {
+		return // it never had a live deploy
+	}
+	hosts := d.publicHosts(ms)
+	for _, h := range hosts {
+		if !d.Router.Asleep(h) {
+			g.since = time.Now()
+			d.Router.SetAsleep(hosts, d.waker(s.group()))
+			break
+		}
+	}
+	g.asleep, g.frozen = true, false // the next look freezes what still runs
+	if len(sleepers(ms)) != len(ms) {
+		g.parked.Store(true)
+	}
 }
 
 // makeSpace removes containers of the frozen and sleeping previews among keys,
@@ -408,7 +442,7 @@ func (d *Deployer) clear(ctx context.Context, k groupKey) {
 			ids = append(ids, m.dep.ContainerID)
 		}
 	}
-	if err = d.halt(ctx, g, ms, ids, reclaimGrace); err == nil && g.asleep {
+	if err = d.halt(ctx, g, ms, ids, 0); err == nil && g.asleep {
 		err = d.removeContainers(ctx, ms)
 	}
 	if err != nil {

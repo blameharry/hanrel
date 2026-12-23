@@ -418,12 +418,10 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	ctx, release := d.writes(ctx, true)
 	defer release()
 	dep, err = d.execute(ctx, s, dep)
-	if err != nil && cutOff(ctx) {
-		return d.fail(dep, "deploy", ErrDiskLow, nil)
-	}
-	if err == nil && cutOff(ctx) { // live a moment before, perhaps with its container paused
-		if _, uerr := d.Runner.Unpause(context.WithoutCancel(ctx), dep.ContainerID); uerr != nil {
-			slog.Warn("resume a deploy", "deploy", dep.ID, "err", uerr)
+	if cutOff(ctx) {
+		d.rest(s)
+		if err != nil {
+			return d.fail(dep, "deploy", ErrDiskLow, nil)
 		}
 	}
 	return dep, err
@@ -750,7 +748,7 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 			}
 			revive = func() {
 				if ctx.Err() != nil {
-					return // shutting down (Restore brings it back) or the service or preview is going away
+					return // shutting down (Restore brings it back), the service or preview is going away, or the disk is low (see rest)
 				}
 				if err := d.bringUp(ctx, s, prev); err != nil {
 					slog.Error("bring back the live deploy after a failed one", "deploy", prev.ID, "err", err)
