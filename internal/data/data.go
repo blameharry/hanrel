@@ -28,6 +28,8 @@ type Runner interface {
 	Exec(ctx context.Context, name string, s runtime.ExecSpec) error
 	Stop(ctx context.Context, name string) error
 	RemoveVolume(ctx context.Context, name string) error
+	ConnectNetwork(ctx context.Context, name, network, alias string) error
+	DisconnectNetwork(ctx context.Context, name, network string) error
 }
 
 const (
@@ -285,7 +287,7 @@ func (m *Manager) startWith(ctx context.Context, db store.Database, password str
 			return fmt.Errorf("set up: %w", err)
 		}
 	}
-	return nil
+	return m.reconnect(ctx, db)
 }
 
 func (m *Manager) waitReady(ctx context.Context, db store.Database, password string) error {

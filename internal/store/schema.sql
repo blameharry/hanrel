@@ -152,6 +152,18 @@ CREATE TABLE IF NOT EXISTS backups (
 );
 CREATE INDEX IF NOT EXISTS backups_project ON backups(project_id, database_id, started_at);
 
+-- A preview's own part of a managed database. Kept until it is dropped from the
+-- server, so a teardown that failed can be finished.
+CREATE TABLE IF NOT EXISTS preview_databases (
+  preview_id  TEXT NOT NULL REFERENCES previews(id),
+  database_id TEXT NOT NULL REFERENCES databases(id),
+  password    BLOB NOT NULL, -- sealed
+  network     TEXT NOT NULL, -- the preview's
+  ready       INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (preview_id, database_id)
+);
+
 -- The bucket a project's backups are copied to. secret is sealed.
 CREATE TABLE IF NOT EXISTS backup_targets (
   project_id TEXT PRIMARY KEY REFERENCES projects(id),

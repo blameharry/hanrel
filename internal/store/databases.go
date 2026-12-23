@@ -273,7 +273,18 @@ func (s *Store) BeginDeleteDatabase(by Token, d Database, skipFinal bool) error 
 
 // DeleteDatabase removes the row of a database in status deleting.
 func (s *Store) DeleteDatabase(id string) error {
-	return mustAffect(s.db.Exec(`DELETE FROM databases WHERE id = ? AND status = 'deleting'`, id))
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()                                                          // no-op after Commit
+	if _, err := tx.Exec(`DELETE FROM preview_databases WHERE database_id = ?`, id); err != nil { // gone with the server's volume
+		return err
+	}
+	if err := mustAffect(tx.Exec(`DELETE FROM databases WHERE id = ? AND status = 'deleting'`, id)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ServiceLinks returns a service's links by key.
