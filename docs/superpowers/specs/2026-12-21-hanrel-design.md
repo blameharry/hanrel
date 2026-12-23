@@ -120,7 +120,7 @@ Picked: 1. Reason: gets both capability sets smooth soonest; speed comes from bu
   - Hardening: `cap-drop ALL`, `no-new-privileges`, and the default seccomp profile.
   - Default limits: 1 CPU, 1 GiB memory, 512 PIDs. Each service can override them.
   - Never privileged, never host networking, never the Docker socket mounted.
-  - Managed Postgres and Redis add back only the specific capabilities their images need.
+  - Managed Postgres and Redis get no capability back either: hanrel starts them as the unprivileged user their images step down to.
 - **Input validation:** every external input is checked against an allowlist.
   - Project names: `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` (a DNS label), and `api` is reserved.
   - Git URLs: `https://` or `ssh` only, and the host must resolve to public IPs. Private, loopback, link-local, and metadata addresses such as `169.254.169.254` are blocked (SSRF).
