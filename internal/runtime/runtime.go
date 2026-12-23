@@ -168,13 +168,13 @@ func (r *Runtime) checkBridge(ctx context.Context, name string) error {
 	return nil
 }
 
-// Run creates and starts a hardened container. If the container dies before
-// its port can be read, Run removes it and returns an error. Run never leaves
-// a container behind on any error path.
-func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
+// userContainer checks s and returns the hardened config every user container
+// gets, long running or one shot, with no published port. It creates the
+// volume s names if it is missing.
+func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Config, *container.HostConfig, *network.NetworkingConfig, error) {
 	for _, c := range s.CapAdd {
 		if !slices.Contains(allowedCaps, c) {
-			return Container{}, fmt.Errorf("capability %q is not allowed", c)
+			return nil, nil, nil, fmt.Errorf("capability %q is not allowed", c)
 		}
 	}
 	lim := DefaultLimits
@@ -182,14 +182,14 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 		lim = *s.Limits
 	}
 	if lim.NanoCPUs <= 0 || lim.MemoryBytes <= 0 || lim.PIDs <= 0 {
-		return Container{}, errors.New("limits must all be positive")
+		return nil, nil, nil, errors.New("limits must all be positive")
 	}
 	if s.Port < 0 || s.Port > 65535 {
-		return Container{}, fmt.Errorf("port %d out of range", s.Port)
+		return nil, nil, nil, fmt.Errorf("port %d out of range", s.Port)
 	}
 	if s.Volume != nil {
 		if err := validate.MountPath(s.Volume.Path); err != nil {
-			return Container{}, err
+			return nil, nil, nil, err
 		}
 	}
 	netName := s.Network
@@ -198,11 +198,11 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 	}
 	// Refuses host, none and container:<id> modes: only bridge networks pass.
 	if err := r.checkBridge(ctx, netName); err != nil {
-		return Container{}, fmt.Errorf("network: %w", err)
+		return nil, nil, nil, fmt.Errorf("network: %w", err)
 	}
 	if s.Volume != nil {
 		if err := r.ensureVolume(ctx, s.Volume.Name); err != nil {
-			return Container{}, err
+			return nil, nil, nil, err
 		}
 	}
 
@@ -246,9 +246,19 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 	if len(s.Aliases) > 0 {
 		nc = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{netName: {Aliases: s.Aliases}}}
 	}
+	return cfg, hc, nc, nil
+}
+
+// Run creates and starts a hardened container. If the container dies before
+// its port can be read, Run removes it and returns an error. Run never leaves
+// a container behind on any error path.
+func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
+	cfg, hc, nc, err := r.userContainer(ctx, s)
+	if err != nil {
+		return Container{}, err
+	}
 	var port network.Port
 	if s.Port > 0 {
-		var err error
 		if port, err = network.ParsePort(strconv.Itoa(s.Port) + "/tcp"); err != nil {
 			return Container{}, err
 		}

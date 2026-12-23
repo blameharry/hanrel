@@ -149,3 +149,42 @@ func TestDisk(t *testing.T) {
 		t.Fatal("removed a foreign volume")
 	}
 }
+
+// A job runs once with the user container hardening, returns its exit code
+// and output, gets SIGTERM when its context ends, and never leaves a container.
+func TestRunJob(t *testing.T) {
+	r, id := setup(t, alpineImage)
+	job := func(name, script string) RunSpec {
+		s := spec(id, alpineImage)
+		s.Name += name
+		s.Port, s.Entrypoint, s.StopGrace = 0, []string{"sh", "-c", script}, 3*time.Second
+		return s
+	}
+	var log bytes.Buffer
+	exit, err := r.RunJob(context.Background(), job("-a", "grep -E 'CapEff|NoNewPrivs|Seccomp:' /proc/self/status; echo err >&2; exit 7"), &log)
+	if err != nil || exit != 7 {
+		t.Fatalf("exit %d, %v", exit, err)
+	}
+	want := []string{"CapEff:\t0000000000000000", "NoNewPrivs:\t1", "err"}
+	if r.SeccompProfile() != "unconfined" { // Docker Desktop's default; CI's daemons have the builtin one
+		want = append(want, "Seccomp:\t2")
+	}
+	for _, want := range want {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("log has no %q:\n%s", want, log.String())
+		}
+	}
+
+	log.Reset()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = r.RunJob(ctx, job("-b", "trap 'echo bye; exit 0' TERM; echo up; while :; do sleep 0.1; done"), &log)
+	if err == nil || !strings.Contains(log.String(), "bye") || time.Since(start) > 10*time.Second {
+		t.Fatalf("timed out job: %v after %v, log %q", err, time.Since(start), log.String())
+	}
+	cs, err := r.cli.ContainerList(context.Background(), client.ContainerListOptions{All: true, Filters: client.Filters{}.Add("label", testLabel+"="+id)})
+	if err != nil || len(cs.Items) != 0 {
+		t.Fatalf("%d containers left, %v", len(cs.Items), err)
+	}
+}

@@ -41,10 +41,11 @@ const (
 // Detected is what Detect found in a checkout.
 type Detected struct {
 	Kind           Kind
-	PM             PM   // set whenever package.json is used
-	Lockfile       bool // the chosen PM's lockfile exists; false means npm install, not npm ci
-	Build          bool // static only: run the build script
-	HasBuildScript bool // next and static Build: scripts.build exists
+	PM             PM     // set whenever package.json is used
+	Lockfile       bool   // the chosen PM's lockfile exists; false means npm install, not npm ci
+	Build          bool   // static only: run the build script
+	HasBuildScript bool   // next and static Build: scripts.build exists
+	Publish        string // static only: the directory to serve; "" is found
 }
 
 // ErrNoBuildPlan means no supported way to build the repo was found.
@@ -153,6 +154,45 @@ func detect(dir, dockerfile string) (Detected, error) {
 		}
 	}
 	return Detected{Kind: KindDockerfile}, nil
+}
+
+// detectStatic plans a static site: the package.json build script if there is
+// one, else the files as they are. publish (checked by validate.RepoPath) is
+// the directory to serve; without a build it must already exist.
+func detectStatic(dir, publish string) (Detected, error) {
+	d, err := Detect(dir) // refuses symlinked docker files, parses package.json
+	if err != nil {
+		return Detected{}, err
+	}
+	raw, ok, err := readCapped(dir, "package.json", maxPackageJSON)
+	if err != nil {
+		return Detected{}, err
+	}
+	var pkg struct {
+		Scripts        map[string]json.RawMessage `json:"scripts"`
+		PackageManager *string                    `json:"packageManager"`
+	}
+	if ok {
+		if err := json.Unmarshal(raw, &pkg); err != nil { // Detect skips it when there is a Dockerfile
+			return Detected{}, fmt.Errorf("%w: package.json: not valid JSON or has an unexpected field type", validate.ErrInvalid)
+		}
+	}
+	_, script := pkg.Scripts["build"]
+	switch {
+	case script:
+		out := Detected{Kind: KindStatic, Build: true, HasBuildScript: true, Publish: publish}
+		out.PM, out.Lockfile, err = packageManager(dir, pkg.PackageManager)
+		return out, err
+	case d.Kind == KindStatic && d.Build: // next export without a build script
+		d.Publish = publish
+		return d, nil
+	}
+	if publish != "" {
+		if _, err := inRepo(dir, publish, true); err != nil {
+			return Detected{}, err
+		}
+	}
+	return Detected{Kind: KindStatic, Publish: publish}, nil
 }
 
 // inRepo joins rel (checked by validate.RepoPath) to the checkout at dir and

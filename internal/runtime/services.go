@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"time"
@@ -223,4 +224,74 @@ func (r *Runtime) WaitUp(ctx context.Context, id string, d time.Duration) error 
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+// RunJob runs s to completion as a hardened user container that is never
+// restarted, copies its output to log and returns its exit code. The
+// container is removed on every path. When ctx ends it gets SIGTERM and
+// s.StopGrace (10 s by default), then ctx's error is returned.
+func (r *Runtime) RunJob(ctx context.Context, s RunSpec, log io.Writer) (exit int, err error) {
+	if s.Port != 0 {
+		return 0, errors.New("a job publishes no port")
+	}
+	cfg, hc, nc, err := r.userContainer(ctx, s)
+	if err != nil {
+		return 0, err
+	}
+	hc.RestartPolicy = container.RestartPolicy{Name: container.RestartPolicyDisabled}
+	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc, NetworkingConfig: nc})
+	if err != nil {
+		return 0, fmt.Errorf("create container: %w", err)
+	}
+	defer r.discard(ctx, res.ID)
+	// The wait and the log copy outlive ctx, so the output and exit of a job
+	// that stops in its grace are still read; discard ends both.
+	bg, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	wait := r.cli.ContainerWait(bg, res.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
+	if _, err := r.cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+		return 0, fmt.Errorf("start container: %w", err)
+	}
+	copied := make(chan error, 1)
+	go func() { copied <- r.Logs(bg, res.ID, true, log) }()
+	stopped := false
+	for {
+		select {
+		case w := <-wait.Result:
+			select { // the last lines
+			case err = <-copied:
+			case <-time.After(5 * time.Second):
+				cancel()
+				<-copied // log is the caller's again once this returns
+			}
+			switch {
+			case stopped:
+				return int(w.StatusCode), ctx.Err()
+			case w.Error != nil:
+				return 0, errors.New(w.Error.Message)
+			case err != nil:
+				return int(w.StatusCode), fmt.Errorf("job log: %w", err)
+			}
+			return int(w.StatusCode), nil
+		case err := <-wait.Error:
+			cancel()
+			<-copied
+			return 0, fmt.Errorf("wait for job: %w", err)
+		case <-doneUnless(ctx, stopped):
+			stopped = true
+			if _, err := r.cli.ContainerStop(bg, res.ID, client.ContainerStopOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
+				cancel()
+				<-copied
+				return 0, errors.Join(ctx.Err(), fmt.Errorf("stop job: %w", err))
+			}
+		}
+	}
+}
+
+// doneUnless is ctx's Done, or nil (never ready) once stopped.
+func doneUnless(ctx context.Context, stopped bool) <-chan struct{} {
+	if stopped {
+		return nil
+	}
+	return ctx.Done()
 }

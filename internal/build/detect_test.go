@@ -145,3 +145,30 @@ func TestInRepoRefusesSymlinks(t *testing.T) {
 		t.Errorf("symlinked .dockerignore: %v", err)
 	}
 }
+
+func TestDetectStatic(t *testing.T) {
+	for name, tc := range map[string]struct {
+		files   map[string]string
+		publish string
+		want    Detected
+		err     bool
+	}{
+		"plain files":              {map[string]string{"a.html": ""}, "", Detected{Kind: KindStatic}, false},
+		"a Dockerfile is not used": {map[string]string{"Dockerfile": "FROM x\n", "index.html": ""}, "", Detected{Kind: KindStatic}, false},
+		"any build script":         {map[string]string{"package.json": `{"devDependencies":{"astro":"5"},"scripts":{"build":"astro build"}}`, "pnpm-lock.yaml": ""}, "site", Detected{Kind: KindStatic, PM: PMPnpm, Lockfile: true, Build: true, HasBuildScript: true, Publish: "site"}, false},
+		"no build script":          {map[string]string{"package.json": `{}`}, "", Detected{Kind: KindStatic}, false},
+		"missing publish path":     {map[string]string{"index.html": ""}, "public", Detected{}, true},
+		"publish path is a file":   {map[string]string{"index.html": ""}, "index.html", Detected{}, true},
+	} {
+		if got, err := detectStatic(writeFiles(t, tc.files), tc.publish); (err != nil) != tc.err || got != tc.want {
+			t.Errorf("%s: %+v %v", name, got, err)
+		}
+	}
+	df, err := renderDockerfile(Detected{Kind: KindStatic, PM: PMNpm, Build: true, HasBuildScript: true, Publish: "apps/site/dist"}, "k", nil)
+	if err != nil || !strings.Contains(string(df), `RUN ["cp", "-a", "--", "/app/apps/site/dist", "/hanrel-out"]`) || strings.Contains(string(df), "for d in") {
+		t.Fatalf("%v\n%s", err, df)
+	}
+	if _, err := renderDockerfile(Detected{Kind: KindStatic, Publish: `x" ]; RUN evil`}, "k", nil); !errors.Is(err, validate.ErrInvalid) {
+		t.Fatalf("hostile publish path: %v", err)
+	}
+}

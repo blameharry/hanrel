@@ -9,10 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/cron"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
-// Service types. Cron and static cannot be created yet.
+// Service types.
 const (
 	TypeWeb     = "web"
 	TypePrivate = "private"
@@ -73,6 +74,14 @@ type ServiceConfig struct {
 	DrainSeconds int `json:"drainSeconds"`
 	// DiskPath mounts the service's persistent disk there; "" is no disk.
 	DiskPath string `json:"diskPath"`
+	// Schedule is when a cron service runs: five cron fields, in UTC.
+	Schedule string `json:"schedule"`
+	// TimeoutSeconds ends a cron run; 0 is one hour.
+	TimeoutSeconds int `json:"timeoutSeconds"`
+	// PublishPath is the directory below RootDir a static site is served from
+	// (after its build, if it has one). "" is out, dist or build, or without a
+	// build RootDir itself.
+	PublishPath string `json:"publishPath"`
 }
 
 // Public reports whether services of type typ are served on a host.
@@ -104,7 +113,24 @@ func (c ServiceConfig) Validate(typ string) error {
 			return bad("command", "each argument is at most 4096 bytes, without NUL")
 		}
 	}
-	for field, p := range map[string]string{"rootDir": c.RootDir, "dockerfile": c.Dockerfile} {
+	switch {
+	case typ == TypeCron:
+		if _, err := cron.Parse(c.Schedule); err != nil {
+			return err
+		}
+	case c.Schedule != "" || c.TimeoutSeconds != 0:
+		return bad("schedule", "only a cron service takes a schedule and timeoutSeconds")
+	}
+	if c.TimeoutSeconds < 0 || c.TimeoutSeconds > 24*60*60 {
+		return bad("timeoutSeconds", "must be 1 to 86400, or 0 for the default")
+	}
+	if typ == TypeStatic && (len(c.Command) > 0 || c.Dockerfile != "" || c.DiskPath != "") {
+		return bad("type", "a static site takes no command, dockerfile or diskPath; use a web service for those")
+	}
+	if typ != TypeStatic && c.PublishPath != "" {
+		return bad("publishPath", "only a static site takes one")
+	}
+	for field, p := range map[string]string{"rootDir": c.RootDir, "dockerfile": c.Dockerfile, "publishPath": c.PublishPath} {
 		if p == "" {
 			continue
 		}
@@ -256,7 +282,7 @@ func (s *Store) SetServiceConfig(svc Service, c ServiceConfig) error {
 	return mustAffect(s.db.Exec(`UPDATE services SET config = ? WHERE id = ?`, string(b), svc.ID))
 }
 
-// DeleteService removes a service and its env in one transaction. Its deploys
+// DeleteService removes a service, its env and its run history in one transaction. Its deploys
 // stay as history, with a live one superseded, so nothing restores it.
 func (s *Store) DeleteService(id string) error {
 	tx, err := s.db.Begin()
@@ -274,6 +300,7 @@ func (s *Store) DeleteService(id string) error {
 	for _, q := range []string{
 		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
 		`DELETE FROM env WHERE service_id = ?`,
+		`DELETE FROM cron_runs WHERE service_id = ?`,
 		`DELETE FROM services WHERE id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {

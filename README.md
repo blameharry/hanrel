@@ -9,7 +9,7 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - Projects from **https** git repos (no ssh). A repo with a `Dockerfile` at the root is built as is; Next.js, static sites and anything Railpack can plan build with zero config (see [Zero config builds](#zero-config-builds)). Git URLs are validated and pinned to public addresses.
 - Builds run in rootless BuildKit containers scoped per team (production), per project (branch previews) and per fork pull request (throwaway), so builds never share a cache across those lines (see [Build containers](#build-containers)).
 - Every app container runs rootless, with all capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others, published on loopback only.
-- Several services per project: web services with their own hosts, private services reachable only by name inside the project, and background workers, each with its own deploys, env, command, limits and optional persistent disk (see [Services](#services)).
+- Several services per project: web services with their own hosts, private services reachable only by name inside the project, background workers, cron jobs and static sites, each with its own deploys, env, command, limits and optional persistent disk (see [Services](#services)).
 - Zero downtime deploys: the new container must pass a health check before traffic moves; the old one finishes its open requests, then gets SIGTERM.
 - Rollback to any of the newest 10 images, without rebuilding.
 - GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
@@ -78,6 +78,8 @@ A project runs one or more services. It is created with one, the **primary** ser
 | `web` | `<project>-<service>.<base-domain>` | yes | `healthPath` answers under 400, or `/` under 500 without one |
 | `private` | none | yes, on the project network only | `healthPath` answers with success, or the port accepts a TCP connection without one |
 | `worker` | none | none | it has run for 5 seconds without exiting |
+| `cron` | none | none | its image is built; nothing runs until the schedule says so |
+| `static` | `<project>-<service>.<base-domain>` | nginx, managed by hanrel | like `web` |
 
 Web and private services reach each other at `http://<service>:<port>` on the project's own network. A private service publishes no port on the host. A running container gets its name at its next deploy after the upgrade that added this.
 
@@ -86,6 +88,8 @@ hanrel service list myapp
 hanrel service create myapp api --port 4000 --health-path /healthz -- node api.js
 hanrel service create myapp internal --type private --port 4000 --root-dir apps/internal --disk-path /data
 hanrel service create myapp jobs --type worker --drain-seconds 120 -- node worker.js
+hanrel service create myapp digest --type cron --schedule "0 6 * * *" -- node digest.js
+hanrel service create myapp docs --type static --root-dir docs --publish-path dist
 hanrel service set myapp api --memory-mb 512 --cpu-millis 500
 hanrel deploy myapp --service api
 printf '%s' "$KEY" | hanrel env set myapp API_KEY --service api
@@ -104,6 +108,13 @@ hanrel service delete myapp api
 | `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
 | `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
 | `--disk-path`, `diskPath` | mounts the service's persistent disk there | no disk |
+| `--schedule`, `schedule` | cron only, required: minute, hour, day of month, month, day of week, in **UTC** | |
+| `--timeout-seconds`, `timeoutSeconds` | cron only: ends a run (1 to 86400) | 3600 |
+| `--publish-path`, `publishPath` | static only: the directory to serve, as a path inside `rootDir` | `out`, `dist` or `build` after a build, else `rootDir` |
+
+**Cron jobs.** Each run is a fresh container of the live deploy, with its env, settings and disk, on the project network. A schedule field is `*`, `n`, `a-b` or a list of these, each with an optional `/step`; names and `@daily` are not supported. A run still going when the next is due makes hanrel skip that one, and minutes missed while hanrel is down are not made up. A run is not retried, and restarting hanrel ends it. `hanrel run NAME SERVICE` starts one now, `hanrel runs NAME SERVICE` lists them with exit codes, and `hanrel logs RUN_ID [-f]` shows the output, redacted. The newest 100 runs of a service are kept, with up to 10 MiB of output each. API: `POST` (`deploys:create`) and `GET` (`deploys:read`) `/api/projects/{name}/services/{service}/runs`, `GET /api/runs/{id}` and `GET /api/runs/{id}/logs?follow=1` (`logs:read`).
+
+**Static sites.** hanrel runs the `build` script of `package.json` if there is one, then serves the result as described in [Zero config builds](#zero-config-builds). A `Dockerfile` in the repo is ignored for this type. Custom headers and redirects are not supported yet.
 
 **Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
 

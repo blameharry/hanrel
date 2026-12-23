@@ -90,6 +90,11 @@ type container struct {
 // Runner fakes runtime.Runtime. Call Close (or register it with t.Cleanup)
 // to shut down the servers of containers still running.
 type Runner struct {
+	// JobExit and JobBlock drive RunJob; set them before it is called.
+	JobExit  int
+	JobBlock chan struct{}
+
+	jobs       []runtime.RunSpec
 	mu         sync.Mutex
 	n          int
 	containers map[string]*container
@@ -191,6 +196,31 @@ func (r *Runner) WaitHealthy(_ context.Context, addr, _ string, _ time.Duration)
 		}
 	}
 	return errors.New("no running container at " + addr)
+}
+
+// RunJob records s, writes "job <name>" and every env value to log, and
+// returns JobExit. With a non nil JobBlock it first waits for that or ctx.
+func (r *Runner) RunJob(ctx context.Context, s runtime.RunSpec, log io.Writer) (int, error) {
+	r.mu.Lock()
+	r.jobs = append(r.jobs, s)
+	block, exit := r.JobBlock, r.JobExit
+	r.mu.Unlock()
+	_, _ = fmt.Fprintf(log, "job %s env %v\n", s.Name, s.Env)
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	return exit, nil
+}
+
+// Jobs returns a copy of every RunSpec passed to RunJob.
+func (r *Runner) Jobs() []runtime.RunSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]runtime.RunSpec(nil), r.jobs...)
 }
 
 // WaitPort is healthy like WaitHealthy, for a container that publishes no port.

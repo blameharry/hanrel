@@ -64,11 +64,15 @@ type Request struct {
 	// RootDir is the build context, a directory of the repo ("" is its root),
 	// and Dockerfile a path below it ("" detects how to build).
 	RootDir, Dockerfile string
-	Env                 map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
-	CacheKey            string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
-	SecretsHash         string            // hex HMAC from deploy, changes when any env value changes
-	Scope               Scope             // whose builder runs the build (used when Builder.Builders is set)
-	Log                 io.Writer
+	// Static builds a static site whatever the repo looks like, served from
+	// PublishDir, a path below RootDir ("" is found, see detectStatic).
+	Static      bool
+	PublishDir  string
+	Env         map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
+	CacheKey    string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
+	SecretsHash string            // hex HMAC from deploy, changes when any env value changes
+	Scope       Scope             // whose builder runs the build (used when Builder.Builders is set)
+	Log         io.Writer
 }
 
 // Result is the built image tag and the commit it was built from.
@@ -122,7 +126,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		// A fetch ref (a fork PR head) is never trusted to name the commit.
 		return Result{}, fmt.Errorf("%w: a fetch ref needs the expected commit", validate.ErrInvalid)
 	}
-	for _, p := range []string{r.RootDir, r.Dockerfile} {
+	for _, p := range []string{r.RootDir, r.Dockerfile, r.PublishDir} {
 		if p == "" {
 			continue
 		}
@@ -221,7 +225,12 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 			return Result{}, err
 		}
 	}
-	d, err := detect(src, r.Dockerfile)
+	var d Detected
+	if r.Static {
+		d, err = detectStatic(src, r.PublishDir)
+	} else {
+		d, err = detect(src, r.Dockerfile)
+	}
 	if err != nil {
 		return Result{}, err
 	}

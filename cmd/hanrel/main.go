@@ -35,15 +35,19 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project list
   hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]
   hanrel service list NAME
-  hanrel service create NAME SERVICE [--type web|private|worker] [settings] [-- COMMAND ARG...]
+  hanrel service create NAME SERVICE [--type web|private|worker|cron|static] [settings] [-- COMMAND ARG...]
   hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]   (applies at the next deploy)
       settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N (0 is the default)
                 --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
+                --schedule "M H DOM MON DOW" (cron, UTC) --timeout-seconds N (cron) --publish-path DIR (static)
   hanrel service delete NAME SERVICE [--delete-disk]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
   hanrel deploys NAME [--service S]
   hanrel rollback DEPLOY_ID
+  hanrel run NAME SERVICE                   (start a cron service now)
+  hanrel runs NAME SERVICE
   hanrel logs DEPLOY_ID [--build] [-f]
+  hanrel logs RUN_ID [-f]
   hanrel env set NAME KEY [--service S] [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
   hanrel token create [--project NAME] --actions a,b [--ttl-days N]
   hanrel token revoke ID
@@ -390,6 +394,16 @@ func (c *client) command(args []string) error {
 			return err
 		}
 		return c.show("POST", "/api/deploys/"+esc(pos[0])+"/rollback", nil)
+	case args[0] == "run" || args[0] == "runs":
+		pos, err := parseArgs(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if err := need(2, pos, args[0]+" NAME SERVICE"); err != nil {
+			return err
+		}
+		method := map[string]string{"run": "POST", "runs": "GET"}[args[0]]
+		return c.show(method, projectPath(pos[0], pos[1])+"/runs", nil)
 	case args[0] == "logs":
 		buildLog := fs.Bool("build", false, "")
 		follow := fs.Bool("f", false, "")
@@ -399,6 +413,16 @@ func (c *client) command(args []string) error {
 		}
 		if err := need(1, pos, "logs DEPLOY_ID [--build] [-f]"); err != nil {
 			return err
+		}
+		if strings.HasPrefix(pos[0], "r_") { // a cron run
+			if *buildLog {
+				return fmt.Errorf("%w: a run has no build log; use its deploy's", errUsage)
+			}
+			path := "/api/runs/" + esc(pos[0]) + "/logs"
+			if *follow {
+				path += "?follow=1"
+			}
+			return c.logs(path)
 		}
 		q := url.Values{"type": {"runtime"}}
 		if *buildLog {

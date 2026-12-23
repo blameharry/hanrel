@@ -29,6 +29,10 @@ func (d *Deployer) DeleteService(ctx context.Context, svc store.Service, deleteD
 			return ErrHasDisk
 		}
 	}
+	runs, err := d.Store.ListRuns(svc.ID, -1)
+	if err != nil {
+		return err
+	}
 	if err := d.Store.DeleteService(svc.ID); err != nil {
 		return err
 	}
@@ -37,6 +41,10 @@ func (d *Deployer) DeleteService(ctx context.Context, svc store.Service, deleteD
 		cancel()
 	}
 	d.mu.Unlock()
+	d.stopRun(svc.ID)
+	for _, r := range runs {
+		d.removeRunLog(r.ID)
+	}
 	defer d.lock(s.lockKey())()
 	deps, err := d.Store.ListServiceDeploys(svc.ID, "")
 	if err != nil {

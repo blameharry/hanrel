@@ -86,7 +86,7 @@ func TestServiceAPI(t *testing.T) {
 	}
 	for body, code := range map[string]int{
 		`{"name":"api","type":"web"}`:                               409, // the name
-		`{"name":"x","type":"cron"}`:                                400, // not yet
+		`{"name":"x","type":"database"}`:                            400,
 		`{"name":"x","type":"worker","config":{"port":80}}`:         400, // it listens on nothing
 		`{"name":"X","type":"web"}`:                                 400,
 		`{"name":"git-x","type":"web"}`:                             400, // a preview host of alpha

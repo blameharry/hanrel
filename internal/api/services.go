@@ -20,6 +20,10 @@ func (s *Server) serviceRoutes() {
 	s.route("DELETE "+base+"/{service}", "projects:update", s.deleteService)
 	s.route("POST "+base+"/{service}/deploys", "deploys:create", s.createDeploy)
 	s.route("GET "+base+"/{service}/deploys", "deploys:read", s.listDeploys)
+	s.route("POST "+base+"/{service}/runs", "deploys:create", s.createRun)
+	s.route("GET "+base+"/{service}/runs", "deploys:read", s.listRuns)
+	s.route("GET /api/runs/{id}", "deploys:read", s.getRun)
+	s.route("GET /api/runs/{id}/logs", "logs:read", s.runLogs)
 	s.route("PUT "+base+"/{service}/env/{key}", "env:write", s.setEnv)
 }
 
@@ -104,9 +108,9 @@ func (s *Server) createService(w http.ResponseWriter, r *http.Request, tok store
 		return
 	}
 	switch in.Type {
-	case store.TypeWeb, store.TypePrivate, store.TypeWorker:
+	case store.TypeWeb, store.TypePrivate, store.TypeWorker, store.TypeCron, store.TypeStatic:
 	default:
-		writeErr(w, http.StatusBadRequest, "type: must be web, private or worker")
+		writeErr(w, http.StatusBadRequest, "type: must be web, private, worker, cron or static")
 		return
 	}
 	if err := in.Config.Validate(in.Type); err != nil {

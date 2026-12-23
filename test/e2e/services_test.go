@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -48,6 +49,24 @@ func TestServiceTypes(t *testing.T) {
 	expectVersion(t, h, "web got: starts=1")
 	h.deploy(t, base+"/api/deploys", map[string]any{})
 	expectVersion(t, h, "web got: starts=2")
+
+	// A cron run reaches the private service too, and its output is kept.
+	h.call(t, "POST", base, map[string]any{"name": "digest", "type": "cron", "config": map[string]any{
+		"schedule": "0 0 1 1 *", "dockerfile": "Dockerfile.web",
+		"command": []string{"node", "-e", "fetch('http://api:4000/').then(r => r.text()).then(b => { console.log('job got ' + b); process.exit(3); })"},
+	}}, nil)
+	h.deploy(t, base+"/digest/deploys", map[string]any{})
+	var run store.Run
+	h.call(t, "POST", base+"/digest/runs", nil, &run)
+	for deadline := time.Now().Add(time.Minute); run.Status == store.RunRunning; time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the cron run never ended")
+		}
+		h.call(t, "GET", "/api/runs/"+run.ID, nil, &run)
+	}
+	if log := h.text(t, "/api/runs/"+run.ID+"/logs"); run.ExitCode == nil || *run.ExitCode != 3 || !strings.Contains(log, "job got starts=2") {
+		t.Fatalf("run = %+v, log %q", run, log)
+	}
 
 	if ports := dockerOut(t, "ps", "--filter", "label=hanrel.service="+api.ID, "--format", "{{.Ports}}"); strings.Contains(ports, "->") {
 		t.Fatalf("the private service publishes %s", ports)

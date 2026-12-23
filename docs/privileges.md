@@ -107,7 +107,7 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   It is created only while the database holds no sealed values; if it goes
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
-- `logs/` (0700): build logs (0600), with known secret values redacted
+- `logs/` (0700): build and cron run logs (0600), with known secret values redacted
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
   (0644, no secrets) and buildx's builder list
 
@@ -129,6 +129,10 @@ project network, so its port is never published on the host. Both have
 rootfs and limits of half a CPU, 64 MiB and 32 PIDs, get no env, and are
 removed as soon as they are done. The probe runs as uid 65534. Commands are
 argument lists, never a shell string.
+
+A cron run is a user container like any other (same hardening, limits,
+network and egress policy), except that Docker never restarts it. Its output
+is redacted before it is written to `logs/<run ID>.run.log` (0600).
 
 ## Build checkouts
 

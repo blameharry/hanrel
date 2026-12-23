@@ -83,6 +83,21 @@ CREATE TABLE IF NOT EXISTS deploys (
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);
 
+-- The history of cron services, the newest runs of each (deploy.keepRuns).
+CREATE TABLE IF NOT EXISTS cron_runs (
+  id           TEXT PRIMARY KEY,
+  project_id   TEXT NOT NULL REFERENCES projects(id),
+  service_id   TEXT NOT NULL,
+  deploy_id    TEXT NOT NULL,
+  trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('schedule', 'manual')),
+  status       TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+  exit_code    INTEGER,
+  error        TEXT NOT NULL DEFAULT '',
+  started_at   INTEGER NOT NULL,
+  finished_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS cron_runs_service ON cron_runs(service_id, started_at);
+
 -- Older databases (keyed by project, or without environments) are rebuilt by
 -- migrate: their keys move to the project's primary service.
 CREATE TABLE IF NOT EXISTS env (

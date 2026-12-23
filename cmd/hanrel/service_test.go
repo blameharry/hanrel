@@ -28,18 +28,23 @@ func TestServiceCommands(t *testing.T) {
 		"service create shop jobs --type worker --root-dir apps/jobs --disk-path /data": `POST /api/projects/shop/services {"config":{"diskPath":"/data","rootDir":"apps/jobs"},"name":"jobs","type":"worker"}`,
 		"service set shop api --drain-seconds 60 --dockerfile Dockerfile.api":           `PATCH /api/projects/shop/services/api {"dockerfile":"Dockerfile.api","drainSeconds":60}`,
 		"service delete shop jobs --delete-disk":                                        "DELETE /api/projects/shop/services/jobs?deleteDisk=true",
-		"service delete shop api":                                                       "DELETE /api/projects/shop/services/api",
-		"deploy shop --service api":                                                     "POST /api/projects/shop/services/api/deploys {}",
-		"deploy shop":                                                                   "POST /api/projects/shop/deploys {}",
-		"deploys shop --service api":                                                    "GET /api/projects/shop/services/api/deploys",
-		"env set shop K --service api --preview":                                        `PUT /api/projects/shop/services/api/env/K?environment=preview {"value":"v"}`,
+		"service create shop site --type static --publish-path docs/dist":               `POST /api/projects/shop/services {"config":{"publishPath":"docs/dist"},"name":"site","type":"static"}`,
+		"run shop digest":                        "POST /api/projects/shop/services/digest/runs",
+		"runs shop digest":                       "GET /api/projects/shop/services/digest/runs",
+		"logs r_1 -f":                            "GET /api/runs/r_1/logs?follow=1",
+		"logs d_1":                               "GET /api/deploys/d_1/logs?type=runtime",
+		"service delete shop api":                "DELETE /api/projects/shop/services/api",
+		"deploy shop --service api":              "POST /api/projects/shop/services/api/deploys {}",
+		"deploy shop":                            "POST /api/projects/shop/deploys {}",
+		"deploys shop --service api":             "GET /api/projects/shop/services/api/deploys",
+		"env set shop K --service api --preview": `PUT /api/projects/shop/services/api/env/K?environment=preview {"value":"v"}`,
 	} {
 		got = ""
 		if err := run(strings.Fields(args), strings.NewReader("v"), io.Discard, io.Discard); err != nil || got != want {
 			t.Errorf("%s:\n got %s\nwant %s (%v)", args, got, want, err)
 		}
 	}
-	for _, args := range []string{"service", "service list", "service set shop api", "service delete shop api --port 1", "service set shop api --type worker --port 1", "service nope shop api"} {
+	for _, args := range []string{"service", "service list", "service set shop api", "service delete shop api --port 1", "service set shop api --type worker --port 1", "service nope shop api", "run shop", "logs r_1 --build"} {
 		if err := run(strings.Fields(args), strings.NewReader(""), io.Discard, io.Discard); !errors.Is(err, errUsage) {
 			t.Errorf("%s: %v, want a usage error", args, err)
 		}

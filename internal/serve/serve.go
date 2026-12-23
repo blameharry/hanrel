@@ -218,6 +218,11 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		slog.Warn("restore", "err", err)
 	}
 
+	cronDone := make(chan struct{})
+	go func() {
+		d.RunCron(ctx)
+		close(cronDone)
+	}()
 	ctrlDone := ctrl.Start(ctx) // before the API serves Approve
 	// Poll mode lists linked repos every poll; webhook mode (poll 0)
 	// reconciles at startup and every 10 minutes. Both feed ctrl's queue.
@@ -262,11 +267,15 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	case <-sctx.Done():
 		slog.Warn("shutdown: GitHub builds still running")
 	}
+	select { // cron runs, stopped with ctx; Restore fails any that did not end
+	case <-cronDone:
+	case <-sctx.Done():
+	}
 	select { // the poll loop, before the store closes
 	case <-pollDone:
 	case <-sctx.Done():
 	}
-	d.WaitDrains() // at most DrainDelay: no deploy can start a new drain now
+	d.WaitDrains() // bounded: no deploy can start a new drain now
 	return errors.Join(errs...)
 }
 
