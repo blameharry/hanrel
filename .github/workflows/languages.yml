@@ -1,0 +1,60 @@
+name: languages
+
+# An app of every language and framework the README promises, built, started and
+# asked for its page by hanrel on a rootless box (TestLanguages). About 20
+# minutes, so only when something changes that can break one: how images are
+# built, the Railpack pin, or how containers run. And by hand.
+on:
+  pull_request:
+    paths: &paths
+      - 'internal/build/**'
+      - 'internal/runtime/runtime.go'
+      - 'internal/deploy/deploy.go'
+      - 'test/e2e/lang_test.go'
+      - 'test/e2e/testdata/lang/**'
+      - '.github/workflows/languages.yml'
+      - '.github/scripts/rootless-setup.sh'
+      - 'install/setup.sh'
+      - 'install/crun.sh'
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      languages:
+        description: Names from testdata/lang, with spaces. Empty is all.
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: languages-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  languages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Rootless Docker as hanrel
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
+      - name: Build the test binary
+        run: go test -c -tags integration,languages -o /tmp/lang.test ./test/e2e
+      - name: Every language as hanrel
+        env:
+          LANGUAGES: ${{ inputs.languages }}
+        run: |
+          mkdir -p /tmp/lang
+          cp -R test/e2e/testdata /tmp/lang/
+          chmod -R a+rX /tmp/lang /tmp/lang.test
+          cd /tmp/lang
+          uid=$(id -u hanrel)
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" HANREL_LANGUAGES="$LANGUAGES" \
+            /tmp/lang.test -test.v -test.timeout 50m -test.run '^TestLanguages$'

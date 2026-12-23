@@ -187,23 +187,45 @@ func (c *Controller) installation(ctx context.Context, team string, ev github.Ev
 		if ev.Kind == github.EventReposRemoved && !slices.Contains(ev.RepoIDs, p.GitHubRepoID) {
 			continue
 		}
-		errs = append(errs, c.teardownAll(ctx, p, who(ev), string(ev.Kind)))
+		// The entries first, and nothing without them: the event is tried
+		// again, and then has to find the project and its previews as they are.
+		if err := c.recordUnlink(p, who(ev), string(ev.Kind)); err != nil {
+			errs = append(errs, err)
+			continue
+		}
 		// Unlinked even if a teardown failed: the state is closed already,
 		// so nothing routes it again, and Restore stops what is left.
-		errs = append(errs, c.Store.UnlinkProject(p.ID),
-			c.record(p.TeamID, who(ev), "github:unlink", fmt.Sprintf("%s repo=%s reason=%s", p.Name, p.GitHubRepo, ev.Kind)))
+		errs = append(errs, c.closeAll(ctx, p), c.Store.UnlinkProject(p.ID))
 	}
 	return errors.Join(errs...)
 }
 
-// teardownAll tears down every preview of p that is not closed yet.
-func (c *Controller) teardownAll(ctx context.Context, p store.Project, actor, reason string) error {
+// openPreviews are the previews of p that are not closed yet.
+func (c *Controller) openPreviews(p store.Project) ([]store.Preview, error) {
 	pvs, err := c.Store.ListPreviews(p.ID)
+	return slices.DeleteFunc(pvs, func(pv store.Preview) bool { return pv.State == "closed" }), err
+}
+
+// recordUnlink writes the entries of p losing its repo and its previews with
+// it: all of them, or none.
+func (c *Controller) recordUnlink(p store.Project, actor, reason string) error {
+	pvs, err := c.openPreviews(p)
+	if err != nil {
+		return err
+	}
+	var es []store.AuditEntry
+	for _, pv := range pvs {
+		es = append(es, entry(p.TeamID, actor, "previews:teardown", teardownTarget(p, pv, reason)))
+	}
+	return c.Store.AuditAll(append(es, entry(p.TeamID, actor, "github:unlink", fmt.Sprintf("%s repo=%s reason=%s", p.Name, p.GitHubRepo, reason))))
+}
+
+// closeAll tears down every preview of p.
+func (c *Controller) closeAll(ctx context.Context, p store.Project) error {
+	pvs, err := c.openPreviews(p)
 	errs := []error{err}
 	for _, pv := range pvs {
-		if pv.State != "closed" {
-			errs = append(errs, c.teardown(ctx, p, pv, actor, reason))
-		}
+		errs = append(errs, c.Deployer.TeardownPreview(ctx, pv.ID))
 	}
 	return errors.Join(errs...)
 }
@@ -230,8 +252,7 @@ func (c *Controller) Reassign(ctx context.Context, id int64, team, account strin
 		}
 		// The assignment stands even if a teardown failed: the state is
 		// closed already, and Restore stops what is left.
-		if err := errors.Join(c.teardownAll(ctx, p, boxOwner, "installation reassigned"),
-			c.record(p.TeamID, boxOwner, "github:unlink", fmt.Sprintf("%s repo=%s reason=installation reassigned", p.Name, p.GitHubRepo))); err != nil {
+		if err := errors.Join(c.recordUnlink(p, boxOwner, "installation reassigned"), c.closeAll(ctx, p)); err != nil {
 			slog.Warn("installation reassigned", "project", p.Name, "err", err)
 		}
 	}
@@ -307,7 +328,7 @@ func (c *Controller) stopIdle(ctx context.Context) {
 
 // teardown tears pv down for actor and audits it.
 func (c *Controller) teardown(ctx context.Context, p store.Project, pv store.Preview, actor, reason string) error {
-	return errors.Join(c.record(p.TeamID, actor, "previews:teardown", fmt.Sprintf("%s preview=%s reason=%s", p.Name, pv.Label, reason)),
+	return errors.Join(c.record(p.TeamID, actor, "previews:teardown", teardownTarget(p, pv, reason)),
 		c.Deployer.TeardownPreview(ctx, pv.ID))
 }
 
@@ -325,12 +346,20 @@ const (
 	boxOwner = "box owner"
 )
 
+func teardownTarget(p store.Project, pv store.Preview, reason string) string {
+	return fmt.Sprintf("%s preview=%s reason=%s", p.Name, pv.Label, reason)
+}
+
 // record appends one audit entry for what GitHub, the box owner or hanrel on
 // its own changed.
 func (c *Controller) record(team, actor, action, target string) error {
+	return c.Store.Audit(entry(team, actor, action, target))
+}
+
+func entry(team, actor, action, target string) store.AuditEntry {
 	e := store.AuditEntry{TeamID: team, Actor: actor, Action: action, Target: target}
 	if strings.HasPrefix(actor, "github:") {
 		e.IP = fromGitHub
 	}
-	return c.Store.Audit(e)
+	return e
 }

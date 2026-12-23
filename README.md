@@ -455,7 +455,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
 - Project and service creation, changes and deletion, applied blueprints, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails. A changed service or database names the settings that changed (`changes=memoryMB,sleep`), not their values.
-- **Deploys from GitHub** are entries too: `deploys:push` for production and `previews:deploy` for a preview, with the branch, commit and deploy IDs, `previews:approve` for a fork, and `previews:teardown`. The actor is `github:<login>`, as GitHub signed it in the webhook. A box that polls cannot know who pushed: the actor is then `github:unknown`, and `claimed_author` is the name in the commit, which anyone can write. Without its entry nothing deploys, and the push is tried again. A preview is removed even if its entry cannot be written, and the entry is tried again.
+- **Deploys from GitHub** are entries too: `deploys:push` for production and `previews:deploy` for a preview, with the branch, commit and deploy IDs, `previews:approve` for a fork, and `previews:teardown`. The actor is `github:<login>`, as GitHub signed it in the webhook. A box that polls cannot know who pushed: the actor is then `github:unknown`, and `claimed_author` is the name in the commit, which anyone can write. Without its entry nothing deploys, and the push is tried again. A preview whose branch or PR is gone is removed even if its entry cannot be written, and the entry is tried again; a removed installation takes nothing down before its entries are written.
 - **The server itself:** when `serve` starts as another release than before, or with other flags, that is a `server:update` or `server:settings` entry of the default team, by `local`: an admin of the box. When an update fails its health check, the database from before it is put back; the entries the failed release wrote stay in the copy that is set aside beside it.
 - Not in the audit log, since they are listed elsewhere and nobody did them: scheduled cron runs, nightly backups, sleep and wake, and restarts of databases and apps.
 
@@ -577,15 +577,20 @@ Railpack notes:
 - Everything else Railpack can plan builds through Railpack v0.46.1, pinned: Node servers (Express and friends, with a `start` script), Astro, Remix and React Router, SvelteKit, Nuxt, TanStack Start, Angular SSR, Python, Go, Ruby, PHP, Rust, Java (Maven, Gradle), Elixir, Deno, .NET, Gleam, Zig, C++, shell scripts and Procfiles.
 - `railpack prepare` runs in a locked down container (see `docs/privileges.md`), never on the host. Railpack's builder and runtime images are pinned by digest; a plan naming one hanrel has no digest for is refused.
 - Env vars are available to the running app, not during Railpack builds; use a Dockerfile, or a framework hanrel builds itself, if you need build-time env. The build log names the skipped keys (never the values). Caches and layers are per project, keyed by an unguessable per-project value derived from the master key (see `docs/privileges.md`).
+- hanrel takes the Linux file capabilities off every program in a Railpack image, as the last step of the build. A container has no capabilities, and the kernel refuses to start a program whose file asks for one. FrankenPHP, which serves PHP apps, is one.
+- Ruby apps need a `Gemfile.lock` in the repo.
 - Railpack images run as root inside the container (railpack#286). Under rootless Docker that is an unprivileged host uid with all capabilities dropped. Add a Dockerfile if you want a non-root image.
 
 ## Tests
+
+`main` is protected, for everybody: a change gets in through a pull request with all 13 required checks green, and nobody can bypass that.
 
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
 node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper and cache, and the functions runtime (Node 24)
 (cd test/e2e && HANREL_NEXT=16 go test -tags integration,nextjs -run "^TestNext" -v .)   # the Next.js matrix: 14, 15 or 16
+(cd test/e2e && HANREL_LANGUAGES="php ruby" go test -tags integration,languages -run "^TestLanguages$" -timeout 60m -v .)   # an app of every promised language and framework; all without HANREL_LANGUAGES
 (cd web && npx playwright-core install --only-shell chromium) && go test -tags integration,browser -run "^TestDashboard$" -v ./test/e2e   # the dashboard in a real browser; build web/ first
 ```
 

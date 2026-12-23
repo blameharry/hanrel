@@ -19,7 +19,7 @@ Everything below runs on one Linux VM.
 - Other frameworks auto-detected (Vite/SPA, Astro, Remix/React Router, SvelteKit, Nuxt, plain static).
 - Functions: request-driven services that scale to zero when idle and wake on the first request.
 - Instant rollback to any recent deploy; deploys are immutable.
-- Env vars per environment (production, preview, development), custom domains, automatic TLS, live build and runtime logs.
+- Env vars per environment (production, preview), custom domains, automatic TLS, live build and runtime logs.
 
 **Render parity**
 - Service types: web service, private service (internal network only), background worker, cron job, static site.
@@ -172,6 +172,7 @@ Public and internal (firewalled) VMs are both supported with one setup:
 - **Functions beside a static page:** a repo with `api/` and an `index.html` at its root does not build until the page and its assets are in `public/`. Vercel serves such a page from the root. hanrel never publishes the repo root, since it holds the functions' source.
 - **Updates:** an admin of the box runs `sudo hanrel update`. The dashboard shows the release and has no update button: replacing the binary needs root, which `hanrel serve` does not have and must not get.
 - **Git URLs are https only for now.** The code refuses ssh, because it would offer the host's keys to any server a tenant names. Private repos come through the GitHub App.
+- **No development environment for variables** in this version (Harshit). hanrel runs nothing in development, so the values would only be there to be downloaded, and that needs secrets to be shown again after they were stored.
 
 ## Phase 2 decisions (2026-12-21)
 

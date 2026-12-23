@@ -1,0 +1,16 @@
+databases:
+  - {name: main, engine: postgres, memoryMB: 256}
+  - {name: cache, engine: redis, memoryMB: 128}
+services:
+  - name: web
+    type: web
+    previewSeed: [node, server.js, seed]
+    env:
+      - {key: DATABASE_URL, fromDatabase: {name: main}}
+      - {key: REDIS_URL, fromDatabase: {name: cache}}
+      - {key: SESSION_SECRET, generate: true}
+      - {key: LEVEL, value: info, previewValue: debug}
+  - {name: api, type: private, port: 4000, healthPath: /, rootDir: apps/api, diskPath: /data, memoryMB: 128}
+  - {name: jobs, type: worker, memoryMB: 64, command: [node, -e, "setInterval(()=>console.log('tick'),1000)"]}
+  - {name: docs, type: static, rootDir: docs}
+  - {name: digest, type: cron, schedule: "* * * * *", previews: true, memoryMB: 64, command: [node, -e, "fetch('http://api:4000/').then(r=>r.text()).then(b=>console.log('job got '+b))"]}

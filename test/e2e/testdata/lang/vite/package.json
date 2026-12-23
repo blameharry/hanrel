@@ -1,0 +1,1 @@
+{ "name": "hello-vite", "private": true, "type": "module", "scripts": { "build": "vite build" }, "devDependencies": { "vite": "8.4.2" } }
