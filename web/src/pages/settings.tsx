@@ -1,11 +1,11 @@
 import { useState } from 'react'
-import { useLocation } from 'wouter'
+import { Link, useLocation } from 'wouter'
 import { call, enc } from '../api.ts'
 import { when } from '../format.ts'
-import { problem, useAction, useAudit, useBox, useDropTeam, useInvites, useMembers, useNetwork, useOverview, useTokens } from '../queries.ts'
+import { problem, useAction, useAudit, useBox, useDropTeam, useInvites, useKeptBackups, useMembers, useNetwork, useOverview, useTokens } from '../queries.ts'
 import type { AuditEntry, Me, Member, Team } from '../types.ts'
 import { Ago, Button, Confirm, Copy, Dialog, Empty, Field, Loaded, Once, Problem, Section, Tabs, useTitle } from '../ui.tsx'
-import { Irreversible } from './backups.tsx'
+import { Irreversible, KeptBackups } from './backups.tsx'
 import { OwnerOnly } from './databases.tsx'
 import { GitHubSettings } from './github.tsx'
 
@@ -13,7 +13,8 @@ export function SettingsPage({ tab, team, me }: { tab: string; team: Team; me: M
   useTitle('Settings')
   const owner = team.role === 'owner'
   const box = useBox().data
-  const items: [string, string][] = [['/settings', 'Team'], ['/settings/tokens', 'API tokens'], ...(owner ? [['/settings/audit', 'Audit log'] as [string, string]] : []), ['/settings/github', 'GitHub'], ...(box?.boxOwner ? [['/settings/box', 'Box'] as [string, string]] : [])]
+  const kept = useKeptBackups().data
+  const items: [string, string][] = [['/settings', 'Team'], ['/settings/tokens', 'API tokens'], ...(owner ? [['/settings/audit', 'Audit log'] as [string, string]] : []), ['/settings/github', 'GitHub'], ...(tab === 'backups' || kept?.length ? [['/settings/backups', 'Backups'] as [string, string]] : []), ...(box?.boxOwner ? [['/settings/box', 'Box'] as [string, string]] : [])]
   return (
     <>
       <div className="head"><h1>Settings</h1><Tabs label="Settings" items={items} /></div>
@@ -22,7 +23,8 @@ export function SettingsPage({ tab, team, me }: { tab: string; team: Team; me: M
       {tab === 'audit' && (owner ? <Audit /> : <p>Only owners of this team can read its audit log.</p>)}
       {tab === 'github' && <Section title="GitHub"><GitHubSettings /></Section>}
       {tab === 'box' && <BoxSettings me={me} />}
-      {!['', 'tokens', 'audit', 'github', 'box'].includes(tab) && <Empty title="Nothing at this address" />}
+      {tab === 'backups' && <KeptBackups />}
+      {!['', 'tokens', 'audit', 'github', 'box', 'backups'].includes(tab) && <Empty title="Nothing at this address" />}
     </>
   )
 }
@@ -74,14 +76,15 @@ function DeleteTeam({ team }: { team: Team }) {
   const drop = useDropTeam()
   const [asking, setAsking] = useState(false)
   const projects = useOverview().data
+  const kept = useKeptBackups().data
   const remove = useAction(() => call('DELETE', `/teams/${enc(team.id)}?confirm=${enc(team.name)}`), { inline: true, refresh: ['me'], done: `Deleted the team ${team.name}.`, onDone: () => { drop(team.id); go('/') } })
   if (team.id === 'default') return <Section title="Delete this team"><p className="muted">This is the first team of the box, and its owners look after the box itself. It cannot be deleted.</p></Section>
   return (
     <Section title="Delete this team">
       {projects?.length
         ? <p className="muted">It still has {projects.length === 1 ? 'a project' : `${projects.length} projects`}: <span translate="no">{new Intl.ListFormat('en').format(projects.map((p) => p.name))}</span>. Delete {projects.length === 1 ? 'that' : 'those'} first.</p>
-        : <p style={{ marginBottom: 12 }}>Only a team without projects can be deleted, and only once no backup of a deleted project is left in it.</p>}
-      {!projects?.length && <OwnerOnly>{(owner) => <Button kind="danger" disabled={!owner || !projects} onClick={() => setAsking(true)}>Delete {team.name}</Button>}</OwnerOnly>}
+        : <p style={{ marginBottom: 12 }}>Only a team without projects can be deleted, and only once no backup of a deleted project is left in it.{!!kept?.length && <> There {kept.length === 1 ? 'is one' : `are ${kept.length}`}, <Link href="/settings/backups">under Backups</Link>.</>}</p>}
+      {!projects?.length && <OwnerOnly>{(owner) => <Button kind="danger" disabled={!owner || !projects || !!kept?.length} onClick={() => setAsking(true)}>Delete {team.name}</Button>}</OwnerOnly>}
       {asking && <Irreversible title={`Delete the team ${team.name}?`} name={team.name} action="Delete Team" busy={remove.isPending} error={remove.error} onClose={() => { setAsking(false); remove.reset() }} onConfirm={() => remove.mutate()}>
         <p>Everyone loses access to <strong translate="no">{team.name}</strong>. Its open invites and API tokens stop working, and nobody can open its audit log any more. It cannot be undone.</p>
         <p>People keep their accounts, also those who are in no other team. If a GitHub App installation belongs to it, that stays on GitHub, and an owner of the box can give it to another team.</p>

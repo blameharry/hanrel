@@ -175,6 +175,7 @@ form { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 .record dt, .facts-list dt { color: var(--muted); font-size: 14px; }
 .record dd { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; } .record code { overflow-wrap: anywhere; min-width: 0; }
 .facts-list { display: grid; gap: 6px; } .facts-list > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); } .facts-list .bad { display: block; color: var(--bad); }
+.goes { padding-left: 18px; display: grid; gap: 4px; } .goes li { list-style: disc; overflow-wrap: anywhere; } .goes .bad { color: var(--bad); }
 .halves { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .types { gap: 14px; }
 input[type='radio'] { accent-color: var(--harry); width: 17px; height: 17px; margin: 0; flex: none; }
