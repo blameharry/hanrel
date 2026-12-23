@@ -3,9 +3,13 @@ package api
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
@@ -94,6 +98,108 @@ func TestClosePreview(t *testing.T) {
 	f.d.Builder = b.Builder
 	if again := f.previewOf(t, f.a, "feature"); again.ID != branch.ID || again.State != "active" {
 		t.Errorf("a push: %+v", again)
+	}
+}
+
+// An upload that is still being sent to a preview when it is closed ends at
+// once, though its client only waits, and does not make the preview again.
+// Uploads to production, and of others, go on.
+func TestClosePreviewWhileSending(t *testing.T) {
+	f := setup(t)
+	other, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{uploadAction}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := tarball(t, "index.js")
+	if w := f.req(t, "POST", "/api/projects/alpha/uploads", f.tokA, body); w.Code != 202 {
+		t.Fatalf("upload: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	pvs, err := f.st.ListPreviews(f.a.ID)
+	if err != nil || len(pvs) != 1 {
+		t.Fatalf("%v %v", pvs, err)
+	}
+	srv := httptest.NewServer(f.s)
+	defer srv.Close()
+	type answer struct {
+		code int
+		body string
+	}
+	send := func(token, query string) (rest func(), got chan answer) {
+		r, w := io.Pipe()
+		req, err := http.NewRequest("POST", srv.URL+"/api/projects/alpha/uploads"+query, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		got = make(chan answer, 1)
+		go func() {
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				got <- answer{body: err.Error()}
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			b, _ := io.ReadAll(resp.Body)
+			got <- answer{resp.StatusCode, string(b)}
+		}()
+		if _, err := io.WriteString(w, body[:40]); err != nil { // taken: it is being read
+			t.Fatal(err)
+		}
+		return func() { _, _ = io.WriteString(w, body[40:]); _ = w.Close() }, got
+	}
+	for name, by := range map[string]struct{ token, query string }{ // a team has two places
+		"of another":    {other, ""},
+		"to production": {f.tokA, "?environment=production"},
+	} {
+		_, mine := send(f.tokA, "")
+		rest, theirs := send(by.token, by.query)
+		for end := time.Now().Add(10 * time.Second); len(f.uploadsLeft(t)) < 2; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("the uploads never began")
+			}
+		}
+		if w := f.req(t, "DELETE", "/api/projects/alpha/previews/"+pvs[0].ID, f.tokA, ""); w.Code != 202 {
+			t.Fatalf("close: %d %s", w.Code, w.Body)
+		}
+		select {
+		case a := <-mine:
+			if a.code != 409 || !strings.Contains(a.body, "closed while this was being sent") {
+				t.Errorf("the upload: %d %s", a.code, a.body)
+			}
+		case <-time.After(uploadWindow / 2):
+			t.Fatal("still being sent")
+		}
+		rest()
+		if a := <-theirs; a.code != 202 {
+			t.Errorf("%s: %d %s", name, a.code, a.body)
+		}
+		f.s.Wait()
+		if got := f.pv(t, pvs[0].ID); got.State != "closed" {
+			t.Errorf("it is %s again", got.State)
+		}
+	}
+
+	// All of it is in, and the preview is closed just before it becomes deploys.
+	f.sql(t, `UPDATE previews SET state = 'active'`)
+	last := &hookReader{r: strings.NewReader(""), hook: func() {
+		if w := f.req(t, "DELETE", "/api/projects/alpha/previews/"+pvs[0].ID, f.tokA, ""); w.Code != 202 {
+			t.Errorf("close: %d %s", w.Code, w.Body)
+		}
+	}}
+	if code := f.reqBody(t, "POST", "/api/projects/alpha/uploads", f.tokA, io.MultiReader(strings.NewReader(body), last)); code != 409 {
+		t.Errorf("closed at the last byte: %d", code)
+	}
+	f.s.Wait()
+	if got := f.pv(t, pvs[0].ID); got.State != "closed" || len(f.uploadsLeft(t)) != 0 || len(f.s.uploads) != 0 || len(f.s.sending) != 0 {
+		t.Errorf("%s, left %v, %d places, %d being sent", got.State, f.uploadsLeft(t), len(f.s.uploads), len(f.s.sending))
+	}
+	if w := f.req(t, "POST", "/api/projects/alpha/uploads", f.tokA, body); w.Code != 202 {
+		t.Errorf("the next upload: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	if got := f.pv(t, pvs[0].ID); got.State != "active" {
+		t.Errorf("after the next upload it is %s", got.State)
 	}
 }
 

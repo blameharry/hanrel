@@ -1,0 +1,1 @@
+{"name":"a","type":"module","scripts":{"build":"astro build","start":"node ./dist/server/entry.mjs"},"dependencies":{"astro":"^5","@astrojs/node":"^9"}}

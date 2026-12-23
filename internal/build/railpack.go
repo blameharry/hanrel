@@ -192,7 +192,9 @@ func plannerErrors(info []byte) string {
 //     ignores mount ids, so without it two projects with identical inputs
 //     would share layers (cross-tenant poisoning). cacheKey is deploy's
 //     per-project HMAC, not a secret; no user key is ever added to variables;
-//   - .git is excluded from the build context.
+//   - .git is excluded from the build context;
+//   - the finished image goes through one more step, which takes file
+//     capabilities off its programs (see dropFileCaps).
 func postProcess(plan []byte, cacheKey string) ([]byte, error) {
 	if !cacheKeyRe.MatchString(cacheKey) {
 		return nil, fmt.Errorf("%w: cache key: must match [a-z0-9_-]{1,64}", validate.ErrInvalid)
@@ -263,6 +265,13 @@ func postProcess(plan []byte, cacheKey string) ([]byte, error) {
 		if err := pinLayers(f["inputs"], "deploy inputs"); err != nil {
 			return nil, err
 		}
+		if f["base"] != nil {
+			step, err := dropFileCaps(steps, deploy, cacheKey)
+			if err != nil {
+				return nil, err
+			}
+			m["steps"] = append(steps, step)
+		}
 	}
 	exclude, err := list(top["exclude"], "exclude")
 	if err != nil {
@@ -270,6 +279,50 @@ func postProcess(plan []byte, cacheKey string) ([]byte, error) {
 	}
 	m["exclude"] = append(exclude, ".git")
 	return json.Marshal(m)
+}
+
+const fileCapsStep = "hanrel:file-capabilities"
+
+// fileCapsCmd takes the file capabilities off every program in the image. The
+// kernel refuses to run a program whose file asks for a capability that its
+// container cannot have, and a container of hanrel's can have none: FrankenPHP,
+// which serves every PHP app, asks for cap_net_bind_service, and would exit with
+// "Operation not permitted". No app loses anything by it.
+//
+// setcap is not in Railpack's runtime image, but perl is, as in every Debian. It
+// calls lremovexattr itself: a file without capabilities is only looked at,
+// never written, so it takes no space in the image. A builder that may not do it
+// says so once. An image without perl or
+// find (a repo's railpack.json can name any) is left as it is.
+const fileCapsCmd = `sh -c 'command -v perl >/dev/null && command -v find >/dev/null || exit 0
+case $(uname -m) in x86_64) n=198;; aarch64) n=15;; *) exit 0;; esac
+find / -xdev -type f -perm /111 -print0 2>/dev/null | perl -0 -ne "chomp; \$a = q(security.capability);
+if (syscall($n, \$_, \$a) == 0) { print qq(hanrel: took the file capabilities off \$_\n) } elsif (\$! != 61 && \$! != 95) { print qq(hanrel: file capabilities stay on \$_: \$!\n); exit 0 if \$! == 1 }"'`
+
+// dropFileCaps returns a step that puts the image together as deploy says and
+// runs fileCapsCmd on it, and makes deploy take that as its base. The step stays
+// among the deploy's inputs, with a path that matches nothing: the image gets its
+// environment (PATH above all) from the steps named there.
+func dropFileCaps(steps []any, deploy map[string]any, cacheKey string) (map[string]any, error) {
+	for _, s := range steps {
+		if f, err := fields(s.(map[string]any), "name"); err != nil || f["name"] == fileCapsStep { // every step is an object: checked before
+			return nil, errors.Join(fmt.Errorf("railpack plan: a step is called %s", fileCapsStep), err)
+		}
+	}
+	inputs, err := list(deploy["inputs"], "deploy inputs")
+	if err != nil {
+		return nil, err
+	}
+	step := map[string]any{
+		"name":      fileCapsStep,
+		"inputs":    append([]any{deploy["base"]}, inputs...),
+		"commands":  []any{map[string]any{"cmd": fileCapsCmd, "customName": "hanrel: file capabilities"}},
+		"variables": map[string]any{"HANREL_CACHE_KEY": cacheKey},
+		"secrets":   []any{},
+	}
+	deploy["base"] = map[string]any{"step": fileCapsStep}
+	deploy["inputs"] = []any{map[string]any{"step": fileCapsStep, "include": []any{"/hanrel-matches-nothing*"}}}
+	return step, nil
 }
 
 // fields finds each name in obj the way encoding/json matches a struct field

@@ -32,7 +32,7 @@ func (s *Server) closePreview(w http.ResponseWriter, r *http.Request, tok store.
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.ClosePreview(actor(r, tok, store.RoleMember), p.ID, pv.ID); err != nil {
+	if err := s.markClosed(pv, func() error { return s.st.ClosePreview(actor(r, tok, store.RoleMember), p.ID, pv.ID) }); err != nil {
 		writeFailed(w, "close preview", err)
 		return
 	}
@@ -73,11 +73,27 @@ func (s *Server) closeBoxPreview(w http.ResponseWriter, r *http.Request, tok sto
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.ClosePreviewForBox(actor(r, tok, store.RoleOwner), p.ID, pv.ID); err != nil {
+	if err := s.markClosed(pv, func() error { return s.st.ClosePreviewForBox(actor(r, tok, store.RoleOwner), p.ID, pv.ID) }); err != nil {
 		writeFailed(w, "close preview", err)
 		return
 	}
 	s.tearDown(w, p, pv)
+}
+
+// markClosed runs write, which marks pv closed, and cancels the uploads still
+// being sent to it: they would make it again. Its builds end in TeardownPreview.
+func (s *Server) markClosed(pv store.Preview, write func() error) error {
+	s.closing.Lock()
+	defer s.closing.Unlock()
+	if err := write(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for cancel := range s.sending[previewKey(pv.ProjectID, pv.Branch)] {
+		(*cancel)(errClosedMeanwhile)
+	}
+	return nil
 }
 
 // tearDown removes what pv, which is marked closed, has. It answers at once: a

@@ -155,7 +155,7 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 	dir := ""
 	if pd.Upload != nil {
 		dir, pd.SHA, pd.FetchRef = pd.Upload.Dir, "", ""
-		pd.Preview = store.Preview{Branch: pd.Upload.branch()}
+		pd.Preview = store.Preview{Branch: pd.Upload.Branch()}
 	} else if !shaRe.MatchString(pd.SHA) {
 		return nil, fmt.Errorf("%w: preview commit: must be 40 lowercase hex chars", validate.ErrInvalid)
 	}

@@ -26,9 +26,9 @@ func IsUploadBranch(branch string) bool { return strings.HasPrefix(branch, uploa
 
 var notBranchRe = regexp.MustCompile(`[^a-z0-9]+`)
 
-// branch is the name of u's preview: each person has one in a project. Git has
+// Branch is the name of u's preview: each person has one in a project. Git has
 // no branch with a part that starts with a dot, so no push ever takes it over.
-func (u Upload) branch() string {
+func (u Upload) Branch() string {
 	name, _, _ := strings.Cut(strings.ToLower(u.Who), "@")
 	return uploadBranches + strings.Trim(notBranchRe.ReplaceAllString(name, "-"), "-") + "-" + u.WhoID
 }
@@ -44,7 +44,7 @@ func (d *Deployer) PrepareUpload(svc store.Service, u Upload) (store.Deploy, err
 
 // UploadHost is the host of the preview u's deploys go to.
 func (d *Deployer) UploadHost(p store.Project, u Upload) (string, error) {
-	l, err := PreviewLabel(p.Name, u.branch())
+	l, err := PreviewLabel(p.Name, u.Branch())
 	return d.previewHost(l), err
 }
 

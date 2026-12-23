@@ -21,3 +21,4 @@ run:
     - acme
     - nextjs
     - browser
+    - languages

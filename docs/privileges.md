@@ -1019,8 +1019,8 @@ credentials.
 - No host-network containers. User containers never use `--network host`.
 - No Docker socket inside containers. The socket is never mounted into a user
   container.
-- No privileged containers. User workloads get no capabilities back; managed
-  Postgres and Redis (later phases) add back only what their images need.
+- No privileged containers, and no capabilities back: not for user workloads,
+  and not for managed databases (see that section).
 - No shell commands built from strings. Subprocesses use `exec.Command` with
   separate args. Docker is driven through its API for runtime control
   (containers, networks, images, logs); builds run `docker buildx` via
