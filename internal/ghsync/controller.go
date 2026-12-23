@@ -558,7 +558,8 @@ func (c *Controller) run(ctx context.Context, j *job, lock chan struct{}) {
 
 // execute runs j's deploys side by side and returns how each ended.
 // ponytail: MaxBuilds counts previews, not services: a preview of ten
-// services builds ten images at once, in its project's one builder (2 CPUs).
+// services builds ten images at once, in one builder (2 CPUs, 2 GiB): its
+// project's, or for a fork the push's throwaway one.
 func (c *Controller) execute(ctx context.Context, j *job) []store.Deploy {
 	out := make([]store.Deploy, len(j.deps))
 	var wg sync.WaitGroup

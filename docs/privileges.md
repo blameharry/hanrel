@@ -192,7 +192,7 @@ Every build runs in a rootless BuildKit container
 |---|---|---|---|
 | team | `hanrel-bk-<team ID>` | production deploys of the team's projects | stopped after 15 minutes idle, kept |
 | preview | `hanrel-bkp-<project ID>` | previews of one project | stopped after 15 minutes idle, kept |
-| fork | `hanrel-bkf-<deploy ID>` | one fork pull request deploy | removed after its build |
+| fork | `hanrel-bkf-<preview ID>_<commit>` | the services of one push of a fork pull request | removed after the last of their builds |
 
 hanrel creates each through the Docker API on its first build, registers it
 with buildx (`docker buildx create --driver remote
@@ -200,7 +200,8 @@ docker-container://<name>`, kept in `<data dir>/buildkit/buildx` via
 `BUILDX_CONFIG`, never in the hanrel user's `~/.docker`), stops team and
 preview builders after 15 minutes with no build, and starts them again on
 the next one. A fork builder's buildx entry, container and state volume are
-removed as soon as its build ends (success, failure or cancellation), and
+removed as soon as the last build using it ends (success, failure or
+cancellation), and
 serve removes every `hanrel.builder=fork` container, `hanrel-bkf-*-state`
 volume and buildx entry left by a crash at startup, before the API listens.
 All three scopes use the same flags and the same `buildkitd.toml`. The Railpack planner image (hanrel's own Dockerfile)
@@ -282,15 +283,15 @@ cache (production layers built with secret mounts would otherwise be reused
 under the preview's different secrets, and preview code would see
 production values), and production never reads a preview's cache mounts or
 layers. A project's first preview build is therefore cold. A fork pull
-request (code from outside the team) gets a fresh `hanrel-bkf-<deploy>`
-builder that reads nothing and is removed after the build, so it can neither
-read nor poison any cache.
+request (code from outside the team) gets a fresh `hanrel-bkf-<preview>_<commit>`
+builder that reads nothing and is removed after the push's builds, so it can
+neither read nor poison any other cache.
 
 | Scope | Can read |
 |---|---|
 | team | cache of the team's earlier production builds |
 | preview | cache of the project's earlier preview builds |
-| fork | nothing |
+| fork | builds of the same push, all of one approved commit |
 
 Projects in one team still share their team's builder. Inside it, hanrel
 keeps the builds it generates (the Next.js and static templates and Railpack

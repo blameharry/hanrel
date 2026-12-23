@@ -31,7 +31,7 @@ type ScopeKind string
 const (
 	ScopeTeam    ScopeKind = "team"    // production deploys of one team
 	ScopePreview ScopeKind = "preview" // previews of one project
-	ScopeFork    ScopeKind = "fork"    // one fork pull request deploy
+	ScopeFork    ScopeKind = "fork"    // one push of a fork pull request
 )
 
 var (
@@ -40,7 +40,8 @@ var (
 	bootstrapWait = 30 * time.Second
 )
 
-// Scope names a builder. ID is a team ID, project ID or deploy ID.
+// Scope names a builder. ID is a team ID, a project ID, or for a fork its
+// preview ID and commit (see deploy).
 type Scope struct {
 	Kind ScopeKind
 	ID   string
@@ -58,8 +59,8 @@ func (s Scope) Name() (string, error) {
 
 // Builders runs one rootless BuildKit container per scope (see
 // docs/privileges.md, Build containers). Team and preview builders start on
-// demand and stop once idle; a fork builder is removed, cache and all, when
-// its build releases it.
+// demand and stop once idle; a fork builder, shared by the services of one
+// push, is removed, cache and all, when the last build using it releases it.
 //
 // ponytail: one preview builder per project, so a project's first preview
 // build is cold and previews never read production cache. Production never
@@ -181,6 +182,20 @@ func (b *Builders) env() []string {
 func (b *Builders) get(name string) *builderState {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.getLocked(name)
+}
+
+// hold is get plus one holder, in one step: remove drops an entry nobody
+// holds, and a holder on a dropped entry would not be seen by the next one.
+func (b *Builders) hold(name string) *builderState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.getLocked(name)
+	st.holders++
+	return st
+}
+
+func (b *Builders) getLocked(name string) *builderState {
 	if b.state == nil {
 		b.state = map[string]*builderState{}
 	}
@@ -195,17 +210,14 @@ func (b *Builders) get(name string) *builderState {
 // Acquire starts (or reuses) s's builder, registers it with buildx once,
 // waits for `docker buildx inspect --bootstrap`, and returns the buildx name
 // plus release. The builder is never idle stopped between Acquire and
-// release; release may be called more than once. For a fork scope release
-// always removes the builder (buildx entry, container and state volume),
+// release; release may be called more than once. For a fork scope the last
+// release removes the builder (buildx entry, container and state volume),
 // even when ctx is already cancelled.
 func (b *Builders) Acquire(ctx context.Context, s Scope, log io.Writer) (name string, release func(), err error) {
 	if name, err = s.Name(); err != nil {
 		return "", nil, err
 	}
-	st := b.get(name)
-	b.mu.Lock()
-	st.holders++
-	b.mu.Unlock()
+	st := b.hold(name)
 	var once sync.Once
 	release = func() {
 		once.Do(func() {
@@ -229,12 +241,19 @@ func (b *Builders) Acquire(ctx context.Context, s Scope, log io.Writer) (name st
 	return name, release, nil
 }
 
-// remove deletes builder name: its buildx entry, its container and state
-// volume, and (with no holder left) its state entry.
+// remove deletes builder name, unless a build holds it: its buildx entry, its
+// container and state volume, and its state entry. An Acquire that comes in
+// meanwhile waits for st.mu and starts it afresh.
 func (b *Builders) remove(ctx context.Context, name string) error {
 	st := b.get(name)
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	b.mu.Lock()
+	held := st.holders > 0
+	b.mu.Unlock()
+	if held {
+		return nil
+	}
 	var errs []error
 	if out, err := b.docker(ctx, "buildx", "rm", name); err != nil && !strings.Contains(out, "no builder") {
 		errs = append(errs, fmt.Errorf("buildx rm %s: %w: %s", name, err, lastLine(out)))

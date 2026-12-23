@@ -233,6 +233,14 @@ func (s *Store) SupersedeSlot(serviceID, previewID string) error {
 	return err
 }
 
+// DropServiceRoutes frees the hosts a service that is being deleted claimed in
+// one preview: its branch host (label) and those of its deploys. Its routes
+// must be gone from the router already.
+func (s *Store) DropServiceRoutes(serviceID, previewID, label string) error {
+	_, err := s.db.Exec(`DELETE FROM routes WHERE preview_id = ? AND ((deploy_id = '' AND host = ?) OR deploy_id IN (SELECT id FROM deploys WHERE service_id = ? AND preview_id = ?))`, previewID, label, serviceID, previewID)
+	return err
+}
+
 // PreviewPR is a pull request a preview serves, with hanrel's comment on it
 // (CommentID 0: not posted yet).
 type PreviewPR struct {
