@@ -45,15 +45,19 @@ type Backup struct {
 	Settings     []byte     `json:"-"`      // sealed: the ALTER DATABASE settings, see data.settings
 	StartedAt    time.Time  `json:"startedAt"`
 	FinishedAt   *time.Time `json:"finishedAt"`
+	// ProjectName is the name its project had, once that is deleted, and
+	// TeamID the team that keeps the backup from then on.
+	ProjectName string `json:"projectName,omitempty"`
+	TeamID      string `json:"-"`
 }
 
-const backupCols = `id, project_id, database_id, database_name, engine, version, kind, status, error, size, sha256, local, remote, settings, started_at, finished_at`
+const backupCols = `id, project_id, database_id, database_name, engine, version, kind, status, error, size, sha256, local, remote, settings, started_at, finished_at, project_name, team_id`
 
 func scanBackup(row interface{ Scan(...any) error }) (Backup, error) {
 	var b Backup
 	var started int64
 	var finished sql.NullInt64
-	if err := row.Scan(&b.ID, &b.ProjectID, &b.DatabaseID, &b.DatabaseName, &b.Engine, &b.Version, &b.Kind, &b.Status, &b.Error, &b.Size, &b.SHA256, &b.Local, &b.Remote, &b.Settings, &started, &finished); err != nil {
+	if err := row.Scan(&b.ID, &b.ProjectID, &b.DatabaseID, &b.DatabaseName, &b.Engine, &b.Version, &b.Kind, &b.Status, &b.Error, &b.Size, &b.SHA256, &b.Local, &b.Remote, &b.Settings, &started, &finished, &b.ProjectName, &b.TeamID); err != nil {
 		return b, notFound(err)
 	}
 	b.StartedAt = time.Unix(0, started)
@@ -144,9 +148,36 @@ func (s *Store) backups(query string, args ...any) ([]Backup, error) {
 	return out, rows.Err()
 }
 
-// DeleteBackup removes the row of a backup whose files are gone.
+// KeptBackups returns a team's backups whose project was deleted, newest first.
+func (s *Store) KeptBackups(teamID string) ([]Backup, error) {
+	return s.backups(`WHERE team_id = ? AND team_id != '' ORDER BY started_at DESC, rowid DESC`, teamID)
+}
+
+// KeptBackup finds one of KeptBackups by ID.
+func (s *Store) KeptBackup(teamID, id string) (Backup, error) {
+	return scanBackup(s.db.QueryRow(`SELECT `+backupCols+` FROM backups WHERE team_id = ? AND team_id != '' AND id = ?`, teamID, id))
+}
+
+// forProject is the condition for a backup a new database of project ?1 can be
+// made from: the project's own, or one its team kept of a deleted project.
+const forProject = `(project_id = ?1 OR (team_id != '' AND team_id = (SELECT team_id FROM projects WHERE id = ?1)))`
+
+// BackupFor finds a backup a database of projectID can be loaded from.
+func (s *Store) BackupFor(projectID, id string) (Backup, error) {
+	return scanBackup(s.db.QueryRow(`SELECT `+backupCols+` FROM backups WHERE `+forProject+` AND id = ?2`, projectID, id))
+}
+
+// DeleteBackup removes the row of a backup whose files are gone, and with the
+// last one of a deleted project its bucket settings.
 func (s *Store) DeleteBackup(id string) error {
-	return mustAffect(s.db.Exec(`DELETE FROM backups WHERE id = ?`, id))
+	return s.tx(func(tx *sql.Tx) error {
+		var project string
+		if err := tx.QueryRow(`DELETE FROM backups WHERE id = ? RETURNING project_id`, id).Scan(&project); err != nil {
+			return notFound(err)
+		}
+		_, err := tx.Exec(`DELETE FROM backup_targets WHERE project_id = ?1 AND NOT EXISTS (SELECT 1 FROM projects WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM backups WHERE project_id = ?1)`, project)
+		return err
+	})
 }
 
 // ClaimBackupDeletion marks b as going away, so no restore of it can begin any
@@ -162,7 +193,13 @@ func (s *Store) ClaimBackupDeletion(by *Actor, b Backup) error {
 		}
 		return err
 	}
-	if by != nil {
+	switch {
+	case by != nil && b.TeamID != "": // its project is gone
+		if b.TeamID != by.TeamID {
+			return ErrNotFound
+		}
+		return s.as(*by, claim)
+	case by != nil:
 		return s.write(*by, b.ProjectID, claim)
 	}
 	tx, err := s.db.Begin()

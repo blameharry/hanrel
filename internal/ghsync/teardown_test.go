@@ -402,3 +402,41 @@ func TestBranchDeleteConfirmed(t *testing.T) {
 		t.Fatal("teardown audited")
 	}
 }
+
+// A project being deleted takes no events, and its open PRs are told.
+func TestProjectGone(t *testing.T) {
+	f := setup(t)
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, Branch: "main", HeadRef: "feat", SHA: sha("a")})
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	_, saved, err := f.c.Store.CreateToken(store.Token{TeamID: f.p.TeamID, Actions: []string{store.AdminAction}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Store.BeginDeleteProject(store.Actor{TokenID: saved.ID, TeamID: f.p.TeamID, Role: store.RoleOwner}, f.p.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	n := len(f.b.Requests())
+	f.push(t, "feat", sha("b"))
+	f.push(t, "main", sha("c"))
+	f.c.wg.Wait()
+	if got := len(f.b.Requests()); got != n {
+		t.Errorf("%d builds of a project being deleted", got-n)
+	}
+	if ok, err := f.c.mayPoll(mustProject(t, f)); ok || err != nil {
+		t.Errorf("polled: %v %v", ok, err)
+	}
+	f.c.ProjectGone(t.Context(), mustProject(t, f))
+	if c := f.gh.Comments(f.repo, 5); len(c) != 1 || c[0] != goneComment {
+		t.Errorf("comment = %q", c)
+	}
+}
+
+func mustProject(t *testing.T, f fixture) store.Project {
+	t.Helper()
+	p, err := f.c.Store.ProjectByID(f.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}

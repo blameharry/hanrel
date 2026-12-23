@@ -236,12 +236,8 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 	} else if host, err = s.d.UploadHost(p, u); err == nil {
 		deps, err = s.d.PreparePreview(r.Context(), p.ID, deploy.PreviewDeploy{Upload: &u})
 	}
-	if errors.Is(err, validate.ErrInvalid) {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err != nil {
-		internal(w, "prepare upload", err)
+	if err != nil { // a deletion of the project may have begun just now
+		writeFailed(w, "prepare upload", err)
 		return
 	}
 	refuse := func(why string) {

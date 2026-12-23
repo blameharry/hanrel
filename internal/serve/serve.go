@@ -178,6 +178,11 @@ func Run(ctx context.Context, o Options) error {
 		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
 	go builders.Run(ctx)
+	go func() {
+		if err := rt.PullHelper(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("pull the helper image; it is tried again when it is needed", "err", err)
+		}
+	}()
 	if err := auditServer(st, key, o.running()); err != nil {
 		return fmt.Errorf("audit log: %w", err)
 	}
@@ -208,6 +213,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 	// Builds of linked repos fetch with a token from the project's stored installation.
 	ctrl := &ghsync.Controller{Store: st, Deployer: d, GitHub: gh, PreviewDomain: d.PreviewDomainName(), MaxBuilds: 2, MaxLive: 10, IdleStop: 7 * 24 * time.Hour}
+	if o.TLS { // without it the dashboard is on loopback only
+		ctrl.DashboardURL = appURL(true, "", o.HTTPSAddr)("api." + o.BaseDomain)
+	}
 	d.Tokens = ctrl.Token
 
 	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA, Internal: o.Internal, APIHost: "api." + o.BaseDomain}
@@ -299,11 +307,18 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv.Settle = ctrl.Settle
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
 	apiSrv.Data = dbs
+	apiSrv.ProjectGone, apiSrv.DropBuilder = ctrl.ProjectGone, builders.Remove
+	if certs != nil {
+		apiSrv.EraseCert = certs.Erase
+	}
 	apiSrv.Web = web.Handler()
 	apiSrv.AppURL = appURL(o.TLS, pc.HTTPListener.Addr().String(), o.HTTPSAddr)
 	apiSrv.Domains = dom
 	apiSrv.Network = network(o, previewDomain, dns != nil)
 	apiSrv.Egress = egressNow.get
+	if err := apiSrv.ResumeDeletes(); err != nil {
+		slog.Error("resume the deletion of projects", "err", err)
+	}
 	if o.TLS {
 		// Over HTTPS only (port 80 redirects), so a token never crosses the
 		// network in the clear. GitHub webhooks arrive here.

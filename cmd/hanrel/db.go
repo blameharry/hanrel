@@ -22,6 +22,8 @@ const dbUsage = `db list NAME
   hanrel db restore NAME DB BACKUP_ID [--confirm DB]
   hanrel db restores NAME DB
   hanrel db delete-backup NAME BACKUP_ID
+  hanrel db kept
+  hanrel db delete-kept BACKUP_ID [--confirm BACKUP_ID] [--keep-copy]
   hanrel db volumes NAME DB
   hanrel db delete-volume NAME DB VOLUME [--confirm DB]
   hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]] (secret key on stdin)
@@ -31,7 +33,7 @@ settings: --cpu-millis N --memory-mb N --pids N --backups N --preview-copy=true|
 func (c *client) dbCommand(verb string, args []string) error {
 	bad := fmt.Errorf("%w: hanrel %s", errUsage, dbUsage)
 	want, ok := map[string]int{"list": 1, "preview-servers": 1, "create": 2, "set": 2, "delete": 2, "links": 1, "link": 3, "unlink": 2,
-		"backup": 2, "backups": 1, "restore": 3, "restores": 2, "delete-backup": 2, "volumes": 2, "delete-volume": 3, "bucket": 1}[verb]
+		"backup": 2, "backups": 1, "restore": 3, "restores": 2, "delete-backup": 2, "volumes": 2, "delete-volume": 3, "bucket": 1, "kept": 0, "delete-kept": 1}[verb]
 	if verb == "backups" && len(args) == 2 {
 		want = 2
 	}
@@ -42,7 +44,7 @@ func (c *client) dbCommand(verb string, args []string) error {
 	config := map[string]any{}
 	limits := map[string]*int64{}
 	var engine, version, services, fromBackup, confirm, service, property string
-	var skipFinal, remove, previewCopy bool
+	var skipFinal, remove, previewCopy, keepCopy bool
 	bucket := map[string]*string{}
 	switch verb {
 	case "create", "set":
@@ -54,6 +56,9 @@ func (c *client) dbCommand(verb string, args []string) error {
 			fs.StringVar(&services, "services", "", "")
 			fs.StringVar(&fromBackup, "from-backup", "", "")
 		}
+	case "delete-kept":
+		fs.StringVar(&confirm, "confirm", "", "")
+		fs.BoolVar(&keepCopy, "keep-copy", false, "")
 	case "delete", "restore", "delete-volume":
 		fs.StringVar(&confirm, "confirm", "", "")
 		if verb == "delete" {
@@ -86,6 +91,19 @@ func (c *client) dbCommand(verb string, args []string) error {
 			config["previewCopy"] = previewCopy
 		}
 	})
+	switch verb { // backups of deleted projects, which have no project to name
+	case "kept":
+		return c.show("GET", "/api/backups", nil)
+	case "delete-kept":
+		if err := c.confirmName(pos[0], &confirm, "deletes backup "+pos[0]+" of a deleted project for good"); err != nil {
+			return err
+		}
+		path := "/api/backups/" + esc(pos[0])
+		if keepCopy {
+			path += "?keepCopy=true"
+		}
+		return c.call("DELETE", path, nil, nil)
+	}
 	base := "/api/projects/" + esc(pos[0])
 	links := base + "/services/" + esc(service) + "/links"
 	switch verb {
@@ -177,7 +195,7 @@ func (c *client) dbCommand(verb string, args []string) error {
 // confirmName asks for a database's name on stdin unless --confirm gave it.
 func (c *client) confirmName(name string, confirm *string, what string) error {
 	if *confirm == "" {
-		_, _ = fmt.Fprintf(c.errOut, "This %s.\nType the database's name to go on: ", what)
+		_, _ = fmt.Fprintf(c.errOut, "This %s.\nType %s to go on: ", what, name)
 		_, _ = fmt.Fscanln(c.in, confirm) // no answer is a wrong answer
 	}
 	if *confirm != name {

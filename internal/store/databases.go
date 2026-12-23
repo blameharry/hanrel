@@ -274,6 +274,13 @@ func (s *Store) CreateDatabase(by Actor, d Database, services []string) (Databas
 			return fmt.Errorf("create database: %w", err)
 		}
 		if d.RestoreFrom != "" {
+			var kept bool
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM backups WHERE id = ? AND team_id != '')`, d.RestoreFrom).Scan(&kept); err != nil {
+				return err
+			}
+			if kept && by.Role != RoleOwner { // another project's data
+				return ErrActor
+			}
 			if _, err := insertRestore(tx, d, d.RestoreFrom, true); err != nil {
 				return err
 			}

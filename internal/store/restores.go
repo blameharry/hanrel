@@ -55,11 +55,12 @@ func scanRestore(row interface{ Scan(...any) error }) (Restore, error) {
 }
 
 // insertRestore records a pending restore of a finished backup of the same
+// project, or into a new database (fresh) one its team kept of a deleted
 // project; ErrNotFound if there is no such backup.
 func insertRestore(tx *sql.Tx, d Database, backupID string, fresh bool) (Restore, error) {
 	r := Restore{ID: newID("rs_"), ProjectID: d.ProjectID, DatabaseID: d.ID, BackupID: backupID, Status: RestorePending, Fresh: fresh, CreatedAt: time.Now()}
 	return r, mustAffect(tx.Exec(`INSERT INTO restores (id, project_id, database_id, backup_id, status, fresh, created_at)
-SELECT ?, project_id, ?, id, ?, ?, ? FROM backups WHERE id = ? AND project_id = ? AND status = 'done'`, r.ID, r.DatabaseID, r.Status, r.Fresh, r.CreatedAt.UnixNano(), backupID, d.ProjectID))
+SELECT ?2, ?1, ?3, id, ?4, ?5, ?6 FROM backups WHERE id = ?7 AND `+forProject+` AND (project_id = ?1 OR ?5) AND status = 'done'`, d.ProjectID, r.ID, r.DatabaseID, r.Status, r.Fresh, r.CreatedAt.UnixNano(), backupID))
 }
 
 // BeginRestore marks an available or failed database restoring and records

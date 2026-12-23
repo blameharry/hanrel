@@ -1,16 +1,20 @@
 import { useState } from 'react'
+import { Link, useLocation } from 'wouter'
 import { call, enc } from '../api.ts'
 import { when } from '../format.ts'
-import { problem, useAction, useAudit, useBox, useInvites, useMembers, useNetwork, useOverview, useTokens } from '../queries.ts'
+import { problem, useAction, useAudit, useBox, useDropTeam, useInvites, useKeptBackups, useMembers, useNetwork, useOverview, useTokens } from '../queries.ts'
 import type { AuditEntry, Me, Member, Team } from '../types.ts'
 import { Ago, Button, Confirm, Copy, Dialog, Empty, Field, Loaded, Once, Problem, Section, Tabs, useTitle } from '../ui.tsx'
+import { Irreversible, KeptBackups } from './backups.tsx'
+import { OwnerOnly } from './databases.tsx'
 import { GitHubSettings } from './github.tsx'
 
 export function SettingsPage({ tab, team, me }: { tab: string; team: Team; me: Me }) {
   useTitle('Settings')
   const owner = team.role === 'owner'
   const box = useBox().data
-  const items: [string, string][] = [['/settings', 'Team'], ['/settings/tokens', 'API tokens'], ...(owner ? [['/settings/audit', 'Audit log'] as [string, string]] : []), ['/settings/github', 'GitHub'], ...(box?.boxOwner ? [['/settings/box', 'Box'] as [string, string]] : [])]
+  const kept = useKeptBackups().data
+  const items: [string, string][] = [['/settings', 'Team'], ['/settings/tokens', 'API tokens'], ...(owner ? [['/settings/audit', 'Audit log'] as [string, string]] : []), ['/settings/github', 'GitHub'], ...(tab === 'backups' || kept?.length ? [['/settings/backups', 'Backups'] as [string, string]] : []), ...(box?.boxOwner ? [['/settings/box', 'Box'] as [string, string]] : [])]
   return (
     <>
       <div className="head"><h1>Settings</h1><Tabs label="Settings" items={items} /></div>
@@ -19,7 +23,8 @@ export function SettingsPage({ tab, team, me }: { tab: string; team: Team; me: M
       {tab === 'audit' && (owner ? <Audit /> : <p>Only owners of this team can read its audit log.</p>)}
       {tab === 'github' && <Section title="GitHub"><GitHubSettings /></Section>}
       {tab === 'box' && <BoxSettings me={me} />}
-      {!['', 'tokens', 'audit', 'github', 'box'].includes(tab) && <Empty title="Nothing at this address" />}
+      {tab === 'backups' && <KeptBackups />}
+      {!['', 'tokens', 'audit', 'github', 'box', 'backups'].includes(tab) && <Empty title="Nothing at this address" />}
     </>
   )
 }
@@ -59,9 +64,32 @@ function TeamSettings({ team, me }: { team: Team; me: Me }) {
         <ul className="ledger people">{invites.data.map((i) => <li key={i.id}><div><p className="clip" translate="no">{i.email}</p><p className="muted">As {i.role === 'owner' ? 'an owner' : 'a member'}. The link works until {when(i.expiresAt)}</p></div><div className="end"><Button busy={revoke.isPending} onClick={() => revoke.mutate(i.id)} aria-label={`Cancel the invite for ${i.email}`}>Cancel Invite</Button></div></li>)}</ul>
       </Section>}
       {owner && <Section title="Team name"><form className="narrow" onSubmit={(e) => { e.preventDefault(); rename.mutate() }}><Field label="Name" name="team" autoComplete="off" required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} /><div><Button type="submit" busy={rename.isPending} disabled={name.trim() === team.name}>Rename</Button></div></form></Section>}
+      <DeleteTeam team={team} />
       <Dialog title="Invite someone" open={inviting} onClose={() => setInviting(false)}>{inviting && <InviteForm close={() => setInviting(false)} />}</Dialog>
       {removing && <Confirm title={removing.id === me.user.id ? `Leave ${team.name}?` : `Remove ${removing.name}?`} action={removing.id === me.user.id ? 'Leave Team' : 'Remove Member'} busy={remove.isPending} onConfirm={() => remove.mutate(removing)} onClose={() => setRemoving(null)}><p>{removing.id === me.user.id ? 'You lose' : 'They lose'} access at once, and every API token {removing.id === me.user.id ? 'you' : 'they'} made in this team stops working.</p></Confirm>}
     </>
+  )
+}
+
+function DeleteTeam({ team }: { team: Team }) {
+  const [, go] = useLocation()
+  const drop = useDropTeam()
+  const [asking, setAsking] = useState(false)
+  const projects = useOverview().data
+  const kept = useKeptBackups().data
+  const remove = useAction(() => call('DELETE', `/teams/${enc(team.id)}?confirm=${enc(team.name)}`), { inline: true, refresh: ['me'], done: `Deleted the team ${team.name}.`, onDone: () => { drop(team.id); go('/') } })
+  if (team.id === 'default') return <Section title="Delete this team"><p className="muted">This is the first team of the box, and its owners look after the box itself. It cannot be deleted.</p></Section>
+  return (
+    <Section title="Delete this team">
+      {projects?.length
+        ? <p className="muted">It still has {projects.length === 1 ? 'a project' : `${projects.length} projects`}: <span translate="no">{new Intl.ListFormat('en').format(projects.map((p) => p.name))}</span>. Delete {projects.length === 1 ? 'that' : 'those'} first.</p>
+        : <p style={{ marginBottom: 12 }}>Only a team without projects can be deleted, and only once no backup of a deleted project is left in it.{!!kept?.length && <> There {kept.length === 1 ? 'is one' : `are ${kept.length}`}, <Link href="/settings/backups">under Backups</Link>.</>}</p>}
+      {!projects?.length && <OwnerOnly>{(owner) => <Button kind="danger" disabled={!owner || !projects || !!kept?.length} onClick={() => setAsking(true)}>Delete {team.name}</Button>}</OwnerOnly>}
+      {asking && <Irreversible title={`Delete the team ${team.name}?`} name={team.name} action="Delete Team" busy={remove.isPending} error={remove.error} onClose={() => { setAsking(false); remove.reset() }} onConfirm={() => remove.mutate()}>
+        <p>Everyone loses access to <strong translate="no">{team.name}</strong>. Its open invites and API tokens stop working, and nobody can open its audit log any more. It cannot be undone.</p>
+        <p>People keep their accounts, also those who are in no other team. If a GitHub App installation belongs to it, that stays on GitHub, and an owner of the box can give it to another team.</p>
+      </Irreversible>}
+    </Section>
   )
 }
 
@@ -81,13 +109,13 @@ function InviteForm({ close }: { close: () => void }) {
 }
 
 const actionGroups: [string, [string, string][]][] = [
-  ['Projects', [['projects:read', 'See projects'], ['projects:create', 'Create projects'], ['projects:update', 'Change project settings']]],
+  ['Projects', [['projects:read', 'See projects'], ['projects:create', 'Create projects'], ['projects:update', 'Change project settings'], ['projects:branch', 'Change the production branch'], ['projects:delete', 'Delete projects']]],
   ['Deploys', [['deploys:read', 'See deploys'], ['deploys:create', 'Deploy'], ['deploys:upload', 'Deploy a local directory, and so run any code with the variables'], ['deploys:rollback', 'Roll back'], ['logs:read', 'Read logs'], ['previews:read', 'See previews'], ['previews:approve', 'Approve fork previews']]],
   ['Databases', [['databases:read', 'See databases and backups'], ['databases:write', 'Create, change and link databases, and back them up'], ['databases:delete', 'Delete databases and backups, and restore over a database'], ['backups:target', 'Choose the bucket backups are copied to']]],
   ['Variables', [['env:read', 'See variable names'], ['env:write', 'Set and remove variables']]],
   ['Team', [['tokens:create', 'Create and revoke tokens'], ['audit:read', 'Read the audit log'], ['settings:admin', 'Change box settings']]],
 ]
-const ownerOnly = ['audit:read', 'settings:admin', 'databases:delete', 'backups:target']
+const ownerOnly = ['audit:read', 'settings:admin', 'databases:delete', 'backups:target', 'projects:branch', 'projects:delete']
 
 function Tokens() {
   const q = useTokens()
@@ -143,6 +171,7 @@ const actionWords: Record<string, string> = {
   'auth:totp_on': 'Added an authenticator app', 'auth:totp_off': 'Removed the authenticator app', 'auth:passkey_add': 'Added a passkey', 'auth:passkey_remove': 'Removed a passkey', 'auth:github_link': 'Linked GitHub', 'auth:github_unlink': 'Unlinked GitHub',
   'projects:create': 'Created a project', 'projects:update': 'Changed a project', 'projects:github': 'Linked a repo', 'deploys:create': 'Deployed', 'deploys:upload': 'Deployed a local directory', 'deploys:rollback': 'Rolled back', 'env:write': 'Set a variable', 'env:delete': 'Removed a variable', 'env:reveal': 'Revealed a variable',
   'services:create': 'Added a service', 'services:update': 'Changed a service', 'services:delete': 'Deleted a service', 'releases:create': 'Deployed all services', 'runs:create': 'Ran a cron job',
+  'projects:branch': 'Changed the production branch', 'projects:delete': 'Asked to delete a project', 'projects:deleted': 'Finished deleting a project', 'teams:delete': 'Asked to delete a team', 'teams:deleted': 'Deleted a team',
   'databases:create': 'Created a database', 'databases:update': 'Changed a database', 'databases:delete': 'Deleted a database', 'databases:link': 'Linked a database', 'databases:unlink': 'Unlinked a database', 'databases:delete-volume': 'Deleted an old volume',
   'databases:backup': 'Backed up a database', 'databases:restore': 'Restored a database', 'backups:delete': 'Deleted a backup', 'backups:target': 'Changed the backup bucket',
   'domains:add': 'Added a domain', 'domains:verify': 'Asked to verify a domain', 'domains:remove': 'Removed a domain', 'domains:release': 'Released a domain',

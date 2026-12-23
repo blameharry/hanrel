@@ -315,3 +315,115 @@ func TestSlowUpload(t *testing.T) {
 		t.Errorf("places %v, left %v", f.s.uploads, f.uploadsLeft(t))
 	}
 }
+
+// stuckBuilder builds until it is told to stop, and notes whether the uploaded
+// directory was still there then.
+type stuckBuilder struct {
+	deploy.Builder
+	started chan string
+	kept    chan bool
+}
+
+func (b stuckBuilder) Build(ctx context.Context, r build.Request) (build.Result, error) {
+	b.started <- r.Dir
+	<-ctx.Done()
+	_, err := os.Stat(filepath.Join(r.Dir, "index.js"))
+	b.kept <- err == nil
+	return build.Result{}, ctx.Err()
+}
+
+// A deleted project takes its uploads with it: those being built, to a preview
+// and to production, and one still being sent.
+func TestDeleteProjectWithUploads(t *testing.T) {
+	const uploads = "/api/projects/alpha/uploads"
+	remove := func(t *testing.T, f fixture) {
+		t.Helper()
+		if w := f.req(t, "DELETE", "/api/projects/alpha?confirm=alpha", f.tokA, ""); w.Code != 202 {
+			t.Errorf("delete: %d %s", w.Code, w.Body)
+		}
+	}
+	gone := func(t *testing.T, f fixture, ids []string) {
+		t.Helper()
+		f.s.Wait()
+		f.s.Data.Wait()
+		if p, err := f.st.ProjectByID(f.a.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("still there: %v %q", err, p.DeleteError)
+		}
+		if got := mentions(t, f, ids); len(got) != 0 {
+			t.Errorf("rows left: %v", got)
+		}
+		if got := files(t, f.d.DataDir, ids); len(got) != 0 {
+			t.Errorf("files left: %v", got)
+		}
+		if got := f.uploadsLeft(t); len(got) != 0 || len(f.s.uploads) != 0 {
+			t.Errorf("left %v, %d places taken", got, len(f.s.uploads))
+		}
+	}
+
+	t.Run("building", func(t *testing.T) {
+		f, r, dr := deletable(t)
+		b := stuckBuilder{f.d.Builder, make(chan string, 2), make(chan bool, 2)}
+		f.d.Builder = b
+		ids := []string{f.a.ID}
+		for _, env := range []string{"preview", "production"} {
+			w := f.req(t, "POST", uploads+"?environment="+env, f.tokA, tarball(t, "index.js"))
+			var up uploaded
+			if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &up) != nil || len(up.Deploys) != 1 {
+				t.Fatalf("%s: %d %s", env, w.Code, w.Body)
+			}
+			ids = append(ids, up.Deploys[0].ID)
+			if pv := up.Deploys[0].PreviewID; pv != "" {
+				ids = append(ids, pv)
+			}
+			if dir := <-b.started; dir == "" {
+				t.Fatal("no directory to build")
+			}
+		}
+		if len(f.uploadsLeft(t)) != 2 || len(ids) != 4 {
+			t.Fatalf("the test sees too little: %v %v", f.uploadsLeft(t), ids)
+		}
+		remove(t, f)
+		for range 2 {
+			if !<-b.kept {
+				t.Error("the directory went while it was being built")
+			}
+		}
+		gone(t, f, ids)
+		if got := onDocker(t, r, dr, ids); len(got) != 0 {
+			t.Errorf("left in Docker: %v", got)
+		}
+	})
+
+	t.Run("being sent", func(t *testing.T) {
+		f, _, _ := deletable(t)
+		body := &hookReader{r: strings.NewReader(tarball(t, "index.js")), hook: func() {
+			remove(t, f)
+			f.s.Wait()
+		}}
+		if code := f.reqBody(t, "POST", uploads, f.tokA, body); code != 404 {
+			t.Errorf("an upload to a project that went meanwhile: %d", code)
+		}
+		gone(t, f, []string{f.a.ID})
+	})
+
+	t.Run("in as it begins", func(t *testing.T) {
+		f, _, _ := deletable(t)
+		body := &hookReader{r: strings.NewReader(tarball(t, "index.js")), hook: func() {
+			if _, err := raw(t, f).Exec(`UPDATE projects SET deleting = 1 WHERE id = ?`, f.a.ID); err != nil {
+				t.Error(err)
+			}
+		}}
+		if code := f.reqBody(t, "POST", uploads, f.tokA, body); code != 409 {
+			t.Errorf("an upload to a project being deleted: %d", code)
+		}
+		// And when it begins after the handler looked.
+		_, err := f.d.PreparePreview(t.Context(), f.a.ID, deploy.PreviewDeploy{Upload: &deploy.Upload{Dir: t.TempDir(), Who: "x", WhoID: "u_1"}})
+		w := httptest.NewRecorder()
+		if writeFailed(w, "prepare upload", err); w.Code != 409 {
+			t.Errorf("prepare: %v: %d %s", err, w.Code, w.Body)
+		}
+		if got := f.uploadsLeft(t); len(got) != 0 || len(f.s.uploads) != 0 {
+			t.Errorf("left %v, %d places taken", got, len(f.s.uploads))
+		}
+	})
+}

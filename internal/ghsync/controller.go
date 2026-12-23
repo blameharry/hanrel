@@ -42,9 +42,11 @@ type Controller struct {
 	// PreviewDomain is the domain of preview URLs in check runs and
 	// comments; it must equal Deployer.PreviewDomainName().
 	PreviewDomain string
-	MaxBuilds     int           // concurrent preview builds box wide; 0 means 2
-	MaxLive       int           // live previews per project; 0 means 10
-	IdleStop      time.Duration // previews with no push for this long are stopped; 0 means 7 days
+	// DashboardURL is where check runs link to; "" links nowhere.
+	DashboardURL string
+	MaxBuilds    int           // concurrent preview builds box wide; 0 means 2
+	MaxLive      int           // live previews per project; 0 means 10
+	IdleStop     time.Duration // previews with no push for this long are stopped; 0 means 7 days
 
 	initOnce sync.Once
 	queue    chan item
@@ -216,7 +218,7 @@ func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
-	if err != nil {
+	if err != nil || p.Deleting {
 		return err
 	}
 	switch ev.Kind {

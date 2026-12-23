@@ -99,7 +99,7 @@ func (m *Manager) perform(ctx context.Context, r store.Restore) error {
 	if db.Status == store.DBDeleting {
 		return store.ErrDeleting
 	}
-	b, err := m.Store.GetBackup(r.ProjectID, r.BackupID)
+	b, err := m.Store.BackupFor(r.ProjectID, r.BackupID)
 	if err != nil {
 		return errUnchanged{fmt.Errorf("the backup: %w", err)}
 	}
