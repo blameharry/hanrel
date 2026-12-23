@@ -30,6 +30,7 @@ func TestDatabaseCommands(t *testing.T) {
 		"db delete shop typed":                                                            "DELETE " + p + "/databases/typed?confirm=typed",
 		"db delete shop main --confirm main --skip-final-backup":                          "DELETE " + p + "/databases/main?confirm=main&skipFinalBackup=true",
 		"db create shop c --engine redis --from-backup bk_1 --backups 3":                  `POST ` + p + `/databases {"config":{"backups":3},"engine":"redis","name":"c","restoreFrom":"bk_1"}`,
+		"db preview-servers shop":                                                         "GET " + p + "/preview-servers",
 		"db set shop main --preview-copy=true":                                            `PATCH ` + p + `/databases/main {"previewCopy":true}`,
 		"db backup shop main":                                                             "POST " + p + "/databases/main/backups",
 		"db backups shop":                                                                 "GET " + p + "/backups",

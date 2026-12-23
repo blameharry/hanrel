@@ -33,7 +33,8 @@ type Runner interface {
 	DisconnectNetwork(ctx context.Context, name, network string) error
 	RemoveNetwork(ctx context.Context, name string) error
 	Pause(ctx context.Context, id string) error
-	Halt(ctx context.Context, id string) error
+	Halt(ctx context.Context, id string, grace time.Duration) error
+	Inspect(ctx context.Context, id string) (c runtime.Container, running bool, err error) // paused is not running
 	VolumeNames(ctx context.Context) ([]string, error)
 	InspectVolume(ctx context.Context, name string) (runtime.VolumeState, error)
 	RetireVolume(ctx context.Context, name string) error
@@ -61,12 +62,17 @@ type Manager struct {
 	// Awake reports whether a preview is awake (deploy.Deployer.Awake); nil is
 	// always, so no preview server ever sleeps.
 	Awake func(projectID, previewID string) bool
+	// PreviewDisk is how many bytes a preview server may use; 0 is
+	// DefaultPreviewDisk.
+	PreviewDisk int64
 
 	mu     sync.Mutex
-	locks  map[string]*sync.Mutex
+	locks  map[string]chan struct{}
 	busy   map[string]bool      // see once
 	dumps  chan struct{}        // see slots
 	used   map[string]time.Time // see touchServer
+	idle   map[string]bool      // preview servers known to be stopped, see StopIdleServers
+	sizes  map[string]int64     // of preview servers, as last measured
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed bool
@@ -76,21 +82,49 @@ type Manager struct {
 // Container is the name of a database's container.
 func Container(databaseID string) string { return "hanrel-" + databaseID }
 
-// lock serializes work on one database and returns its unlock.
-// ponytail: one mutex per database ever used, never freed.
+// lock serializes work on one database, or on what previews share, and returns
+// its unlock.
 func (m *Manager) lock(id string) func() {
+	l := m.lockOf(id)
+	l <- struct{}{}
+	return func() { <-l }
+}
+
+// lockCtx is lock for a caller that may give up waiting.
+func (m *Manager) lockCtx(ctx context.Context, id string) (unlock func(), err error) {
+	l := m.lockOf(id)
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// tryLock is lock, unless something is at work there.
+func (m *Manager) tryLock(id string) (unlock func(), ok bool) {
+	l := m.lockOf(id)
+	select {
+	case l <- struct{}{}:
+		return func() { <-l }, true
+	default:
+		return nil, false
+	}
+}
+
+// ponytail: one small channel per database ever used, never freed.
+func (m *Manager) lockOf(id string) chan struct{} {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.locks == nil {
-		m.locks = map[string]*sync.Mutex{}
+		m.locks = map[string]chan struct{}{}
 	}
 	l := m.locks[id]
 	if l == nil {
-		l = &sync.Mutex{}
+		l = make(chan struct{}, 1)
 		m.locks[id] = l
 	}
-	m.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return l
 }
 
 // once runs f in the background unless the last f of the same key is still

@@ -10,6 +10,7 @@ import (
 )
 
 const dbUsage = `db list NAME
+  hanrel db preview-servers NAME
   hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [--from-backup ID] [settings]
   hanrel db set NAME DB [settings]          (a changed limit restarts the database)
   hanrel db delete NAME DB [--confirm DB] [--skip-final-backup]
@@ -27,7 +28,7 @@ settings: --cpu-millis N --memory-mb N --pids N --backups N --preview-copy=true|
 // dbCommand runs hanrel db <verb>.
 func (c *client) dbCommand(verb string, args []string) error {
 	bad := fmt.Errorf("%w: hanrel %s", errUsage, dbUsage)
-	want, ok := map[string]int{"list": 1, "create": 2, "set": 2, "delete": 2, "links": 1, "link": 3, "unlink": 2,
+	want, ok := map[string]int{"list": 1, "preview-servers": 1, "create": 2, "set": 2, "delete": 2, "links": 1, "link": 3, "unlink": 2,
 		"backup": 2, "backups": 1, "restore": 3, "restores": 2, "delete-backup": 2, "bucket": 1}[verb]
 	if verb == "backups" && len(args) == 2 {
 		want = 2
@@ -88,6 +89,8 @@ func (c *client) dbCommand(verb string, args []string) error {
 	switch verb {
 	case "list":
 		return c.show("GET", base+"/databases", nil)
+	case "preview-servers":
+		return c.show("GET", base+"/preview-servers", nil)
 	case "create":
 		if engine == "" {
 			return bad

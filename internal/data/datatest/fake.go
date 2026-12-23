@@ -5,11 +5,13 @@ package datatest
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/runtime"
 )
@@ -25,6 +27,9 @@ type Exec struct {
 // and a dump prints a line, unless OnExec, called without a lock held, is set.
 type Runner struct {
 	OnExec func(e Exec, stdout io.Writer) error
+	// Disk is what a database's volume uses and its disk has free, in bytes; nil
+	// is 1 and 50 GiB.
+	Disk func() (used, free int64)
 
 	mu         sync.Mutex
 	containers map[string]runtime.DatabaseSpec
@@ -98,6 +103,14 @@ func (r *Runner) Exec(_ context.Context, name string, s runtime.ExecSpec) error 
 	out := s.Stdout
 	if out == nil {
 		out = io.Discard
+	}
+	if strings.HasPrefix(strings.Join(e.Cmd, " "), "sh -c du ") {
+		used, free := int64(1<<30), int64(50<<30)
+		if r.Disk != nil {
+			used, free = r.Disk()
+		}
+		_, err := fmt.Fprintf(out, "%d\t/data\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1 1 %d 1%% /data\n", used>>10, free>>10)
+		return err
 	}
 	if r.OnExec == nil {
 		if cmd := strings.Join(e.Cmd, " "); e.Cmd[0] != "pg_dump" && !strings.Contains(cmd, "--rdb") {
@@ -210,7 +223,9 @@ func (r *Runner) RemoveNetwork(context.Context, string) error { return nil }
 
 func (r *Runner) Pause(_ context.Context, name string) error { return r.set(name, "paused") }
 
-func (r *Runner) Halt(_ context.Context, name string) error { return r.set(name, "stopped") }
+func (r *Runner) Halt(_ context.Context, name string, _ time.Duration) error {
+	return r.set(name, "stopped")
+}
 
 func (r *Runner) set(name, state string) error {
 	r.mu.Lock()
@@ -222,6 +237,11 @@ func (r *Runner) set(name, state string) error {
 		r.state[name] = state
 	}
 	return nil
+}
+
+// Inspect reports whether a container runs; a paused one does not.
+func (r *Runner) Inspect(_ context.Context, name string) (runtime.Container, bool, error) {
+	return runtime.Container{ID: name}, r.State(name) == "running", nil
 }
 
 // State is "running", "paused", "stopped" or "gone".

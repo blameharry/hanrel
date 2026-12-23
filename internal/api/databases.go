@@ -18,6 +18,7 @@ func (s *Server) databaseRoutes() {
 	s.route("GET "+base+"/databases/{db}", "databases:read", s.getDatabase)
 	s.route("PATCH "+base+"/databases/{db}", "databases:write", s.updateDatabase)
 	s.route("DELETE "+base+"/databases/{db}", "databases:delete", fresh(s.deleteDatabase))
+	s.route("GET "+base+"/preview-servers", "databases:read", s.listPreviewServers)
 	s.backupRoutes()
 	s.route("GET "+base+"/services/{service}/links", "databases:read", s.listLinks)
 	s.route("PUT "+base+"/services/{service}/links/{key}", "databases:write", s.setLink)
@@ -116,6 +117,24 @@ func (s *Server) listDatabases(w http.ResponseWriter, r *http.Request, tok store
 		return
 	}
 	writeJSON(w, http.StatusOK, dbs)
+}
+
+// listPreviewServers shows the Postgres servers the project's previews share.
+func (s *Server) listPreviewServers(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	m, ok := s.manager(w)
+	if !ok {
+		return
+	}
+	all, err := m.PreviewServers(p.ID)
+	if err != nil {
+		internal(w, "list preview servers", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, all)
 }
 
 func (s *Server) getDatabase(w http.ResponseWriter, r *http.Request, tok store.Token) {
