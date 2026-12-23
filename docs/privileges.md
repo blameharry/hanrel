@@ -134,7 +134,10 @@ container that runs or may restart mounts it, and refuses to start if so.
 For each `VOLUME` an image declares, hanrel mounts an empty named volume
 (`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
 anonymous one: Docker's copy of the image's files into it fails in rootless
-mode. It is removed with its container, or at the next start of `serve`.
+mode. It is removed with its container, or by a sweep
+when `serve` starts once it is an hour old and its container is gone. The
+sweep also takes ones that lost their label, which it knows by the random ID
+of the container in their name; no other unlabelled volume is ever removed.
 
 hanrel runs two short lived helper containers of its own, from an alpine image
 pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
