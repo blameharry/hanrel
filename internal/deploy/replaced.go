@@ -17,8 +17,9 @@ import (
 // is its successor's, and calls the preview's current private services.
 
 const (
-	maxReplaced  = 4                // containers of replaced deploys on the box, paused ones included
-	replacedStay = 10 * time.Second // idle time before one makes way for another
+	maxReplaced    = 4                // containers of replaced deploys on the box, paused ones included
+	replacedStay   = 10 * time.Second // idle time before one makes way for another
+	replacedFinish = 5 * time.Second  // for its last open requests, once its URL is gone or asleep
 )
 
 func replacedKey(s slot, dep store.Deploy) groupKey {
@@ -55,6 +56,7 @@ func (d *Deployer) stopReplaced(ctx context.Context, s slot, prev store.Deploy) 
 		d.keepURL(s, prev, true)
 	}
 	g.asleep, g.halted = true, true
+	d.finishRequests(ctx, prev.Addr)
 	if err := d.Runner.Stop(ctx, prev.ContainerID); err != nil {
 		slog.Warn("stop superseded container", "deploy", prev.ID, "err", err)
 		return
@@ -64,6 +66,17 @@ func (d *Deployer) stopReplaced(ctx context.Context, s slot, prev store.Deploy) 
 			slog.Warn("record stopped container", "deploy", prev.ID, "err", err)
 		}
 	}
+}
+
+// finishRequests waits a moment for the requests that were sent to addr before
+// its last route went.
+func (d *Deployer) finishRequests(ctx context.Context, addr string) {
+	if addr == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, replacedFinish)
+	defer cancel()
+	_ = d.Router.WaitIdle(ctx, addr) // what is still open then is cut
 }
 
 // replacedMember is the member of a replaced deploy's group: none once its
@@ -245,6 +258,7 @@ func (d *Deployer) dropReplaced(ctx context.Context, s slot, x store.Deploy, end
 	x.ContainerID, x.Addr = now.ContainerID, now.Addr
 	g.asleep, g.halted = true, true
 	if x.ContainerID != "" {
+		d.finishRequests(ctx, x.Addr)
 		if err := d.Runner.Stop(ctx, x.ContainerID); err != nil {
 			slog.Warn("stop replaced deploy", "deploy", x.ID, "err", err)
 			return x

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,6 +196,7 @@ func TestReplacedRaces(t *testing.T) {
 	t.Cleanup(e.d.WaitDrains)
 	d1, branch := e.preview(t, "a")
 	stop := make(chan struct{})
+	var tearingDown atomic.Bool // a teardown does not wait for open requests
 	var wg sync.WaitGroup
 	for _, h := range []string{branch, pushHost(d1)} {
 		wg.Go(func() {
@@ -203,7 +205,7 @@ func TestReplacedRaces(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					if code, _ := fetch(e.d.Router, h); code == http.StatusBadGateway {
+					if code, _ := fetch(e.d.Router, h); code == http.StatusBadGateway && !tearingDown.Load() {
 						t.Errorf("%s is routed to a closed port", h)
 						return
 					}
@@ -225,6 +227,7 @@ func TestReplacedRaces(t *testing.T) {
 	for _, c := range []string{"b", "c", "d", "e"} {
 		last, _ = e.preview(t, c)
 	}
+	tearingDown.Store(true)
 	if err := e.d.TeardownPreview(context.Background(), last.PreviewID); err != nil {
 		t.Error(err)
 	}
