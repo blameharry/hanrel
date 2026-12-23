@@ -612,3 +612,31 @@ func TestKeptBackups(t *testing.T) {
 		t.Errorf("still listed: %+v", got)
 	}
 }
+
+// A database that says a deletion was still taking its backups may be an old
+// copy put back, from before the deletion was called off: a start of hanrel
+// removes nothing on its word.
+func TestDeleteProjectRestartDuringBackups(t *testing.T) {
+	f, r, dr := deletable(t)
+	full(t, f, f.a)
+	mine := ids(t, f, f.a)
+	before := onDocker(t, r, dr, mine)
+	if _, err := raw(t, f).Exec(`UPDATE projects SET deleting = 1, skip_final = 1 WHERE id = ?`, f.a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.ResumeDeletes(); err != nil {
+		t.Fatal(err)
+	}
+	f.s.Wait()
+	p, err := f.st.ProjectByID(f.a.ID)
+	if err != nil || p.Deleting || p.SkipFinal || !strings.Contains(p.DeleteError, "restarted") {
+		t.Fatalf("after a restart: %+v %v", p, err)
+	}
+	if got := onDocker(t, r, dr, mine); !slices.Equal(got, before) {
+		t.Errorf("something was deleted: %v, was %v", got, before)
+	}
+	if w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`); w.Code != 202 {
+		t.Errorf("deploy: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+}

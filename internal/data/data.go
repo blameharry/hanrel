@@ -68,6 +68,9 @@ type Manager struct {
 	// Awake reports whether a preview is awake (deploy.Deployer.Awake); nil is
 	// always, so no preview server ever sleeps.
 	Awake func(projectID, previewID string) bool
+	// MemoryFree reports whether the box has the memory to start something for
+	// previews (deploy.Deployer.MemoryFree); nil is always.
+	MemoryFree func() bool
 	// PreviewDisk is how many bytes a preview server may use; 0 is
 	// DefaultPreviewDisk.
 	PreviewDisk int64
@@ -81,6 +84,8 @@ type Manager struct {
 	sizes  map[string]int64              // of preview servers, as last measured
 	infos  map[string]runtime.VolumeInfo // see volumeInfos
 	infoAt time.Time
+	backs  map[string]comeback // of preview servers that were stopped or did not start
+	clock  func() time.Time    // for tests; nil is time.Now
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed bool
