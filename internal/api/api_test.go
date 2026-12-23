@@ -735,11 +735,14 @@ func TestPrivateEgressWithoutFloor(t *testing.T) {
 	if err != nil || code != 503 || !strings.Contains(body, deploy.ErrPaused.Error()) || strings.Contains(body, "systemctl") || strings.Contains(body, "floor") || p.PrivateEgress || p.ForkPreviewEnv || slices.Contains(seen, true) {
 		t.Fatalf("turned on: %d %s, saved %+v, syncs saw %v, %v", code, body, p, seen, err)
 	}
-	if _, err := f.st.SetPrivateEgress(store.DefaultTeam, "alpha", true); err != nil {
+	on := true
+	if _, err := f.st.ChangeProject(store.Actor{TokenID: f.tokAID, TeamID: store.DefaultTeam}, f.a.ID, store.ProjectChange{PrivateEgress: &on}); err != nil {
 		t.Fatal(err)
 	}
-	if code, body := patch(`{"privateEgress":true}`); code != 200 || !saved() || slices.Contains(seen, false) {
-		t.Fatalf("set again on a project that has it: %d %s, saved %v, syncs saw %v", code, body, saved(), seen)
+	for _, again := range []string{`{"privateEgress":true}`, `{"privateEgress":true,"forkPreviewEnv":true}`, `{"forkPreviewEnv":false}`} {
+		if code, body := patch(again); code != 200 || !saved() || slices.Contains(seen, false) {
+			t.Fatalf("%s on a project that has it: %d %s, saved %v, syncs saw %v", again, code, body, saved(), seen)
+		}
 	}
 	if code, body := patch(`{"privateEgress":false}`); code != 200 || saved() || !slices.Equal(seen, []bool{false}) {
 		t.Fatalf("turned off: %d %s, saved %v, syncs saw %v", code, body, saved(), seen)

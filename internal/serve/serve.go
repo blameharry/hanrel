@@ -243,7 +243,7 @@ func Run(ctx context.Context, o Options) error {
 	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
-	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
+	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: d.CheckEgress, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
 	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.

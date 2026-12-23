@@ -593,13 +593,15 @@ twice, a second apart, or times out because something else filters it:
 
 - builds, deploys and other container starts are refused, and private egress
   can be turned off but not on. For any failed egress check, Layer 1's too,
-  what a team can see (the deploy's stored error, cron runs, the API's answer,
-  and the GitHub check run and comment, which can be public) is one plain
-  sentence. The reason and the repair are in the server's log;
+  what a team can see (the stored error of a deploy, a cron run or a database,
+  the API's answer, and the GitHub check run and comment, which can be public)
+  is one plain sentence. The reason and the repair are in the server's log;
 - hanrel serve logs `EGRESS POLICY NOT ENFORCED` every 30 s, and
   `GET /api/network` says `"egress": "failing"` to signed in users, and the
   repair in `egressError` to the box owner only;
-- running apps keep running: hanrel does not stop them by itself.
+- running apps keep running: hanrel does not stop them by itself. An app that
+  is only paused counts as running, so a request still resumes it; starting a
+  stopped one goes through the check and is refused.
 
 The test covers the rule for the host's own addresses, which is loaded and
 lost together with the rest of the table. It would not notice somebody

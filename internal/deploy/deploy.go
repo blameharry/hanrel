@@ -401,7 +401,7 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		// during a long build is not noticed by that build (run checks again
 		// before the container starts). Upgrade path: recheck after build and
 		// fail it, or watch the table while BuildKit runs.
-		if err := d.egress(ctx); err != nil {
+		if err := d.CheckEgress(ctx); err != nil {
 			return d.fail(dep, "egress", err, vals)
 		}
 		tok, err := d.token(ctx, p)
@@ -533,11 +533,12 @@ func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte)
 	return dep, errors.New(msg)
 }
 
-// egress checks the policy before a build or a container start. Why it is
+// CheckEgress checks the policy before a build or a container start, a
+// database's included (data.Manager.Egress). Why it is
 // not in place names tables, networks and commands of the server, and what
 // comes back from here is stored on deploys and runs and shown to teams, on
 // GitHub even to the public: the reason goes to the log, they get ErrPaused.
-func (d *Deployer) egress(ctx context.Context) error {
+func (d *Deployer) CheckEgress(ctx context.Context) error {
 	if d.Egress == nil {
 		return nil
 	}
@@ -576,7 +577,7 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 	if err := d.Runner.EnsureNetwork(ctx, s.network()); err != nil {
 		return runtime.RunSpec{}, err
 	}
-	if err := d.egress(ctx); err != nil {
+	if err := d.CheckEgress(ctx); err != nil {
 		return runtime.RunSpec{}, err
 	}
 	// CapAdd stays unset: the runtime drops every capability.
