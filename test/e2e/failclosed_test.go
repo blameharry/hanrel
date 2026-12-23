@@ -46,13 +46,8 @@ func containersOf(t *testing.T, deployID string) []string {
 // again.
 func TestEgressFailClosed(t *testing.T) {
 	dir := t.TempDir()
-	h, out, stopServe := startServe(t, dir)
+	h, stopServe := startServe(t, dir)
 	t.Cleanup(func() { _ = stopServe() })
-	lines := strings.Split(out.String(), "\n")
-	if len(lines) < 2 || !strings.HasPrefix(lines[0], "Admin token") {
-		t.Fatalf("serve printed no bootstrap token: %q", out.String())
-	}
-	h.token = lines[1]
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "app"), "port": 3000}, &p)
 	t.Cleanup(func() {
@@ -234,13 +229,8 @@ func (h heldConn) cut(t *testing.T) {
 // opted in (TCP and UDP) are cut.
 func TestEgressOptIn(t *testing.T) {
 	dir := t.TempDir()
-	h, out, stopServe := startServe(t, dir)
+	h, stopServe := startServe(t, dir)
 	t.Cleanup(func() { _ = stopServe() })
-	lines := strings.Split(out.String(), "\n")
-	if len(lines) < 2 || !strings.HasPrefix(lines[0], "Admin token") {
-		t.Fatalf("serve printed no bootstrap token: %q", out.String())
-	}
-	h.token = lines[1]
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "app"), "port": 3000}, &p)
 	t.Cleanup(func() {
