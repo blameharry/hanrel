@@ -34,6 +34,9 @@ import (
 // the newest images.
 var ErrImagePruned = errors.New("image pruned")
 
+// ErrServiceDeleted means a deploy's service no longer exists.
+var ErrServiceDeleted = errors.New("the service was deleted")
+
 const (
 	keepImages          = 10
 	keepPreviewImages   = 3
@@ -52,12 +55,12 @@ type Runner interface {
 	EnsureNetwork(ctx context.Context, name string) error
 	Run(ctx context.Context, s runtime.RunSpec) (runtime.Container, error)
 	Inspect(ctx context.Context, id string) (runtime.Container, bool, error)
-	WaitHealthy(ctx context.Context, addr string, timeout time.Duration) error
+	WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error
 	Stop(ctx context.Context, id string) error
 	RemoveImage(ctx context.Context, ref string) error
 }
 
-// Deployer runs deploys. Deploys of one project's production, or of one
+// Deployer runs deploys. Deploys of one service in production, or in one
 // preview, are serialized; everything else deploys in parallel. A Deployer must not be copied after first use.
 type Deployer struct {
 	Store               *store.Store
@@ -79,7 +82,7 @@ type Deployer struct {
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
-	builds map[string]context.CancelFunc // by preview ID: the deploy holding its slot
+	builds map[string]context.CancelFunc // by slot.trackKey: the deploy holding its slot
 	drains sync.WaitGroup
 	closed bool // set by WaitDrains; later releases stop old containers at once
 }
@@ -95,7 +98,7 @@ func (d *Deployer) WaitDrains() {
 	d.drains.Wait()
 }
 
-// Host is the hostname a project is served on.
+// Host is the hostname a project's primary service is served on.
 func Host(p store.Project, baseDomain string) string { return p.Name + "." + baseDomain }
 
 // BuildLogPath is <dataDir>/logs/<deployID>.build.log.
@@ -140,18 +143,18 @@ func (d *Deployer) open(sealed map[string][]byte) (map[string]string, error) {
 }
 
 // SecretValues returns the decrypted values to redact from dep's logs and
-// errors. Production: the project's current env (both environments) plus
+// errors. Production: the service's current env (both environments) plus
 // dep's snapshot. Preview: dep's snapshot only, never production values:
 // preview code that prints a guessed production secret must not learn from
 // a "[redacted]" in its check run that the guess was right.
 func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
 	envs := []map[string][]byte{dep.Env}
 	if dep.PreviewID == "" {
-		prod, err := d.Store.Env(dep.ProjectID, store.EnvProduction)
+		prod, err := d.Store.Env(dep.ServiceID, store.EnvProduction)
 		if err != nil {
 			return nil, fmt.Errorf("read env: %w", err)
 		}
-		pv, err := d.Store.Env(dep.ProjectID, store.EnvPreview)
+		pv, err := d.Store.Env(dep.ServiceID, store.EnvPreview)
 		if err != nil {
 			return nil, fmt.Errorf("read env: %w", err)
 		}
@@ -182,7 +185,7 @@ func redact(s string, vals [][]byte) string {
 	return b.String()
 }
 
-// Deploy builds ref and swaps it in. On failure the deploy is marked failed,
+// Deploy builds ref for the primary service and swaps it in. On failure the deploy is marked failed,
 // its container is stopped, and the route and live deploy are untouched.
 func (d *Deployer) Deploy(ctx context.Context, projectID, ref string) (store.Deploy, error) {
 	dep, err := d.Prepare(projectID, ref)
@@ -192,23 +195,29 @@ func (d *Deployer) Deploy(ctx context.Context, projectID, ref string) (store.Dep
 	return d.Execute(ctx, dep)
 }
 
-// Prepare records a building deploy of ref without building it, so a caller
-// can return its ID at once and pass it to Execute in the background.
+// Prepare records a building deploy of ref for projectID's primary service.
 func (d *Deployer) Prepare(projectID, ref string) (store.Deploy, error) {
-	p, err := d.Store.ProjectByID(projectID)
+	svc, err := d.Store.PrimaryService(projectID)
 	if err != nil {
 		return store.Deploy{}, err
 	}
+	return d.PrepareService(svc, ref)
+}
+
+// PrepareService records a building deploy of ref for svc without building
+// it, so a caller can return its ID at once and pass it to Execute in the
+// background.
+func (d *Deployer) PrepareService(svc store.Service, ref string) (store.Deploy, error) {
 	// The sealed env is snapshotted (ciphertext only): a deploy is immutable,
-	// so later env changes only affect later deploys.
-	snap, err := d.Store.Env(p.ID, store.EnvProduction)
+	// so later env and config changes only affect later deploys.
+	snap, err := d.Store.Env(svc.ID, store.EnvProduction)
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
 	}
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: ref, Status: "building", Env: snap})
+	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: svc.ProjectID, ServiceID: svc.ID, Config: svc.Config, Ref: ref, Status: "building", Env: snap})
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -246,11 +255,16 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	if target.Image == "" {
 		return store.Deploy{}, ErrImagePruned
 	}
+	if _, err := d.Store.GetService(target.ProjectID, target.ServiceID); errors.Is(err, store.ErrNotFound) {
+		return store.Deploy{}, ErrServiceDeleted
+	} else if err != nil {
+		return store.Deploy{}, err
+	}
 	// ponytail: a prune running between the read above and this insert can
 	// remove the image; Execute then fails the deploy at container start.
 	// Once inserted, the starting row keeps its image safe from prune.
-	// The target's env snapshot comes along: a rollback restores the whole deploy.
-	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, PreviewID: target.PreviewID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
+	// The target's env and config snapshots come along: a rollback restores the whole deploy.
+	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, ServiceID: target.ServiceID, Config: target.Config, PreviewID: target.PreviewID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
 }
 
 // Execute runs a deploy from Prepare or PreparePreview (build, then release)
@@ -258,19 +272,16 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy, error) {
 	s, err := d.slotOf(dep)
 	if err != nil {
-		return d.fail(dep, "preview", err, nil)
+		return d.fail(dep, "deploy", err, nil)
 	}
 	p := s.p
 	defer d.lock(s.lockKey())()
-	if s.pv.ID != "" {
-		// Registered before the state is read, so a stop or teardown either
-		// sees this deploy to cancel it or this deploy sees its state.
-		var done func()
-		ctx, done = d.track(ctx, s.pv.ID)
-		defer done()
-		if err := d.active(s); err != nil {
-			return d.fail(dep, "deploy", err, nil)
-		}
+	// Registered before the state is read, so a stop, teardown or service
+	// delete either sees this deploy to cancel it or this deploy sees its state.
+	ctx, done := d.track(ctx, s.trackKey())
+	defer done()
+	if err := d.active(s); err != nil {
+		return d.fail(dep, "deploy", err, nil)
 	}
 	vals, err := d.SecretValues(dep)
 	if err != nil {
@@ -295,9 +306,9 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		}
 		res, err := d.build(ctx, s, dep, tok, vals)
 		if aerr := d.active(s); aerr != nil {
-			// Stopped or torn down during the build: the result is discarded.
-			// The image stays recorded on the failed deploy, so the teardown
-			// waiting for this slot removes it.
+			// Stopped, torn down or its service deleted during the build: the
+			// result is discarded. The image stays recorded on the failed
+			// deploy, so the cleanup waiting for this slot removes it.
 			dep.Image = res.Image
 			return d.fail(dep, "deploy", aerr, vals)
 		}
@@ -420,22 +431,40 @@ func (d *Deployer) run(ctx context.Context, s slot, dep store.Deploy) (runtime.C
 	if err != nil {
 		return runtime.Container{}, err
 	}
-	env["PORT"] = strconv.Itoa(p.Port)
+	c := dep.Config
+	env["PORT"] = strconv.Itoa(c.Port)
 	if err := d.Runner.EnsureNetwork(ctx, s.network()); err != nil {
 		return runtime.Container{}, err
 	}
 	if err := d.egress(ctx); err != nil {
 		return runtime.Container{}, fmt.Errorf("egress: %w", err)
 	}
-	// Limits and CapAdd stay unset: the runtime applies DefaultLimits and drops every capability.
+	// CapAdd stays unset: the runtime drops every capability.
 	return d.Runner.Run(ctx, runtime.RunSpec{
-		Name:    containerFor(p, dep),
-		Image:   dep.Image,
-		Network: s.network(),
-		Env:     env,
-		Port:    p.Port,
-		Labels:  map[string]string{"hanrel.deploy": dep.ID},
+		Name:       containerFor(p, dep),
+		Image:      dep.Image,
+		Network:    s.network(),
+		Entrypoint: c.Command,
+		Env:        env,
+		Port:       c.Port,
+		Labels:     map[string]string{"hanrel.deploy": dep.ID, "hanrel.service": s.svc.ID},
+		Limits:     limits(c),
 	})
+}
+
+// limits are the runtime's defaults with c's overrides.
+func limits(c store.ServiceConfig) *runtime.Limits {
+	l := runtime.DefaultLimits
+	if c.CPUMillis > 0 {
+		l.NanoCPUs = c.CPUMillis * 1e6
+	}
+	if c.MemoryMB > 0 {
+		l.MemoryBytes = c.MemoryMB << 20
+	}
+	if c.PIDs > 0 {
+		l.PIDs = c.PIDs
+	}
+	return &l
 }
 
 // release starts dep's image, waits for health, routes to it, and retires the
@@ -471,7 +500,7 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 		stopNew()
 		return d.fail(dep, "record", err, vals)
 	}
-	if err := d.Runner.WaitHealthy(ctx, c.Addr, healthTimeout); err != nil {
+	if err := d.Runner.WaitHealthy(ctx, c.Addr, dep.Config.HealthPath, healthTimeout); err != nil {
 		stopNew()
 		return d.fail(dep, "health check", err, vals)
 	}
@@ -499,7 +528,7 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	if hasPrev {
 		prevID = prev.ID
 	}
-	// One transaction, so a crash can never leave the project with no live deploy.
+	// One transaction, so a crash can never leave the service with no live deploy.
 	if err := d.Store.PromoteDeploy(dep.ID, prevID); err != nil {
 		unroute()
 		stopNew()
@@ -545,12 +574,12 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 // deploys) plus the live one, removes every other
 // image (failed deploys' included), and clears Image on their deploys so
 // Rollback reports ErrImagePruned. Failed deploys and rollback rows that
-// reuse an image take no slot. The caller holds the project lock, so other
+// reuse an image take no slot. The caller holds the slot lock, so other
 // building or starting deploys are queued (a rollback from PrepareRollback
 // carries its image already): their images are kept too. Other slots'
 // deploys are never looked at.
 func (d *Deployer) prune(ctx context.Context, s slot, live store.Deploy) {
-	all, err := d.Store.ListSlotDeploys(s.p.ID, s.pv.ID)
+	all, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
 	if err != nil {
 		return
 	}
@@ -632,6 +661,9 @@ func (d *Deployer) Restore(ctx context.Context) error {
 		if err := d.Store.UpdateDeploy(x); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if err := d.resumeDeletes(ctx); err != nil {
+		errs = append(errs, err)
 	}
 	// Superseded and failed deploys whose stop never ran (a crash during the
 	// drain delay, a failed stop). Stop tolerates containers already gone.
@@ -715,7 +747,7 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 	}
 	// The live version is routed even if not healthy yet: it may be slow to
 	// warm, and a running live container must never be left unrouted.
-	if err := d.Runner.WaitHealthy(ctx, c.Addr, healthTimeout); err != nil {
+	if err := d.Runner.WaitHealthy(ctx, c.Addr, x.Config.HealthPath, healthTimeout); err != nil {
 		slog.Warn("restored deploy not healthy, routing anyway", "deploy", x.ID, "err", redact(err.Error(), vals))
 	}
 	for _, h := range d.hosts(s, x) {
