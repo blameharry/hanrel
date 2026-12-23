@@ -100,23 +100,23 @@ export function Status({ status }: { status: DeployStatus }) {
   return <span className={`status ${status}`}><i aria-hidden="true" />{words[status]}</span>
 }
 
-let ticks = new Set<() => void>()
+const ticks = new Set<() => void>()
 let clock = 0
 let now = Date.now()
-/** One shared clock for every ticking label. */
+// These keep one identity: React subscribes again whenever the function
+// changes, and subscribing sets the time, which renders again.
+function tick(f: () => void) {
+  ticks.add(f)
+  if (ticks.size === 1) {
+    now = Date.now()
+    clock = window.setInterval(() => { now = Date.now(); ticks.forEach((t) => t()) }, 200)
+  }
+  return () => { ticks.delete(f); if (!ticks.size) clearInterval(clock) }
+}
+const still = () => () => {}
+/** One shared clock for every ticking label. 0 while not active. */
 export function useNow(active: boolean) {
-  return useSyncExternalStore(
-    (f) => {
-      if (!active) return () => {}
-      ticks.add(f)
-      if (ticks.size === 1) {
-        now = Date.now()
-        clock = window.setInterval(() => { now = Date.now(); ticks.forEach((t) => t()) }, 200)
-      }
-      return () => { ticks.delete(f); if (!ticks.size) clearInterval(clock) }
-    },
-    () => (active ? now : 0),
-  )
+  return useSyncExternalStore(active ? tick : still, () => (active ? now : 0))
 }
 
 export const Ago = ({ at }: { at: string }) => <time dateTime={at} title={when(at)}>{ago(at)}</time>
@@ -219,8 +219,9 @@ export function toast(text: string, bad = false) {
   publish([...notes.slice(-2), { id, text, bad }])
   setTimeout(() => publish(notes.filter((n) => n.id !== id)), bad ? 9000 : 5000)
 }
+const onNotes = (f: () => void) => { listeners.add(f); return () => listeners.delete(f) }
 export function Toasts() {
-  const list = useSyncExternalStore((f) => { listeners.add(f); return () => listeners.delete(f) }, () => notes)
+  const list = useSyncExternalStore(onNotes, () => notes)
   return (
     <div className="toasts" role="status" aria-live="polite">
       {list.map((n) => (
