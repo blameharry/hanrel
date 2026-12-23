@@ -4,6 +4,7 @@
 package ghsync
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +24,8 @@ import (
 const (
 	queueSize    = 256
 	reportWithin = 30 * time.Second // GitHub writes for a build cancelled by shutdown
+	maxRetries   = 5                // of a webhook event GitHub's API failed, 30 s to 8 min apart
+	firstRetry   = 30 * time.Second
 )
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -44,7 +47,7 @@ type Controller struct {
 	IdleStop      time.Duration // previews with no push for this long are stopped; 0 means 7 days
 
 	initOnce sync.Once
-	queue    chan github.Event
+	queue    chan item
 	slots    chan struct{}
 
 	mu      sync.Mutex
@@ -52,6 +55,7 @@ type Controller struct {
 	locks   map[string]chan struct{} // one per slot key, never freed
 	pending map[string]*job          // the queued, not yet started job of a slot key
 
+	evMu      sync.Mutex // one event or Reassign at a time; taken before forkMu
 	commentMu sync.Mutex
 	limitMu   sync.Mutex                           // MaxLive enforcement
 	forkMu    sync.Mutex                           // fork preview approval state, see Approve
@@ -59,6 +63,15 @@ type Controller struct {
 	stopped   bool                                 // Start's loop ended: no build starts, under mu
 	wg        sync.WaitGroup                       // builds; Add only under mu while !stopped
 	after     func(time.Duration) <-chan time.Time // Poll's waits; time.After when nil (tests set a fake clock)
+	retryIn   time.Duration                        // first webhook retry; firstRetry when 0 (tests shorten it)
+}
+
+// item is an event on its way to Start's loop. done (buffered), if set, gets
+// Handle's error: the sender retries. Otherwise the loop does, counting tries.
+type item struct {
+	ev    github.Event
+	tries int
+	done  chan error
 }
 
 // job is one prepared deploy waiting for its slot (and a build slot, for
@@ -76,7 +89,7 @@ type job struct {
 
 func (c *Controller) init() {
 	c.initOnce.Do(func() {
-		c.queue = make(chan github.Event, queueSize)
+		c.queue = make(chan item, queueSize)
 		n := c.MaxBuilds
 		if n <= 0 {
 			n = 2
@@ -88,10 +101,12 @@ func (c *Controller) init() {
 }
 
 // Enqueue queues ev for Start's loop; false when the queue (256) is full.
-func (c *Controller) Enqueue(ev github.Event) bool {
+func (c *Controller) Enqueue(ev github.Event) bool { return c.enqueue(item{ev: ev}) }
+
+func (c *Controller) enqueue(it item) bool {
 	c.init()
 	select {
-	case c.queue <- ev:
+	case c.queue <- it:
 		return true
 	default:
 		return false
@@ -131,17 +146,53 @@ func (c *Controller) loop(ctx context.Context) {
 			return
 		case <-idle.C:
 			c.stopIdle(ctx)
-		case ev := <-c.queue:
-			if err := c.Handle(ctx, ev); err != nil {
-				slog.Warn("github event", "kind", ev.Kind, "delivery", ev.Delivery, "repo", ev.Repo, "err", err)
-			}
+		case it := <-c.queue:
+			c.process(ctx, it)
 		}
 	}
+}
+
+// process handles it. A webhook event that failed for a reason that passes is
+// queued again later: GitHub never redelivers on its own, and a reconcile
+// cannot see a PR that opened and closed between two listings. Events can so
+// be handled late or out of order; Handle checks each against GitHub.
+// ponytail: pending retries are in memory and lost when hanrel stops; the
+// startup reconcile finds most of them again.
+func (c *Controller) process(ctx context.Context, it item) {
+	ev := it.ev
+	err := c.Handle(ctx, ev)
+	if err != nil {
+		slog.Warn("github event", "kind", ev.Kind, "delivery", ev.Delivery, "repo", ev.Repo, "try", it.tries+1, "err", err)
+	}
+	if it.done != nil {
+		it.done <- err
+		return
+	}
+	if !passing(err) || it.tries >= maxRetries {
+		return
+	}
+	wait := max(cmp.Or(c.retryIn, firstRetry)<<it.tries, github.RetryAfter(err))
+	it.tries++
+	time.AfterFunc(wait, func() {
+		if ctx.Err() == nil && !c.enqueue(it) {
+			slog.Warn("github event dropped: queue full on retry", "kind", ev.Kind, "delivery", ev.Delivery, "repo", ev.Repo)
+		}
+	})
+}
+
+// passing reports whether err may go away by itself: GitHub down, slow or
+// rate limiting, or hanrel stopping. A refusal (403, 404, a name with no
+// preview label) is not.
+func passing(err error) bool {
+	return errors.Is(err, github.ErrTemporary) || errors.Is(err, github.ErrRateLimited) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, errStopped)
 }
 
 // Handle acts on one event. Builds it starts run in the background under ctx.
 func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 	c.init()
+	c.evMu.Lock()
+	defer c.evMu.Unlock()
 	if !ev.RepoScoped() {
 		// Installation events act only on an installation bound to a team.
 		team, err := c.Store.InstallationTeam(ev.InstallationID)
@@ -339,6 +390,16 @@ func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Even
 	gh, err := c.client()
 	if err != nil {
 		return err
+	}
+	// A late or replayed event must not mark a closed PR open again: its
+	// branch preview would then outlive the branch's other PRs.
+	pull, err := gh.Pull(ctx, repoOf(p), ev.PR)
+	if err != nil && !errors.Is(err, github.ErrNotFound) {
+		return err
+	}
+	if err == nil && pull.State != "open" {
+		slog.Info("github PR open skipped: the pull request is closed", "project", p.Name, "pr", ev.PR)
+		return nil
 	}
 	label, err := deploy.PreviewLabel(p.Name, ev.HeadRef)
 	if err != nil {

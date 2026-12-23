@@ -146,8 +146,10 @@ func newSecret() string {
 
 // CreateSession starts a session for a user under a new random id and
 // returns the id, of which only the hash is stored. replaces, the session the
-// browser presented (or ""), ends in the same transaction.
-func (s *Store) CreateSession(userID, replaces string) (string, error) {
+// browser presented (or ""), ends in the same transaction. passwordHash is
+// the one the user had when the login was verified: if the password changed
+// since, the login is void and the answer ErrNotFound.
+func (s *Store) CreateSession(userID, passwordHash, replaces string) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
@@ -157,7 +159,8 @@ func (s *Store) CreateSession(userID, replaces string) (string, error) {
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE hash = ? OR seen_at <= ? OR created_at <= ?`, hashToken(replaces), t.Add(-SessionIdle).UnixNano(), t.Add(-SessionMax).UnixNano()); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(`INSERT INTO sessions (hash, user_id, created_at, seen_at) VALUES (?, ?, ?, ?)`, hashToken(plain), userID, t.UnixNano(), t.UnixNano()); err != nil {
+	if err := mustAffect(tx.Exec(`INSERT INTO sessions (hash, user_id, created_at, seen_at) SELECT ?, id, ?, ? FROM users WHERE id = ? AND password_hash = ?`,
+		hashToken(plain), t.UnixNano(), t.UnixNano(), userID, passwordHash)); err != nil {
 		return "", fmt.Errorf("create session: %w", err)
 	}
 	return plain, tx.Commit()
@@ -207,19 +210,62 @@ func (s *Store) EndOtherSessions(userID, keep string) error {
 	return err
 }
 
-// SetPassword replaces a user's password hash and ends every session of the
-// user but keep, in one transaction.
-func (s *Store) SetPassword(userID, passwordHash, keep string) error {
+// SetPassword replaces the actor's password hash, ends every other session of
+// theirs and cancels a pending reset link, in one transaction.
+func (s *Store) SetPassword(a Actor, passwordHash string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
-	if err := mustAffect(tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, userID)); err != nil {
+	if err := a.check(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND hash != ?`, userID, hashToken(keep)); err != nil {
+	if err := mustAffect(tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, a.UserID)); err != nil {
 		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND hash != ?`, a.UserID, hashToken(a.Session)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM resets WHERE user_id = ?`, a.UserID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CreateTokenAs is CreateToken for an actor who must still be allowed to.
+func (s *Store) CreateTokenAs(a Actor, t Token) (plaintext string, saved Token, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", Token{}, err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if err := a.check(tx); err != nil {
+		return "", Token{}, err
+	}
+	if plaintext, saved, err = createToken(tx, t); err != nil {
+		return "", Token{}, err
+	}
+	return plaintext, saved, tx.Commit()
+}
+
+// RevokeUserToken is RevokeToken limited to the tokens a user made.
+func (s *Store) RevokeUserToken(teamID, projectID, userID, id string) error {
+	return mustAffect(s.db.Exec(`UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? AND team_id = ? AND user_id = ? AND (? = '' OR project_id = ?)`,
+		now(), id, teamID, userID, projectID, projectID))
+}
+
+// AuditAll appends entries together: all or none.
+func (s *Store) AuditAll(es []AuditEntry) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	for _, e := range es {
+		if err := audit(tx, e); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

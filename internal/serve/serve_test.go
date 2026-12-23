@@ -176,6 +176,20 @@ func TestPollFlagMinimum(t *testing.T) {
 	}
 }
 
+// The store stays open unless everything that writes to it has finished.
+func TestFinished(t *testing.T) {
+	closed, open := make(chan struct{}), make(chan struct{})
+	close(closed)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	if !finished(ctx, closed, closed) {
+		t.Error("everything had finished")
+	}
+	if finished(ctx, closed, open) {
+		t.Error("one was still running")
+	}
+}
+
 // The preview domain defaults to the base domain, must be a domain name and
 // may not take the API's host.
 func TestPreviewDomainFlag(t *testing.T) {

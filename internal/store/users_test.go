@@ -74,3 +74,38 @@ INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES ('default', 't
 		require(t, s.Close() == nil, "close")
 	}
 }
+
+// The write checks its actor in its own transaction.
+func TestActor(t *testing.T) {
+	s, _ := open(t)
+	u, err := s.CreateOwner("a@example.test", "A", "h")
+	require(t, err == nil, "owner: %v", err)
+	sess, err := s.CreateSession(u.ID, "h", "")
+	require(t, err == nil, "session: %v", err)
+	_, tok, err := s.CreateToken(Token{TeamID: DefaultTeam, Actions: []string{AdminAction}})
+	require(t, err == nil, "token: %v", err)
+	owner := Actor{Session: sess, UserID: u.ID, TeamID: DefaultTeam, Role: RoleOwner}
+	admin := Actor{TokenID: tok.ID, TeamID: DefaultTeam, Role: RoleOwner}
+	require(t, owner.check(s.db) == nil && admin.check(s.db) == nil, "valid actors refused")
+	for name, a := range map[string]Actor{
+		"nobody":          {},
+		"no session":      {Session: "x", UserID: u.ID},
+		"other user":      {Session: sess, UserID: "u_x"},
+		"other team":      {Session: sess, UserID: u.ID, TeamID: "tm_x", Role: RoleMember},
+		"user as a token": {TokenID: tok.ID, UserID: u.ID},
+	} {
+		require(t, errors.Is(a.check(s.db), ErrActor), "%s passed", name)
+	}
+	_, err = s.db.Exec(`UPDATE memberships SET role = 'member'`)
+	require(t, err == nil, "demote: %v", err)
+	require(t, errors.Is(owner.check(s.db), ErrActor), "a demoted owner passed")
+	owner.Role = RoleMember
+	require(t, owner.check(s.db) == nil, "a member refused")
+	_, _, err = s.CreateTokenAs(owner, Token{TeamID: DefaultTeam, UserID: u.ID})
+	require(t, err == nil, "token as a member: %v", err)
+	require(t, s.RevokeToken(DefaultTeam, "", tok.ID) == nil && errors.Is(admin.check(s.db), ErrActor), "a revoked token passed")
+	require(t, s.EndSession(sess) == nil, "end")
+	require(t, errors.Is(s.SetPassword(owner, "h2"), ErrActor), "a signed out session set a password")
+	_, _, err = s.CreateTokenAs(owner, Token{TeamID: DefaultTeam, UserID: u.ID})
+	require(t, errors.Is(err, ErrActor), "a signed out session made a token: %v", err)
+}

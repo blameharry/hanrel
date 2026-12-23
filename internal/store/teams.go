@@ -36,25 +36,40 @@ type Invite struct {
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
-// CreateTeamWithOwner creates a team owned by a user.
-func (s *Store) CreateTeamWithOwner(name, userID string) (Membership, error) {
+// as runs change in one transaction, after checking there that a may still
+// make it.
+func (s *Store) as(a Actor, change func(*sql.Tx) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return Membership{}, err
+		return err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
-	id := newID("tm_")
-	if _, err := tx.Exec(`INSERT INTO teams (id, name, created_at) VALUES (?, ?, ?)`, id, name, now()); err != nil {
-		return Membership{}, err
+	if err := a.check(tx); err != nil {
+		return err
 	}
-	if err := addMember(tx, userID, id, RoleOwner); err != nil {
-		return Membership{}, err
+	if err := change(tx); err != nil {
+		return err
 	}
-	return Membership{TeamID: id, TeamName: name, Role: RoleOwner}, tx.Commit()
+	return tx.Commit()
 }
 
-func (s *Store) RenameTeam(teamID, name string) error {
-	return mustAffect(s.db.Exec(`UPDATE teams SET name = ? WHERE id = ?`, name, teamID))
+// CreateTeamWithOwner creates a team owned by the actor.
+func (s *Store) CreateTeamWithOwner(a Actor, name string) (Membership, error) {
+	id := newID("tm_")
+	err := s.as(a, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO teams (id, name, created_at) VALUES (?, ?, ?)`, id, name, now()); err != nil {
+			return err
+		}
+		return addMember(tx, a.UserID, id, RoleOwner)
+	})
+	return Membership{TeamID: id, TeamName: name, Role: RoleOwner}, err
+}
+
+// RenameTeam renames the actor's team.
+func (s *Store) RenameTeam(a Actor, name string) error {
+	return s.as(a, func(tx *sql.Tx) error {
+		return mustAffect(tx.Exec(`UPDATE teams SET name = ? WHERE id = ?`, name, a.TeamID))
+	})
 }
 
 // Members returns a team's members, first to join first.
@@ -77,22 +92,22 @@ func (s *Store) Members(teamID string) ([]Member, error) {
 	return out, rows.Err()
 }
 
-// SetRole changes a member's role. Someone who stops being an owner loses
+// SetRole changes the role of a member of the actor's team. Someone who stops being an owner loses
 // the invites they made: those could otherwise still make owners.
-func (s *Store) SetRole(teamID, userID, role string) error {
-	return s.changeMember(teamID, userID, func(tx *sql.Tx) error {
-		return mustAffect(tx.Exec(`UPDATE memberships SET role = ? WHERE team_id = ? AND user_id = ?`, role, teamID, userID))
+func (s *Store) SetRole(a Actor, userID, role string) error {
+	return s.changeMember(a, userID, func(tx *sql.Tx) error {
+		return mustAffect(tx.Exec(`UPDATE memberships SET role = ? WHERE team_id = ? AND user_id = ?`, role, a.TeamID, userID))
 	})
 }
 
-// RemoveMember takes a user out of a team and revokes the tokens they made
+// RemoveMember takes a user out of the actor's team and revokes the tokens they made
 // there, so none comes back if they rejoin.
-func (s *Store) RemoveMember(teamID, userID string) error {
-	return s.changeMember(teamID, userID, func(tx *sql.Tx) error {
-		if err := mustAffect(tx.Exec(`DELETE FROM memberships WHERE team_id = ? AND user_id = ?`, teamID, userID)); err != nil {
+func (s *Store) RemoveMember(a Actor, userID string) error {
+	return s.changeMember(a, userID, func(tx *sql.Tx) error {
+		if err := mustAffect(tx.Exec(`DELETE FROM memberships WHERE team_id = ? AND user_id = ?`, a.TeamID, userID)); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE team_id = ? AND user_id = ?`, now(), teamID, userID)
+		_, err := tx.Exec(`UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE team_id = ? AND user_id = ?`, now(), a.TeamID, userID)
 		return err
 	})
 }
@@ -100,55 +115,46 @@ func (s *Store) RemoveMember(teamID, userID string) error {
 // changeMember runs change and undoes it if it leaves the team without an
 // owner. The transaction holds the write lock from its start, so two owners
 // removing each other cannot both succeed.
-func (s *Store) changeMember(teamID, userID string, change func(*sql.Tx) error) error {
-	tx, err := s.db.Begin()
-	if err != nil {
+func (s *Store) changeMember(a Actor, userID string, change func(*sql.Tx) error) error {
+	return s.as(a, func(tx *sql.Tx) error {
+		if err := change(tx); err != nil {
+			return err
+		}
+		var owners int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM memberships WHERE team_id = ? AND role = 'owner'`, a.TeamID).Scan(&owners); err != nil {
+			return err
+		}
+		if owners == 0 {
+			return ErrLastOwner
+		}
+		_, err := tx.Exec(`DELETE FROM invites WHERE team_id = ? AND created_by = ?
+AND NOT EXISTS (SELECT 1 FROM memberships WHERE team_id = ? AND user_id = ? AND role = 'owner')`, a.TeamID, userID, a.TeamID, userID)
 		return err
-	}
-	defer func() { _ = tx.Rollback() }() // no-op after Commit
-	if err := change(tx); err != nil {
-		return err
-	}
-	var owners int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM memberships WHERE team_id = ? AND role = 'owner'`, teamID).Scan(&owners); err != nil {
-		return err
-	}
-	if owners == 0 {
-		return ErrLastOwner
-	}
-	if _, err := tx.Exec(`DELETE FROM invites WHERE team_id = ? AND created_by = ?
-AND NOT EXISTS (SELECT 1 FROM memberships WHERE team_id = ? AND user_id = ? AND role = 'owner')`, teamID, userID, teamID, userID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
-// CreateInvite makes a one-time invite, replacing a pending one for the same
-// address, and returns the token of its link. Someone already in the team is
-// ErrExists.
-func (s *Store) CreateInvite(i Invite) (string, Invite, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", Invite{}, err
-	}
-	defer func() { _ = tx.Rollback() }() // no-op after Commit
-	var in bool
-	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.team_id = ? AND u.email = ?)`, i.TeamID, i.Email).Scan(&in); err != nil {
-		return "", Invite{}, err
-	}
-	if in {
-		return "", Invite{}, ErrExists
-	}
-	if _, err := tx.Exec(`DELETE FROM invites WHERE (team_id = ? AND email = ?) OR expires_at <= ?`, i.TeamID, i.Email, now()); err != nil {
-		return "", Invite{}, err
-	}
+// CreateInvite makes the actor's one-time invite to their team, replacing a
+// pending one for the same address, and returns the token of its link.
+// Someone already in the team is ErrExists.
+func (s *Store) CreateInvite(a Actor, email, role string) (string, Invite, error) {
 	plain := newSecret()
-	i.ID, i.ExpiresAt = newID("i_"), time.Now().Add(InviteTTL)
-	if _, err := tx.Exec(`INSERT INTO invites (id, hash, team_id, email, role, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		i.ID, hashToken(plain), i.TeamID, i.Email, i.Role, i.CreatedBy, now(), i.ExpiresAt.UnixNano()); err != nil {
-		return "", Invite{}, fmt.Errorf("create invite: %w", err)
-	}
-	return plain, i, tx.Commit()
+	i := Invite{ID: newID("i_"), TeamID: a.TeamID, Email: email, Role: role, CreatedBy: a.UserID, ExpiresAt: time.Now().Add(InviteTTL)}
+	err := s.as(a, func(tx *sql.Tx) error {
+		var in bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.team_id = ? AND u.email = ?)`, i.TeamID, i.Email).Scan(&in); err != nil {
+			return err
+		}
+		if in {
+			return ErrExists
+		}
+		if _, err := tx.Exec(`DELETE FROM invites WHERE (team_id = ? AND email = ?) OR expires_at <= ?`, i.TeamID, i.Email, now()); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO invites (id, hash, team_id, email, role, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			i.ID, hashToken(plain), i.TeamID, i.Email, i.Role, i.CreatedBy, now(), i.ExpiresAt.UnixNano())
+		return err
+	})
+	return plain, i, err
 }
 
 const inviteQuery = `SELECT i.id, i.team_id, t.name, i.email, i.role, i.created_by, i.expires_at FROM invites i JOIN teams t ON t.id = i.team_id `
@@ -184,16 +190,20 @@ func (s *Store) InviteByToken(plain string) (Invite, error) {
 	return scanInvite(s.db.QueryRow(inviteQuery+`WHERE i.hash = ? AND i.expires_at > ?`, hashToken(plain), now()))
 }
 
-func (s *Store) DeleteInvite(teamID, id string) error {
-	return mustAffect(s.db.Exec(`DELETE FROM invites WHERE id = ? AND team_id = ?`, id, teamID))
+// DeleteInvite cancels an invite to the actor's team.
+func (s *Store) DeleteInvite(a Actor, id string) error {
+	return s.as(a, func(tx *sql.Tx) error {
+		return mustAffect(tx.Exec(`DELETE FROM invites WHERE id = ? AND team_id = ?`, id, a.TeamID))
+	})
 }
 
 // AcceptInvite uses up the invite of a link and adds its address to the
 // team: as userID when given, whose email must be the invited one, otherwise
 // as a new user. ErrNotFound means the link is no longer good (or is for
-// someone else); ErrExists that the new user's address got an account
-// meanwhile, or the user is already in the team.
-func (s *Store) AcceptInvite(plain, userID, name, passwordHash string) (User, Invite, error) {
+// someone else); ErrExists that the new user's address already has an
+// account, or the user is already in the team. The join is audited, from ip,
+// in the same transaction, so a refused one leaves no entry.
+func (s *Store) AcceptInvite(plain, userID, name, passwordHash, ip string) (User, Invite, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return User{}, Invite{}, err
@@ -229,15 +239,21 @@ func (s *Store) AcceptInvite(plain, userID, name, passwordHash string) (User, In
 	if err := addMember(tx, u.ID, i.TeamID, i.Role); err != nil {
 		return User{}, Invite{}, err
 	}
+	if err := audit(tx, AuditEntry{TeamID: i.TeamID, Actor: u.ID, Action: "members:join", Target: i.Email + " role=" + i.Role + " invited_by=" + i.CreatedBy, IP: ip}); err != nil {
+		return User{}, Invite{}, err
+	}
 	return u, i, tx.Commit()
 }
 
 // CreateReset makes a user's one-time reset link, replacing an earlier one,
-// and returns its token.
-func (s *Store) CreateReset(userID string) (string, time.Time, error) {
+// and returns its token. a is a box owner or an admin token.
+func (s *Store) CreateReset(a Actor, userID string) (string, time.Time, error) {
 	plain, exp := newSecret(), time.Now().Add(ResetTTL)
-	_, err := s.db.Exec(`INSERT INTO resets (user_id, hash, expires_at) VALUES (?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET hash = excluded.hash, expires_at = excluded.expires_at`,
-		userID, hashToken(plain), exp.UnixNano())
+	err := s.as(a, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO resets (user_id, hash, expires_at) VALUES (?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET hash = excluded.hash, expires_at = excluded.expires_at`,
+			userID, hashToken(plain), exp.UnixNano())
+		return err
+	})
 	return plain, exp, err
 }
 
@@ -313,10 +329,4 @@ func (s *Store) DeleteEnv(projectID, environment, key string) error {
 		return err
 	}
 	return mustAffect(s.db.Exec(`DELETE FROM env WHERE project_id = ? AND environment = ? AND key = ?`, projectID, environment, key))
-}
-
-// RevokeUserToken is RevokeToken limited to the tokens a user made.
-func (s *Store) RevokeUserToken(teamID, projectID, userID, id string) error {
-	return mustAffect(s.db.Exec(`UPDATE tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ? AND team_id = ? AND user_id = ? AND (? = '' OR project_id = ?)`,
-		now(), id, teamID, userID, projectID, projectID))
 }

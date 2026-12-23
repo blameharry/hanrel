@@ -6,6 +6,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -65,6 +66,11 @@ type Server struct {
 	// answers 503 on the fork PR route.
 	ForkPull func(ctx context.Context, p store.Project, pr int) (github.Pull, error)
 
+	// Assign binds an installation to a team and tears down the previews of
+	// the projects that unlinks (ghsync.Controller.Reassign); nil answers 503
+	// on the assign route.
+	Assign func(ctx context.Context, id int64, team, account string) (prevTeam string, unlinked int64, err error)
+
 	ctx        context.Context
 	cancel     context.CancelFunc
 	d          *deploy.Deployer
@@ -77,6 +83,7 @@ type Server struct {
 	limits     ipLimiter
 	// Login attempts per client and per account.
 	loginIPs, loginAccounts ipLimiter
+	reauths                 ipLimiter // per user; apart from login, which anyone can use up
 	wg                      sync.WaitGroup
 	mu                      sync.Mutex // guards closed and every wg.Add, so none races wg.Wait
 	closed                  bool
@@ -188,9 +195,47 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.authMux.ServeHTTP(w, r)
 		return
 	}
-	if r, ok := s.authenticate(w, r); ok {
-		s.mux.ServeHTTP(w, r)
+	authed, ok := s.authenticate(w, r)
+	if !ok {
+		return
 	}
+	// Authorize again once the body is in: a request opened early and
+	// finished late gets the rights its caller has then, not had before.
+	had, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	if had {
+		if authed, ok = s.authenticate(w, r); !ok {
+			return
+		}
+	}
+	s.mux.ServeHTTP(w, authed)
+}
+
+// bodyTimeout is how long a client may take to send a request body.
+var bodyTimeout = 30 * time.Second
+
+// readBody reads the whole body (ServeHTTP capped it) into memory, so no
+// handler ever waits for the client. It reports whether there was one, and
+// writes the error response and returns ok false on failure.
+func readBody(w http.ResponseWriter, r *http.Request) (had, ok bool) {
+	// httptest's recorder cannot set deadlines; a real connection can. The
+	// deadline is lifted again: it would cut off a log stream's connection.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyTimeout))
+	b, err := io.ReadAll(r.Body)
+	_ = rc.SetReadDeadline(time.Time{})
+	if _, big := errors.AsType[*http.MaxBytesError](err); big {
+		writeErr(w, http.StatusRequestEntityTooLarge, "request body over 1 MiB")
+		return false, false
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "could not read the request body")
+		return false, false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(b))
+	return len(b) > 0, true
 }
 
 // remoteIP is the TCP peer address. Forwarding headers are never trusted.
