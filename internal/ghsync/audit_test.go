@@ -189,6 +189,33 @@ func TestPushSurvivesAFailedAudit(t *testing.T) {
 	}
 }
 
+// An uninstalled App unlinks its projects only with the entries that say so, so
+// that the event tried again still finds what it has to record.
+func TestUninstallKeepsItsEntries(t *testing.T) {
+	f := setup(t)
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	gone := github.Event{Kind: github.EventInstallGone, InstallationID: 7, Sender: "ada"}
+	again := f.noAudit(t, `NEW.action = 'github:unlink'`) // the last of them
+	err := f.c.Handle(context.Background(), gone)
+	p, perr := f.c.Store.ProjectByID(f.p.ID)
+	if !passing(err) || perr != nil || p.GitHubRepoID == 0 || f.preview(t, "feat").State != "active" {
+		t.Fatalf("%v; linked to %d, preview %s", err, p.GitHubRepoID, f.preview(t, "feat").State)
+	}
+	again()
+	es := f.entries(t, func() {
+		if err := f.c.Handle(context.Background(), gone); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if p, err = f.c.Store.ProjectByID(f.p.ID); err != nil || p.GitHubRepoID != 0 || f.preview(t, "feat").State != "closed" {
+		t.Fatalf("%v; linked to %d, preview %s", err, p.GitHubRepoID, f.preview(t, "feat").State)
+	}
+	if len(es) != 2 || es[0].Action != "previews:teardown" || es[1].Action != "github:unlink" || es[0].Actor != "github:ada" || es[0].IP != "github" {
+		t.Fatalf("%+v", es)
+	}
+}
+
 // Both ways an event arrives keep it: a webhook waits and tries again, polling
 // does not record the new head.
 func TestFailedAuditIsRetried(t *testing.T) {
