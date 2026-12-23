@@ -22,6 +22,37 @@ export function duration(ms: number) {
   return `${m}m ${Math.round(s - m * 60)}s`
 }
 
+const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`
+/** A setting in seconds, as people say it: 3600 is "1 hour". */
+export const seconds = (s: number) => (s % 3600 === 0 ? plural(s / 3600, 'hour') : s % 60 === 0 ? plural(s / 60, 'minute') : plural(s, 'second'))
+export const megabytes = (mb: number) => (mb % 1024 === 0 ? `${mb / 1024} GB` : `${mb} MB`)
+
+const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+/** The common cron schedules in words. null for the rest: better the expression than wrong words. */
+export function scheduleWords(expr: string): string | null {
+  const [min = '', hour = '', dom = '', month = '', dow = '', more] = expr.trim().split(/\s+/)
+  const n = (s: string, max: number) => (/^\d{1,2}$/.test(s) && Number(s) <= max ? Number(s) : null)
+  const every = (s: string, size: number) => { const k = s === '*' ? 1 : /^\*\/\d{1,2}$/.test(s) ? Number(s.slice(2)) : 0; return k && size % k === 0 ? k : null }
+  if (more !== undefined || month !== '*') return null
+  const m = n(min, 59)
+  const h = n(hour, 23)
+  const anyDay = dom === '*' && dow === '*'
+  if (hour === '*' && anyDay && every(min, 60)) return every(min, 60) === 1 ? 'Every minute' : `Every ${every(min, 60)} minutes`
+  if (m === null) return null
+  if (anyDay && every(hour, 24)) {
+    const k = every(hour, 24)!
+    return `Every ${k === 1 ? 'hour' : `${k} hours`}${m ? `, at ${m} past` : ''}`
+  }
+  if (h === null) return null
+  const at = `at ${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')} UTC`
+  if (anyDay) return `Every day ${at}`
+  if (dom === '*') return dow === '1-5' ? `Monday to Friday ${at}` : n(dow, 7) !== null ? `Every ${weekdays[Number(dow)]} ${at}` : null
+  const d = n(dom, 31)
+  if (dow !== '*' || !d) return null
+  const end = d > 10 && d < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][d % 10] ?? 'th'
+  return `The ${d}${end} of each month ${at}`
+}
+
 export const shortSha = (sha: string) => sha.slice(0, 7)
 
 export const running = (d: Deploy) => d.status === 'building' || d.status === 'starting'

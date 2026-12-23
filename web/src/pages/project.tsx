@@ -1,10 +1,10 @@
 import { useState, type ReactNode } from 'react'
 import { Link, useLocation } from 'wouter'
 import { call, enc } from '../api.ts'
-import { commitUrl, running, shortSha, spans } from '../format.ts'
+import { commitUrl, running, scheduleWords, shortSha, spans, when } from '../format.ts'
 import { useAction, useDeploys, useOnChange, useOverview, useProject } from '../queries.ts'
 import type { Deploy, Overview, Service } from '../types.ts'
-import { Ago, Button, Empty, External, Loaded, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
+import { Ago, Button, Confirm, Empty, External, Loaded, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
 import { PreviewsTab } from './previews.tsx'
 import { ProjectSettings } from './projectSettings.tsx'
 import { kinds, NewService, ServicePage } from './service.tsx'
@@ -52,12 +52,15 @@ export function DeployButton({ project, service, main }: { project: Overview; se
   return <Button kind={main ? 'main' : 'plain'} busy={deploy.isPending} onClick={() => deploy.mutate()} aria-label={`Deploy ${service.name}`}>Deploy</Button>
 }
 
+const names = (list: string[]) => new Intl.ListFormat('en').format(list)
+
 /**
  * What a push to the production branch does: applies hanrel.yaml, if the repo
  * has one, and deploys every service.
  */
 function ReleaseButton({ project }: { project: Overview }) {
   const [, go] = useLocation()
+  const [asking, setAsking] = useState(false)
   const release = useAction(() => call<{ deploys: Deploy[]; left: string[] }>('POST', `/projects/${enc(project.name)}/releases`, {}), {
     refresh: ['overview', 'deploys'],
     done: ({ deploys: ds, left }) => {
@@ -65,9 +68,20 @@ function ReleaseButton({ project }: { project: Overview }) {
       const words = failed === ds.length ? 'Nothing was deployed. The newest deploy says why.' : `Deploying ${ds.length - failed} ${ds.length - failed === 1 ? 'service' : 'services'}${failed ? `, ${failed} could not start` : ''}.`
       return left.length ? `${words} hanrel.yaml no longer has ${left.join(', ')}: still running, and yours to change or delete.` : words
     },
-    onDone: ({ deploys: ds }) => { if (ds.length === 1) go(`/projects/${project.name}/deploys/${ds[0]!.id}`) },
+    onDone: ({ deploys: ds }) => { setAsking(false); if (ds.length === 1) go(`/projects/${project.name}/deploys/${ds[0]!.id}`) },
   })
-  return <Button kind="main" busy={release.isPending} onClick={() => release.mutate()}>Deploy {project.branch}</Button>
+  const all = project.services
+  // Two copies must never write one disk, so these stop before they start.
+  const down = all.filter((s) => s.live && s.config.diskPath && s.type !== 'cron').map((s) => s.name)
+  return (
+    <>
+      <Button kind="main" onClick={() => setAsking(true)}>Deploy {project.branch}</Button>
+      {asking && <Confirm title={`Deploy ${project.branch}?`} action={all.length === 1 ? 'Deploy' : `Deploy ${all.length} Services`} kind="main" busy={release.isPending} onClose={() => setAsking(false)} onConfirm={() => release.mutate()}>
+        <p>This deploys the newest commit of <strong translate="no">{project.branch}</strong> to {all.length === 1 ? 'your service' : `all ${all.length} services`}: <span translate="no">{names(all.map((s) => s.name))}</span>. If the repo has a <code>hanrel.yaml</code>, it is applied first.</p>
+        {down.length > 0 && <p><strong translate="no">{names(down)}</strong> {down.length === 1 ? 'has a disk and is' : 'have a disk and are'} down for a few seconds. {down.length < all.length && 'The rest stay up.'}</p>}
+      </Confirm>}
+    </>
+  )
 }
 
 function OverviewTab({ project }: { project: Overview }) {
@@ -82,6 +96,12 @@ function OverviewTab({ project }: { project: Overview }) {
       <Deploys project={project} />
     </>
   )
+}
+
+/** What fires is the schedule of the live deploy, not one saved since. */
+function CronLine({ service: s }: { service: Service }) {
+  const schedule = s.live?.config.schedule || s.config.schedule
+  return <p className="muted">{scheduleWords(schedule) ?? 'On its schedule, in UTC'} <code>{schedule}</code>{s.nextRun ? <>. Next run {when(s.nextRun)} your time</> : ', once it is deployed'}</p>
 }
 
 function ServiceRow({ project, service: s, many, extra }: { project: Overview; service: Service; many?: boolean; extra?: ReactNode }) {
@@ -100,7 +120,7 @@ function ServiceRow({ project, service: s, many, extra }: { project: Overview; s
         </div>
         {host ? (d ? <p className="address"><External href={s.url}>{host}</External></p> : <p className="address muted">{host}</p>)
           : s.type === 'private' ? <p className="muted">Other services reach it at <code translate="no">http://{s.name}:{s.config.port}</code></p>
-          : s.type === 'cron' ? <p className="muted">{s.nextRun ? <>Next run <Ago at={s.nextRun} />, on <code>{s.live!.config.schedule}</code> UTC</> : <>Runs at <code>{s.config.schedule}</code> UTC, once it is deployed</>}</p>
+          : s.type === 'cron' ? <CronLine service={s} />
           : <p className="muted">No address</p>}
         {d && <p className="muted">{d.ref}{d.commit && <> at {commit ? <External href={commit}><code>{shortSha(d.commit)}</code></External> : <code>{shortSha(d.commit)}</code>}</>}, went live <Ago at={d.finishedAt ?? d.createdAt} /></p>}
         {s.latest && s.latest.id !== d?.id && s.latest.status === 'failed' && <p className="note bad">The newest deploy failed. {d ? 'This one stays.' : ''}</p>}
