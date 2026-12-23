@@ -1,3 +1,5 @@
+import { reached } from './reach.ts'
+
 export class ApiError extends Error {
   constructor(public status: number, message: string, public code = '') {
     super(message)
@@ -39,15 +41,19 @@ export async function request(method: string, path: string, { body, signal }: Op
     r = await fetch('/api' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal, credentials: 'same-origin' })
   } catch (e) {
     if (signal?.aborted) throw e
+    reached(false)
     throw new ApiError(0, 'Cannot reach hanrel. Check your connection and try again.')
   }
+  // A proxy in front answers these when hanrel itself does not.
+  reached(![502, 503, 504].includes(r.status) || !!r.headers.get('Content-Type')?.includes('json'))
   if (r.ok) return r
   const err = await r.json().catch(() => ({})) as { error?: string; code?: string }
-  // Sign in routes answer 401 for a wrong password; anywhere else it means the
-  // session is gone, or that a re-auth just moved it to a new id: try once more.
-  if (r.status === 401 && !path.startsWith('/auth/')) {
+  // code "session" means there is no session, not a wrong password. A re-auth
+  // may just have moved it to a new id: try once more.
+  if (err.code === 'session') {
     if (tries.auth) return request(method, path, { body, signal }, { ...tries, auth: false })
     hooks.signedOut()
+    throw new ApiError(401, 'You are signed out.', err.code)
   }
   if (err.code === 'reauth' && tries.reauth) {
     if (!await askReauth()) throw new Cancelled()
@@ -68,8 +74,9 @@ export async function call<T = void>(method: string, path: string, body?: unknow
 export const get = <T>(path: string) => ({ signal }: { signal: AbortSignal }) => call<T>('GET', path, undefined, signal)
 
 /** Reads a server-sent event stream, handing over lines in batches. */
-export async function readLines(path: string, signal: AbortSignal, onLines: (lines: string[]) => void) {
+export async function readLines(path: string, signal: AbortSignal, onLines: (lines: string[]) => void, onOpen = () => {}) {
   const r = await request('GET', path, { signal })
+  onOpen()
   const reader = r.body!.pipeThrough(new TextDecoderStream()).getReader()
   let rest = ''
   for (;;) {
@@ -77,7 +84,10 @@ export async function readLines(path: string, signal: AbortSignal, onLines: (lin
     if (done) return
     const events = (rest + value).split('\n\n')
     rest = events.pop() ?? ''
-    if (events.length) onLines(events.map(eventText))
+    const failed = events.findIndex((e) => e.startsWith('event: error'))
+    const lines = failed < 0 ? events : events.slice(0, failed)
+    if (lines.length) onLines(lines.map(eventText))
+    if (failed >= 0) throw new ApiError(0, sentence(eventText(events[failed]!)))
   }
 }
 

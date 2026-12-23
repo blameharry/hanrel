@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { call, enc } from '../api.ts'
+import { ApiError, call, enc } from '../api.ts'
 import { parseEnv } from '../format.ts'
 import { problem, useAction, useEnv } from '../queries.ts'
 import type { Environment, Overview } from '../types.ts'
@@ -21,17 +21,19 @@ export function VariablesTab({ project }: { project: Overview }) {
         const keys = [...new Set(list.map((v) => v.key))]
         if (!keys.length) return <p>No variables yet. Add a database URL, an API key, anything your app reads from its environment.</p>
         return (
-          <div className="scroll"><table>
-            <thead><tr><th scope="col">Name</th>{environments.map((e) => <th key={e} scope="col">{label[e]}</th>)}</tr></thead>
-            <tbody>{keys.map((k) => (
-              <tr key={k}>
-                <th scope="row" className="mono" translate="no" style={{ color: 'var(--ink)' }}>{k}</th>
-                {environments.map((e) => <td key={e}>{list.some((v) => v.key === k && v.environment === e)
-                  ? <Value project={project.name} name={k} env={e} edit={() => setAdding({ key: k, env: e })} />
-                  : <Button kind="quiet" onClick={() => setAdding({ key: k, env: e })} aria-label={`Set ${k} for ${label[e]}`}>Not set</Button>}</td>)}
-              </tr>
-            ))}</tbody>
-          </table></div>
+          <ul className="ledger vars">{keys.map((k) => (
+            <li key={k}>
+              <h3 className="mono" translate="no">{k}</h3>
+              {environments.map((e) => (
+                <div key={e} className="var">
+                  <span className="muted">{label[e]}</span>
+                  {list.some((v) => v.key === k && v.environment === e)
+                    ? <Value project={project.name} name={k} env={e} edit={() => setAdding({ key: k, env: e })} />
+                    : <Button kind="quiet" onClick={() => setAdding({ key: k, env: e })} aria-label={`Set ${k} for ${label[e]}`}>Set</Button>}
+                </div>
+              ))}
+            </li>
+          ))}</ul>
         )
       }}</Loaded>
       <Dialog title={adding?.key ? `Set ${adding.key}` : 'Add variables'} open={!!adding} onClose={() => setAdding(null)}>
@@ -64,26 +66,37 @@ function Editor({ project, start, close }: { project: string; start: { key: stri
   const [key, setKey] = useState(start.key)
   const [value, setValue] = useState('')
   const [envs, setEnvs] = useState<Environment[]>([start.env])
-  const pasted = start.key ? [] : parseEnv(key)
-  const many = pasted.length > 0
+  const paste = !start.key && /[=\n]/.test(key)
+  const { pairs, bad } = parseEnv(paste ? key : '')
+  const count = (n: number) => `${n} ${n === 1 ? 'variable' : 'variables'}`
   const save = useAction(async () => {
-    const pairs = many ? pasted : [{ key: key.trim(), value }]
-    for (const e of envs) for (const p of pairs) await call('PUT', path(project, p.key, e), { value: p.value })
-    return pairs.length
-  }, { inline: true, refresh: ['env'], done: (n) => (n === 1 ? 'Variable saved.' : `${n} variables saved.`), onDone: close })
+    const list = envs.flatMap((e) => (paste ? pairs : [{ key: key.trim(), value }]).map((p) => ({ ...p, e })))
+    let saved = 0
+    for (const p of list) {
+      try {
+        await call('PUT', path(project, p.key, p.e), { value: p.value })
+      } catch (e) {
+        if (e instanceof ApiError && list.length > 1) throw new ApiError(e.status, `Saved ${saved} of ${list.length}, then ${p.key} for ${label[p.e]} failed: ${e.message} Saving again is safe.`)
+        throw e
+      }
+      saved++
+    }
+    return paste ? pairs.length : 1
+  }, { inline: true, refresh: ['env'], done: (n) => `Saved ${count(n)}.`, onDone: close })
+  const lines = `Line${bad.length === 1 ? '' : 's'} ${bad.slice(0, 5).join(', ')}${bad.length > 5 ? ` and ${bad.length - 5} more` : ''}`
   return (
     <form onSubmit={(e) => { e.preventDefault(); save.mutate() }}>
-      <Problem>{problem(save.error)}</Problem>
+      <Problem>{bad.length > 0 ? `${lines} cannot be read as NAME=value, so nothing will be saved. If a value spans several lines, put it in quotes.` : problem(save.error)}</Problem>
       {!start.key && <div className="field">
         <label htmlFor="env-key">Name</label>
-        <textarea id="env-key" name="key" rows={many ? Math.min(pasted.length + 1, 10) : 1} autoComplete="off" spellCheck={false} required autoFocus placeholder="DATABASE_URL" value={key} onChange={(e) => setKey(e.target.value)} aria-describedby="env-key-note" />
-        <p className="note" id="env-key-note" role="status">{many ? `${pasted.length} ${pasted.length === 1 ? 'variable' : 'variables'} found: ${pasted.map((p) => p.key).join(', ')}` : 'Or paste a whole .env file here.'}</p>
+        <textarea id="env-key" name="key" rows={paste ? Math.min(key.split('\n').length + 1, 10) : 1} autoComplete="off" spellCheck={false} required autoFocus placeholder="DATABASE_URL" value={key} onChange={(e) => setKey(e.target.value)} aria-describedby="env-key-note" aria-invalid={bad.length > 0 || undefined} />
+        <p className="note" id="env-key-note" role="status">{!paste ? 'Or paste a whole .env file here.' : !bad.length && `${count(pairs.length)} found${pairs.length ? `: ${pairs.map((p) => p.key).join(', ')}` : ''}`}</p>
       </div>}
-      {!many && <div className="field"><label htmlFor="env-value">Value</label><textarea id="env-value" name="value" rows={3} autoComplete="off" spellCheck={false} autoFocus={!!start.key} value={value} onChange={(e) => setValue(e.target.value)} /></div>}
+      {!paste && <div className="field"><label htmlFor="env-value">Value</label><textarea id="env-value" name="value" rows={3} autoComplete="off" spellCheck={false} autoFocus={!!start.key} value={value} onChange={(e) => setValue(e.target.value)} /></div>}
       <fieldset><legend>Use it in</legend>
         {environments.map((e) => <label key={e} className="check"><input type="checkbox" checked={envs.includes(e)} onChange={(x) => setEnvs(x.target.checked ? [...envs, e] : envs.filter((y) => y !== e))} /><span>{label[e]}</span></label>)}
       </fieldset>
-      <div className="actions"><Button onClick={close}>Cancel</Button><Button kind="main" type="submit" busy={save.isPending} disabled={!envs.length || (!many && !value)}>Save</Button></div>
+      <div className="actions"><Button onClick={close}>Cancel</Button><Button kind="main" type="submit" busy={save.isPending} disabled={!envs.length || (paste ? !pairs.length || bad.length > 0 : !value)}>Save</Button></div>
     </form>
   )
 }

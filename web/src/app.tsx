@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, Redirect, Route, Switch, useLocation } from 'wouter'
 import { ApiError, call, currentTeam, hooks, setTeam } from './api.ts'
+import { ago } from './format.ts'
 import { passkeysWork, withPasskey } from './passkey.ts'
 import { AccountPage } from './pages/account.tsx'
 import { GitHubReturn, InvitePage, LoginPage, ResetPage, SetupPage } from './pages/auth.tsx'
@@ -11,8 +12,9 @@ import { ProjectPage } from './pages/project.tsx'
 import { ProjectsPage } from './pages/projects.tsx'
 import { SettingsPage } from './pages/settings.tsx'
 import { problem, useAction, useMe, useOverview, usePasskeys } from './queries.ts'
+import { useReachable } from './reach.ts'
 import type { Me, Team } from './types.ts'
-import { Button, Dialog, Empty, Field, Loaded, Mark, Menu, Problem, Toasts } from './ui.tsx'
+import { Button, Dialog, Empty, Field, Loaded, Mark, Menu, Problem, Toasts, useNow } from './ui.tsx'
 
 export function App() {
   return (
@@ -35,7 +37,11 @@ function SignedIn() {
   const qc = useQueryClient()
   const [path, go] = useLocation()
   useEffect(() => {
-    hooks.signedOut = () => { qc.clear(); go(`/login?next=${encodeURIComponent(location.pathname)}`) }
+    hooks.signedOut = () => {
+      if (location.pathname === '/login') return // several requests can find out at once
+      qc.clear()
+      go(`/login?next=${encodeURIComponent(location.pathname)}`)
+    }
     return () => { hooks.signedOut = () => {} }
   }, [qc, go])
   if (me.error instanceof ApiError && me.error.status === 401) return <Redirect to={`/login?next=${encodeURIComponent(path)}`} />
@@ -70,6 +76,7 @@ function Frame({ me }: { me: Me }) {
     <>
       <a className="skip" href="#main">Skip to content</a>
       <Top me={me} team={team} choose={choose} />
+      <Down />
       <main id="main" ref={main} tabIndex={-1} key={team.id}>
         <Switch>
           <Route path="/" component={ProjectsPage} />
@@ -114,6 +121,19 @@ function Top({ me, team, choose }: { me: Me; team: Team; choose: (t: Team) => vo
   )
 }
 
+/** Says so when hanrel stops answering, and keeps asking until it is back. */
+function Down() {
+  const { down, at } = useReachable()
+  const qc = useQueryClient()
+  useNow(down) // the age below ticks
+  useEffect(() => {
+    if (!down) return
+    const t = setInterval(() => void qc.refetchQueries({ type: 'active' }), 5_000)
+    return () => { clearInterval(t); void qc.refetchQueries({ type: 'active' }) }
+  }, [down, qc])
+  return <div role="status">{down && <p className="down">hanrel is not answering. This page shows what it said {ago(new Date(at).toISOString())}; your apps may still be running. Trying again…</p>}</div>
+}
+
 function Theme() {
   const [theme, set] = useState(() => localStorage.getItem('theme') ?? 'system')
   const pick = (t: string) => {
@@ -135,14 +155,21 @@ function SignOut() {
 
 /** The "confirm it is you" dialog. api.ts opens it when a request needs one. */
 function Reauth({ user }: { user: Me['user'] }) {
-  const [answer, setAnswer] = useState<((ok: boolean) => void) | null>(null)
+  const [open, setOpen] = useState(false)
+  const answer = useRef<((ok: boolean) => void) | null>(null)
+  const finish = (ok: boolean) => { answer.current?.(ok); answer.current = null; setOpen(false) }
   useEffect(() => {
-    hooks.reauth = () => new Promise<boolean>((resolve) => setAnswer(() => resolve))
-    return () => { hooks.reauth = async () => false }
+    hooks.reauth = () => new Promise<boolean>((resolve) => { answer.current = resolve; setOpen(true) })
+    return () => {
+      hooks.reauth = async () => false
+      // Signed out meanwhile: whoever still waits must hear it, or every later
+      // re-auth would wait with them.
+      answer.current?.(false)
+      answer.current = null
+    }
   }, [])
-  const finish = (ok: boolean) => { answer?.(ok); setAnswer(null) }
   return (
-    <Dialog title="Confirm it is you" open={!!answer} onClose={() => finish(false)}>
+    <Dialog title="Confirm it is you" open={open} onClose={() => finish(false)}>
       <ReauthForm user={user} done={() => finish(true)} />
     </Dialog>
   )

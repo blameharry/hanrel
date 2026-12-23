@@ -5,38 +5,65 @@ import { Button, Copy } from './ui.tsx'
 
 const keep = 5000
 
+type State = 'connecting' | 'live' | 'retrying' | 'ended' | 'none' | { failed: string }
+
 /**
  * A live log. It follows the end until the reader scrolls up, and keeps the
- * newest 5000 lines. follow false reads what there is and stops.
+ * newest 5000 lines. With follow it reconnects for as long as it is shown:
+ * streams end when the network drops, hanrel restarts, or a re-auth moves the
+ * session. hanrel sends a log from its start each time, so the old lines stay
+ * until the first new ones replace them. Without follow it reads what there is.
  */
 export function Logs({ deployId, type, follow, idle }: { deployId: string; type: 'build' | 'runtime'; follow: boolean; idle: string }) {
   const [lines, setLines] = useState<string[]>([])
-  const [state, setState] = useState<'live' | 'ended' | 'none' | string>('live')
+  const [state, setState] = useState<State>('connecting')
   const [stuck, setStuck] = useState(true)
-  const [attempt, setAttempt] = useState(0)
   const box = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const stop = new AbortController()
     let pending: string[] = []
-    let timer = 0
-    setLines([])
-    setState('live')
-    const flush = () => {
-      timer = 0
-      const batch = pending
-      pending = []
-      setLines((old) => [...old, ...batch].slice(-keep))
+    let flushing = 0
+    let retry = 0
+    let failures = 0
+    const connect = () => {
+      const started = Date.now()
+      let first = true
+      const flush = () => {
+        clearTimeout(flushing)
+        flushing = 0
+        if (!pending.length) return
+        const batch = pending
+        const replace = first
+        pending = []
+        first = false
+        setLines((old) => (replace ? batch : [...old, ...batch]).slice(-keep))
+      }
+      const again = () => {
+        // A stream that held for a while was fine; one that keeps ending at once is not.
+        failures = Date.now() - started > 10_000 ? 0 : failures + 1
+        setState('retrying')
+        retry = window.setTimeout(connect, Math.min(500 * 2 ** failures, 15_000))
+      }
+      readLines(`/deploys/${enc(deployId)}/logs?type=${type}${follow ? '&follow=1' : ''}`, stop.signal, (more) => {
+        for (const l of more) pending.push(plain(l))
+        if (follow) setState('live')
+        flushing ||= window.setTimeout(flush, 60)
+      }, () => { if (follow) setState('live') }).then(
+        () => { flush(); if (follow) again(); else setState('ended') },
+        (e: Error) => {
+          if (stop.signal.aborted) return
+          flush()
+          const status = e instanceof ApiError ? e.status : 0
+          if (status === 404) setState('none')
+          else if (follow && (status === 0 || status === 429 || status >= 500)) again()
+          else setState({ failed: e.message })
+        },
+      )
     }
-    readLines(`/deploys/${enc(deployId)}/logs?type=${type}${follow ? '&follow=1' : ''}`, stop.signal, (more) => {
-      for (const l of more) pending.push(plain(l))
-      timer ||= window.setTimeout(flush, 60)
-    }).then(
-      () => setState('ended'),
-      (e: Error) => { if (!stop.signal.aborted) setState(e instanceof ApiError && e.status === 404 ? 'none' : e.message) },
-    )
-    return () => { stop.abort(); clearTimeout(timer) }
-  }, [deployId, type, follow, attempt])
+    connect()
+    return () => { stop.abort(); clearTimeout(flushing); clearTimeout(retry) }
+  }, [deployId, type, follow])
 
   useLayoutEffect(() => {
     if (stuck && box.current) box.current.scrollTop = box.current.scrollHeight
@@ -46,12 +73,11 @@ export function Logs({ deployId, type, follow, idle }: { deployId: string; type:
   return (
     <div className="log">
       <div className="log-head">
-        <span className={state === 'live' && follow ? 'streaming' : ''}>
-          {state === 'live' && follow ? 'Streaming' : `${lines.length.toLocaleString()} lines`}
+        <span className={state === 'live' ? 'streaming' : ''} role="status">
+          {state === 'live' ? 'Streaming' : state === 'retrying' ? 'Reconnecting…' : `${lines.length.toLocaleString()} lines`}
         </span>
         <span className="spacer" />
         {!stuck && <Button kind="quiet" onClick={() => setStuck(true)}>Jump to latest</Button>}
-        {state === 'ended' && follow && type === 'runtime' && <Button kind="quiet" onClick={() => setAttempt((n) => n + 1)}>Reconnect</Button>}
         <Copy text={lines.join('\n')} label="Copy log" />
       </div>
       <div
@@ -59,8 +85,8 @@ export function Logs({ deployId, type, follow, idle }: { deployId: string; type:
         onScroll={(e) => { const b = e.currentTarget; setStuck(b.scrollHeight - b.scrollTop - b.clientHeight < 24) }}
       >
         {lines.length > 0 && <pre>{lines.map((l, i) => <span key={i} className={/\b(error|fatal|panic)\b/i.test(l) ? 'line bad' : 'line'}>{l || ' '}</span>)}</pre>}
-        {!lines.length && <p className="log-empty">{state === 'none' || state === 'ended' ? idle : state === 'live' ? 'Waiting for output…' : state}</p>}
-        {lines.length > 0 && state !== 'live' && state !== 'ended' && <p className="log-empty">{state}</p>}
+        {!lines.length && <p className="log-empty">{typeof state === 'object' ? state.failed : state === 'none' || state === 'ended' ? idle : 'Waiting for output…'}</p>}
+        {lines.length > 0 && typeof state === 'object' && <p className="log-empty">{state.failed}</p>}
       </div>
     </div>
   )

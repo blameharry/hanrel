@@ -46,17 +46,63 @@ export function commitUrl(p: Project, sha: string) {
   return m && sha ? `${m[0]}/commit/${sha}` : null
 }
 
-/** Parses pasted .env text into pairs. */
-export function parseEnv(text: string) {
-  const out: { key: string; value: string }[] = []
-  for (const line of text.split(/\r?\n/)) {
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line)
-    if (!m) continue
-    const value = m[2]!
-    const quoted = /^(["'])(.*)\1$/.exec(value)
-    out.push({ key: m[1]!, value: quoted ? quoted[2]! : value })
+export interface Env { pairs: { key: string; value: string }[]; bad: number[] }
+
+const assignment = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]{0,255})\s*=/
+const escapes: Record<string, string> = { n: '\n', r: '\r', t: '\t' }
+
+/**
+ * Parses pasted .env text by dotenv's rules: quoted values may span lines,
+ * double quotes know \n, and a # after a space ends an unquoted value. bad
+ * lists the lines (from 1) that are not part of any assignment. A paste with
+ * any must not be saved: it was cut or misquoted, and its lines may be
+ * secrets, so callers show their numbers only. A repeated key keeps its last value.
+ */
+export function parseEnv(text: string): Env {
+  const src = text.replace(/\r\n?/g, '\n')
+  const found = new Map<string, string>()
+  const bad: number[] = []
+  let at = 0
+  let line = 1
+  while (at < src.length) {
+    const eol = src.indexOf('\n', at)
+    const end = eol < 0 ? src.length : eol
+    const text = src.slice(at, end)
+    const m = assignment.exec(text)
+    if (!m) {
+      if (/\S/.test(text) && !/^\s*#/.test(text)) bad.push(line)
+      at = end + 1
+      line++
+      continue
+    }
+    const raw = text.slice(m[0].length)
+    const start = end - raw.trimStart().length
+    const quote = src[start]
+    if (quote === '"' || quote === "'" || quote === '`') {
+      let close = start + 1
+      while (close < src.length && src[close] !== quote) close += quote === '"' && src[close] === '\\' ? 2 : 1
+      const after = src.indexOf('\n', close)
+      const rest = src.slice(close + 1, after < 0 ? src.length : after)
+      if (close >= src.length || !/^\s*(#.*)?$/.test(rest)) { // never closed, or text after the quote
+        bad.push(line)
+        at = end + 1
+        line++
+        continue
+      }
+      const inside = src.slice(start + 1, close)
+      found.set(m[1]!, quote === '"' ? inside.replace(/\\(.)/gs, (all, c: string) => escapes[c] ?? (c === '"' || c === '\\' ? c : all)) : inside)
+      line += src.slice(at, close).split('\n').length
+      at = after < 0 ? src.length : after + 1
+      continue
+    }
+    const value = raw.replace(/\s#.*$/, '').trim()
+    // The start of an unquoted key block, or the end of one (base64 padding).
+    if (value.startsWith('-----BEGIN') || value === '=') bad.push(line)
+    else found.set(m[1]!, value)
+    at = end + 1
+    line++
   }
-  return out
+  return { pairs: [...found].map(([key, value]) => ({ key, value })), bad }
 }
 
 /** A project name hanrel accepts, from a repo name. */

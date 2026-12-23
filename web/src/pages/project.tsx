@@ -67,7 +67,7 @@ function ServiceRow({ project, service: s }: { project: Overview; service: Servi
       <div className="stack">
         <div className="row">{d ? <Status status="live" /> : s.latest ? <Status status={s.latest.status} /> : <span className="muted">Never deployed</span>}<span className="muted">{s.kind}</span></div>
         {d ? <p className="address"><External href={s.url}>{s.url.replace(/^https?:\/\//, '')}</External></p> : <p className="address muted">{s.url.replace(/^https?:\/\//, '')}</p>}
-        {d && <p className="muted">{d.ref}{d.commit && <> at {commit ? <External href={commit}><code>{shortSha(d.commit)}</code></External> : <code>{shortSha(d.commit)}</code>}</>}, live since <Ago at={d.finishedAt ?? d.createdAt} /></p>}
+        {d && <p className="muted">{d.ref}{d.commit && <> at {commit ? <External href={commit}><code>{shortSha(d.commit)}</code></External> : <code>{shortSha(d.commit)}</code>}</>}, went live <Ago at={d.finishedAt ?? d.createdAt} /></p>}
         {s.latest && s.latest.id !== d?.id && s.latest.status === 'failed' && <p className="note bad">The newest deploy failed. {d ? 'This one keeps serving.' : ''}</p>}
       </div>
       {d && <div className="end"><Link className="button" href={`/projects/${project.name}/deploys/${d.id}`}>Logs</Link></div>}

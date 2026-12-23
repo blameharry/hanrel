@@ -8,6 +8,7 @@ import { toast } from './ui.tsx'
 export const makeClient = () => new QueryClient({
   defaultOptions: {
     queries: {
+      networkMode: 'always', // the browser's idea of offline says nothing about hanrel
       staleTime: 4_000,
       gcTime: 60 * 60_000,
       retry: (n, e) => n < 2 && (!(e instanceof ApiError) || e.status === 0 || e.status >= 500),
@@ -70,8 +71,12 @@ export function useAction<A = void, R = unknown>(run: (arg: A) => Promise<R>, o:
   const qc = useQueryClient()
   return useMutation<R, Error, A>({
     mutationFn: run,
-    onSuccess: (r, a) => {
+    networkMode: 'always',
+    // After a failure too: part of it may have happened.
+    onSettled: () => {
       for (const name of o.refresh ?? []) void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === name || q.queryKey[1] === name })
+    },
+    onSuccess: (r, a) => {
       if (o.done) toast(typeof o.done === 'string' ? o.done : o.done(r, a))
       o.onDone?.(r, a)
     },

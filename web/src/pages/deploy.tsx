@@ -3,6 +3,7 @@ import { Link } from 'wouter'
 import { commitUrl, duration, running, shortSha, spans } from '../format.ts'
 import { Logs } from '../logs.tsx'
 import { useDeploy, useProject } from '../queries.ts'
+import { useReachable } from '../reach.ts'
 import type { Deploy } from '../types.ts'
 import { Ago, External, Loaded, Problem, Ruler, Section, Status, Tape, useNow, useTitle } from '../ui.tsx'
 import { RollbackButton, scaleOf } from './project.tsx'
@@ -38,7 +39,8 @@ export function DeployPage({ name, id }: { name: string; id: string }) {
 }
 
 function Timeline({ deploy: d }: { deploy: Deploy }) {
-  const now = useNow(running(d))
+  const { down } = useReachable()
+  const now = useNow(running(d) && !down)
   const s = spans(d, now || undefined)
   const failed = d.status === 'failed'
   const inBuild = d.status === 'building' || (failed && !d.builtAt)
@@ -47,9 +49,9 @@ function Timeline({ deploy: d }: { deploy: Deploy }) {
     <Section title="Timeline">
       {s && <div className="scale tape-row"><Ruler max={scaleOf([d], now || undefined)} /><Tape deploy={d} max={scaleOf([d], now || undefined)} /></div>}
       <ol className="steps">
-        <li className={step(d.status === 'building', failed && inBuild, !inBuild)}><span className="dot" /><span>{s?.reused ? 'Build skipped: this image already existed' : d.status === 'building' ? 'Building the image' : failed && inBuild ? 'The build failed' : 'Built the image'}</span><span className="num">{s && !s.reused && duration(s.build)}</span></li>
-        <li className={step(d.status === 'starting', failed && !inBuild, d.status === 'live' || d.status === 'superseded')}><span className="dot" /><span>{d.status === 'starting' ? 'Starting it and waiting for a healthy answer' : failed && !inBuild ? 'It did not start or did not answer' : 'Start and health check'}</span><span className="num">{s && !inBuild && duration(s.start)}</span></li>
-        <li className={step(false, false, d.status === 'live' || d.status === 'superseded')}><span className="dot" /><span>{d.status === 'live' ? 'Live: traffic goes here' : d.status === 'superseded' ? 'Was live, then replaced' : failed ? 'Never went live. Whatever was serving still is' : 'Traffic moves here'}</span><span className="num">{d.finishedAt && !failed && <Ago at={d.finishedAt} />}</span></li>
+        <li className={step(d.status === 'building', failed && inBuild, !inBuild)}><span className="dot" /><span>{s?.reused ? 'Build skipped: this image already existed' : d.status === 'building' ? (down ? 'Was building when hanrel last answered' : 'Building the image') : failed && inBuild ? 'The build failed' : 'Built the image'}</span><span className="num">{s && !s.reused && duration(s.build)}</span></li>
+        <li className={step(d.status === 'starting', failed && !inBuild, d.status === 'live' || d.status === 'superseded')}><span className="dot" /><span>{d.status === 'starting' ? (down ? 'Was starting when hanrel last answered' : 'Starting it and waiting for a healthy answer') : failed && !inBuild ? 'It did not start or did not answer' : 'Start and health check'}</span><span className="num">{s && !inBuild && duration(s.start)}</span></li>
+        <li className={step(false, false, d.status === 'live' || d.status === 'superseded')}><span className="dot" /><span>{d.status === 'live' ? (down ? 'Was live when hanrel last answered' : 'Live: traffic goes here') : d.status === 'superseded' ? 'Was live, then replaced' : failed ? 'Never went live. Whatever was serving still is' : 'Traffic moves here'}</span><span className="num">{d.finishedAt && !failed && <Ago at={d.finishedAt} />}</span></li>
       </ol>
     </Section>
   )
@@ -65,8 +67,8 @@ function DeployLogs({ deploy: d }: { deploy: Deploy }) {
         {(['build', 'runtime'] as const).map((t) => <button key={t} type="button" className={`button ${type === t ? 'main' : ''}`} aria-pressed={type === t} onClick={() => pick(t)}>{t === 'build' ? 'Build' : 'Runtime'}</button>)}
       </div>}>
       {type === 'build'
-        ? <Logs key="build" deployId={d.id} type="build" follow={d.status === 'building'} idle={d.builtAt || d.status === 'building' ? 'No build output yet.' : 'Nothing was built for this deploy.'} />
-        : <Logs key="runtime" deployId={d.id} type="runtime" follow={d.status === 'live'} idle={d.status === 'live' ? 'Your app has not printed anything yet.' : 'This deploy has no running container.'} />}
+        ? <Logs key={`${d.id} build`} deployId={d.id} type="build" follow={d.status === 'building'} idle={d.builtAt || d.status === 'building' ? 'No build output yet.' : 'Nothing was built for this deploy.'} />
+        : <Logs key={`${d.id} runtime`} deployId={d.id} type="runtime" follow={d.status === 'live'} idle={d.status === 'live' ? 'Your app has not printed anything yet.' : 'This deploy has no running container.'} />}
     </Section>
   )
 }

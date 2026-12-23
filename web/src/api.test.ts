@@ -44,11 +44,11 @@ test('two requests share one re-auth dialog', async () => {
 })
 
 test('a 401 is retried once, since a re-auth may just have moved the session', async () => {
-  answers(json(401, { error: 'not signed in' }), json(200, 'ok'))
+  answers(json(401, { error: 'not signed in', code: 'session' }), json(200, 'ok'))
   expect(await call('GET', '/projects')).toBe('ok')
   expect(hooks.signedOut).not.toHaveBeenCalled()
-  answers(json(401, { error: 'not signed in' }), json(401, { error: 'not signed in' }))
-  await expect(call('GET', '/projects')).rejects.toThrow('Not signed in.')
+  answers(json(401, { error: 'not signed in', code: 'session' }), json(401, { error: 'not signed in', code: 'session' }))
+  await expect(call('GET', '/projects')).rejects.toThrow('You are signed out.')
   expect(hooks.signedOut).toHaveBeenCalledTimes(1)
 })
 
@@ -65,6 +65,7 @@ test('log events survive being split across chunks and characters', async () => 
   expect(bytes[19]).toBe(0xc3)
   vi.stubGlobal('fetch', async () => new Response(new ReadableStream({ start(c) { chunks.forEach((x) => c.enqueue(x)); c.close() } })))
   const lines: string[] = []
-  await readLines('/logs', new AbortController().signal, (l) => lines.push(...l))
-  expect(lines).toEqual(['one', 'twö', '', 'ended badly'])
+  // The error event is an error, not a line of the log.
+  await expect(readLines('/logs', new AbortController().signal, (l) => lines.push(...l))).rejects.toThrow('Ended badly.')
+  expect(lines).toEqual(['one', 'twö', ''])
 })
