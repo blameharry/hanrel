@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"time"
@@ -114,23 +115,25 @@ func (d *Deployer) replacedAwake(k groupKey) bool {
 	return false
 }
 
-// wakeReplaced wakes the replaced deploy k, after the preview's current
-// services if one of them is private: k may call it.
+// wakeReplaced wakes the replaced deploy k, after what it may call in its
+// preview.
 func (d *Deployer) wakeReplaced(ctx context.Context, k groupKey) {
 	g := d.group(k)
 	g.mu.Lock() // before the preview falls asleep again, replacedAwake sees k
 	defer g.mu.Unlock()
-	base := groupKey{projectID: k.projectID, previewID: k.previewID}
-	d.wakePrivate(ctx, base)
+	d.wakeBackends(ctx, groupKey{projectID: k.projectID, previewID: k.previewID})
 	if g.halted && !d.makeWay(ctx, k) {
 		slog.Warn("wake: too many replaced deploys are awake", "deploy", k.deployID)
 		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, wakeTimeout)
+	defer cancel()
 	d.wake(ctx, k, g)
 }
 
-// wakePrivate wakes group k if it sleeps and has a private service.
-func (d *Deployer) wakePrivate(ctx context.Context, k groupKey) {
+// wakeBackends wakes the preview k if it sleeps and has a private service or
+// a companion.
+func (d *Deployer) wakeBackends(ctx context.Context, k groupKey) {
 	bg := d.group(k)
 	bg.mu.Lock()
 	defer bg.mu.Unlock()
@@ -138,15 +141,15 @@ func (d *Deployer) wakePrivate(ctx context.Context, k groupKey) {
 		return
 	}
 	ms, err := d.members(k)
-	if err != nil {
+	cs, cerr := d.companions(ctx, k)
+	if err := errors.Join(err, cerr); err != nil {
 		slog.Error("wake", "preview", k.previewID, "err", err)
 		return
 	}
-	for _, m := range ms {
-		if m.s.svc.Type == store.TypePrivate {
-			d.wake(ctx, k, bg)
-			return
-		}
+	if len(cs) > 0 || slices.ContainsFunc(ms, func(m member) bool { return m.s.svc.Type == store.TypePrivate }) {
+		ctx, cancel := context.WithTimeout(ctx, wakeTimeout)
+		defer cancel()
+		d.wake(ctx, k, bg)
 	}
 }
 
@@ -209,7 +212,11 @@ func (d *Deployer) evict(ctx context.Context, k groupKey, g *group) bool {
 		return false
 	}
 	g.asleep = true
-	if err := d.halt(ctx, g, ms); err != nil {
+	_, ids, err := d.sleeping(ctx, k)
+	if err == nil {
+		err = d.halt(ctx, g, ids)
+	}
+	if err != nil {
 		slog.Warn("stop a replaced deploy", "deploy", k.deployID, "err", err)
 		return false
 	}

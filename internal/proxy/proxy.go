@@ -88,7 +88,7 @@ type upstreamKey struct{}
 func (r *Router) begin(host string) (up string, end func(), ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	host = normalize(host)
+	host = r.target(host)
 	up, ok = r.routes[host]
 	if !ok || up == "" || up == asleepRoute {
 		return up, func() {}, ok
@@ -144,7 +144,7 @@ func (r *Router) Set(host, upstreamAddr string) {
 	host = normalize(host)
 	r.routes[host] = upstreamAddr
 	r.used[host] = time.Now()
-	delete(r.naps, host)
+	r.endNap(host)
 	delete(r.retired, host)
 	r.mu.Unlock()
 }
@@ -169,7 +169,7 @@ func (r *Router) unroute(host string) {
 	host = normalize(host)
 	delete(r.routes, host)
 	delete(r.used, host)
-	delete(r.naps, host)
+	r.endNap(host)
 }
 
 // Has reports whether host is routed or retired: both are answered, so both

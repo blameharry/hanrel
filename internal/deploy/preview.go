@@ -75,14 +75,17 @@ func (s slot) disk() string {
 }
 
 // scope is the builder of dep: the team's for production, the project's
-// preview builder for previews, a throwaway one per fork deploy. Never the
+// preview builder for previews, a throwaway one per push of a fork. Never the
 // team's for a preview.
 func (s slot) scope(dep store.Deploy) build.Scope {
 	switch {
 	case s.pv.ID == "":
 		return build.Scope{Kind: build.ScopeTeam, ID: s.p.TeamID}
 	case s.pv.Fork:
-		return build.Scope{Kind: build.ScopeFork, ID: dep.ID}
+		// One builder per push: its services build the same approved commit, so
+		// they share nothing they could not see anyway, and ten services do not
+		// take ten builders' CPU and memory.
+		return build.Scope{Kind: build.ScopeFork, ID: s.pv.ID + "_" + dep.Commit[:12]}
 	}
 	return build.Scope{Kind: build.ScopePreview, ID: s.p.ID}
 }
@@ -358,9 +361,6 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 		errs = append(errs, func() error {
 			s := slot{p: p, svc: svc, pv: pv}
 			defer d.lock(s.lockKey())()
-			if s.pv, err = d.Store.PreviewByID(pv.ID); err != nil {
-				return err
-			}
 			return d.shutdown(ctx, s)
 		}())
 	}
@@ -388,19 +388,19 @@ func (d *Deployer) cancelRetired(previewID string) error {
 }
 
 // shutdown cleans up s, one service of a preview, after a state change; the
-// caller holds the slot lock. A stopped or closed preview is retired in the
-// store again (a deploy that passed its state check before the change has
-// gone live by now), the service's hosts are unrouted, its cron run and
+// caller holds the slot lock. What went live in a stopped or closed preview
+// since it was retired (a deploy that passed its state check before the
+// change) is retired as well, the service's hosts are unrouted, its cron run and
 // containers stopped and, when closed, its images and disk removed. A preview
 // a push made active again meanwhile keeps its live deploy and, if it has
 // one, its branch host (routed to it); only the retired deploys' leftovers go.
 func (d *Deployer) shutdown(ctx context.Context, s slot) error {
-	revived := s.pv.State == "active"
-	if !revived {
-		if err := d.Store.RetirePreview(s.pv.ID, s.pv.State); err != nil {
-			return err
-		}
+	// The state now, whatever s says: a push may have revived the preview.
+	state, err := d.Store.SettleRetired(s.pv.ID)
+	if err != nil {
+		return err
 	}
+	revived := state == "active"
 	d.settle(s)
 	deps, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
 	if err != nil {
@@ -412,7 +412,7 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 	if !live {
 		d.stopRun(s.lockKey())
 	}
-	closed := s.pv.State == "closed"
+	closed := state == "closed"
 	errs := d.clean(ctx, s, deps, closed, live)
 	if closed && len(errs) == 0 {
 		errs = append(errs, d.Runner.RemoveVolume(ctx, s.disk()))

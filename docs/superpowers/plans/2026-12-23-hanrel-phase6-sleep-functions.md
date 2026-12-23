@@ -14,6 +14,8 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md`. `SECURITY-RULES.md` 
 
 **What sleeps together.** A group: the live deploys of one project in production, or in one preview. Its sleepable public services sleep together and wake together, because they can call each other inside the network where the proxy sees nothing. Private services sleep with them only when *everything* in the group is sleepable. One worker, cron job or `sleep: off` service keeps all of the group's private services awake, since it may call them at any time.
 
+**Companions.** `Deployer.Companions` is the one hook for containers of a preview that are not services (Phase 5: its Redis). They sleep under the rule for private services and are up before any service starts. In the stop tier they are stopped too: a preview Redis has no persistence, so it comes back empty, like the memory of every stopped service. Keeping them paused instead would hold their memory for as long as the preview exists.
+
 **Tiers.** No request open or finished on any host of the group for 5 min: `docker pause`. For 30 min: `docker stop` (container kept, so its log and filesystem survive). An open WebSocket or stream counts as a request until it closes.
 
 **The race with a request.** `Router.Sleep` checks "idle and nothing in flight" and turns the routes into held ones under the lock every request takes, *before* anything is paused. A request is therefore either counted first (no sleep) or held (wakes it). None can reach a paused container.

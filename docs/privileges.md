@@ -43,8 +43,8 @@ gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
 limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others
 (a container always has all three limits). A service's command is an argument
 list passed to the Docker API as the entrypoint, never a shell string. The
-only mount a user container can have is its own service's disk (see Service
-disks and helper containers). `crun` is used when the daemon has
+only mounts a user container can have are its own service's disk and empty
+volumes for its image's `VOLUME`s (see Service disks and helper containers). `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
 `.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
@@ -136,9 +136,16 @@ mount or remove a volume without that label. The mount path must be absolute
 and clean, and may not be `/` or under `/proc`, `/sys` or `/dev`. No host path
 is ever mounted into a user container. The volume's root is world writable
 inside it, so an image can run as any user; only its own service mounts it.
+Before a container starts with a disk, hanrel asks Docker whether any other
+container that runs or may restart mounts it, and refuses to start if so.
+
+For each `VOLUME` an image declares, hanrel mounts an empty named volume
+(`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
+anonymous one: Docker's copy of the image's files into it fails in rootless
+mode. It is removed with its container, or at the next start of `serve`.
 
 hanrel runs two short lived helper containers of its own, from an alpine image
-pinned by digest (`runtime.HelperImage`): one makes a new disk writable (no
+pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
 network), and one checks the health of a private service from inside the
 project network, so its port is never published on the host. Both have
 `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a read-only
@@ -193,7 +200,7 @@ Every build runs in a rootless BuildKit container
 |---|---|---|---|
 | team | `hanrel-bk-<team ID>` | production deploys of the team's projects | stopped after 15 minutes idle, kept |
 | preview | `hanrel-bkp-<project ID>` | previews of one project | stopped after 15 minutes idle, kept |
-| fork | `hanrel-bkf-<deploy ID>` | one fork pull request deploy | removed after its build |
+| fork | `hanrel-bkf-<preview ID>_<commit>` | the services of one push of a fork pull request | removed after the last of their builds |
 
 hanrel creates each through the Docker API on its first build, registers it
 with buildx (`docker buildx create --driver remote
@@ -201,7 +208,8 @@ docker-container://<name>`, kept in `<data dir>/buildkit/buildx` via
 `BUILDX_CONFIG`, never in the hanrel user's `~/.docker`), stops team and
 preview builders after 15 minutes with no build, and starts them again on
 the next one. A fork builder's buildx entry, container and state volume are
-removed as soon as its build ends (success, failure or cancellation), and
+removed as soon as the last build using it ends (success, failure or
+cancellation), and
 serve removes every `hanrel.builder=fork` container, `hanrel-bkf-*-state`
 volume and buildx entry left by a crash at startup, before the API listens.
 All three scopes use the same flags and the same `buildkitd.toml`. The Railpack planner image (hanrel's own Dockerfile)
@@ -283,15 +291,15 @@ cache (production layers built with secret mounts would otherwise be reused
 under the preview's different secrets, and preview code would see
 production values), and production never reads a preview's cache mounts or
 layers. A project's first preview build is therefore cold. A fork pull
-request (code from outside the team) gets a fresh `hanrel-bkf-<deploy>`
-builder that reads nothing and is removed after the build, so it can neither
-read nor poison any cache.
+request (code from outside the team) gets a fresh `hanrel-bkf-<preview>_<commit>`
+builder that reads nothing and is removed after the push's builds, so it can
+neither read nor poison any other cache.
 
 | Scope | Can read |
 |---|---|
 | team | cache of the team's earlier production builds |
 | preview | cache of the project's earlier preview builds |
-| fork | nothing |
+| fork | builds of the same push, all of one approved commit |
 
 Projects in one team still share their team's builder. Inside it, hanrel
 keeps the builds it generates (the Next.js and static templates and Railpack
@@ -633,7 +641,8 @@ credentials.
   `X-Hub-Signature-256` (HMAC-SHA256 with the webhook secret, compared with
   `hmac.Equal`), unsigned or SHA-1 only deliveries refused, the App id in
   `X-GitHub-Hook-Installation-Target-ID` checked, bodies capped at 5 MiB and
-  read within 30 s, delivery ids deduplicated (kept 30 days). Failed
+  read within 30 s, at most 8 bodies over 64 KiB held at once (more get
+  503), delivery ids deduplicated (kept 30 days). Failed
   signatures count against the per-IP auth limiter, which only ever refuses
   further failed signatures: GitHub sends every customer's webhooks from
   shared IPs, so a validly signed delivery is never rate limited. A pushed

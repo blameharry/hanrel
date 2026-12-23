@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -104,6 +105,7 @@ type Runner struct {
 	networks   []string
 	removed    []string
 	healthErr  error
+	health     func(ctx context.Context, name string) error
 	runErr     error
 	volumes    map[string]bool
 	stopErr    error
@@ -188,11 +190,21 @@ func (r *Runner) serve(c *container) {
 	c.running = true
 }
 
+// byName returns the ID of the container called id, or id itself.
+func (r *Runner) byName(id string) string {
+	for cid, c := range r.containers {
+		if c.spec.Name == id {
+			return cid
+		}
+	}
+	return id
+}
+
 // Pause freezes a running container.
 func (r *Runner) Pause(_ context.Context, id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c, ok := r.containers[id]; ok && c.running {
+	if c, ok := r.containers[r.byName(id)]; ok && c.running {
 		c.paused.Store(true)
 		r.calls = append(r.calls, "pause "+c.spec.Name)
 	}
@@ -203,7 +215,7 @@ func (r *Runner) Pause(_ context.Context, id string) error {
 func (r *Runner) Unpause(_ context.Context, id string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	c, ok := r.containers[id]
+	c, ok := r.containers[r.byName(id)]
 	if !ok || !c.running || !c.paused.Load() {
 		return false, nil
 	}
@@ -215,7 +227,7 @@ func (r *Runner) Unpause(_ context.Context, id string) (bool, error) {
 // Halt stops a container and keeps it for Start.
 func (r *Runner) Halt(_ context.Context, id string) error {
 	r.mu.Lock()
-	c, ok := r.containers[id]
+	c, ok := r.containers[r.byName(id)]
 	was := ok && c.running
 	if was {
 		c.running = false
@@ -290,16 +302,31 @@ func (r *Runner) Inspect(_ context.Context, id string) (runtime.Container, bool,
 
 // WaitHealthy returns the error set by SetHealthErr, else nil if a running
 // container serves addr.
-func (r *Runner) WaitHealthy(_ context.Context, addr, _ string, _ time.Duration) error {
+func (r *Runner) WaitHealthy(ctx context.Context, addr, _ string, _ time.Duration) error {
 	r.mu.Lock()
 	r.inHealth++
 	r.maxInHealth = max(r.maxInHealth, r.inHealth)
 	delay := r.healthDelay
 	r.mu.Unlock()
 	time.Sleep(delay)
+	name, hook := "", r.hook()
+	r.mu.Lock()
+	for _, c := range r.containers {
+		if c.running && c.srv.Listener.Addr().String() == addr {
+			name = c.spec.Name
+		}
+	}
+	r.mu.Unlock()
+	var err error
+	if hook != nil {
+		err = hook(ctx, name)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.inHealth--
+	if err != nil {
+		return err
+	}
 	if r.healthErr != nil {
 		return r.healthErr
 	}
@@ -364,6 +391,12 @@ func (r *Runner) VolumeExists(_ context.Context, name string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.volumes[name], nil
+}
+
+func (r *Runner) Volumes(context.Context) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Sorted(maps.Keys(r.volumes)), nil
 }
 
 func (r *Runner) RemoveVolume(_ context.Context, name string) error {
@@ -450,6 +483,19 @@ func (r *Runner) SetHealthErr(err error) {
 	r.mu.Lock()
 	r.healthErr = err
 	r.mu.Unlock()
+}
+
+// SetHealth makes every WaitHealthy also ask f, with the container's name.
+func (r *Runner) SetHealth(f func(ctx context.Context, name string) error) {
+	r.mu.Lock()
+	r.health = f
+	r.mu.Unlock()
+}
+
+func (r *Runner) hook() func(context.Context, string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.health
 }
 
 // SetHealthDelay makes every WaitHealthy call take d.
