@@ -311,7 +311,7 @@ services:
 
 **Deleting a project** (`hanrel project delete`, `DELETE /api/projects/{name}?confirm=<name>`; `projects:delete`, owners only) answers 202 and goes on in the background:
 
-1. It takes a final backup of every database, while everything still runs. If one fails, the deletion ends there: nothing was deleted, the project works as before, and `deleteError` says why. `--skip-final-backup` (`&skipFinalBackup=true`) does without. What is written after a database's backup is lost.
+1. It takes a final backup of every database, while everything still runs. If one fails, or hanrel restarts meanwhile, the deletion ends there: nothing was deleted, the project works as before, and `deleteError` says why. `--skip-final-backup` (`&skipFinalBackup=true`) does without. What is written after a database's backup is lost.
 2. Then it removes the services, previews, disks, databases, images, network, logs, domains, certificates, variables, tokens made for the project, history and GitHub link. There is no way back from here. If something stops it, `deleting` stays true with a `deleteError`; delete the project again, or restart hanrel, and it goes on where it was.
 
 - While `deleting` is true, a request that changes the project answers 409, and pushes are ignored.
