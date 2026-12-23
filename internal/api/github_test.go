@@ -69,7 +69,7 @@ func TestManifestJSON(t *testing.T) {
 		t.Fatalf("manifest: %d %v", code, m)
 	}
 	b, _ := json.Marshal(map[string]any{"p": m["default_permissions"], "e": m["default_events"]})
-	if string(b) != `{"e":["push","pull_request"],"p":{"checks":"write","contents":"read","metadata":"read","pull_requests":"write"}}` {
+	if string(b) != `{"e":["push","pull_request","check_run"],"p":{"checks":"write","contents":"read","metadata":"read","pull_requests":"write"}}` {
 		t.Fatalf("permissions and events: %s", b)
 	}
 	hook, _ := m["hook_attributes"].(map[string]any)
@@ -221,6 +221,58 @@ func TestLinkRepoURLMismatch(t *testing.T) {
 	}
 	if w := f.req(t, "PUT", "/api/projects/ghz/github", f.tokA, `{"repo":"a/zzz"}`); w.Code != 404 {
 		t.Fatalf("uninstalled repo: %d %s", w.Code, w.Body)
+	}
+}
+
+// Only a GitHub 404 means "not installed": any other RepoInstallation
+// failure is a 502 that does not echo GitHub's body.
+func TestLinkRepoGitHubFailure(t *testing.T) {
+	f := setup(t)
+	gh := githubtest.New(t)
+	f.s.GitHub = gh.Client()
+	gh.AddRepo("a", "b", 42, 7)
+	if w := f.req(t, "POST", "/api/github/app", f.tokA, `{"code":"c"}`); w.Code != 201 {
+		t.Fatalf("create app: %d %s", w.Code, w.Body)
+	}
+	if _, err := f.st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "gh", RepoURL: "https://github.com/a/b"}); err != nil {
+		t.Fatal(err)
+	}
+	gh.FailNext("GET", "/repos/a/b/installation", 500)
+	w := f.req(t, "PUT", "/api/projects/gh/github", f.tokA, `{"repo":"a/b"}`)
+	if w.Code != 502 || strings.Contains(w.Body.String(), "Server Error") || strings.Contains(w.Body.String(), "not installed") {
+		t.Fatalf("GitHub 500: %d %s", w.Code, w.Body)
+	}
+	if _, err := f.st.ProjectByRepo(42); err == nil {
+		t.Fatal("linked despite the GitHub failure")
+	}
+}
+
+// Binding an unbound installation to the default team is a box owner act:
+// a default team token without settings:admin gets the not covered 404.
+func TestLinkRepoBindNeedsSettingsAdmin(t *testing.T) {
+	f := setup(t)
+	gh := githubtest.New(t)
+	f.s.GitHub = gh.Client()
+	gh.AddRepo("a", "b", 42, 7)
+	if w := f.req(t, "POST", "/api/github/app", f.tokA, `{"code":"c"}`); w.Code != 201 {
+		t.Fatalf("create app: %d %s", w.Code, w.Body)
+	}
+	if _, err := f.st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "gh", RepoURL: "https://github.com/a/b"}); err != nil {
+		t.Fatal(err)
+	}
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"projects:read", "projects:update"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := f.st.ListAudit(store.DefaultTeam, 100)
+	if w := f.req(t, "PUT", "/api/projects/gh/github", plain, `{"repo":"a/b"}`); w.Code != 404 {
+		t.Fatalf("link without settings:admin: %d %s", w.Code, w.Body)
+	}
+	if _, err := f.st.InstallationTeam(7); err == nil {
+		t.Fatal("a token without settings:admin bound installation 7")
+	}
+	if after, _ := f.st.ListAudit(store.DefaultTeam, 100); len(after) != len(before) {
+		t.Fatalf("a refused link wrote an audit row: %+v", after[0])
 	}
 }
 
