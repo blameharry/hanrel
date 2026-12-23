@@ -126,6 +126,9 @@ func explain(typ string, c store.ServiceConfig, p runtime.Postmortem, cause erro
 		return "the worker did not come up: " + cause.Error()
 	}
 	wait := inSeconds(healthTimeout)
+	if p.OutOfMemory {
+		return fmt.Sprintf("a process of the app used all of its %d MB of memory and was ended, and nothing answered on port %d for %s", limits(c).MemoryBytes>>20, port, wait)
+	}
 	if e, ok := errors.AsType[*runtime.UnhealthyError](cause); ok {
 		path, want := c.HealthPath, "under 400"
 		if path == "" {

@@ -75,7 +75,8 @@ type Postmortem struct {
 	Exited bool
 	Code   int
 	After  time.Duration
-	// OutOfMemory: the kernel ended it at its memory limit.
+	// OutOfMemory: the kernel ended one of its processes at the memory limit,
+	// the main one if it Exited.
 	OutOfMemory bool
 	// Listening are its ports, when it runs. nil is unknown, empty is none.
 	Listening []Listener
@@ -97,7 +98,10 @@ func (r *Runtime) Postmortem(ctx context.Context, id string, lines int, log io.W
 	}
 	var p Postmortem
 	if st := res.Container.State; st != nil {
-		p.OutOfMemory = st.OOMKilled
+		// The state forgets an exit, and why, as soon as Docker has restarted the
+		// container, a tenth of a second later. The daemon's events do not.
+		code, after, oom := r.firstExit(ctx, res.Container.ID, res.Container.Created)
+		p.OutOfMemory = oom || st.OOMKilled
 		switch {
 		case !st.Running || st.Restarting:
 			p.Exited, p.Code = true, st.ExitCode
@@ -107,9 +111,7 @@ func (r *Runtime) Postmortem(ctx context.Context, id string, lines int, log io.W
 				p.After = end.Sub(start)
 			}
 		case res.Container.RestartCount > 0:
-			// It runs again: the state has forgotten the exit, the events have not.
-			p.Exited = true
-			p.Code, p.After = r.firstExit(ctx, res.Container.ID, res.Container.Created)
+			p.Exited, p.Code, p.After = true, code, after
 		default:
 			p.Listening = r.listening(ctx, res.Container.ID)
 		}
@@ -125,19 +127,20 @@ func (r *Runtime) Postmortem(ctx context.Context, id string, lines int, log io.W
 	return p, nil
 }
 
-// firstExit is the exit code of the container's first end, and how long it had
-// run, from the daemon's recent events. -1 is unknown.
-func (r *Runtime) firstExit(ctx context.Context, id, created string) (code int, after time.Duration) {
+// firstExit is the exit code of the container's first end (-1 is unknown), how
+// long it had run, and whether it had run out of memory by then, from the
+// daemon's recent events.
+func (r *Runtime) firstExit(ctx context.Context, id, created string) (code int, after time.Duration, oom bool) {
 	at, err := time.Parse(time.RFC3339Nano, created)
 	if err != nil {
-		return -1, 0
+		return -1, 0, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	ev := r.cli.Events(ctx, client.EventsListOptions{
 		Since:   strconv.FormatInt(at.Unix(), 10),
 		Until:   strconv.FormatInt(time.Now().Unix()+1, 10),
-		Filters: client.Filters{}.Add("container", id).Add("event", "start", "die"),
+		Filters: client.Filters{}.Add("container", id).Add("event", "start", "oom", "die"),
 	})
 	var started int64
 	for {
@@ -148,20 +151,22 @@ func (r *Runtime) firstExit(ctx context.Context, id, created string) (code int, 
 				if started == 0 {
 					started = m.TimeNano
 				}
+			case "oom":
+				oom = true
 			case "die":
 				n, err := strconv.Atoi(m.Actor.Attributes["exitCode"])
 				if err != nil {
-					return -1, 0
+					return -1, 0, oom
 				}
 				if started > 0 {
 					after = time.Duration(m.TimeNano - started)
 				}
-				return n, after
+				return n, after, oom
 			}
 		case <-ev.Err:
-			return -1, 0
+			return -1, 0, oom
 		case <-ctx.Done():
-			return -1, 0
+			return -1, 0, oom
 		}
 	}
 }

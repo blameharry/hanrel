@@ -69,15 +69,29 @@ func TestPostmortem(t *testing.T) {
 		}
 	})
 	t.Run("out of memory", func(t *testing.T) {
-		c, err := start("oom", alpineImage, 0, &Limits{NanoCPUs: 1e9, MemoryBytes: 16 << 20, PIDs: 64}, "sh", "-c", "exec tail /dev/zero")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.WaitUp(ctx, c.ID, 20*time.Second); err == nil {
-			t.Fatal("it stayed up")
-		}
-		if p, _ := look(c); !p.Exited || !p.OutOfMemory {
-			t.Errorf("%+v", p)
+		small := &Limits{NanoCPUs: 1e9, MemoryBytes: 16 << 20, PIDs: 64}
+		// The shell itself grows, so it is the main process that is ended.
+		const fill = "echo filling; x=$(head -c 60000000 /dev/zero | tr '\\0' x); echo ${#x}"
+		for name, tc := range map[string]struct {
+			script string
+			exited bool
+		}{"at once": {fill, true}, "later": {"sleep 1; " + fill, true}, "a child of it": {"tail /dev/zero; echo went on; sleep 60", false}} {
+			t.Run(name, func(t *testing.T) {
+				c, err := start("oom-"+strings.ReplaceAll(name, " ", ""), alpineImage, 0, small, "sh", "-c", tc.script)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.exited {
+					if err := r.WaitUp(ctx, c.ID, 20*time.Second); err == nil {
+						t.Fatal("it stayed up")
+					}
+				}
+				// Long enough for Docker to have restarted it: the state has forgotten.
+				time.Sleep(1500 * time.Millisecond)
+				if p, log := look(c); p.Exited != tc.exited || !p.OutOfMemory {
+					t.Errorf("%+v, output %q", p, log)
+				}
+			})
 		}
 	})
 	t.Run("another port", func(t *testing.T) {
