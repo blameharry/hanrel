@@ -324,3 +324,27 @@ func TestOwnerCreateFromStdin(t *testing.T) {
 		t.Fatalf("sent %v", got)
 	}
 }
+
+// env list and env rm reach the project's primary service or the named one.
+func TestEnvListAndRemovePaths(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.RequestURI())
+		_, _ = io.WriteString(w, `[]`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "t")
+	for _, args := range [][]string{
+		{"env", "list", "shop"}, {"env", "list", "shop", "--service", "api"},
+		{"env", "rm", "shop", "KEY"}, {"env", "rm", "shop", "KEY", "--service", "api", "--preview"},
+	} {
+		if err := run(args, strings.NewReader(""), io.Discard, io.Discard); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	want := []string{"GET /api/projects/shop/env", "GET /api/projects/shop/services/api/env", "DELETE /api/projects/shop/env/KEY", "DELETE /api/projects/shop/services/api/env/KEY?environment=preview"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v", got)
+	}
+}

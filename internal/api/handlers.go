@@ -117,7 +117,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request, tok store
 		return
 	}
 	p, err := s.st.CreateProject(store.Project{TeamID: tok.TeamID, Name: in.Name, RepoURL: in.RepoURL, Branch: in.Branch, Port: in.Port})
-	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
+	if errors.Is(err, store.ErrHostTaken) || (err != nil && strings.Contains(err.Error(), "UNIQUE")) {
 		writeErr(w, http.StatusConflict, "name: already taken")
 		return
 	}
@@ -239,7 +239,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, tok store.Token, 
 }
 
 func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, ok := s.project(w, r, tok)
+	p, svc, ok := s.service(w, r, tok)
 	if !ok {
 		return
 	}
@@ -256,20 +256,26 @@ func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.
 		writeErr(w, http.StatusBadRequest, "ref: "+err.Error())
 		return
 	}
-	dep, err := s.d.Prepare(p.ID, in.Ref)
+	dep, err := s.d.PrepareService(svc, in.Ref)
 	if err != nil {
 		internal(w, "prepare deploy", err)
 		return
 	}
-	s.start(w, r, tok, "deploys:create", p.Name+"/"+dep.ID, dep)
+	s.start(w, r, tok, "deploys:create", auditName(p, svc)+"/"+dep.ID, dep)
 }
 
+// listDeploys lists the newest deploys, previews included, of the project or
+// of the one service the route names.
 func (s *Server) listDeploys(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, ok := s.project(w, r, tok)
+	p, svc, ok := s.service(w, r, tok)
 	if !ok {
 		return
 	}
-	ds, err := s.st.ListDeploys(p.ID, 50)
+	id := ""
+	if r.PathValue("service") != "" {
+		id = svc.ID
+	}
+	ds, err := s.st.ListDeploys(p.ID, id, 50)
 	if err != nil {
 		internal(w, "list deploys", err)
 		return
@@ -296,6 +302,10 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Toke
 		writeErr(w, http.StatusConflict, "the image of this deploy was pruned; only the newest 10 are kept")
 		return
 	}
+	if errors.Is(err, deploy.ErrServiceDeleted) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		internal(w, "prepare rollback", err)
 		return
@@ -317,7 +327,7 @@ func environmentOf(w http.ResponseWriter, r *http.Request) (string, bool) {
 }
 
 func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, ok := s.project(w, r, tok)
+	p, svc, ok := s.service(w, r, tok)
 	if !ok {
 		return
 	}
@@ -346,11 +356,11 @@ func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token)
 		return
 	}
 	// The audit entry names the key only, never the value.
-	if err := s.audit(r, tok, "env:write", p.Name+"/"+key+" environment="+environment); err != nil {
+	if err := s.audit(r, tok, "env:write", auditName(p, svc)+"/"+key+" environment="+environment); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetEnv(p.ID, environment, key, sealed); err != nil {
+	if err := s.st.SetEnv(svc.ID, environment, key, sealed); err != nil {
 		internal(w, "set env", err)
 		return
 	}
