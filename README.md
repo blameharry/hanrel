@@ -21,6 +21,57 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - A host routing proxy on ports 80 and 443. Production hosts get Let's Encrypt certificates on demand, only for hosts with a live deploy; previews are served from a DNS-01 wildcard certificate (Cloudflare), optionally on a separate preview domain.
 - Egress policy: builds and containers reach the public internet only (see [Private network egress](#private-network-egress)).
 
+## Install
+
+On a fresh Ubuntu 24.04 VM (x86_64 or arm64), with `*.apps.example.com` pointing at it:
+
+```sh
+curl -fsSL https://github.com/blameharry/hanrel/releases/latest/download/install.sh |
+  sudo sh -s -- --domain apps.example.com --email you@example.com
+```
+
+> There is no published release yet, so this command has nothing to download until the first one.
+
+It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed for preview certificates and in internal mode), finds out whether the internet can reach the box (see [Public and internal mode](#public-and-internal-mode)), sets up rootless Docker, crun, the egress policy and the `hanrel` systemd service, and ends with the dashboard's URL and an admin token, printed once: the dashboard asks for it on the first visit and creates the owner. An unattended install (output not a terminal, such as cloud-init) prints the command that creates the token instead, so that no log holds it. `install.sh --help` lists the options: a DNS token file, a separate preview domain, a fixed mode or version.
+
+If the install is interrupted, run the same command again.
+
+Nothing from a release runs before it is verified: cosign is pinned by sha256, `checksums.txt` must be signed by this repository's release workflow for that exact version, and the archive must match it. To check the script itself before running it:
+
+```sh
+v=v1.2.3; for f in install.sh checksums.txt checksums.txt.sigstore.json; do curl -fsSLO https://github.com/blameharry/hanrel/releases/download/$v/$f; done
+cosign verify-blob --bundle checksums.txt.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/blameharry/hanrel/.github/workflows/release.yml@refs/tags/$v checksums.txt
+sha256sum -c --ignore-missing checksums.txt
+```
+
+Settings live in `/etc/hanrel/serve.env`, data in `/var/lib/hanrel`, logs in `journalctl -u hanrel`. For your own builds, `scripts/build-release.sh` makes the release files and `--from DIR --version V --trust-key KEY.pub` installs them. What the installer does as root is in [docs/privileges.md](docs/privileges.md).
+
+## Update
+
+```sh
+sudo hanrel update                    # the latest release
+sudo hanrel update --version v1.3.0   # or a particular newer one
+```
+
+The new release is verified like a first install, before hanrel is touched. Then hanrel stops, its database is copied, and the new version starts. It must report ready (runtime and egress checks passed, live apps restored, proxy and API answering) within 15 minutes (waiting for apps that do not answer takes most of that) and still be running 10 seconds later. If not, the old version and the database copy go back and the command fails. Going back needs no network and no disk space; an update that has too little free space for the copy is refused before anything changes.
+
+- Apps keep running, but nothing is served while hanrel restarts. If a release changes the Docker setup, Docker restarts too, and the apps with it.
+- After a revert, the failed version's database stays as `/var/lib/hanrel/hanrel.db.failed-<version>.<time>`. After a good update, the copy from before it stays as `hanrel.db.before-<version>.<time>`. Old releases stay in `/usr/local/lib/hanrel/`. Remove them by hand when you need the space.
+- hanrel does not downgrade, because an older version may not read a newer database.
+- A power cut in the middle of the switch is not reverted: the new version starts at boot.
+
+## Releasing
+
+Pushing a tag such as `v1.2.3` on a commit of `main` runs `.github/workflows/release.yml`:
+
+1. **build** builds the dashboard, then archives for Linux and macOS (amd64 and arm64) with it embedded, CycloneDX SBOMs for each and for the dashboard's npm packages, `install.sh` and `checksums.txt`. It does so twice and fails if the archives differ or the dashboard is missing.
+2. **sign** signs `checksums.txt` with cosign, keyless. It is the only job that can sign as hanrel, and it runs none of the code it signs.
+3. **try** installs those files with `install.sh` on clean amd64 and arm64 runners, with the trust a user gets, and deploys an app.
+4. **publish** creates the GitHub release once all of that passed. A tag with a suffix (`v1.2.3-rc.1`) becomes a pre-release, which `latest` skips.
+
+A tag publishes, so pushing one is the decision to release. If a run fails after **sign**, fix the cause and use a new version number, never the same tag again: the failed one is already signed and in Sigstore's public log. The same goes for a bad release: replace it with a new version. A repository ruleset on `refs/tags/v*` blocks moving and deleting release tags, for everyone. A manual run, or a pull request that changes the release files, does the same with a throwaway key and publishes nothing.
+
 ## Running serve locally
 
 Needs Go, git, and Docker with buildx. On Linux, Docker must run in rootless mode with a seccomp profile; `serve` refuses to start otherwise (`--allow-rootful` exists for CI only). On macOS it warns and continues, for development.
@@ -34,8 +85,9 @@ go build ./cmd/hanrel
 
 - `--data` must be an absolute path. It is created with mode 0700 and holds the SQLite database, the master key, certificates and build logs.
 - Back up `master.key` together with `hanrel.db`: the database's env values are sealed under that key and cannot be recovered without it. `serve` creates a key only while the database holds no sealed values; if the key is missing later it refuses to start until you restore it.
-- The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard when there is one, otherwise its own, obtained on demand). With `--tls` the API speaks only HTTPS, on a loopback address too, so point the CLI at `HANREL_URL=https://api.<base-domain>`; the default `http://127.0.0.1:7070` then fails.
+- The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard when there is one, otherwise its own, obtained on demand). With `--tls` the API speaks only HTTPS, on a loopback address too, and the proxy also serves it on `https://api.<base-domain>` (port 443), for the CLI on other machines and for GitHub webhooks. Point the CLI there with `HANREL_URL=https://api.<base-domain>`; the default `http://127.0.0.1:7070` then fails.
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
+- `--internal` is for a box the internet cannot reach; see [Public and internal mode](#public-and-internal-mode).
 - `--preview-domain D` serves previews under another domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain).
 - An admin token holds every action, including ones later releases add. Tokens you create list their actions and never gain any; the API refuses to grant "every action". Bootstrap tokens from older releases are upgraded the first time this release opens the database.
 - `serve` never prints a token (under systemd its output is kept by journald). Create the admin token yourself, once `serve` has started for the first time: `hanrel token bootstrap --data DIR`, run as the user `serve` runs as (`sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel`). It prints a token for the default team with every action and a 90 day expiry, once, stores only its hash, and is audited as `tokens:bootstrap`. While a valid token exists it refuses; if you lost yours, `--force` creates another. After every token expired or was revoked it works again, without a restart. After replacing the binary, restart `serve` before running it: the command migrates the database, and the old `serve` still running may not cope with the new schema.
@@ -334,7 +386,7 @@ hanrel github assign INSTALLATION_ID TEAM   # box owner: let another team link r
 3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link: the project's `repoUrl` follows at the next event from the repo, or within 10 minutes. One repo links to one project.
 4. Installations belong to teams, and only the box owner decides which: a team can link only repos of an installation assigned to it. When the box owner (an unscoped default team token with `settings:admin`) links a repo whose installation has no team yet, it is assigned to the default team. For any other team, the box owner runs `hanrel github assign INSTALLATION_ID TEAM` first (the id is in the installation's GitHub settings URL). Reassigning an installation unlinks the previous team's projects from its repos and tears down their previews; their production keeps running. A team linking a repo it has no installation for gets the same 404 as a repo the App is not installed on, so it cannot probe which repos the App covers.
 
-Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub. Start `hanrel serve --github-poll` before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead (see [Polling and reconcile](#polling-and-reconcile)). App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
+Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub: with `--tls` the proxy serves the API on `https://api.<base-domain>`. Start `hanrel serve --internal` (or `--github-poll`) before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead (see [Polling and reconcile](#polling-and-reconcile)). App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
 
 ## Zero config builds
 
@@ -500,12 +552,37 @@ Previews are served from DNS-01 wildcard certificates, `*.<base-domain>` and, wi
 
 1. In Cloudflare, create an API token with **Zone, DNS, Edit** on the zone of the base domain (and the preview domain's zone, if that is a different zone). Nothing else.
 2. Point `*.<base-domain>` (and `*.<preview-domain>`) at the box with A/AAAA records.
-3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
+3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare`, or on the box itself `hanrel dns set cloudflare --data DIR` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
 4. Restart `hanrel serve --tls`. The token is read at startup; changing it needs a restart.
 
 With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard once it is issued. Preview hosts are never issued a certificate of their own. Production hosts and `api.<base-domain>` fall back to their own on demand HTTP-01 certificate while no wildcard is available (the first issuance after `dns set`, which can take minutes, a wrong token, or a Cloudflare outage), so turning DNS on never takes production HTTPS or the remote API down; a host that fell back keeps renewing its own certificate. Hosts outside the wildcards are custom domains (see [Custom domains](#custom-domains)). The token must be 20 to 256 printable characters; a wrong one shows up as wildcard issuance errors in serve's log. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
 
 `--preview-domain` puts previews on another domain. By default previews share the base domain, so preview code (any branch, or an approved fork) can set a cookie for `<base-domain>` that every production app receives, and could plant a session or CSRF cookie there. A separate preview domain stops that, as long as it is its own registrable domain (`example-preview.com`, not `preview.example.com` or a sibling under `example.com`, which can still set cookies for `example.com`; serve warns when one domain is inside the other). It must be a lowercase domain name and may not be `api.<base-domain>`. Previews never get a host or certificate on the base domain then, and production never gets one on the preview domain.
+
+## Public and internal mode
+
+A box behind a firewall runs with `hanrel serve --tls --internal`. The difference:
+
+| | public (default) | internal |
+|---|---|---|
+| Certificates | DNS-01 wildcard, and on demand for hosts without one | DNS-01 only; nothing is issued on demand |
+| Custom domains | HTTP-01 or DNS-01 | DNS-01, also for domains added with HTTP-01 before |
+| GitHub | webhooks (polling with `--github-poll`) | polling |
+| Needs | ports 80 and 443 open to the internet | a DNS provider (`hanrel dns set`); outbound access only |
+
+An internal box has no certificate at all, not even for its own API, until it has a DNS provider. So give it the token first, on the box, as the user `serve` runs as; the token is read from stdin:
+
+```sh
+sudo -u hanrel hanrel dns set cloudflare --data /var/lib/hanrel < token
+```
+
+This writes to the database directly, works before the first `serve` start, and is audited as `settings:dns`. Restart `serve` to apply it. It is also the way back in if the stored token stops working and the wildcard expires.
+
+A GitHub App created in internal mode has webhooks switched off. If you later run without `--internal`, turn them on in the App's settings on GitHub, or pushes wait for the reconcile every 10 minutes.
+
+`GET /api/network` (`projects:read`) reports the mode, the domains, whether TLS and a DNS provider are on, and `webhook` or `poll`.
+
+`hanrel detect-mode --base-domain D --email E` prints which one fits. It asks Let's Encrypt's staging CA for a throwaway certificate for `api.<D>` by TLS-ALPN-01, so an outside party has to connect to port 443 of this machine, the way GitHub would. Run it before `serve`, with DNS in place. Anything that keeps the CA out (a firewall, a missing record, a CDN in front) gives `internal`, which also works on a public box. If something else holds port 443 on the machine it fails instead, because then it cannot tell.
 
 ## Custom domains
 

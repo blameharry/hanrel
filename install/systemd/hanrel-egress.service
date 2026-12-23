@@ -1,0 +1,23 @@
+# /etc/systemd/system/hanrel-egress.service, written by install/setup.sh with
+# @UID@ replaced by hanrel's uid. Loads the host egress floor (Layer 2) before
+# anything of hanrel's runs. Its own unit, not a line in /etc/nftables.conf:
+# Ubuntu's file starts with "flush ruleset", so enabling nftables.service
+# could wipe the rules of ufw or another firewall at boot.
+[Unit]
+Description=hanrel host egress floor
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target user@@UID@.service shutdown.target
+After=local-fs.target nftables.service
+# nftables.service flushes every table when it restarts: load ours again.
+PartOf=nftables.service
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/hanrel/host-egress.nft
+ExecReload=/usr/sbin/nft -f /etc/hanrel/host-egress.nft
+
+[Install]
+WantedBy=multi-user.target
