@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import { useSearchParams } from 'wouter'
+import { Link, useSearchParams } from 'wouter'
 import { ApiError, call, enc } from '../api.ts'
 import { parseEnv } from '../format.ts'
-import { problem, useAction, useEnv } from '../queries.ts'
+import { problem, useAction, useEnv, useLinks } from '../queries.ts'
 import type { Environment, Overview } from '../types.ts'
+import { properties } from './databases.tsx'
 import { Button, Confirm, Dialog, Loaded, Problem, Section, useTitle } from '../ui.tsx'
 
 /** The service variables belong to. */
@@ -30,7 +31,7 @@ export function VariablesTab({ project }: { project: Overview }) {
       <p className="muted" style={{ marginBottom: 14 }}>Encrypted on this box. A change reaches your app on its next deploy.</p>
       <Loaded q={q}>{(list) => {
         const keys = [...new Set(list.map((v) => v.key))]
-        if (!keys.length) return <p>No variables yet. Add a database URL, an API key, anything your app reads from its environment.</p>
+        if (!keys.length) return <p>No variables yet. Add an API key, a URL, anything your app reads from its environment.</p>
         return (
           <ul className="ledger vars">{keys.map((k) => (
             <li key={k}>
@@ -47,10 +48,26 @@ export function VariablesTab({ project }: { project: Overview }) {
           ))}</ul>
         )
       }}</Loaded>
+      <Linked project={project.name} service={service} />
       <Dialog title={adding?.key ? `Set ${adding.key}` : 'Add variables'} open={!!adding} onClose={() => setAdding(null)}>
         {adding && <Editor of={of} start={adding} close={() => setAdding(null)} />}
       </Dialog>
     </Section>
+  )
+}
+
+/** What the service gets from databases: no value to see or set here. */
+function Linked({ project, service }: Of) {
+  const list = useLinks(project, service).data
+  if (!list?.length) return null
+  return (
+    <div className="stack" style={{ marginTop: 28 }}>
+      <h3>From databases</h3>
+      <ul className="ledger plain-rows">{list.map((l) => (
+        <li key={l.key}><p className="mono" translate="no">{l.key}</p><div className="end"><Link href={`/projects/${project}/databases/${l.database.name}`}>{properties[l.property]} of {l.database.name}</Link></div></li>
+      ))}</ul>
+      <p className="note">In a preview these lead to the preview’s own databases. A variable of the same name that you set above wins.</p>
+    </div>
   )
 }
 

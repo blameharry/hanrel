@@ -5,7 +5,7 @@ import axe from 'axe-core'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { App } from './app.tsx'
 import { makeClient } from './queries.ts'
-import type { Deploy, ServiceConfig } from './types.ts'
+import type { Database, Deploy, ServiceConfig } from './types.ts'
 import { useNow } from './ui.tsx'
 
 const user = { id: 'u_1', email: 'olive@acme.dev', name: 'Olive', totp: false, githubLogin: '' }
@@ -26,7 +26,7 @@ beforeEach(() => {
   routes = {
     'GET /auth/state': { setup: false, github: true }, 'GET /me': me, 'GET /overview': [project], 'GET /me/passkeys': [],
     'GET /box': { baseDomain: 'acme.dev', previewDomain: 'acme.dev', boxOwner: true, githubPoll: false, dns: false, github: { slug: 'h', installUrl: 'https://github.com/apps/h/installations/new' } },
-    'GET /projects/web/domains': [],
+    'GET /projects/web/domains': [], 'GET /projects/web/databases': [], 'GET /projects/web/services/web/links': [], 'GET /projects/web/services/api/links': [],
     'GET /network': { mode: 'internal', tls: true, dnsProvider: 'cloudflare', github: 'poll', version: 'v1.2.3' },
     'GET /projects/web/deploys': [live, deploy('d2', {}), deploy('d3', { status: 'failed', error: 'build failed', builtAt: null, canRollback: false }), deploy('d4', { status: 'live', previewId: 'pv', ref: 'redesign', canRollback: false })],
     'GET /projects/web/services/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
@@ -59,7 +59,7 @@ async function accessible() {
 
 test.each([
   ['/', 'web'], ['/new', 'acme/docs'], ['/projects/web', 'build failed'], ['/projects/web/previews', 'redesign'], ['/projects/web/variables', 'API_KEY'],
-  ['/projects/web/settings', 'Production branch'], ['/projects/web/domains', 'Add a domain'], ['/projects/web/deploys/d3', 'The build failed'], ['/settings', 'olive@acme.dev'], ['/settings/tokens', 'CI'], ['/settings/audit', 'Signed in'],
+  ['/projects/web/settings', 'Production branch'], ['/projects/web/domains', 'Add a domain'], ['/projects/web/databases', 'No databases yet'], ['/projects/web/new-database', 'Hand its address to'], ['/projects/web/deploys/d3', 'The build failed'], ['/settings', 'olive@acme.dev'], ['/settings/tokens', 'CI'], ['/settings/audit', 'Signed in'],
   ['/settings/box', 'New team'], ['/account', 'Authenticator app'], ['/login', 'Sign in to hanrel'], ['/nowhere', 'Nothing at this address'],
 ])('%s renders and passes axe', async (path, text) => {
   open(path)
@@ -887,4 +887,169 @@ test('functions are listed with their paths, and only a fixed path is a link', a
   expect(screen.getByText('/api/users/[id]').closest('a')).toBeNull()
   expect(screen.getByText(/And 3 more\. What they print is in the runtime log below/)).toBeTruthy()
   await accessible()
+})
+
+// ---- databases ----
+
+const main: Database = { id: 'db_1', projectId: 'p_1', name: 'main', engine: 'postgres', version: '18', config: { cpuMillis: 0, memoryMB: 0, pids: 0, backups: 0, previewCopy: false }, status: 'available', error: '', managedBy: '', createdAt: '2026-12-23T10:00:00Z' }
+const linked = { key: 'DATABASE_URL', property: 'url', database: main, managed: false }
+
+test('creating a database sends what was chosen, says who did not get linked, and shows it at once', async () => {
+  const bodies: unknown[] = []
+  routes['GET /overview'] = [{ ...project, services: [service, api] }]
+  routes['POST /projects/web/databases'] = (b: unknown) => { bodies.push(b); const db = { ...main, id: 'db_9', name: 'cache', engine: 'redis', version: '8', status: 'creating' }; routes['GET /projects/web/databases'] = [db]; return Response.json({ ...db, notLinked: ['api: REDIS_URL is linked to database old already; link this one under another key'] }, { status: 202 }) }
+  open('/projects/web/new-database')
+  await userEvent.click(await screen.findByRole('radio', { name: /^Redis/ }))
+  await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), 'cache')
+  expect(screen.getByText('cache:6379')).toBeTruthy()
+  await userEvent.click(screen.getByRole('checkbox', { name: 'api' }))
+  await userEvent.click(screen.getByRole('button', { name: '2 CPU, 4 GB' }))
+  await accessible()
+  await userEvent.click(screen.getByRole('button', { name: 'Create Database' }))
+  await screen.findByRole('heading', { name: 'cache' })
+  expect(bodies).toEqual([{ name: 'cache', engine: 'redis', version: '', config: { cpuMillis: 2000, memoryMB: 4096 }, services: ['web', 'api'] }])
+  await screen.findByText(/Not linked to api: REDIS_URL is linked to database old already/)
+})
+
+test('a database shows how to reach it and who uses it, never a password', async () => {
+  routes['GET /overview'] = [{ ...project, services: [service, api] }]
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/services/web/links'] = [linked]
+  routes['GET /projects/web/services/api/links'] = [{ ...linked, key: 'PGPASSWORD', property: 'password', managed: true }]
+  open('/projects/web/databases/main')
+  await screen.findByText('5432')
+  expect(screen.getByRole('button', { name: 'Copy host' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /copy password/i })).toBeNull()
+  await screen.findByRole('button', { name: 'Unlink DATABASE_URL from web' })
+  expect(screen.queryByRole('button', { name: /Unlink PGPASSWORD/ })).toBeNull()
+  await accessible()
+})
+
+test('linking warns about a variable set by hand, and about a link it replaces', async () => {
+  const bodies: unknown[] = []
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/services/web/links'] = [{ ...linked, key: 'OLD_URL', database: { ...main, id: 'db_2', name: 'old' } }]
+  routes['GET /projects/web/services/web/env'] = [{ key: 'DATABASE_URL', environment: 'production' }]
+  routes['PUT /projects/web/services/web/links/OLD_URL'] = (b: unknown) => { bodies.push(b); return new Response(null, { status: 204 }) }
+  open('/projects/web/databases/main')
+  await userEvent.click(await screen.findByRole('button', { name: 'Link a Service' }))
+  await screen.findByText(/web has a DATABASE_URL that was set by hand/)
+  await accessible()
+  fireEvent.change(screen.getByLabelText('In the variable'), { target: { value: 'OLD_URL' } })
+  await screen.findByText('This replaces its link to old.')
+  await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Link' }))
+  await waitFor(() => expect(bodies).toEqual([{ database: 'main', property: 'url' }]))
+})
+
+test('only an owner can delete a database, after typing its name; an empty 202 is no error', async () => {
+  routes['GET /overview'] = [{ ...project, services: [service] }]
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/services/web/links'] = [linked]
+  routes['DELETE /projects/web/databases/main'] = () => new Response('', { status: 202 })
+  routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], role: 'member' }] }
+  const page = open('/projects/web/databases/main')
+  expect(await screen.findByRole('button', { name: 'Delete main' })).toHaveProperty('disabled', true)
+  expect(screen.getByText('Only an owner of this team can do this.')).toBeTruthy()
+  await accessible()
+  page.unmount()
+  routes['GET /me'] = me
+  open('/projects/web/databases/main')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete main' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await dialog.findByText(/What is running loses its connection, and DATABASE_URL at the next deploy/)
+  const go = dialog.getByRole('button', { name: 'Back Up and Delete' })
+  expect(go).toHaveProperty('disabled', true)
+  await userEvent.type(dialog.getByLabelText('Type main to confirm'), 'main')
+  await accessible()
+  await userEvent.click(go)
+  await screen.findByText('Backing up main, then deleting it.')
+})
+
+test('a deletion whose last backup failed says so, and only then offers to go on without one', async () => {
+  const urls: string[] = []
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'deleting', error: 'deletion stopped: final backup: pg_dump failed' }]
+  const base = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => (init.method === 'DELETE' ? (urls.push(url), Promise.resolve(new Response('', { status: 202 }))) : base(url, init)))
+  open('/projects/web/databases/main')
+  await screen.findByText('Deletion stopped: final backup: pg_dump failed.')
+  expect(screen.getByText('Could not be deleted')).toBeTruthy()
+  expect(screen.getByText(/the data is still there/)).toBeTruthy()
+  await userEvent.click(screen.getByRole('button', { name: 'Delete main' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await userEvent.click(dialog.getByRole('checkbox', { name: /Go on without a last backup/ }))
+  await userEvent.type(dialog.getByLabelText('Type main to confirm'), 'main')
+  await userEvent.click(dialog.getByRole('button', { name: 'Delete Without a Backup' }))
+  await waitFor(() => expect(urls[0]).toContain('confirm=main&skipFinalBackup=true'))
+})
+
+test.each(['', 'blueprint'])('a failed database can be tried again, also one of hanrel.yaml (%s)', async (managedBy) => {
+  const bodies: unknown[] = []
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'failed', error: 'its volume is gone', managedBy }]
+  routes['PATCH /projects/web/databases/main'] = (b: unknown) => { bodies.push(b); return { ...main, status: 'creating', managedBy } }
+  open('/projects/web/databases/main')
+  await screen.findByText('Its volume is gone.')
+  await accessible()
+  await userEvent.click(screen.getByRole('button', { name: 'Try Again' }))
+  await waitFor(() => expect(bodies).toEqual([{}])) // changes nothing
+})
+
+test.each([
+  'it was created from backup bk_1, but loading that failed, so it does not have its contents: exit status 1',
+  'not changed, still running as before: could not pull the image',
+])('an available database with a notice says exactly that: %s', async (error) => {
+  routes['GET /projects/web/databases'] = [{ ...main, error }]
+  const page = open('/projects/web/databases')
+  await screen.findByText(/there is something to know about it/)
+  page.unmount()
+  open('/projects/web/databases/main')
+  expect((await screen.findByText(/exit status 1\.|the image\./)).textContent).toBe(`${error.charAt(0).toUpperCase()}${error.slice(1)}.`)
+})
+
+test('a new size sends only what was edited, so a change made meanwhile stays', async () => {
+  let now = main
+  const bodies: unknown[] = []
+  routes['GET /projects/web/databases'] = () => [now]
+  routes['PATCH /projects/web/databases/main'] = (b: unknown) => { bodies.push(b); now = { ...now, config: { ...now.config, ...(b as object) } }; return now }
+  open('/projects/web/databases/main')
+  await userEvent.click(await screen.findByRole('button', { name: 'Custom' }))
+  now = { ...main, config: { ...main.config, memoryMB: 3000 } } // a colleague, in another window
+  fireEvent.change(screen.getByLabelText('CPU'), { target: { value: '2' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save and Restart' }))
+  await screen.findByText('Saved. The database restarts with its new size.')
+  expect(bodies).toEqual([{ cpuMillis: 2000 }])
+  expect(now.config).toMatchObject({ cpuMillis: 2000, memoryMB: 3000 })
+  await waitFor(() => expect(screen.getByLabelText('Memory')).toHaveProperty('value', '3000'))
+})
+
+test('the delete dialog says when it cannot tell who uses the database', async () => {
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/services/web/links'] = () => Response.json({ error: 'no' }, { status: 500 })
+  open('/projects/web/databases/main')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete main' }))
+  expect(within(screen.getByRole('dialog')).getByText(/could not tell yet which services use it/)).toBeTruthy()
+})
+
+test('a database from hanrel.yaml is neither changed nor deleted here', async () => {
+  routes['GET /projects/web/databases'] = [{ ...main, managedBy: 'blueprint', config: { ...main.config, memoryMB: 2048 } }]
+  open('/projects/web/databases/main')
+  await screen.findByText(/1 CPU and 2 GB/)
+  expect(screen.queryByRole('button', { name: /Delete main|Save/ })).toBeNull()
+})
+
+test('the variables of a service show what it gets from databases', async () => {
+  routes['GET /projects/web/services/web/links'] = [linked]
+  open('/projects/web/variables')
+  await screen.findByRole('heading', { name: 'From databases' })
+  expect(screen.getByRole('link', { name: 'Connection URL of main' }).getAttribute('href')).toBe('/projects/web/databases/main')
+  await accessible()
+})
+
+test('a deletion that stopped after its backup does not claim that the data is still there', async () => {
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'deleting', error: 'deletion stopped: remove volume: busy' }]
+  open('/projects/web/databases/main')
+  await screen.findByText(/could not finish deleting it/)
+  expect(screen.queryByText(/still there/)).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: 'Delete main' }))
+  // Not knowing which volume is current stops every try before the backup.
+  expect(within(screen.getByRole('dialog')).getByRole('checkbox', { name: /Go on without a last backup/ })).toBeTruthy()
 })

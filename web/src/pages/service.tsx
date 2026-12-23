@@ -159,7 +159,7 @@ function Fields({ type, draft: d, set, hadDisk, refusal }: { type: ServiceType; 
       {has.has('command') && <CommandField error={wrong('command')} cron={type === 'cron'} value={d.command} onChange={(command) => set({ ...d, command })} />}
       {text('port', <>What the app listens on. hanrel also sets <code>PORT</code> to it.</>, whole(1, 65535, '3000'))}
       {text('healthPath', type === 'private' ? 'Must answer with success before a deploy goes live. Empty: accepting a connection is enough.' : 'Must answer under 400 before a deploy goes live. Empty: any answer under 500 on / is enough.', { placeholder: '/healthz', pattern: '/.*', title: 'Starts with /' })}
-      <SizeField draft={d} set={set} text={text} />
+      <SizeField size={d} set={(size) => set({ ...d, ...size })} text={text} />
       {has.has('sleep') && <SleepField type={type} value={d.sleep} onChange={(sleep) => set({ ...d, sleep })} />}
       <Fold title="Build" start={!!(d.rootDir || d.dockerfile || d.publishPath)}>
         {text('rootDir', 'The folder of the repo to build. Nothing outside it is included. Empty: the whole repo.', { placeholder: 'apps/api' })}
@@ -199,7 +199,8 @@ function SleepField({ type, value, onChange }: { type: ServiceType; value: Servi
 
 /** CPU and memory together. Empty is hanrel's default, 1 CPU and 1 GB. */
 const sizes: [cpu: string, memory: string, words: string][] = [['0.5', '512', '0.5 CPU, 512 MB'], ['', '', '1 CPU, 1 GB'], ['2', '4096', '2 CPU, 4 GB']]
-function SizeField({ draft: d, set, text }: { draft: Draft; set: (d: Draft) => void; text: (f: 'cpuMillis' | 'memoryMB', hint: ReactNode, more: object) => ReactNode }) {
+export type Size = Pick<Draft, 'cpuMillis' | 'memoryMB'>
+export function SizeField({ size: d, set, text }: { size: Size; set: (d: Size) => void; text: (f: keyof Size, hint: ReactNode, more: object) => ReactNode }) {
   const at = sizes.findIndex(([c, m]) => (d.cpuMillis || '1') === (c || '1') && (d.memoryMB || '1024') === (m || '1024'))
   const [picked, setPicked] = useState(false)
   const custom = picked || at < 0
@@ -207,7 +208,7 @@ function SizeField({ draft: d, set, text }: { draft: Draft; set: (d: Draft) => v
     <div className="stack">
       <fieldset><legend>Size</legend>
         <div className="row">
-          {sizes.map(([cpuMillis, memoryMB, words], i) => <button key={words} type="button" className="pill pick" aria-pressed={!custom && at === i} onClick={() => { setPicked(false); set({ ...d, cpuMillis, memoryMB }) }}>{words}</button>)}
+          {sizes.map(([cpuMillis, memoryMB, words], i) => <button key={words} type="button" className="pill pick" aria-pressed={!custom && at === i} onClick={() => { setPicked(false); set({ cpuMillis, memoryMB }) }}>{words}</button>)}
           <button type="button" className="pill pick" aria-pressed={custom} onClick={() => setPicked(true)}>Custom</button>
         </div>
       </fieldset>

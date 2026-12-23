@@ -76,3 +76,16 @@ export interface DomainStatus {
   record?: 'found' | 'missing' | 'different' | 'unknown'; address?: 'here' | 'elsewhere' | 'missing' | 'unknown'; addresses: string[]
   certificate?: 'active' | 'waiting' | 'failed' | 'off'; failure?: 'dns' | 'connection' | 'unauthorized' | 'caa' | 'rateLimited' | 'other'; expiresAt?: string
 }
+
+export type Engine = 'postgres' | 'redis'
+export type DatabaseStatus = 'creating' | 'available' | 'restoring' | 'failed' | 'deleting'
+/** Zero means hanrel's default. */
+export interface DatabaseConfig { cpuMillis: number; memoryMB: number; pids: number; backups: number; previewCopy: boolean }
+/** An available one with an error runs on as before: a change to it did not work. */
+export interface Database {
+  id: string; projectId: string; name: string; engine: Engine; version: string; config: DatabaseConfig
+  status: DatabaseStatus; error: string; managedBy: string; createdAt: string
+}
+export type LinkProperty = 'url' | 'host' | 'port' | 'user' | 'password' | 'database'
+/** An env var of a service that holds one property of a database. managed: hanrel.yaml set it. */
+export interface DatabaseLink { key: string; property: LinkProperty; database: Database; managed: boolean }

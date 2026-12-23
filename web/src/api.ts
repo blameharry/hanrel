@@ -68,7 +68,8 @@ function sentence(s: string) {
 
 export async function call<T = void>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const r = await request(method, path, { body, signal })
-  return (r.status === 204 ? undefined : await r.json()) as T
+  const text = await r.text() // empty with a 204, and with a 202 for work that goes on
+  return (text ? JSON.parse(text) : undefined) as T
 }
 
 export const get = <T>(path: string) => ({ signal }: { signal: AbortSignal }) => call<T>('GET', path, undefined, signal)

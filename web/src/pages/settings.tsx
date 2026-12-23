@@ -83,10 +83,11 @@ function InviteForm({ close }: { close: () => void }) {
 const actionGroups: [string, [string, string][]][] = [
   ['Projects', [['projects:read', 'See projects'], ['projects:create', 'Create projects'], ['projects:update', 'Change project settings']]],
   ['Deploys', [['deploys:read', 'See deploys'], ['deploys:create', 'Deploy'], ['deploys:rollback', 'Roll back'], ['logs:read', 'Read logs'], ['previews:read', 'See previews'], ['previews:approve', 'Approve fork previews']]],
+  ['Databases', [['databases:read', 'See databases and backups'], ['databases:write', 'Create, change and link databases, and back them up'], ['databases:delete', 'Delete databases and backups, and restore over a database'], ['backups:target', 'Choose the bucket backups are copied to']]],
   ['Variables', [['env:read', 'See variable names'], ['env:write', 'Set and remove variables']]],
   ['Team', [['tokens:create', 'Create and revoke tokens'], ['audit:read', 'Read the audit log'], ['settings:admin', 'Change box settings']]],
 ]
-const ownerOnly = ['audit:read', 'settings:admin']
+const ownerOnly = ['audit:read', 'settings:admin', 'databases:delete', 'backups:target']
 
 function Tokens() {
   const q = useTokens()
@@ -142,6 +143,8 @@ const actionWords: Record<string, string> = {
   'auth:totp_on': 'Added an authenticator app', 'auth:totp_off': 'Removed the authenticator app', 'auth:passkey_add': 'Added a passkey', 'auth:passkey_remove': 'Removed a passkey', 'auth:github_link': 'Linked GitHub', 'auth:github_unlink': 'Unlinked GitHub',
   'projects:create': 'Created a project', 'projects:update': 'Changed a project', 'projects:github': 'Linked a repo', 'deploys:create': 'Deployed', 'deploys:rollback': 'Rolled back', 'env:write': 'Set a variable', 'env:delete': 'Removed a variable', 'env:reveal': 'Revealed a variable',
   'services:create': 'Added a service', 'services:update': 'Changed a service', 'services:delete': 'Deleted a service', 'releases:create': 'Deployed all services', 'runs:create': 'Ran a cron job',
+  'databases:create': 'Created a database', 'databases:update': 'Changed a database', 'databases:delete': 'Deleted a database', 'databases:link': 'Linked a database', 'databases:unlink': 'Unlinked a database', 'databases:delete-volume': 'Deleted an old volume',
+  'databases:backup': 'Backed up a database', 'databases:restore': 'Restored a database', 'backups:delete': 'Deleted a backup', 'backups:target': 'Changed the backup bucket',
   'domains:add': 'Added a domain', 'domains:verify': 'Asked to verify a domain', 'domains:remove': 'Removed a domain', 'domains:release': 'Released a domain',
   'tokens:create': 'Created a token', 'tokens:bootstrap': 'Made an admin token on the box', 'tokens:revoke': 'Revoked a token', 'members:join': 'Joined', 'members:role': 'Changed a role', 'members:remove': 'Removed a member', 'invites:create': 'Invited', 'invites:revoke': 'Cancelled an invite', 'teams:create': 'Created a team', 'teams:rename': 'Renamed the team', 'resets:create': 'Made a reset link',
   'github:app': 'Connected GitHub', 'github:assign': 'Assigned an installation', 'settings:dns': 'Set the DNS token', 'previews:approve': 'Approved a fork preview',
