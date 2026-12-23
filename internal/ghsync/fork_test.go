@@ -80,6 +80,11 @@ func TestForkPRNeedsApproval(t *testing.T) {
 	if cr.Status != "completed" || cr.Conclusion != "action_required" || cr.Title != "Approval needed" || cr.HeadSHA != sha("a") || !slices.Equal(cr.Actions, want) {
 		t.Fatalf("check run = %+v", cr)
 	}
+	// Task 17: without a details URL GitHub links the App's homepage, the
+	// API host. The PR page is where a maintainer reviews before approving.
+	if want := "https://github.com/" + f.p.GitHubRepo + "/pull/6"; cr.DetailsURL != want {
+		t.Fatalf("details URL = %q, want %q", cr.DetailsURL, want)
+	}
 	for _, s := range []string{"Fork PR from `outsider`", "A maintainer must approve", "hanrel previews approve web 6"} {
 		if !strings.Contains(cr.Summary, s) {
 			t.Fatalf("summary lacks %q:\n%s", s, cr.Summary)

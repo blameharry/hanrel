@@ -34,6 +34,9 @@ func WithIP(ctx context.Context, ip string) context.Context {
 func gateRun(p store.Project, pr int, sha, lead string) github.CheckRun {
 	return github.CheckRun{
 		Name: checkName(p), HeadSHA: sha, Status: "completed", Conclusion: "action_required", Title: "Approval needed",
+		// Without one GitHub links the App's homepage (the API host); the PR
+		// is where a maintainer reviews the commit before approving.
+		DetailsURL: "https://github.com/" + p.GitHubRepo + "/pull/" + strconv.Itoa(pr),
 		Summary: fmt.Sprintf("%s A maintainer must approve before hanrel builds it. Click \"Approve and build\" or run: hanrel previews approve %s %d\n",
 			lead, p.Name, pr),
 		Actions: []github.CheckAction{{Label: "Approve and build", Description: "Build this commit as a preview", Identifier: "approve"}},
