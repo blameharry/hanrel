@@ -36,16 +36,17 @@ const RetiredBody = "This deploy was replaced. The branch URL serves the latest 
 // Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>"),
 // or marks them retired. A route to "" is down: its service is restarting.
 type Router struct {
-	mu      sync.RWMutex
-	routes  map[string]string
-	active  map[string]int // requests in flight by upstream address
-	retired map[string]bool
-	aliases map[string]string // custom domain to the host whose route it serves
-	rp      *httputil.ReverseProxy
+	mu       sync.RWMutex
+	routes   map[string]string
+	active   map[string]int // requests in flight by upstream address
+	retired  map[string]bool
+	aliases  map[string]string       // custom domain to the host whose route it serves
+	handlers map[string]http.Handler // hosts hanrel answers itself (the API and the dashboard)
+	rp       *httputil.ReverseProxy
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, aliases: map[string]string{}}
+	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
@@ -136,6 +137,19 @@ func (r *Router) Set(host, upstreamAddr string) {
 	r.mu.Unlock()
 }
 
+// SetHandler answers host with h in this process instead of an upstream.
+func (r *Router) SetHandler(host string, h http.Handler) {
+	r.mu.Lock()
+	r.handlers[normalize(host)] = h
+	r.mu.Unlock()
+}
+
+func (r *Router) handler(host string) http.Handler {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.handlers[normalize(host)]
+}
+
 // SetAlias serves host from whatever target serves, now and after every later
 // Set of target. A host with a route of its own keeps it.
 func (r *Router) SetAlias(host, target string) {
@@ -185,14 +199,14 @@ func (r *Router) Delete(host string) {
 	r.mu.Unlock()
 }
 
-// Has reports whether host is routed or retired: both are answered, so both
-// get a certificate.
+// Has reports whether host is routed, retired or answered by a handler: all
+// are answered, so all get a certificate.
 func (r *Router) Has(host string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	h := r.target(host)
 	_, ok := r.routes[h]
-	return ok || r.retired[h]
+	return ok || r.handlers[normalize(host)] != nil || r.retired[h]
 }
 
 func (r *Router) isRetired(host string) bool {
@@ -202,6 +216,10 @@ func (r *Router) isRetired(host string) bool {
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if h := r.handler(req.Host); h != nil {
+		h.ServeHTTP(w, req)
+		return
+	}
 	if r.isRetired(req.Host) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -247,6 +265,9 @@ type Config struct {
 	// APIHost (api.<base>) may get a certificate on demand, like a routed
 	// host, when no wildcard serves it.
 	APIHost string
+	// Internal means no CA can connect to this box: certificates come from
+	// DNS-01 only and nothing is issued on demand.
+	Internal bool
 	// CA is the ACME directory; "" is Let's Encrypt production. Set by tests
 	// and for a staging run only.
 	CA string
@@ -425,6 +446,8 @@ func isPreviewHost(host string) bool {
 func decision(r *Router, c Config) func(context.Context, string) error {
 	return func(_ context.Context, name string) error {
 		switch {
+		case c.Internal:
+			return errors.New("internal mode: certificates come from DNS-01 only")
 		case isPreviewHost(name) && !r.isAlias(name): // a custom domain may look like one; serve warns at startup when there is no DNS provider
 			return errors.New("preview hosts are served only by the wildcard certificate")
 		case c.APIHost != "" && normalize(name) == c.APIHost:
