@@ -420,6 +420,17 @@ branch by what the same service has in production, or the defaults. A
 branch's file is applied to that branch's preview only and writes nothing
 production reads.
 
+An uploaded directory (`hanrel deploy --dir`) is streamed into a fresh 0700
+directory there too, and deleted when the last of its builds ends, on every
+error, and at the next start if hanrel was killed; that sweep also removes what
+such a start finds of git checkouts. The archive is untrusted: files,
+directories and symlinks only, relative names without `..`, no symlink that
+could lead out and nothing written through one, no sparse file, no setuid bit,
+at most 200 MB compressed, 50,000 entries, 64 directories deep, and 1 GB counted
+by what is written to the disk. Sending and unpacking share one limit of 15
+minutes. The box holds 4 uploads at a time, a team 2. All writes go through Go's
+`os.Root`, which holds even if a check misses something.
+
 **Secrets in plain text on the disk.** Every secret in `hanrel.db` is sealed or
 hashed. These are not, each readable by `hanrel` and root only:
 

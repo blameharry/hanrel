@@ -158,6 +158,7 @@ printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # 
 hanrel env list myapp                          # keys only
 hanrel env rm myapp DATABASE_URL [--preview]
 hanrel deploy myapp [--ref v1.2.0] [--wait]
+hanrel deploy myapp --dir . [--prod] [--wait]   # upload a local directory, to a preview of your own by default
 hanrel deploys myapp
 hanrel service create myapp api --port 4000 -- node api.js   # a second web service, at myapp-api.<base-domain>
 hanrel logs DEPLOY_ID [--build] [-f]
@@ -176,6 +177,15 @@ printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard 
 **When a deploy does not come up,** its error says why: the app exited, with which code and after how long; the command does not exist; or it runs and nothing answers on its port, and then which port it does listen on. The last 100 lines it printed (16 KB at most, with known secret values redacted) are kept as the deploy's runtime log: `hanrel logs DEPLOY_ID`, or Runtime on its page in the dashboard. A preview's check run on GitHub shows the error and a link, never what the app printed.
 
 `deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on its service's port, which is also passed in as `PORT`.
+
+**Deploy a local directory.** `hanrel deploy myapp --dir .` uploads the directory and deploys it as a preview, with no commit and no push; `--prod` deploys it to production.
+
+- It sends what git would track there (`.gitignore` counts, also in a directory that is no repo), without what the `.dockerignore` at its root leaves out. `.git`, `node_modules`, `.env`, `.env.*` and `.envrc` never go, even if they are tracked: set those values with `hanrel env set`. The command says what it left out. Other files with secrets, such as an `.npmrc` or a key, go like in a push unless git ignores them. It needs git installed.
+- The preview is yours: each user has one per project, which the next upload replaces. It runs every service of the directory with the preview env, like a branch's, and counts towards the same limits. With no upload for 7 days it closes, database included; the next upload makes a new one. `--prod` deploys one service (`--service`, else the primary one) and does not apply `hanrel.yaml`.
+- Deploy lists show `from a local directory by you@example.com` in place of a commit, and rollback works as for any deploy.
+- At most 200 MB compressed, 1 GB unpacked and 50,000 files and directories, in 15 minutes and at least 256 KB every 30 seconds. While the server is low on [disk space](#disk-space) an upload is refused before it is sent, and one that is coming in is cut off like a build. A team has at most 2 uploads going, the box 4. Links that lead out of the directory, and anything but files, directories and symlinks, are refused. hanrel deletes the directory once it is built.
+- **It needs its own right, `deploys:upload`.** A token with only `deploys:create` runs what is in the repo and cannot read a service's variables. An upload runs any code with them, so whoever may upload can read them. Members have the right. No token made before this release gained it; make one with `hanrel token create --project myapp --actions deploys:upload,deploys:read --name laptop` (`deploys:read` is for `--wait`).
+- API: `POST /api/projects/{name}/uploads[?environment=production[&service=S]]` with a tar.gz as the body, answered with `deploys` and the preview's `host`, and audited as `deploys:upload`.
 
 Deploys are immutable: each one keeps a sealed snapshot of the env, and the service settings, at deploy time. Env and settings changes apply to the next deploy only, and a rollback restores the old image together with both.
 
@@ -247,7 +257,7 @@ A service that sleeps is **paused** once none of its hosts has had a request for
 - The API and the dashboard say so: a deploy in `GET /api/overview`, `GET /api/deploys/{id}` and the deploy list, and a preview in the preview list, has `sleep`: `asleep`, `waking`, `failed` (the last request could not wake it) or `parked` (stopped to free memory for production, in a preview with a worker or a service that never sleeps), and nothing while awake. `served` marks a replaced preview deploy that its own URL still serves.
 - After hanrel or the box restarts, services that slept, or did not come back by themselves, wait for their next request.
 
-**What should run is kept running.** Docker restarts an app or database that crashes. If a container was removed, or stopped for good, behind hanrel, hanrel notices within a minute and starts it again: live services that are not asleep, databases, and what awake previews use. From then until it is up its host answers `503`. Production comes first, one service at a time in each project. One that does not come up is tried again after 1, 2, 4 minutes and so on, up to an hour. The rules for memory, disk space and the firewall check hold here too; a start they refuse does not count as a try, so it goes ahead within a minute once they allow it. What hanrel stopped itself stays stopped. Each repair is in the log. If the image is gone, the deploy becomes `failed` and says `its image is not on this server, deploy again`. To stop an app on purpose, delete its service instead of stopping its container.
+**What should run is kept running.** Docker restarts an app or database that crashes. If a container was removed, or stopped for good, behind hanrel, hanrel notices within a minute and starts it again: live services that are not asleep, databases, and what awake previews use. From then until it is up its host answers `503`. Production comes first, one service at a time in each project. One that does not come up is tried again after 1, 2, 4 minutes and so on, up to an hour. The rules for memory, disk space and the firewall check hold here too; a start they refuse does not count as a try, so it goes ahead within a minute once they allow it. What hanrel stopped itself stays stopped. Each repair is in the log. After one that fails, `hanrel logs DEPLOY_ID` shows why, with the app's last output, as for a failed deploy. If the image is gone, the deploy becomes `failed` and says `its image is not on this server, deploy again`. To stop an app on purpose, delete its service instead of stopping its container.
 
 **Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
 
@@ -481,6 +491,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `projects:delete` | delete a project with everything in it; owners only, and someone signed in confirms their password first |
 | `projects:branch` | change the production branch (with `projects:update`); owners only, with the same confirmation |
 | `deploys:create` | deploy a project's services |
+| `deploys:upload` | deploy a local directory. It can run any code in a service, so it can read its env values |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
 | `env:read` | list env keys (never values) |

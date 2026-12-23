@@ -27,7 +27,8 @@ const (
 )
 
 // RuntimeLogPath is <dataDir>/logs/<deployID>.runtime.log: the last output of a
-// deploy whose container did not come up and is gone. Other deploys have none.
+// deploy whose container did not come up: one that failed, or a live one that
+// could not be started again. Other deploys have none.
 func RuntimeLogPath(dataDir, deployID string) string {
 	return filepath.Join(dataDir, "logs", deployID+".runtime.log")
 }
@@ -45,7 +46,7 @@ func (d *Deployer) startFailure(ctx context.Context, s slot, dep store.Deploy, c
 	if ctx.Err() != nil {
 		return errors.New("stopped before it was up: hanrel is shutting down, or the service or preview is going away")
 	}
-	if errors.Is(cause, ErrPaused) || errors.Is(cause, ErrDiskLow) {
+	if Refused(cause) { // nothing of the app's: it never got to start
 		return cause
 	}
 	out := &lastOutput{}
@@ -73,6 +74,7 @@ func (d *Deployer) startFailure(ctx context.Context, s slot, dep store.Deploy, c
 // lost is whether some or all of what it printed could not be read.
 func (d *Deployer) keepOutput(deployID string, out *lastOutput, lost bool, why string) error {
 	path := RuntimeLogPath(d.DataDir, deployID)
+	d.dropOutput(deployID) // of a live deploy that failed to come back before
 	if err := createLog(path); err != nil {
 		return err
 	}
@@ -84,6 +86,13 @@ func (d *Deployer) keepOutput(deployID string, out *lastOutput, lost bool, why s
 		text = "hanrel: the app printed nothing\n"
 	}
 	return appendLog(path, text+"hanrel: "+why+"\n")
+}
+
+// dropOutput removes what keepOutput kept.
+func (d *Deployer) dropOutput(deployID string) {
+	if err := os.Remove(RuntimeLogPath(d.DataDir, deployID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("remove the output of a failed start", "deploy", deployID, "err", err)
+	}
 }
 
 // loopbackRe is an address of hanrel's own, which means nothing to a user.

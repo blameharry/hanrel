@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,7 +70,7 @@ func newNextApp(t *testing.T, dirs ...string) *nextApp {
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(filepath.Join(a.src, rel), b, 0o600)
+			return os.WriteFile(filepath.Join(a.src, rel), b, 0o600) //nolint:gosec // G703: the test's own temp repo
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -115,7 +116,7 @@ func (a *nextApp) release(t *testing.T, from, to string) string {
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(p, bytes.ReplaceAll(b, []byte("release="+from), []byte("release="+to)), 0o600)
+			return os.WriteFile(p, bytes.ReplaceAll(b, []byte("release="+from), []byte("release="+to)), 0o600) //nolint:gosec // G122: the test's own temp repo
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -169,15 +170,15 @@ type answer struct {
 
 func (s site) do(t *testing.T, method, path string, body io.Reader, headers ...string) answer {
 	t.Helper()
-	req, err := http.NewRequest(method, s.base+path, body)
+	req, err := http.NewRequest(method, s.base+path, body) //nolint:gosec // G704: the test's own server
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Host = s.host
-	for i := 0; i < len(headers); i += 2 {
-		req.Header.Set(headers[i], headers[i+1])
+	for h := range slices.Chunk(headers, 2) {
+		req.Header.Set(h[0], h[1])
 	}
-	resp, err := http.DefaultTransport.RoundTrip(req) // follows no redirect
+	resp, err := http.DefaultTransport.RoundTrip(req) //nolint:gosec // G704: the test's own server; follows no redirect
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, path, err)
 	}

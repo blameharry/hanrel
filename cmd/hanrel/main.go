@@ -75,6 +75,8 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel db link NAME DB KEY [--service S] [--property url|host|port|user|password|database]
   hanrel db unlink NAME KEY [--service S]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
+  hanrel deploy NAME --dir DIR [--wait]          (upload a local directory to a preview of your own)
+  hanrel deploy NAME --dir DIR --prod [--service S] [--wait]
   hanrel deploy NAME --all [--ref R] [--wait]    (apply hanrel.yaml at that ref and deploy every service)
   hanrel blueprint export NAME                   (print the project's services as a hanrel.yaml)
   hanrel blueprint check [FILE]                  (check ./hanrel.yaml, or FILE; needs no server)
@@ -307,21 +309,25 @@ func newClient(in io.Reader, out, errOut io.Writer) (*client, error) {
 }
 
 func (c *client) request(method, path string, in any) (*http.Response, error) {
-	var body io.Reader
-	if in != nil {
-		b, err := json.Marshal(in)
-		if err != nil {
-			return nil, err
-		}
-		body = bytes.NewReader(b)
+	if in == nil {
+		return c.send(method, path, "", nil)
 	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
+	return c.send(method, path, "application/json", bytes.NewReader(b))
+}
+
+// send makes one API request; an answer of 300 or more is an error.
+func (c *client) send(method, path, contentType string, body io.Reader) (*http.Response, error) {
 	req, err := http.NewRequest(method, c.base+path, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := c.hc.Do(req) //nolint:gosec // G704: the URL is the operator's own HANREL_URL, checked by checkClientURL
 	if err != nil {
@@ -472,6 +478,8 @@ func (c *client) command(args []string) error {
 		ref := fs.String("ref", "", "")
 		wait := fs.Bool("wait", false, "")
 		all := fs.Bool("all", false, "")
+		dir := fs.String("dir", "", "")
+		prod := fs.Bool("prod", false, "")
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
 			return err
@@ -479,8 +487,17 @@ func (c *client) command(args []string) error {
 		if *all && *service != "" {
 			return fmt.Errorf("%w: --all and --service exclude each other", errUsage)
 		}
-		if err := need(1, pos, "deploy NAME [--service S] [--ref R] [--wait]"); err != nil {
+		if err := need(1, pos, "deploy NAME [--service S] [--ref R] [--wait], or deploy NAME --dir DIR [--prod [--service S]] [--wait]"); err != nil {
 			return err
+		}
+		if *dir != "" {
+			if *ref != "" || *all || (*service != "" && !*prod) {
+				return fmt.Errorf("%w: --dir takes no --ref or --all, and --service only with --prod", errUsage)
+			}
+			return c.deployDir(pos[0], *dir, *service, *prod, *wait)
+		}
+		if *prod {
+			return fmt.Errorf("%w: --prod goes with --dir; a deploy of a ref is always to production", errUsage)
 		}
 		in := map[string]string{}
 		if *ref != "" {
