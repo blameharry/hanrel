@@ -94,8 +94,8 @@ type Deployer struct {
 	// Tokens returns a read token for a project linked to a GitHub repo
 	// (GitHubRepoID != 0). nil: builds fetch without one.
 	Tokens func(ctx context.Context, p store.Project) (string, error)
-	// Data gives previews their databases; nil gives them none.
-	Data PreviewData
+	// Data runs the managed databases; nil is none, for previews too.
+	Data Data
 
 	mu       sync.Mutex
 	locks    map[string]*sync.Mutex
@@ -405,6 +405,7 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	if err := d.previewData(ctx, s, dep, vals); err != nil {
 		return d.fail(dep, "preview database", err, vals)
 	}
+	d.waitDatabases(ctx, s)
 	return d.release(ctx, s, dep, vals)
 }
 

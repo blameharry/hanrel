@@ -77,6 +77,8 @@ func writeFailed(w http.ResponseWriter, what string, err error) {
 		writeErr(w, http.StatusNotFound, "not found")
 	case errors.Is(err, validate.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, store.ErrManaged):
+		writeErr(w, http.StatusConflict, "hanrel.yaml sets this env var; change it there")
 	case errors.Is(err, store.ErrBusy):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrTooMany):
@@ -134,7 +136,7 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		writeErr(w, http.StatusBadRequest, "name: must be a DNS label: 1 to 63 of [a-z0-9-], not starting or ending with '-', and not \"localhost\"")
 		return
 	}
-	version, err := data.Version(in.Engine, in.Version)
+	version, err := store.DatabaseVersion(in.Engine, in.Version)
 	if err == nil {
 		err = in.Config.Validate()
 	}
@@ -298,7 +300,7 @@ func (s *Server) listLinks(w http.ResponseWriter, r *http.Request, tok store.Tok
 // setLink applies at the service's next deploy, like an env var.
 func (s *Server) setLink(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, svc, ok := s.service(w, r, tok)
-	if !ok || !editable(w, svc) {
+	if !ok {
 		return
 	}
 	var in struct {
@@ -333,7 +335,7 @@ func (s *Server) setLink(w http.ResponseWriter, r *http.Request, tok store.Token
 
 func (s *Server) deleteLink(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, svc, ok := s.service(w, r, tok)
-	if !ok || !editable(w, svc) {
+	if !ok {
 		return
 	}
 	key := r.PathValue("key")

@@ -5,6 +5,7 @@ package blueprint
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -22,15 +23,26 @@ const Name = "hanrel.yaml"
 
 const (
 	// MaxSize is the most hanrel reads of the file.
-	MaxSize     = 256 << 10
-	maxServices = store.MaxServices
-	maxEnv      = 1000
-	maxValue    = 32 << 10
+	MaxSize      = 256 << 10
+	maxServices  = store.MaxServices
+	maxDatabases = store.MaxDatabases
+	maxEnv       = 1000
+	maxValue     = 32 << 10
 )
 
 // File is hanrel.yaml.
 type File struct {
-	Services []Service `yaml:"services"`
+	Databases []Database `yaml:"databases,omitempty"`
+	Services  []Service  `yaml:"services"`
+}
+
+// Database declares one managed database. Its settings have the names they
+// have in the API.
+type Database struct {
+	Name                 string `yaml:"name"`
+	Engine               string `yaml:"engine"`
+	Version              string `yaml:"version,omitempty"`
+	store.DatabaseConfig `yaml:",inline"`
 }
 
 // Service declares one service. Its settings have the names they have in the
@@ -42,10 +54,11 @@ type Service struct {
 	Env                 []EnvVar `yaml:"env,omitempty"`
 }
 
-// EnvVar declares one env var, in exactly one of three ways: Value (not a
+// EnvVar declares one env var, in exactly one of four ways: Value (not a
 // secret: it is in the repo) with an optional PreviewValue, Sync false (set
-// through the API; required in production unless PreviewOnly), or Generate (hanrel makes a
-// random value once per environment).
+// through the API; required in production unless PreviewOnly), Generate (hanrel
+// makes a random value once per environment), or FromDatabase (part of the
+// address of a database of this file; in a preview, of the preview's own).
 type EnvVar struct {
 	Key          string  `yaml:"key"`
 	Value        *string `yaml:"value,omitempty"`
@@ -53,6 +66,13 @@ type EnvVar struct {
 	Sync         *bool   `yaml:"sync,omitempty"`
 	PreviewOnly  bool    `yaml:"previewOnly,omitempty"`
 	Generate     bool    `yaml:"generate,omitempty"`
+	FromDatabase *Ref    `yaml:"fromDatabase,omitempty"`
+}
+
+// Ref names a property of a database, one of store.LinkProperties; "" is url.
+type Ref struct {
+	Name     string `yaml:"name"`
+	Property string `yaml:"property,omitempty"`
 }
 
 func bad(format string, args ...any) error {
@@ -78,13 +98,32 @@ func Parse(data []byte) (File, error) {
 	if len(f.Services) == 0 || len(f.Services) > maxServices {
 		return File{}, bad("services: must declare 1 to %d services", maxServices)
 	}
-	names := map[string]bool{}
+	names := map[string]bool{} // of services and databases: they share the network
+	engines := map[string]string{}
+	if len(f.Databases) > maxDatabases {
+		return File{}, bad("databases: at most %d", maxDatabases)
+	}
+	for i, d := range f.Databases {
+		if err := validate.ServiceName(d.Name); err != nil {
+			return File{}, bad("databases[%d].name: %s", i, strings.Replace(reason(err), "service name", "name", 1))
+		}
+		if names[d.Name] {
+			return File{}, bad("database %s: declared twice", d.Name)
+		}
+		names[d.Name], engines[d.Name] = true, d.Engine
+		if _, err := store.DatabaseVersion(d.Engine, d.Version); err != nil {
+			return File{}, bad("database %s: %s", d.Name, reason(err))
+		}
+		if err := d.Validate(); err != nil {
+			return File{}, bad("database %s: %s", d.Name, reason(err))
+		}
+	}
 	for i, s := range f.Services {
 		if err := validate.ServiceName(s.Name); err != nil {
 			return File{}, bad("services[%d].name: %s", i, reason(err))
 		}
 		if names[s.Name] {
-			return File{}, bad("service %s: declared twice", s.Name)
+			return File{}, bad("service %s: declared twice (services and databases share their names)", s.Name)
 		}
 		names[s.Name] = true
 		if !slices.Contains(store.ServiceTypes, s.Type) {
@@ -93,7 +132,7 @@ func Parse(data []byte) (File, error) {
 		if err := s.Validate(s.Type); err != nil {
 			return File{}, bad("service %s: %s", s.Name, reason(err))
 		}
-		if err := checkEnv(s.Env); err != nil {
+		if err := checkEnv(s.Env, engines); err != nil {
 			return File{}, bad("service %s: %s", s.Name, err)
 		}
 	}
@@ -115,7 +154,7 @@ func reason(err error) string {
 
 // checkEnv names a bad entry by its key, never its value: people paste
 // secrets where they do not belong.
-func checkEnv(env []EnvVar) error {
+func checkEnv(env []EnvVar, databases map[string]string) error {
 	if len(env) > maxEnv {
 		return fmt.Errorf("env: at most %d entries", maxEnv)
 	}
@@ -129,20 +168,28 @@ func checkEnv(env []EnvVar) error {
 		}
 		seen[e.Key] = true
 		ways := 0
-		for _, set := range []bool{e.Value != nil, e.Sync != nil, e.Generate} {
+		for _, set := range []bool{e.Value != nil, e.Sync != nil, e.Generate, e.FromDatabase != nil} {
 			if set {
 				ways++
 			}
 		}
 		switch {
 		case ways != 1:
-			return fmt.Errorf("env %s: needs exactly one of value, sync: false and generate: true", e.Key)
+			return fmt.Errorf("env %s: needs exactly one of value, sync: false, generate: true and fromDatabase", e.Key)
 		case e.Sync != nil && *e.Sync:
 			return fmt.Errorf("env %s: sync can only be false (set the value with hanrel env set)", e.Key)
 		case e.PreviewOnly && e.Sync == nil:
 			return fmt.Errorf("env %s: previewOnly goes with sync: false only", e.Key)
 		case e.PreviewValue != nil && e.Value == nil:
 			return fmt.Errorf("env %s: previewValue needs a value", e.Key)
+		}
+		if r := e.FromDatabase; r != nil {
+			if databases[r.Name] == "" {
+				return fmt.Errorf("env %s: fromDatabase.name: is not under databases in this file", e.Key)
+			}
+			if r.Property != "" && !slices.Contains(store.LinkProperties, r.Property) {
+				return fmt.Errorf("env %s: fromDatabase.property: must be one of %s", e.Key, strings.Join(store.LinkProperties, ", "))
+			}
 		}
 		for _, v := range []*string{e.Value, e.PreviewValue} {
 			if v != nil && (len(*v) > maxValue || strings.ContainsRune(*v, 0)) {
@@ -167,18 +214,41 @@ func (s Service) Values(environment string) map[string]string {
 	return out
 }
 
-// Export writes the file that declares svcs as they are. env has the keys that
-// have a value, by service ID and environment. Each is written as sync: false,
-// since values never leave the store, and as previewOnly if production has
-// none. Applying the file to the same project changes nothing it runs with.
-func Export(svcs []store.Service, env map[string]map[string][]string) ([]byte, error) {
+// Links returns the env vars of s that come from a database.
+func (s Service) Links() map[string]store.DeclaredLink {
+	out := map[string]store.DeclaredLink{}
+	for _, e := range s.Env {
+		if r := e.FromDatabase; r != nil {
+			out[e.Key] = store.DeclaredLink{Database: r.Name, Property: cmp.Or(r.Property, "url")}
+		}
+	}
+	return out
+}
+
+// Export writes the file that declares dbs and svcs as they are. env has the
+// keys that have a value, by service ID and environment, and links the
+// database links by service ID. A key with a production value is written as
+// sync: false, since values never leave the store and that value wins over a
+// link; one with a link as fromDatabase; any other as previewOnly. Applying
+// the file to the same project changes nothing it runs with.
+func Export(svcs []store.Service, env map[string]map[string][]string, dbs []store.Database, links map[string][]store.Link) ([]byte, error) {
 	var f File
+	for _, db := range dbs {
+		f.Databases = append(f.Databases, Database{Name: db.Name, Engine: db.Engine, Version: db.Version, DatabaseConfig: db.Config})
+	}
 	for _, svc := range svcs {
 		s := Service{Name: svc.Name, Type: svc.Type, ServiceConfig: svc.Config}
 		no := false
 		prod := env[svc.ID][store.EnvProduction]
 		keys := slices.Concat(prod, env[svc.ID][store.EnvPreview])
 		slices.Sort(keys)
+		for _, l := range links[svc.ID] {
+			if slices.Contains(prod, l.Key) {
+				continue
+			}
+			keys = slices.DeleteFunc(keys, func(k string) bool { return k == l.Key })
+			s.Env = append(s.Env, EnvVar{Key: l.Key, FromDatabase: &Ref{Name: l.Database.Name, Property: l.Property}})
+		}
 		for _, k := range slices.Compact(keys) {
 			s.Env = append(s.Env, EnvVar{Key: k, Sync: &no, PreviewOnly: !slices.Contains(prod, k)})
 		}

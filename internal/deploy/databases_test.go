@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
@@ -68,14 +69,23 @@ func TestLinkedDatabaseEnv(t *testing.T) {
 	}
 }
 
-// previewDBs is a PreviewData that records what is asked of it.
+// previewDBs is a Data that records what is asked of it.
 type previewDBs struct {
+	up    func()
 	calls []string
 	err   error
 }
 
 func (p *previewDBs) PreviewConn(db store.Database, pv store.Preview, _ string) (Conn, error) {
 	return Conn{Engine: db.Engine, Host: db.Name, Port: 5432, User: pv.ID, Password: "previewpassword", Database: pv.ID}, nil
+}
+
+func (p *previewDBs) BringUp(string) error {
+	p.calls = append(p.calls, "up")
+	if p.up != nil {
+		p.up()
+	}
+	return nil
 }
 
 func (p *previewDBs) ReadyPreview(context.Context, store.Preview) error {
@@ -122,8 +132,14 @@ func TestPreviewDatabaseHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.d.Store.CreateDatabase(tok, store.Database{ProjectID: e.p.ID, Name: "cache", Engine: store.Redis, Version: "8", Password: sealed}, []string{web.ID}); err != nil {
+	cache, err := e.d.Store.CreateDatabase(tok, store.Database{ProjectID: e.p.ID, Name: "cache", Engine: store.Redis, Version: "8", Password: sealed}, []string{web.ID})
+	if err != nil {
 		t.Fatal(err)
+	}
+	for _, db := range []store.Database{pg, cache} {
+		if err := e.d.Store.SetDatabaseStatus(db.ID, store.DBAvailable, ""); err != nil {
+			t.Fatal(err)
+		}
 	}
 	web.Config.PreviewSeed = []string{"node", "seed.js"}
 	if err := e.d.Store.SetServiceConfig(web, web.Config); err != nil {
@@ -220,5 +236,62 @@ func TestPreviewDatabaseHooks(t *testing.T) {
 	}
 	if slices.Contains(e.r.Networks(), PreviewNetwork(e.p, store.Preview{ID: dep.PreviewID})) {
 		t.Fatal("the preview's network is left")
+	}
+}
+
+// One push declares a database and the service that uses it: the deploy waits
+// for the database, and a branch's preview gets its own by the same file.
+func TestBlueprintDatabases(t *testing.T) {
+	e := setup(t)
+	dbs := &previewDBs{}
+	dbs.up = func() {
+		all, _ := e.d.Store.ListDatabases(e.p.ID)
+		go func() {
+			time.Sleep(2 * databasePoll)
+			if err := e.d.Store.SetDatabaseStatus(all[0].ID, store.DBAvailable, ""); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	e.d.Data = dbs
+	const file = `
+databases: [{name: main, engine: postgres, version: 17, memoryMB: 512}]
+services:
+  - name: web
+    type: web
+    env: [{key: DATABASE_URL, fromDatabase: {name: main}}, {key: PGHOST, fromDatabase: {name: main, property: host}}]
+`
+	e.b.SetFile("", file)
+	dep := e.release(t, sha("a"))["web"]
+	db, err := e.d.Store.GetDatabase(e.p.ID, "main")
+	if err != nil || dep.Status != "live" || db.Status != store.DBAvailable || db.Version != "17" || dbs.take() != "up" {
+		t.Fatalf("release: %+v, database %+v, %v", dep, db, err)
+	}
+	c, err := ProductionConn(e.d.Key, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := e.r.Specs()
+	if env := specs[len(specs)-1].Env; env["DATABASE_URL"] != c.URL() || env["PGHOST"] != "main" {
+		t.Fatalf("env: %v", env)
+	}
+	if vals, err := e.d.SecretValues(dep); err != nil || slices.ContainsFunc(vals, func(v []byte) bool { return string(v) == "main" }) {
+		t.Fatalf("the host is redacted from logs (%v)", err)
+	}
+
+	pv := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})
+	specs = e.r.Specs()
+	if env := specs[len(specs)-1].Env; env["DATABASE_URL"] != "postgresql://"+pv.PreviewID+":previewpassword@main:5432/"+pv.PreviewID {
+		t.Fatalf("preview env: %v", env)
+	}
+
+	// A branch that adds a database nobody runs yet is told what to do.
+	e.b.SetFile("", strings.ReplaceAll(file, "main", "extra"))
+	refused, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "other"}, SHA: sha("c")})
+	if err != nil || refused.Status != "failed" || !strings.Contains(refused.Error, "merge the file") {
+		t.Fatalf("a new database in a branch: %+v %v", refused, err)
+	}
+	if all, _ := e.d.Store.ListDatabases(e.p.ID); len(all) != 1 {
+		t.Fatalf("a branch made a database: %+v", all)
 	}
 }

@@ -244,3 +244,61 @@ func TestApplyBlueprintAudited(t *testing.T) {
 	_, err = s.GetService(p.ID, "more")
 	require(t, errors.Is(err, ErrNotFound), "the change landed: %v", err)
 }
+
+// Databases in the file are made, adopted and let go like services, never
+// deleted, and a file's link never overrides what the API set for production.
+func TestApplyBlueprintDatabases(t *testing.T) {
+	s, _ := open(t)
+	tok := mkToken(t, s, DefaultTeam, "")
+	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "shop", RepoURL: "https://github.com/a/b"})
+	web, _ := s.PrimaryService(p.ID)
+	mine, err := s.CreateDatabase(tok, Database{ProjectID: p.ID, Name: "main", Engine: Postgres, Version: "17", Password: []byte("old")}, []string{web.ID})
+	require(t, err == nil && s.SetDatabaseStatus(mine.ID, DBAvailable, "") == nil, "database: %v", err)
+	service := func(links map[string]DeclaredLink) []Declared {
+		return []Declared{{Name: "web", Type: TypeWeb, Links: links}}
+	}
+	apply := func(links map[string]DeclaredLink, dbs ...DeclaredDatabase) error {
+		_, _, err := s.ApplyBlueprint(p.ID, "c1", service(links), nil, dbs...)
+		return err
+	}
+	main := DeclaredDatabase{Name: "main", Engine: Postgres, Password: []byte("new")}
+	cache := DeclaredDatabase{Name: "cache", Engine: Redis, Password: []byte("cachepw")}
+
+	require(t, apply(map[string]DeclaredLink{"DATABASE_URL": {"main", "url"}, "REDIS_HOST": {"cache", "host"}}, main, cache) == nil, "apply")
+	got, _ := s.GetDatabase(p.ID, "main")
+	require(t, got.ID == mine.ID && got.Version == "17" && string(got.Password) == "old" && got.ManagedBy == ManagedBlueprint && got.Status == DBAvailable, "adopted: %+v", got)
+	c, _ := s.GetDatabase(p.ID, "cache")
+	require(t, c.Version == "8" && c.Status == DBCreating && string(c.Password) == "cachepw", "made: %+v", c)
+	links, _ := s.ServiceLinks(web.ID)
+	require(t, len(links) == 2 && links[0].Managed && links[1].Managed && links[1].Property == "host", "links: %+v", links)
+	require(t, errors.Is(s.SetLink(tok, web, c, "DATABASE_URL", "url"), ErrManaged) && errors.Is(s.DeleteLink(tok, web, "REDIS_HOST"), ErrManaged), "a file's link changed by the API")
+	require(t, errors.Is(s.SetEnv(web.ID, EnvProduction, "DATABASE_URL", []byte("x")), ErrManaged), "a production value over a file's link")
+	require(t, s.SetEnv(web.ID, EnvPreview, "DATABASE_URL", []byte("x")) == nil, "a preview value of its own")
+
+	// What cannot be is refused, and changes nothing.
+	require(t, s.SetDatabaseStatus(c.ID, DBAvailable, "") == nil, "status")
+	v16, asRedis, big := main, main, main
+	v16.Version, asRedis.Engine, big.Config.MemoryMB = "16", Redis, 4096
+	require(t, errors.Is(apply(nil, v16), validate.ErrInvalid) && errors.Is(apply(nil, asRedis), validate.ErrInvalid), "engine or version changed")
+	require(t, errors.Is(apply(nil, DeclaredDatabase{Name: "web", Engine: Redis}), ErrExists), "a service's name")
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, len(links) == 2, "a refused file changed links: %+v", links)
+
+	// A changed limit is left for the caller to bring up.
+	require(t, apply(nil, big) == nil, "limits")
+	got, _ = s.GetDatabase(p.ID, "main")
+	c, _ = s.GetDatabase(p.ID, "cache")
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, got.Status == DBCreating && got.Config.MemoryMB == 4096 && c.ManagedBy == "" && c.Status == DBAvailable && len(links) == 0, "let go: %+v %+v %+v", got, c, links)
+
+	// The API's own settings stand against the file.
+	require(t, s.SetEnv(web.ID, EnvProduction, "A", []byte("x")) == nil && s.SetLink(tok, web, c, "B", "url") == nil, "own")
+	require(t, errors.Is(apply(map[string]DeclaredLink{"A": {"main", "url"}}, main), validate.ErrInvalid), "over a value")
+	require(t, errors.Is(apply(map[string]DeclaredLink{"B": {"main", "url"}}, main), validate.ErrInvalid), "over a link")
+
+	// A service that leaves the file keeps running with the file's links.
+	require(t, apply(map[string]DeclaredLink{"URL": {"main", "url"}}, main) == nil, "link again")
+	_, left, err := s.ApplyBlueprint(p.ID, "c2", nil, nil)
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, err == nil && len(left) == 1 && len(links) == 2 && !links[0].Managed && !links[1].Managed, "left: %v %+v %v", left, links, err)
+}

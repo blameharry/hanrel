@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/validate"
@@ -26,11 +27,11 @@ const (
 	DBDeleting  = "deleting" // a restart resumes it
 )
 
-// maxDatabases caps the servers of one project: each holds memory all the time.
-const maxDatabases = 10
+// MaxDatabases caps the servers of one project: each holds memory all the time.
+const MaxDatabases = 10
 
 // ErrTooMany means the project has as many databases as it may.
-var ErrTooMany = fmt.Errorf("a project may have at most %d databases", maxDatabases)
+var ErrTooMany = fmt.Errorf("a project may have at most %d databases", MaxDatabases)
 
 // ErrDeleting means the database is being deleted.
 var ErrDeleting = errors.New("the database is being deleted")
@@ -63,13 +64,13 @@ type Database struct {
 // DatabaseConfig holds a database's limits and how many scheduled backups to
 // keep. 0 is the default: 1 CPU, 1024 MB, 512 PIDs, 7 backups.
 type DatabaseConfig struct {
-	CPUMillis int64 `json:"cpuMillis"`
-	MemoryMB  int64 `json:"memoryMB"`
-	PIDs      int64 `json:"pids"`
-	Backups   int64 `json:"backups"`
+	CPUMillis int64 `json:"cpuMillis" yaml:"cpuMillis,omitempty"`
+	MemoryMB  int64 `json:"memoryMB" yaml:"memoryMB,omitempty"`
+	PIDs      int64 `json:"pids" yaml:"pids,omitempty"`
+	Backups   int64 `json:"backups" yaml:"backups,omitempty"`
 	// PreviewCopy fills a new preview's database from the newest backup of
 	// production instead of leaving it empty. Never for a fork.
-	PreviewCopy bool `json:"previewCopy"`
+	PreviewCopy bool `json:"previewCopy" yaml:"previewCopy,omitempty"`
 }
 
 // Validate checks every field against its range.
@@ -83,6 +84,26 @@ func (c DatabaseConfig) Validate() error {
 		}
 	}
 	return nil
+}
+
+// databaseVersions are the major versions hanrel offers, the default last.
+// internal/data has an image for each.
+var databaseVersions = map[string][]string{Postgres: {"16", "17", "18"}, Redis: {"7", "8"}}
+
+// DatabaseVersion checks engine and v against what hanrel offers, and returns
+// v or, when it is "", the engine's default.
+func DatabaseVersion(engine, v string) (string, error) {
+	vs, ok := databaseVersions[engine]
+	if !ok {
+		return "", fmt.Errorf("%w: engine: must be postgres or redis", validate.ErrInvalid)
+	}
+	if v == "" {
+		return vs[len(vs)-1], nil
+	}
+	if !slices.Contains(vs, v) {
+		return "", fmt.Errorf("%w: version: must be one of %s", validate.ErrInvalid, strings.Join(vs, ", "))
+	}
+	return v, nil
 }
 
 // LinkProperties are the parts of a database's address a link can name.
@@ -102,6 +123,8 @@ type Link struct {
 	Key      string   `json:"key"`
 	Property string   `json:"property"`
 	Database Database `json:"database"`
+	// Managed links are hanrel.yaml's: read only in the API.
+	Managed bool `json:"managed"`
 }
 
 // recheck refuses a write inside its own transaction unless by is still valid
@@ -189,7 +212,7 @@ func (s *Store) CreateDatabase(by Token, d Database, services []string) (Databas
 		var n int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM databases WHERE project_id = ?`, d.ProjectID).Scan(&n); err != nil {
 			return err
-		} else if n >= maxDatabases {
+		} else if n >= MaxDatabases {
 			return ErrTooMany
 		}
 		if _, err := tx.Exec(`INSERT INTO databases (id, project_id, name, engine, version, config, password, volume, status, managed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -340,7 +363,7 @@ func (s *Store) DeleteDatabase(id string) error {
 
 // ServiceLinks returns a service's links by key.
 func (s *Store) ServiceLinks(serviceID string) ([]Link, error) {
-	rows, err := s.db.Query(`SELECT `+databaseCols+`, l.key, l.property FROM database_links l JOIN databases d ON d.id = l.database_id WHERE l.service_id = ? ORDER BY l.key`, serviceID)
+	rows, err := s.db.Query(`SELECT `+databaseCols+`, l.key, l.property, l.managed FROM database_links l JOIN databases d ON d.id = l.database_id WHERE l.service_id = ? ORDER BY l.key`, serviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +371,7 @@ func (s *Store) ServiceLinks(serviceID string) ([]Link, error) {
 	out := []Link{}
 	for rows.Next() {
 		var l Link
-		if l.Database, err = scanDatabase(rows, &l.Key, &l.Property); err != nil {
+		if l.Database, err = scanDatabase(rows, &l.Key, &l.Property, &l.Managed); err != nil {
 			return nil, err
 		}
 		out = append(out, l)
@@ -357,7 +380,7 @@ func (s *Store) ServiceLinks(serviceID string) ([]Link, error) {
 }
 
 // SetLink links key of svc to a property of db, replacing what key was linked
-// to. Both must belong to one project.
+// to. Both must belong to one project. A link hanrel.yaml set is ErrManaged.
 func (s *Store) SetLink(by Token, svc Service, db Database, key, property string) error {
 	if err := validate.EnvKey(key); err != nil {
 		return err
@@ -369,15 +392,32 @@ func (s *Store) SetLink(by Token, svc Service, db Database, key, property string
 		if err := inProject(tx, db.ProjectID, svc.ID); err != nil {
 			return err
 		}
+		if err := unmanaged(tx, svc.ID, key); err != nil {
+			return err
+		}
 		return mustAffect(tx.Exec(`INSERT INTO database_links (service_id, key, database_id, property)
 SELECT ?, ?, id, ? FROM databases WHERE id = ? AND project_id = ? AND status != 'deleting'
 ON CONFLICT (service_id, key) DO UPDATE SET database_id = excluded.database_id, property = excluded.property`, svc.ID, key, property, db.ID, svc.ProjectID))
 	})
 }
 
-// DeleteLink removes the link of svc's env var key.
+// unmanaged is ErrManaged if hanrel.yaml set the link of a service's key.
+func unmanaged(tx *sql.Tx, serviceID, key string) error {
+	var managed bool
+	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM database_links WHERE service_id = ? AND key = ? AND managed = 1)`, serviceID, key).Scan(&managed)
+	if err == nil && managed {
+		return ErrManaged
+	}
+	return err
+}
+
+// DeleteLink removes the link of svc's env var key, unless hanrel.yaml set it
+// (ErrManaged).
 func (s *Store) DeleteLink(by Token, svc Service, key string) error {
 	return s.write(by, svc.ProjectID, func(tx *sql.Tx) error {
+		if err := unmanaged(tx, svc.ID, key); err != nil {
+			return err
+		}
 		return mustAffect(tx.Exec(`DELETE FROM database_links WHERE service_id = ? AND key = ?`, svc.ID, key))
 	})
 }

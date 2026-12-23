@@ -190,17 +190,25 @@ func TestRestore(t *testing.T) {
 
 func TestVersion(t *testing.T) {
 	for engine, vs := range images {
-		if v, err := Version(engine, ""); err != nil || v != defaultVersion[engine] {
+		if v, err := store.DatabaseVersion(engine, ""); err != nil || vs[v].image == "" {
 			t.Errorf("%s default: %q %v", engine, v, err)
 		}
 		for v, i := range vs {
+			if _, err := store.DatabaseVersion(engine, v); err != nil {
+				t.Errorf("%s %s has an image but is not offered", engine, v)
+			}
 			if _, digest, ok := strings.Cut(i.image, "@sha256:"); !ok || len(digest) != 64 {
 				t.Errorf("%s %s is not pinned: %s", engine, v, i.image)
 			}
 		}
 	}
+	for _, v := range []string{"16", "17", "18"} { // offered, so there must be an image
+		if images[store.Postgres][v].image == "" {
+			t.Errorf("postgres %s has no image", v)
+		}
+	}
 	for _, bad := range [][2]string{{"mysql", ""}, {store.Postgres, "9"}, {store.Redis, "latest"}} {
-		if _, err := Version(bad[0], bad[1]); err == nil {
+		if _, err := store.DatabaseVersion(bad[0], bad[1]); err == nil {
 			t.Errorf("%v passed", bad)
 		}
 	}

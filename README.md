@@ -135,6 +135,11 @@ hanrel service delete myapp api
 A `hanrel.yaml` at the root of the repo declares the project's services. A push to the production branch applies it and deploys everything in it; so does `hanrel deploy NAME --all [--ref R]` (`POST /api/projects/{name}/releases`, needs `deploys:create` and `projects:update`).
 
 ```yaml
+databases:
+  - name: main
+    engine: postgres          # or redis
+    version: 18               # optional; fixed once the database exists
+    memoryMB: 2048
 services:
   - name: web
     type: web
@@ -148,6 +153,8 @@ services:
       - key: DEBUG_TOKEN
         sync: false
         previewOnly: true      # production does without it
+      - key: DATABASE_URL
+        fromDatabase: {name: main}   # property: host, port, user, password or database
       - key: SESSION_SECRET
         generate: true         # 32 random bytes, made once for production and once for previews
   - name: api
@@ -162,6 +169,7 @@ services:
     previews: true
 ```
 
+- `databases:` declares managed databases with `name`, `engine`, `version` and the settings of `hanrel db create`; `fromDatabase` gives a service one property of one of them (`url` if none is named). One push can declare both: the deploy waits for a database that is still starting. In a preview the same line leads to the preview's own database.
 - Every setting has the name it has in the JSON column of the table above. Unknown keys, repeated keys and wrong types are errors: check a file with `hanrel blueprint check`, which needs no server.
 - `hanrel blueprint export NAME` (`GET /api/projects/{name}/blueprint`, `projects:read`) prints the file for the project as it is. It lists env keys as `sync: false`, never values, and marks the ones only previews have with `previewOnly: true`. Committing it changes nothing about the project.
 - **The file wins.** Services and env values it declares are read only through the API (409). A key that already has a value set through the API cannot also get one in the file: the deploy fails and names the key, and the API's value is never touched. Mark the key `sync: false` to use it. Env vars it does not mention, and `sync: false` and generated ones, are still set through the API. Services made through the API stay editable and deploy along with the declared ones.
@@ -193,6 +201,13 @@ hanrel db delete myapp main                               # asks for the name; t
 - A database whose volume is gone becomes `failed`; restore a backup into it. hanrel never starts an empty one in its place, and never removes a database's volume except when you delete the database. If the very first start was cut off, it begins again in a new volume and `error` names the old one.
 - A project has at most 10 databases. When hanrel starts, databases and apps come back side by side, so an app may have to retry its first connection.
 - API: `GET` and `POST /api/projects/{name}/databases`, `GET`, `PATCH` and `DELETE /api/projects/{name}/databases/{db}` (`DELETE` needs `?confirm=<name>`), `GET /api/projects/{name}/services/{service}/links`, and `PUT` (`{"database", "property"}`) and `DELETE` on `links/{key}`. Create, change and delete answer 202 and finish in the background. Audited as `databases:create`, `databases:update`, `databases:delete`, `databases:link` and `databases:unlink`.
+
+### In hanrel.yaml
+
+- A database made through the API is taken over by the file that names it, with its data and password. Its engine and version cannot change there.
+- Taking a database out of the file **never deletes it**: it keeps running and becomes editable.
+- A file cannot take a key from a database if that key already has a production value or another link set through the API: the push is refused and says so.
+- A branch that adds a database cannot be previewed until the database runs, since previews use the project's own server: merge that part first, or make the database with `hanrel db create`.
 
 ### Previews
 

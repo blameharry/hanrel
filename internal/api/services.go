@@ -151,7 +151,20 @@ func (s *Server) exportBlueprint(w http.ResponseWriter, r *http.Request, tok sto
 		internal(w, "env keys", err)
 		return
 	}
-	out, err := blueprint.Export(svcs, keys)
+	dbs, err := s.st.ListDatabases(p.ID)
+	if err != nil {
+		internal(w, "list databases", err)
+		return
+	}
+	dbs = slices.DeleteFunc(dbs, func(db store.Database) bool { return db.Status == store.DBDeleting })
+	links := map[string][]store.Link{}
+	for _, svc := range svcs {
+		if links[svc.ID], err = s.st.ServiceLinks(svc.ID); err != nil {
+			internal(w, "list links", err)
+			return
+		}
+	}
+	out, err := blueprint.Export(svcs, keys, dbs, links)
 	if err != nil {
 		internal(w, "export blueprint", err)
 		return

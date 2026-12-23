@@ -112,9 +112,9 @@ func TestDatabaseCap(t *testing.T) {
 	s, _ := open(t)
 	tok := mkToken(t, s, DefaultTeam, "")
 	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "shop", RepoURL: "https://github.com/a/b"})
-	for i := range maxDatabases + 1 {
+	for i := range MaxDatabases + 1 {
 		_, err := s.CreateDatabase(tok, Database{ProjectID: p.ID, Name: "db" + string(rune('a'+i)), Engine: Redis, Version: "8", Password: []byte("x")}, nil)
-		require(t, (i < maxDatabases && err == nil) || (i == maxDatabases && errors.Is(err, ErrTooMany)), "database %d: %v", i+1, err)
+		require(t, (i < MaxDatabases && err == nil) || (i == MaxDatabases && errors.Is(err, ErrTooMany)), "database %d: %v", i+1, err)
 	}
 }
 

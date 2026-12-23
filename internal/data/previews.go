@@ -2,8 +2,6 @@ package data
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -29,9 +27,7 @@ func (m *Manager) PreviewConn(db store.Database, pv store.Preview, network strin
 	if db.Engine != store.Postgres {
 		return deploy.Conn{}, fmt.Errorf("previews get no %s database", db.Engine)
 	}
-	raw := make([]byte, 24)
-	rand.Read(raw)
-	sealed, err := secrets.Seal(m.Key, []byte(hex.EncodeToString(raw)))
+	sealed, err := deploy.NewPassword(m.Key)
 	if err != nil {
 		return deploy.Conn{}, err
 	}

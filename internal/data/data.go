@@ -151,7 +151,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 // and starts it in the background, with the contents of the backup
 // db.RestoreFrom if that is set.
 func (m *Manager) Create(by store.Token, db store.Database, services []string) (store.Database, error) {
-	v, err := Version(db.Engine, db.Version)
+	v, err := store.DatabaseVersion(db.Engine, db.Version)
 	if err != nil {
 		return store.Database{}, err
 	}
@@ -165,9 +165,7 @@ func (m *Manager) Create(by store.Token, db store.Database, services []string) (
 			return store.Database{}, err
 		}
 	}
-	raw := make([]byte, 24)
-	rand.Read(raw)
-	if db.Password, err = secrets.Seal(m.Key, []byte(hex.EncodeToString(raw))); err != nil {
+	if db.Password, err = deploy.NewPassword(m.Key); err != nil {
 		return store.Database{}, err
 	}
 	if db, err = m.Store.CreateDatabase(by, db, services); err != nil {
@@ -184,6 +182,21 @@ func (m *Manager) Configure(by store.Token, db store.Database, c store.DatabaseC
 		return err
 	}
 	m.background(func(ctx context.Context) { _ = m.bringUp(ctx, db.ID, db.ProjectID) }) // on record
+	return nil
+}
+
+// BringUp starts, in the background, the databases of a project that are in
+// status creating: those a hanrel.yaml made or changed.
+func (m *Manager) BringUp(projectID string) error {
+	dbs, err := m.Store.ListDatabases(projectID)
+	if err != nil {
+		return err
+	}
+	for _, db := range dbs {
+		if db.Status == store.DBCreating {
+			m.background(func(ctx context.Context) { _ = m.bringUp(ctx, db.ID, db.ProjectID) })
+		}
+	}
 	return nil
 }
 

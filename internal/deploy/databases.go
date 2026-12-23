@@ -2,12 +2,15 @@ package deploy
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"time"
 
@@ -21,6 +24,14 @@ const (
 	PostgresAdmin = "postgres"
 	PostgresApp   = "app"
 )
+
+// NewPassword is a new random database password, sealed: 48 hex characters, so
+// it needs no quoting in SQL, a URL or a config file.
+func NewPassword(key []byte) ([]byte, error) {
+	b := make([]byte, 24)
+	rand.Read(b)
+	return secrets.Seal(key, []byte(hex.EncodeToString(b)))
+}
 
 // Conn is how a service reaches a managed database: the one place that knows.
 // The host resolves only on the project's own network, and the connection is
@@ -77,14 +88,21 @@ func (c Conn) Property(name string) (string, error) {
 // addLinks puts the env vars of a service's database links into env, sealed.
 // A key env has already keeps its value: setting it by hand overrides a link.
 func (d *Deployer) addLinks(serviceID string, env map[string][]byte) (public []string, err error) {
-	return d.link(serviceID, env, func(db store.Database) (Conn, bool, error) {
+	links, err := d.Store.ServiceLinks(serviceID)
+	if err != nil {
+		return nil, fmt.Errorf("read database links: %w", err)
+	}
+	return d.link(links, env, func(db store.Database) (Conn, bool, error) {
 		c, err := ProductionConn(d.Key, db)
 		return c, true, err
 	})
 }
 
-// PreviewData gives previews databases of their own. data.Manager is one.
-type PreviewData interface {
+// Data runs managed databases, and gives previews their own. data.Manager is
+// one.
+type Data interface {
+	// BringUp starts a project's databases that are in status creating.
+	BringUp(projectID string) error
 	// PreviewConn records what a preview gets on db's server, without
 	// touching the server.
 	PreviewConn(db store.Database, pv store.Preview, network string) (Conn, error)
@@ -98,14 +116,14 @@ type PreviewData interface {
 	DropPreview(ctx context.Context, previewID string) error
 }
 
-// addPreviewLinks is addLinks for a preview: each link leads to the preview's
+// addPreviewLinks is addLinks for a preview and links: each leads to the preview's
 // own database, never to production's. Redis links are left out.
 // ponytail: previews get no Redis yet.
-func (d *Deployer) addPreviewLinks(s slot, env map[string][]byte) (public []string, err error) {
+func (d *Deployer) addPreviewLinks(s slot, links []store.Link, env map[string][]byte) (public []string, err error) {
 	if d.Data == nil {
 		return nil, nil
 	}
-	return d.link(s.svc.ID, env, func(db store.Database) (Conn, bool, error) {
+	return d.link(links, env, func(db store.Database) (Conn, bool, error) {
 		if db.Engine != store.Postgres {
 			return Conn{}, false, nil
 		}
@@ -146,12 +164,8 @@ func (d *Deployer) previewData(ctx context.Context, s slot, dep store.Deploy, va
 	if d.Data == nil || s.pv.ID == "" {
 		return nil
 	}
-	links, err := d.Store.ServiceLinks(s.svc.ID)
-	if err != nil {
-		return err
-	}
 	pds, err := d.Store.PreviewDatabases(s.pv.ID, "")
-	if err != nil || len(links) == 0 || len(pds) == 0 { // none, or a fork that gets no env
+	if err != nil || len(pds) == 0 { // none, or a fork that gets no env
 		return err
 	}
 	if err := d.Data.ReadyPreview(ctx, s.pv); err != nil {
@@ -188,15 +202,11 @@ func (d *Deployer) previewData(ctx context.Context, s slot, dep store.Deploy, va
 	return d.Store.SetSeeded(s.pv.ID, s.svc.ID)
 }
 
-// link sets the env var of each of a service's links to its property of what
+// link sets the env var of each link to its property of what
 // conn returns, sealed, unless env has the key or conn says to skip it. public
 // are the keys it set that hold no secret but a host, port, user or database
 // name: redacting those would blank out words like "main" all over the logs.
-func (d *Deployer) link(serviceID string, env map[string][]byte, conn func(store.Database) (Conn, bool, error)) (public []string, err error) {
-	links, err := d.Store.ServiceLinks(serviceID)
-	if err != nil {
-		return nil, fmt.Errorf("read database links: %w", err)
-	}
+func (d *Deployer) link(links []store.Link, env map[string][]byte, conn func(store.Database) (Conn, bool, error)) (public []string, err error) {
 	for _, l := range links {
 		if _, ok := env[l.Key]; ok {
 			continue
@@ -220,6 +230,31 @@ func (d *Deployer) link(serviceID string, env map[string][]byte, conn func(store
 		}
 	}
 	return public, nil
+}
+
+const (
+	databaseWait = 3 * time.Minute
+	databasePoll = 250 * time.Millisecond
+)
+
+// waitDatabases gives the databases a production service is linked to time to
+// start: a hanrel.yaml can declare both in one push. It never fails a deploy:
+// the service's own health check decides.
+func (d *Deployer) waitDatabases(ctx context.Context, s slot) {
+	if d.Data == nil || s.pv.ID != "" {
+		return
+	}
+	for end := time.Now().Add(databaseWait); time.Now().Before(end); {
+		links, err := d.Store.ServiceLinks(s.svc.ID)
+		if err != nil || !slices.ContainsFunc(links, func(l store.Link) bool { return l.Database.Status == store.DBCreating }) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(databasePoll):
+		}
+	}
 }
 
 // urlPassword is the password inside a connection string, "" if v is not one.

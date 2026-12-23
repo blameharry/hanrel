@@ -104,6 +104,8 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 | `previewSeed` runs once per preview, not on every push | Most seed scripts insert rows and fail the second time | Migrations of later pushes need the app to run them at start |
 | A fork's preview has no database unless forks get the preview env | It would put unreviewed code on production's Postgres server, even with a role of its own | A fork PR of an app that needs a database fails until the project opts in |
 | Previews share production's Postgres server (the design's choice) | One server per project fits 20 previews on the box | A preview can slow production down; 20 connections each limits it |
+| A file that disagrees with a value or link set through the API is refused | The blueprint's rule for env values | The user has to remove one of the two by hand |
+| A branch that adds a database is refused in its preview | Previews live on the project's own server, and a push to a branch must not start one | The first pull request that adds a database has no preview until it is merged or the database is made by hand |
 | Volumes that held data are only removed with their database | `hanrel.db` can go back in time and point at any of them | Each Redis restore leaves one volume behind |
 | `backups:target` is an action of its own, for owners | Whoever sets the bucket receives all data | Members ask an owner |
 | Backups are not encrypted | They must restore with stock tools when the box and its master key are gone | Anyone who reads the bucket reads the data; the README says to use a private bucket |
