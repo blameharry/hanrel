@@ -208,6 +208,42 @@ func TestPostProcessExcludesGit(t *testing.T) {
 	}
 }
 
+// The image goes through one last step, whole, and keeps the environment it had:
+// the frontend takes that from the steps named among the deploy's inputs.
+func TestPostProcessDropsFileCapabilities(t *testing.T) {
+	before := decodePlan(t, nodePlan(t))["deploy"].(map[string]any)
+	out, err := postProcess(nodePlan(t), "proj-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodePlan(t, out)
+	all := steps(t, got)
+	step := all[len(all)-1]
+	if want := append([]any{before["base"]}, before["inputs"].([]any)...); step["name"] != fileCapsStep || !reflect.DeepEqual(step["inputs"], want) {
+		t.Fatalf("the last step is %v with inputs %v, want %v", step["name"], step["inputs"], want)
+	}
+	if cmds := step["commands"].([]any); len(cmds) != 1 || cmds[0].(map[string]any)["cmd"] != fileCapsCmd {
+		t.Fatalf("commands %v", cmds)
+	}
+	deploy := got["deploy"].(map[string]any)
+	in, _ := deploy["inputs"].([]any)
+	if !reflect.DeepEqual(deploy["base"], map[string]any{"step": fileCapsStep}) || len(in) != 1 || in[0].(map[string]any)["step"] != fileCapsStep || in[0].(map[string]any)["include"] == nil {
+		t.Fatalf("deploy from %v and %v", deploy["base"], in)
+	}
+	if deploy["startCommand"] != before["startCommand"] || !reflect.DeepEqual(deploy["variables"], before["variables"]) {
+		t.Fatalf("deploy changed otherwise: %v", deploy)
+	}
+
+	// A repo's railpack.json cannot take the step's place.
+	m := decodePlan(t, nodePlan(t))
+	steps(t, m)[0]["Name"] = fileCapsStep
+	delete(steps(t, m)[0], "name")
+	raw, _ := json.Marshal(m)
+	if _, err := postProcess(raw, "proj-a"); err == nil {
+		t.Fatal("a plan with a step of that name was accepted")
+	}
+}
+
 func TestPostProcessRejectsMalformed(t *testing.T) {
 	for name, p := range map[string]string{
 		"not json":          `{`,

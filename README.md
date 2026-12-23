@@ -542,6 +542,8 @@ Railpack notes:
 - Everything else Railpack can plan builds through Railpack v0.46.1, pinned: Node servers (Express and friends, with a `start` script), Astro, Remix and React Router, SvelteKit, Nuxt, TanStack Start, Angular SSR, Python, Go, Ruby, PHP, Rust, Java (Maven, Gradle), Elixir, Deno, .NET, Gleam, Zig, C++, shell scripts and Procfiles.
 - `railpack prepare` runs in a locked down container (see `docs/privileges.md`), never on the host. Railpack's builder and runtime images are pinned by digest; a plan naming one hanrel has no digest for is refused.
 - Env vars are available to the running app, not during Railpack builds; use a Dockerfile, or a framework hanrel builds itself, if you need build-time env. The build log names the skipped keys (never the values). Caches and layers are per project, keyed by an unguessable per-project value derived from the master key (see `docs/privileges.md`).
+- hanrel takes the Linux file capabilities off every program in a Railpack image, as the last step of the build. A container has no capabilities, and the kernel refuses to start a program whose file asks for one. FrankenPHP, which serves PHP apps, is one.
+- Ruby apps need a `Gemfile.lock` in the repo.
 - Railpack images run as root inside the container (railpack#286). Under rootless Docker that is an unprivileged host uid with all capabilities dropped. Add a Dockerfile if you want a non-root image.
 
 ## Tests
@@ -551,6 +553,7 @@ go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
 node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper and cache, and the functions runtime (Node 24)
 (cd test/e2e && HANREL_NEXT=16 go test -tags integration,nextjs -run "^TestNext" -v .)   # the Next.js matrix: 14, 15 or 16
+(cd test/e2e && HANREL_LANGUAGES="php ruby" go test -tags integration,languages -run "^TestLanguages$" -timeout 60m -v .)   # an app of every promised language and framework; all without HANREL_LANGUAGES
 ```
 
 On a rootful daemon with AppArmor (GitHub's ubuntu runners) the tests that start a rootless BuildKit builder, including every end-to-end test, skip: Docker's default AppArmor profile blocks the builder and hanrel never runs it unconfined. They run on Docker Desktop and in the rootless job.

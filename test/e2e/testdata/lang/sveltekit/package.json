@@ -1,0 +1,1 @@
+{"name":"s","type":"module","scripts":{"build":"vite build","start":"node build"},"devDependencies":{"@sveltejs/kit":"^2","@sveltejs/adapter-node":"^5","@sveltejs/vite-plugin-svelte":"^6","svelte":"^5","vite":"^7"}}
