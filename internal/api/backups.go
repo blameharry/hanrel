@@ -19,6 +19,8 @@ func (s *Server) backupRoutes() {
 	s.route("DELETE "+base+"/databases/{db}/volumes/{volume}", "databases:delete", fresh(s.deleteVolume))
 	s.route("GET "+base+"/backups", "databases:read", s.listBackups)
 	s.route("DELETE "+base+"/backups/{id}", "databases:delete", fresh(s.deleteBackup))
+	s.route("GET /api/backups", "databases:read", s.listKeptBackups)
+	s.route("DELETE /api/backups/{id}", "databases:delete", fresh(s.deleteKeptBackup))
 	s.route("GET "+base+"/backup-target", "databases:read", s.getBackupTarget)
 	s.route("PUT "+base+"/backup-target", "backups:target", fresh(s.setBackupTarget))
 	s.route("DELETE "+base+"/backup-target", "backups:target", fresh(s.deleteBackupTarget))
@@ -160,6 +162,64 @@ func (s *Server) deleteBackup(w http.ResponseWriter, r *http.Request, tok store.
 	}
 	if err != nil {
 		writeFailed(w, "delete backup", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// listKeptBackups lists the backups of the team's deleted projects. A token
+// of one project sees none: they are no longer that project's.
+func (s *Server) listKeptBackups(w http.ResponseWriter, _ *http.Request, tok store.Token) {
+	if tok.ProjectID != "" {
+		writeJSON(w, http.StatusOK, []store.Backup{})
+		return
+	}
+	bs, err := s.st.KeptBackups(tok.TeamID)
+	if err != nil {
+		internal(w, "list kept backups", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, bs)
+}
+
+// keptBackup finds a backup of a deleted project of tok's team; ErrNotFound
+// for a token of one project.
+func (s *Server) keptBackup(tok store.Token, id string) (store.Backup, error) {
+	if tok.ProjectID != "" {
+		return store.Backup{}, store.ErrNotFound
+	}
+	return s.st.KeptBackup(tok.TeamID, id)
+}
+
+func (s *Server) deleteKeptBackup(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	b, err := s.keptBackup(tok, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "backup not found")
+		return
+	}
+	if err != nil {
+		internal(w, "get kept backup", err)
+		return
+	}
+	m, ok := s.manager(w)
+	if !ok {
+		return
+	}
+	drop, note := m.DeleteBackup, ""
+	if r.URL.Query().Get("keepCopy") == "true" {
+		drop, note = m.ForgetBackup, " keepCopy=true"
+	}
+	if err := s.audit(r, tok, "backups:delete", b.ProjectName+"/"+b.DatabaseName+" backup="+b.ID+note); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	err = drop(r.Context(), actor(r, tok, store.RoleOwner), b)
+	if te := (*data.TargetError)(nil); errors.As(err, &te) {
+		writeErr(w, http.StatusBadGateway, te.Error()+". Repeat with keepCopy=true to leave the copy in the bucket")
+		return
+	}
+	if err != nil {
+		writeFailed(w, "delete kept backup", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

@@ -2,14 +2,14 @@ import { useState, type ReactNode } from 'react'
 import { Link, useLocation } from 'wouter'
 import { call, enc } from '../api.ts'
 import { commitUrl, running, scheduleWords, shortSha, spans, when } from '../format.ts'
-import { useAction, useDeploys, useOnChange, useOverview, useProject } from '../queries.ts'
+import { useAction, useDeploys, useOnChange, useOverview, useOwner, useProject } from '../queries.ts'
 import type { Deploy, Overview, Service } from '../types.ts'
-import { Ago, Button, Confirm, Empty, External, Loaded, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
+import { Ago, Button, Confirm, Empty, External, Loaded, Problem, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
 import { goOn } from '../unsaved.ts'
 import { DatabasesTab, NewDatabase } from './databases.tsx'
 import { DomainsTab } from './domains.tsx'
 import { PreviewsTab } from './previews.tsx'
-import { ProjectSettings } from './projectSettings.tsx'
+import { deleteProject, ProjectSettings } from './projectSettings.tsx'
 import { kinds, NewService, ServicePage } from './service.tsx'
 import { VariablesTab } from './variables.tsx'
 
@@ -24,6 +24,7 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
         <div className="row"><h1 className="clip" translate="no">{name}</h1>{p && <ReleaseButton project={p} />}</div>
         <Tabs label="Project" items={[[base, 'Overview'], [`${base}/databases`, 'Databases'], [`${base}/previews`, 'Previews'], [`${base}/variables`, 'Variables'], [`${base}/domains`, 'Domains'], [`${base}/settings`, 'Settings']]} />
       </div>
+      {p && <Deletion project={p} />}
       <Loaded q={{ ...q, data: p }}>{(project) => {
         switch (tab) {
           case '': return <OverviewTab project={project} />
@@ -38,6 +39,22 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
         }
       }}</Loaded>
     </>
+  )
+}
+
+/** Where a deletion of the project stands. Nothing when none was asked for. */
+export function Deletion({ project: p }: { project: Overview }) {
+  const owner = useOwner()
+  const again = useAction(() => deleteProject(p), { refresh: ['overview', 'kept'], done: `Going on with deleting ${p.name}.` })
+  if (p.deleting && !p.deleteError) return <p className="notice" role="status"><strong>hanrel is deleting this project.</strong> If it has databases, they are backed up first, unless an owner chose not to, and everything runs until that is done. Nothing can be changed any more.</p>
+  if (!p.deleteError) return null
+  const why = p.deleteError.charAt(0).toUpperCase() + p.deleteError.slice(1).replace(/[.\s]*$/, '.')
+  if (!p.deleting) return <p className="notice"><strong>This project was not deleted, and works as before.</strong> {why} An owner can try again in its <Link href={`/projects/${p.name}/settings`}>settings</Link>, also without the last backups.</p>
+  return (
+    <div className="stack">
+      <Problem><strong>This project is partly deleted.</strong> {why} There is no way back.</Problem>
+      <div className="row"><Button kind="danger" disabled={!owner} busy={again.isPending} onClick={() => again.mutate()}>Go On Deleting</Button>{!owner && <span className="note">Only an owner of this team can do this.</span>}</div>
+    </div>
   )
 }
 

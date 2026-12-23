@@ -52,6 +52,12 @@ type Project struct {
 	// ForkPreviewEnv gives fork PR previews the preview env.
 	ForkPreviewEnv bool      `json:"forkPreviewEnv"`
 	CreatedAt      time.Time `json:"createdAt"`
+	// Deleting is set while the project is being deleted, DeleteError once a
+	// deletion stopped: without Deleting, before anything was deleted.
+	Deleting    bool   `json:"deleting"`
+	DeleteError string `json:"deleteError,omitempty"`
+	DeleteStage int    `json:"-"` // DeleteNone, DeleteBackingUp or DeleteRemoving
+	SkipFinal   bool   `json:"-"` // deleting: without final backups
 }
 
 // Deploy.Status is one of "building", "starting", "live", "failed", "superseded".
@@ -160,6 +166,9 @@ func migrate(db *sql.DB) error {
 		{"projects", "github_repo", "TEXT NOT NULL DEFAULT ''"},
 		{"projects", "installation_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "fork_preview_env", "INTEGER NOT NULL DEFAULT 0"},
+		{"projects", "deleting", "INTEGER NOT NULL DEFAULT 0"},
+		{"projects", "delete_error", "TEXT NOT NULL DEFAULT ''"},
+		{"projects", "skip_final", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "service_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "config", "TEXT NOT NULL DEFAULT '{}'"},
@@ -192,10 +201,13 @@ func migrate(db *sql.DB) error {
 	}); err != nil {
 		return err
 	}
+	if err := migrateBackups(db); err != nil {
+		return err
+	}
 	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0;
 CREATE UNIQUE INDEX IF NOT EXISTS users_github ON users(github_id) WHERE github_id != 0;
 CREATE INDEX IF NOT EXISTS deploys_preview ON deploys(preview_id, created_at);
-CREATE INDEX IF NOT EXISTS deploys_service ON deploys(service_id, preview_id, created_at);`)
+CREATE INDEX IF NOT EXISTS deploys_service ON deploys(service_id, preview_id, created_at);` + deletionTriggers)
 	return err
 }
 
@@ -324,13 +336,13 @@ func createProject(tx *sql.Tx, p Project) (Project, error) {
 	return p, nil
 }
 
-const projectCols = `id, team_id, name, repo_url, branch, COALESCE((SELECT json_extract(config, '$.port') FROM services WHERE project_id = projects.id AND is_primary = 1), 0), private_egress, github_repo_id, github_repo, installation_id, fork_preview_env, created_at`
+const projectCols = `id, team_id, name, repo_url, branch, COALESCE((SELECT json_extract(config, '$.port') FROM services WHERE project_id = projects.id AND is_primary = 1), 0), private_egress, github_repo_id, github_repo, installation_id, fork_preview_env, deleting, delete_error, skip_final, created_at`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
 	var at int64
-	err := row.Scan(&p.ID, &p.TeamID, &p.Name, &p.RepoURL, &p.Branch, &p.Port, &p.PrivateEgress, &p.GitHubRepoID, &p.GitHubRepo, &p.InstallationID, &p.ForkPreviewEnv, &at)
-	p.CreatedAt = time.Unix(0, at)
+	err := row.Scan(&p.ID, &p.TeamID, &p.Name, &p.RepoURL, &p.Branch, &p.Port, &p.PrivateEgress, &p.GitHubRepoID, &p.GitHubRepo, &p.InstallationID, &p.ForkPreviewEnv, &p.DeleteStage, &p.DeleteError, &p.SkipFinal, &at)
+	p.CreatedAt, p.Deleting = time.Unix(0, at), p.DeleteStage != DeleteNone
 	return p, err
 }
 
@@ -355,11 +367,18 @@ type ProjectChange struct {
 	// ForkPreviewEnv gives fork pull request previews the preview env, and a
 	// Postgres of their own.
 	ForkPreviewEnv *bool `json:"forkPreviewEnv"`
+	// Branch is the production branch. An owner's to change.
+	Branch *string `json:"branch"`
 }
 
 // ChangeProject writes what c names, all of it or nothing.
 func (s *Store) ChangeProject(by Actor, projectID string, c ProjectChange) (Project, error) {
 	if err := s.write(by, projectID, func(tx *sql.Tx) error {
+		if c.Branch != nil {
+			if err := s.setBranch(tx, projectID, *c.Branch); err != nil {
+				return err
+			}
+		}
 		return mustAffect(tx.Exec(`UPDATE projects SET private_egress = COALESCE(?, private_egress), fork_preview_env = COALESCE(?, fork_preview_env) WHERE id = ?`, c.PrivateEgress, c.ForkPreviewEnv, projectID))
 	}); err != nil {
 		return Project{}, err
