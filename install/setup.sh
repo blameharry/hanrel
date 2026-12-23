@@ -20,6 +20,10 @@ offline=0
 [ "$(id -u)" = 0 ] || { echo "setup.sh: run as root" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 export DEBIAN_FRONTEND=noninteractive
+# Ubuntu's needrestart restarts services after apt upgrades a library, down to
+# re-executing systemd. Not in the middle of this: it could restart hanrel
+# during an update. The admin's next apt run catches up.
+export NEEDRESTART_SUSPEND=1
 docker_version='5:28.5.2-1~ubuntu.24.04~noble'
 containerd_version='1.7.29-1~ubuntu.24.04~noble'
 buildx_version='0.30.1-1~ubuntu.24.04~noble'
