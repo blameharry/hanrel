@@ -252,7 +252,9 @@ func (s *Store) CreateTeam(name string) (string, error) {
 }
 
 // CreateProject validates the name, which is globally unique because it is the subdomain.
-func (s *Store) CreateProject(p Project) (Project, error) {
+func (s *Store) CreateProject(p Project) (Project, error) { return createProject(s.db, p) }
+
+func createProject(q querier, p Project) (Project, error) {
 	if err := validate.ProjectName(p.Name); err != nil {
 		return Project{}, err
 	}
@@ -269,7 +271,7 @@ func (s *Store) CreateProject(p Project) (Project, error) {
 		return Project{}, fmt.Errorf("%w: port", validate.ErrInvalid)
 	}
 	p.ID, p.CreatedAt = newID("p_"), time.Now()
-	_, err := s.db.Exec(`INSERT INTO projects (id, team_id, name, repo_url, branch, port, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+	_, err := q.Exec(`INSERT INTO projects (id, team_id, name, repo_url, branch, port, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.TeamID, p.Name, p.RepoURL, p.Branch, p.Port, p.CreatedAt.UnixNano())
 	if err != nil {
 		return Project{}, fmt.Errorf("create project: %w", err)
@@ -587,6 +589,10 @@ func hashToken(plaintext string) string {
 // CreateToken makes a token from 32 random bytes and stores only its SHA-256
 // hash. The plaintext is returned once. A zero ExpiresAt means 90 days.
 func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) {
+	return createToken(s.db, t)
+}
+
+func createToken(q querier, t Token) (plaintext string, saved Token, err error) {
 	raw := make([]byte, 32)
 	rand.Read(raw)
 	plaintext = hex.EncodeToString(raw)
@@ -601,7 +607,7 @@ func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) 
 		return "", Token{}, err
 	}
 	t.ID = newID("t_")
-	_, err = s.db.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at, user_id, name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = q.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at, user_id, name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.TeamID, t.ProjectID, string(actions), hashToken(plaintext), t.ExpiresAt.UnixNano(), t.UserID, t.Name, now())
 	if err != nil {
 		return "", Token{}, fmt.Errorf("create token: %w", err)
@@ -645,11 +651,13 @@ func (s *Store) HasValidToken() (bool, error) {
 }
 
 // Audit appends an entry. Triggers reject any UPDATE or DELETE on the table.
-func (s *Store) Audit(e AuditEntry) error {
+func (s *Store) Audit(e AuditEntry) error { return audit(s.db, e) }
+
+func audit(q querier, e AuditEntry) error {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
-	_, err := s.db.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
+	_, err := q.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
 		e.TeamID, e.Actor, e.Action, e.Target, e.IP, e.At.UnixNano())
 	return err
 }

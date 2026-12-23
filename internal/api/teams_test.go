@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -142,7 +143,7 @@ func TestInviteNewUser(t *testing.T) {
 	n := f.browser()
 	n.want(t, 404, "POST", "/api/auth/invite", body("token", first)) // replaced
 	w := n.want(t, 200, "POST", "/api/auth/invite", body("token", tok))
-	if field(t, w, "email") != "n@example.test" || field(t, w, "role") != "member" || !strings.Contains(w.Body.String(), `"account":false`) {
+	if field(t, w, "email") != "n@example.test" || field(t, w, "role") != "member" {
 		t.Fatal(w.Body)
 	}
 	n.want(t, 400, "POST", "/api/auth/invite/accept", body("token", tok, "name", "Nia", "password", "short"))
@@ -162,8 +163,19 @@ func TestInviteExistingUser(t *testing.T) {
 	own.reauth(t)
 	tok := linkToken(t, own.want(t, 201, "POST", "/api/invites", `{"email":"b@example.test","role":"member"}`), "invite")
 	accept := body("token", tok, "name", "Eve", "password", "a password of my own")
-	f.browser().want(t, 401, "POST", "/api/auth/invite/accept", accept) // never resets the account
-	own.want(t, 401, "POST", "/api/auth/invite/accept", accept)         // someone else's invite
+	// The link does not tell its holder that the account exists.
+	if s := own.want(t, 200, "POST", "/api/auth/invite", body("token", tok)).Body.String(); strings.Contains(s, "account") {
+		t.Fatal(s)
+	}
+	own.want(t, 400, "POST", "/api/auth/invite/accept", body("token", tok))
+	joins := func() int {
+		return strings.Count(own.want(t, 200, "GET", "/api/audit", "").Body.String(), "members:join")
+	}
+	f.browser().want(t, 409, "POST", "/api/auth/invite/accept", accept) // never resets the account
+	own.want(t, 409, "POST", "/api/auth/invite/accept", accept)         // nor joins someone else
+	if n := joins(); n != 0 {
+		t.Fatalf("%d joins audited for refused attempts", n)
+	}
 	b.want(t, 200, "POST", "/api/auth/invite/accept", accept)
 	f.browser().want(t, 200, "POST", "/api/auth/login", loginBody("b@example.test", goodPass))
 	b.team = store.DefaultTeam
@@ -335,4 +347,74 @@ func TestAuditPages(t *testing.T) {
 	if w := f.req(t, "GET", "/api/audit?before=x", f.tokA, ""); w.Code != 400 {
 		t.Fatal(w.Code)
 	}
+}
+
+// Rights lost while a request is held open, or between its checks and its
+// write, are gone when it finishes.
+func TestDemotedOwnerCannotFinish(t *testing.T) {
+	cases := []route{
+		{"PATCH", "/api/members/u_o2@example.test", `{"role":"owner"}`},
+		{"POST", "/api/resets", `{"email":"owner@example.test"}`},
+		{"POST", "/api/invites", `{"email":"n@example.test","role":"owner"}`},
+		{"PATCH", "/api/team", `{"name":"Mine now"}`},
+		{"POST", "/api/teams", `{"name":"Mine now"}`},
+	}
+	for _, c := range cases {
+		f := setup(t)
+		f.setupOwner(t)
+		b := f.user(t, "o2@example.test", store.DefaultTeam, store.RoleOwner)
+		b.reauth(t)
+		demote := func() { f.sql(t, `UPDATE memberships SET role = 'member' WHERE user_id = 'u_o2@example.test'`) }
+		if code := b.late(t, c.method, c.path, c.body, demote); code != 403 {
+			t.Errorf("%s %s finished after a demotion: %d", c.method, c.path, code)
+		}
+	}
+}
+
+// The store refuses on its own, however late the demotion comes.
+func TestPrivilegedWritesCheckTheirActor(t *testing.T) {
+	f := setup(t)
+	f.setupOwner(t)
+	b := f.user(t, "o2@example.test", store.DefaultTeam, store.RoleOwner)
+	a := store.Actor{Session: b.cookie, UserID: "u_o2@example.test", TeamID: store.DefaultTeam, Role: store.RoleOwner}
+	_, i, err := f.st.CreateInvite(a, "x@example.test", store.RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sql(t, `UPDATE memberships SET role = 'member' WHERE user_id = 'u_o2@example.test'`)
+	admin := store.Actor{TokenID: f.tokAID, TeamID: store.DefaultTeam, Role: store.RoleOwner}
+	if _, _, err := f.st.CreateReset(admin, a.UserID); err != nil {
+		t.Fatalf("admin token: %v", err)
+	}
+	if err := f.st.RevokeToken(store.DefaultTeam, "", f.tokAID); err != nil {
+		t.Fatal(err)
+	}
+	for name, write := range map[string]func() error{
+		"role":          func() error { return f.st.SetRole(a, a.UserID, store.RoleOwner) },
+		"remove":        func() error { return f.st.RemoveMember(a, a.UserID) },
+		"invite":        func() error { _, _, err := f.st.CreateInvite(a, "y@example.test", store.RoleOwner); return err },
+		"cancel invite": func() error { return f.st.DeleteInvite(a, i.ID) },
+		"rename":        func() error { return f.st.RenameTeam(a, "x") },
+		"team":          func() error { _, err := f.st.CreateTeamWithOwner(a, "x"); return err },
+		"reset":         func() error { _, _, err := f.st.CreateReset(a, a.UserID); return err },
+		"revoked admin": func() error { _, _, err := f.st.CreateReset(admin, a.UserID); return err },
+	} {
+		if err := write(); !errors.Is(err, store.ErrActor) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestPasswordChangeCancelsReset(t *testing.T) {
+	f := setup(t)
+	own := f.setupOwner(t)
+	w := f.req(t, "POST", "/api/resets", f.tokA, `{"email":"owner@example.test"}`)
+	tok := linkToken(t, w, "reset")
+	es, err := f.st.ListAudit(store.DefaultTeam, 1)
+	if err != nil || es[0].Action != "auth:reset_link" || es[0].Actor != f.tokAID {
+		t.Fatalf("the entry should name who made the link: %+v %v", es, err)
+	}
+	own.reauth(t)
+	own.want(t, 204, "PUT", "/api/me/password", `{"password":"another good password"}`)
+	own.want(t, 404, "POST", "/api/auth/reset/accept", body("token", tok, "password", "attacker password"))
 }

@@ -56,12 +56,15 @@ func (s *Server) factorRoutes() {
 // flow is a sign in or enrolment waiting for its next step. The browser
 // holds only its random id, in a cookie as strict as the session's.
 type flow struct {
-	id      string
-	kind    string
-	userID  string
-	how     string // the login method so far
-	tries   int
-	expires time.Time
+	id     string
+	kind   string
+	userID string
+	how    string // the login method so far
+	// password is the hash the first factor was checked against: if it
+	// changes before the code arrives, the login is void (CreateSession).
+	password string
+	tries    int
+	expires  time.Time
 
 	secret   string // TOTP enrolment
 	webauthn webauthn.SessionData
@@ -159,7 +162,7 @@ func (s *Server) firstFactorDone(w http.ResponseWriter, r *http.Request, u store
 		s.startSession(w, r, u, how)
 		return
 	}
-	s.startFlow(w, flow{kind: flowTOTP, userID: u.ID, how: how})
+	s.startFlow(w, flow{kind: flowTOTP, userID: u.ID, how: how, password: u.PasswordHash})
 	writeJSON(w, http.StatusOK, map[string]bool{"totp": true})
 }
 
@@ -234,6 +237,7 @@ func (s *Server) loginTOTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	u.PasswordHash = x.password // not the current one
 	s.startSession(w, r, u, x.how+"+totp")
 }
 
@@ -293,14 +297,14 @@ func (s *Server) confirmTOTP(w http.ResponseWriter, r *http.Request, x session) 
 		internal(w, "seal", err)
 		return
 	}
-	if !s.accountChange(w, r, x, "auth:totp_on", "", func() error { return s.st.SetTOTP(x.UserID, sealed, step) }) {
+	if !s.accountChange(w, r, x, "auth:totp_on", "", func() error { return s.st.SetTOTP(x.self(), sealed, step) }) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) disableTOTP(w http.ResponseWriter, r *http.Request, x session) {
-	if freshSession(w, x) && s.accountChange(w, r, x, "auth:totp_off", "", func() error { return s.st.SetTOTP(x.UserID, nil, 0) }) {
+	if freshSession(w, x) && s.accountChange(w, r, x, "auth:totp_off", "", func() error { return s.st.SetTOTP(x.self(), nil, 0) }) {
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -312,6 +316,8 @@ func (s *Server) accountChange(w http.ResponseWriter, r *http.Request, x session
 		return false
 	}
 	switch err := change(); {
+	case errors.Is(err, store.ErrActor):
+		accessChanged(w)
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not found")
 	case errors.Is(err, store.ErrExists):
@@ -457,14 +463,14 @@ func (s *Server) addPasskey(w http.ResponseWriter, r *http.Request, x session) {
 		internal(w, "passkeys", err)
 		return
 	}
-	if s.accountChange(w, r, x, "auth:passkey_add", in.Name, func() error { return s.st.AddPasskey(x.UserID, in.Name, cred.ID, raw) }) {
+	if s.accountChange(w, r, x, "auth:passkey_add", in.Name, func() error { return s.st.AddPasskey(x.self(), in.Name, cred.ID, raw) }) {
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
 func (s *Server) deletePasskey(w http.ResponseWriter, r *http.Request, x session) {
 	id := r.PathValue("id")
-	if freshSession(w, x) && s.accountChange(w, r, x, "auth:passkey_remove", id, func() error { return s.st.DeletePasskey(x.UserID, id) }) {
+	if freshSession(w, x) && s.accountChange(w, r, x, "auth:passkey_remove", id, func() error { return s.st.DeletePasskey(x.self(), id) }) {
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -515,7 +521,7 @@ func (s *Server) beginPasskeyReauth(w http.ResponseWriter, r *http.Request, x se
 }
 
 func (s *Server) passkeyReauth(w http.ResponseWriter, r *http.Request, x session) {
-	if s.takeLogin(w, remoteIP(r)) {
+	if s.takeReauth(w, x) {
 		if _, ok := s.checkPasskey(w, r, flowReauth, x.UserID); ok {
 			s.finishReauth(w, r, x, "passkey")
 		}
@@ -704,13 +710,13 @@ func (s *Server) linkGitHubAccount(w http.ResponseWriter, r *http.Request, x ses
 	if !ok {
 		return
 	}
-	if s.accountChange(w, r, x, "auth:github_link", login, func() error { return s.st.SetGitHub(x.UserID, id, login) }) {
+	if s.accountChange(w, r, x, "auth:github_link", login, func() error { return s.st.SetGitHub(x.self(), id, login) }) {
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
 func (s *Server) unlinkGitHubAccount(w http.ResponseWriter, r *http.Request, x session) {
-	if freshSession(w, x) && s.accountChange(w, r, x, "auth:github_unlink", "", func() error { return s.st.SetGitHub(x.UserID, 0, "") }) {
+	if freshSession(w, x) && s.accountChange(w, r, x, "auth:github_unlink", "", func() error { return s.st.SetGitHub(x.self(), 0, "") }) {
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

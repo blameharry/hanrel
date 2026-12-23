@@ -56,13 +56,14 @@ Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or 
 - **TOTP**: an authenticator app can be added as a second step after a password or GitHub login. Each code works once. The secret is sealed with the master key and shown once, at setup. 10 codes per 15 minutes per user.
 - **Passkeys** sign in on their own, with no password or code: they must verify the user (fingerprint, face or PIN). A passkey belongs to the host it was made on, and needs a host name: use `http://localhost:7070`, not `127.0.0.1`, without TLS.
 - **GitHub**: a signed in user links their GitHub account in settings, then can sign in with it. GitHub login never creates a user and never matches by email. hanrel uses the box's GitHub App for it and keeps no GitHub user token. An App created before this release needs its callback URL added by hand: in the App's settings on GitHub, add `https://api.<base-domain>/auth/github` under Callback URL.
-- **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account.
+- **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account, and 10 re-auths a minute per user.
+- **Late requests**: a request is authorized after its whole body arrived (30 seconds at most), and the riskiest changes check their caller again as they are written, so nobody keeps rights by holding a request open.
 - **Roles**: an `owner` can do everything in the team; a `member` everything but the audit log and box settings. A token made by a user never exceeds that user's current role and stops working when the user leaves the team.
 - Someone in several teams names one per request in the `X-Hanrel-Team` header.
 
 **Invites.** An owner invites an address with a role (`POST /api/invites`) and gets a one-time link, good for 7 days. hanrel sends no email: hand the link over yourself. A new user picks a name and password; someone who already has an account signs in first. Demoting or removing an owner cancels the invites they made. A team always keeps at least one owner.
 
-**Locked out.** The box owner makes a one-time link, good for 24 hours, that sets a new password, ends every session of that user, and removes their TOTP, passkeys and GitHub link. The admin token can do it too, which is the owner's own way back in:
+**Locked out.** The box owner makes a one-time link, good for 24 hours, that sets a new password, ends every session of that user, and removes their TOTP, passkeys and GitHub link. The admin token can do it too, which is the owner's own way back in: Changing the password some other way cancels the link.
 
 ```sh
 hanrel user reset you@example.com
@@ -70,7 +71,7 @@ hanrel user reset you@example.com
 
 **Secrets.** Env values are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
 
-Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in. `GET /api/audit?before=ID` pages back through it.
+Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in, or of the default team for a user in none. Failed logins to addresses without an account are recorded there too, without the address. `GET /api/audit?before=ID` pages back through it.
 
 ## CLI
 
@@ -155,8 +156,8 @@ hanrel github assign INSTALLATION_ID TEAM   # box owner: let another team link r
 
 1. `hanrel github setup` runs on your machine. It listens on `127.0.0.1` and prints a local URL; open it in a browser on the same machine. The page sends the App manifest to GitHub (`--org` creates the App under an organization). Click "Create GitHub App". GitHub redirects back to the local listener with a one time code, which the CLI checks against a random `state` and passes to `hanrel serve`. The server exchanges it for the App's private key and secrets and stores them sealed with the master key; they never touch your machine, and the code is never printed or logged. The command waits up to 10 minutes and prints the install URL.
 2. Install the App on the repos you want (`https://github.com/apps/<slug>/installations/new`). It asks for read access to contents and metadata and write access to checks and pull requests, and listens for `push`, `pull_request` and `check_run` (the fork approval button). An App created before `check_run` was added to the manifest does not send it: enable the `Check run` event in the App's settings on GitHub (Permissions and events, Subscribe to events), or fork approval buttons do nothing.
-3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link. One repo links to one project.
-4. Installations belong to teams, and only the box owner decides which: a team can link only repos of an installation assigned to it. When the box owner (an unscoped default team token with `settings:admin`) links a repo whose installation has no team yet, it is assigned to the default team. For any other team, the box owner runs `hanrel github assign INSTALLATION_ID TEAM` first (the id is in the installation's GitHub settings URL). Reassigning an installation unlinks the previous team's projects from its repos. A team linking a repo it has no installation for gets the same 404 as a repo the App is not installed on, so it cannot probe which repos the App covers.
+3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link: the project's `repoUrl` follows at the next event from the repo, or within 10 minutes. One repo links to one project.
+4. Installations belong to teams, and only the box owner decides which: a team can link only repos of an installation assigned to it. When the box owner (an unscoped default team token with `settings:admin`) links a repo whose installation has no team yet, it is assigned to the default team. For any other team, the box owner runs `hanrel github assign INSTALLATION_ID TEAM` first (the id is in the installation's GitHub settings URL). Reassigning an installation unlinks the previous team's projects from its repos and tears down their previews; their production keeps running. A team linking a repo it has no installation for gets the same 404 as a repo the App is not installed on, so it cannot probe which repos the App covers.
 
 Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub. Start `hanrel serve --github-poll` before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead (see [Polling and reconcile](#polling-and-reconcile)). App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
 
@@ -285,9 +286,10 @@ With `hanrel serve --github-poll` (for a box GitHub cannot reach), hanrel lists 
 - The first listing of a newly linked repo only records it; like webhooks, which see only what happens after the link, the branches and PRs it finds build nothing until they move. Linking, unlinking or reassigning drops the recorded listing, so a relinked repo starts over the same way.
 - A polled push to the production branch of a commit production already deployed is skipped, so a listing never undoes a rollback or `hanrel deploy --ref`.
 - A pull request is torn down only once GitHub says it is closed, so a stale close (polled or replayed) never removes a reopened PR's preview.
+- A change GitHub's API failed on (no answer, a 5xx, a rate limit) is found again by the next cycle; the listing is recorded only once its changes were handled, so a restart loses none.
 - Fork PRs found by polling get the same approval gate. Without webhooks, the check run's "Approve and build" button never reaches hanrel: approve with `hanrel previews approve NAME PR` only.
 
-In webhook mode hanrel also reconciles at startup and every 10 minutes, so a webhook missed while the box was down is caught up. Recorded webhook delivery ids are pruned once a day after 30 days.
+In webhook mode hanrel also reconciles at startup and every 10 minutes, so a webhook missed while the box was down is caught up. A webhook event GitHub's API failed on is retried 5 times over about 15 minutes. Recorded webhook delivery ids are pruned once a day after 30 days.
 
 ## Fork pull requests
 

@@ -61,13 +61,6 @@ func (s *Store) GitHubSlug() (string, error) {
 	return slug, notFound(err)
 }
 
-// RepoLinked reports whether any project, in any team, is linked to a repo.
-func (s *Store) RepoLinked(repoID int64) (bool, error) {
-	var linked bool
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM projects WHERE github_repo_id = ?)`, repoID).Scan(&linked)
-	return linked, err
-}
-
 // GitHubOAuth opens the App's client id and secret, for signing users in.
 func (s *Store) GitHubOAuth(key []byte) (clientID, clientSecret string, err error) {
 	var sealed []byte
@@ -88,14 +81,51 @@ func (s *Store) GitHubOAuth(key []byte) (clientID, clientSecret string, err erro
 // bound to another team, is ErrNotFound. A repo already linked to another
 // project is ErrExists.
 func (s *Store) LinkRepo(teamID, project string, r github.Repo, bindUnbound bool) (Project, error) {
-	if r.ID <= 0 || r.Installation <= 0 {
-		return Project{}, errors.New("link repo: repo and installation ids are required")
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return Project{}, err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	p, err := linkRepo(tx, teamID, project, r, bindUnbound)
+	if err != nil {
+		return Project{}, err
+	}
+	return p, tx.Commit()
+}
+
+// ImportProject creates p in the actor's team linked to r and audits both
+// steps, all or nothing. The errors are CreateProject's and LinkRepo's.
+func (s *Store) ImportProject(a Actor, p Project, r github.Repo, bindUnbound bool, ip string) (Project, error) {
+	p.TeamID = a.TeamID
+	err := s.as(a, func(tx *sql.Tx) error {
+		created, err := createProject(tx, p)
+		if err != nil {
+			return err
+		}
+		if p, err = linkRepo(tx, a.TeamID, created.ID, r, bindUnbound); err != nil {
+			return err
+		}
+		who := a.TokenID
+		if who == "" {
+			who = a.UserID
+		}
+		for action, target := range map[string]string{
+			"projects:create": p.Name,
+			"projects:github": fmt.Sprintf("%s repo=%s id=%d installation=%d", p.Name, p.GitHubRepo, r.ID, r.Installation),
+		} {
+			if err := audit(tx, AuditEntry{TeamID: a.TeamID, Actor: who, Action: action, Target: target, IP: ip}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return p, err
+}
+
+func linkRepo(tx *sql.Tx, teamID, project string, r github.Repo, bindUnbound bool) (Project, error) {
+	if r.ID <= 0 || r.Installation <= 0 {
+		return Project{}, errors.New("link repo: repo and installation ids are required")
+	}
 	p, err := scanProject(tx.QueryRow(`SELECT `+projectCols+` FROM projects WHERE team_id = ? AND (id = ? OR name = ?)`, teamID, project, project))
 	if err != nil {
 		return Project{}, notFound(err)
@@ -130,7 +160,7 @@ func (s *Store) LinkRepo(teamID, project string, r github.Repo, bindUnbound bool
 		p.GitHubRepoID, p.GitHubRepo, p.InstallationID, p.ID, teamID)); err != nil {
 		return Project{}, fmt.Errorf("link repo: %w", err) // the unique index still guards a concurrent link
 	}
-	return p, tx.Commit()
+	return p, nil
 }
 
 // InstallationTeam returns the team an installation is bound to; unbound is
@@ -251,7 +281,8 @@ func (s *Store) PruneDeliveries(before time.Time) error {
 // RefreshRepoInstallation checks a repo event's installation against the
 // project linked to repoID and, when it may act, applies the installation id
 // and owner/name to the link (a repo can move between installations or be
-// renamed). ok is true only when a project is linked to repoID, installation
+// renamed). A github.com clone URL that no longer names the repo follows, since
+// clones refuse GitHub's redirect from the old name. ok is true only when a project is linked to repoID, installation
 // is bound to that project's team, and installation is not suspended. Any
 // other installation leaves the link alone, so its tokens never reach
 // another team's project.
@@ -268,9 +299,12 @@ func (s *Store) RefreshRepoInstallation(repoID, installation int64, repo string)
 	if err != nil {
 		return false, err
 	}
-	if _, err := s.db.Exec(`UPDATE projects SET installation_id = ?, github_repo = ?
-		WHERE github_repo_id = ? AND team_id = (SELECT team_id FROM github_installations WHERE id = ?)`,
-		installation, repo, repoID, installation); err != nil {
+	// GitHub names are case insensitive.
+	if _, err := s.db.Exec(`UPDATE projects SET installation_id = ?1, github_repo = ?2,
+		repo_url = CASE WHEN lower(repo_url) LIKE 'https://github.com/%' AND lower(repo_url) NOT IN (lower('https://github.com/' || ?2), lower('https://github.com/' || ?2 || '.git'))
+			THEN 'https://github.com/' || ?2 ELSE repo_url END
+		WHERE github_repo_id = ?3 AND team_id = (SELECT team_id FROM github_installations WHERE id = ?1)`,
+		installation, repo, repoID); err != nil {
 		return false, err
 	}
 	return !suspended, nil

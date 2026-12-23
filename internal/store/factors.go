@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -20,10 +22,12 @@ type Passkey struct {
 	UsedAt     *time.Time `json:"usedAt"`
 }
 
-// SetTOTP turns TOTP on with a sealed secret, step being the code just used
+// SetTOTP turns the actor's TOTP on with a sealed secret, step being the code just used
 // to confirm it, or off with a nil secret.
-func (s *Store) SetTOTP(userID string, sealed []byte, step int64) error {
-	return mustAffect(s.db.Exec(`UPDATE users SET totp_secret = ?, totp_step = ? WHERE id = ?`, sealed, step, userID))
+func (s *Store) SetTOTP(a Actor, sealed []byte, step int64) error {
+	return s.as(a, func(tx *sql.Tx) error {
+		return mustAffect(tx.Exec(`UPDATE users SET totp_secret = ?, totp_step = ? WHERE id = ?`, sealed, step, a.UserID))
+	})
 }
 
 // UseTOTPStep marks the code of a time step used and reports whether it
@@ -37,13 +41,15 @@ func (s *Store) UseTOTPStep(userID string, step int64) (bool, error) {
 	return n == 1, err
 }
 
-// AddPasskey stores a credential. ErrExists means it is registered already
+// AddPasskey stores a credential of the actor. ErrExists means it is registered already
 // or the user has MaxPasskeys.
-func (s *Store) AddPasskey(userID, name string, credentialID, credential []byte) error {
-	err := mustAffect(s.db.Exec(`INSERT INTO passkeys (id, user_id, credential_id, name, credential, created_at)
+func (s *Store) AddPasskey(a Actor, name string, credentialID, credential []byte) error {
+	err := s.as(a, func(tx *sql.Tx) error {
+		return mustAffect(tx.Exec(`INSERT INTO passkeys (id, user_id, credential_id, name, credential, created_at)
 SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM passkeys WHERE user_id = ?) < ?`,
-		newID("pk_"), userID, hex.EncodeToString(credentialID), name, string(credential), now(), userID, MaxPasskeys))
-	if err == ErrNotFound || (err != nil && strings.Contains(err.Error(), "UNIQUE")) {
+			newID("pk_"), a.UserID, hex.EncodeToString(credentialID), name, string(credential), now(), a.UserID, MaxPasskeys))
+	})
+	if errors.Is(err, ErrNotFound) || (err != nil && strings.Contains(err.Error(), "UNIQUE")) {
 		return ErrExists
 	}
 	return err
@@ -74,14 +80,19 @@ func (s *Store) UsePasskey(userID string, credentialID, credential []byte) error
 	return mustAffect(s.db.Exec(`UPDATE passkeys SET credential = ?, used_at = ? WHERE user_id = ? AND credential_id = ?`, string(credential), now(), userID, hex.EncodeToString(credentialID)))
 }
 
-func (s *Store) DeletePasskey(userID, id string) error {
-	return mustAffect(s.db.Exec(`DELETE FROM passkeys WHERE id = ? AND user_id = ?`, id, userID))
+// DeletePasskey removes one of the actor's passkeys.
+func (s *Store) DeletePasskey(a Actor, id string) error {
+	return s.as(a, func(tx *sql.Tx) error {
+		return mustAffect(tx.Exec(`DELETE FROM passkeys WHERE id = ? AND user_id = ?`, id, a.UserID))
+	})
 }
 
-// SetGitHub links a user to a GitHub account by its immutable id, or unlinks
+// SetGitHub links the actor to a GitHub account by its immutable id, or unlinks
 // with 0. An account linked to someone else is ErrExists.
-func (s *Store) SetGitHub(userID string, id int64, login string) error {
-	err := mustAffect(s.db.Exec(`UPDATE users SET github_id = ?, github_login = ? WHERE id = ?`, id, login, userID))
+func (s *Store) SetGitHub(a Actor, id int64, login string) error {
+	err := s.as(a, func(tx *sql.Tx) error {
+		return mustAffect(tx.Exec(`UPDATE users SET github_id = ?, github_login = ? WHERE id = ?`, id, login, a.UserID))
+	})
 	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 		return ErrExists
 	}
