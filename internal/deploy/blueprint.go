@@ -104,9 +104,33 @@ func (d *Deployer) declared(f *blueprint.File) ([]store.Declared, error) {
 				return nil, err
 			}
 		}
+		x.Links = s.Links()
 		out = append(out, x)
 	}
 	return out, nil
+}
+
+// databases are f's databases for the store, each with a password in case it
+// is new.
+func (d *Deployer) databases(f *blueprint.File) ([]store.DeclaredDatabase, error) {
+	var out []store.DeclaredDatabase
+	for _, x := range f.Databases {
+		pw, err := NewPassword(d.Key)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, store.DeclaredDatabase{Name: x.Name, Engine: x.Engine, Version: x.Version, Config: x.DatabaseChange, Password: pw})
+	}
+	return out, nil
+}
+
+// databaseLimits are the limits a database has now, none if there is no such.
+func (d *Deployer) databaseLimits(projectID, name string) store.ServiceConfig {
+	db, err := d.Store.GetDatabase(projectID, name)
+	if err != nil {
+		return store.ServiceConfig{}
+	}
+	return store.ServiceConfig{CPUMillis: db.Config.CPUMillis, MemoryMB: db.Config.MemoryMB, PIDs: db.Config.PIDs}
 }
 
 // refused records a deploy of svc that failed before it could start, so a
@@ -244,8 +268,23 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 		if err != nil {
 			return out, err
 		}
-		if svcs, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, decl, &entry); err != nil {
+		for _, x := range f.Databases {
+			c := x.On(store.DatabaseConfig{})
+			if why := d.overBox(store.ServiceConfig{CPUMillis: c.CPUMillis, MemoryMB: c.MemoryMB, PIDs: c.PIDs}, d.databaseLimits(p.ID, x.Name)); why != "" {
+				return refuse(got, fmt.Errorf("%s: database %s: %s", blueprint.Name, x.Name, why))
+			}
+		}
+		dbs, err := d.databases(f)
+		if err != nil {
+			return out, err
+		}
+		if svcs, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, decl, &entry, dbs...); err != nil {
 			return refuse(got, fmt.Errorf("%s: %w", blueprint.Name, err))
+		}
+		if d.Data != nil {
+			if err := d.Data.BringUp(p.ID); err != nil {
+				return out, err
+			}
 		}
 		for i, s := range f.Services {
 			for _, e := range s.Env {
@@ -300,6 +339,7 @@ func (d *Deployer) prepareNeeding(svc store.Service, ref, commit string, keys []
 type previewExtra struct {
 	values   map[string][]byte // sealed, in the repo
 	generate []string          // keys to make up a value for
+	links    []store.Link      // to databases of the project's or of this file
 	note     string            // for the build log
 }
 
@@ -346,6 +386,28 @@ func capToProduction(c store.ServiceConfig, has store.ServiceConfig) (store.Serv
 // as the project has and five more, and at least ten.
 func maxPreviewServices(own int) int { return max(10, own+5) }
 
+// branchDatabase is the database a branch's file calls name: production's, or
+// one without an ID if production has none: like any other it goes to the
+// preview, and the branch makes nothing for production. What merging
+// the file would refuse is refused here.
+func (d *Deployer) branchDatabase(projectID string, f *blueprint.File, name string, own []store.Service) (store.Database, error) {
+	x := f.Databases[slices.IndexFunc(f.Databases, func(x blueprint.Database) bool { return x.Name == name })] // Parse checked it is there
+	db, err := d.Store.GetDatabase(projectID, name)
+	if err == nil {
+		if db.Engine != x.Engine || (x.Version != "" && db.Version != x.Version) {
+			return db, fmt.Errorf("%w: it runs as %s %s, which a file cannot change; use another name", validate.ErrInvalid, db.Engine, db.Version)
+		}
+		return db, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return db, err
+	}
+	if slices.ContainsFunc(own, func(s store.Service) bool { return s.Name == name }) {
+		return db, fmt.Errorf("%w: the project has a service of that name", validate.ErrInvalid)
+	}
+	return store.Database{ProjectID: projectID, Name: name, Engine: x.Engine, Version: x.Version}, nil
+}
+
 // previewServices returns the services pv runs at commit, with what the
 // commit's hanrel.yaml adds to each, by service ID. The file is this preview's
 // alone: nothing of it reaches production. A fork's file is not read: its
@@ -387,6 +449,17 @@ func (d *Deployer) previewServices(ctx context.Context, p store.Project, pv stor
 	extra := map[string]*previewExtra{}
 	for i, svc := range svcs {
 		x := &previewExtra{values: decl[i].Values[store.EnvPreview], generate: slices.Sorted(maps.Keys(decl[i].Defaults[store.EnvPreview]))}
+		for _, key := range slices.Sorted(maps.Keys(decl[i].Links)) {
+			l := decl[i].Links[key]
+			db, err := d.branchDatabase(p.ID, f, l.Database, own)
+			if errors.Is(err, validate.ErrInvalid) {
+				return refuse(fmt.Errorf("%s: database %s: %w", blueprint.Name, l.Database, err))
+			}
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			x.links = append(x.links, store.Link{Key: key, Property: l.Property, Database: db, Managed: true})
+		}
 		var has store.ServiceConfig
 		if j := slices.IndexFunc(own, func(o store.Service) bool { return o.ID == svc.ID }); j >= 0 {
 			has = own[j].Config

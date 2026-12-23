@@ -239,7 +239,32 @@ func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv 
 		}
 		maps.Copy(snap, values)
 		plain = slices.Sorted(maps.Keys(values))
+		links, err := d.Store.ServiceLinks(svc.ID)
+		if err != nil {
+			return store.Deploy{}, fmt.Errorf("read database links: %w", err)
+		}
+		if extra != nil { // this commit's file says it instead of production's
+			links = slices.DeleteFunc(links, func(l store.Link) bool {
+				return l.Managed || slices.ContainsFunc(extra.links, func(x store.Link) bool { return x.Key == l.Key })
+			})
+			links = append(links, extra.links...)
+		}
+		public, err := d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, links, "", snap)
+		if err != nil {
+			return store.Deploy{}, err
+		}
+		plain = append(plain, public...)
 		if _, err := d.open(snap); err != nil {
+			return store.Deploy{}, err
+		}
+	} else if !pd.NoEnv {
+		// A fork without the preview env still gets a Redis: a container of the
+		// preview's own, that holds nothing and reaches nothing of the project.
+		links, err := d.Store.ServiceLinks(svc.ID)
+		if err != nil {
+			return store.Deploy{}, fmt.Errorf("read database links: %w", err)
+		}
+		if plain, err = d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, links, store.Redis, snap); err != nil {
 			return store.Deploy{}, err
 		}
 	}
@@ -420,6 +445,7 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 			errs = append(errs, d.dropOwn(p, svc, pv))
 		}
 	}
+	errs = append(errs, d.retireData(ctx, p, pv.ID))
 	return errors.Join(errs...)
 }
 

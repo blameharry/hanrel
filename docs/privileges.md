@@ -158,6 +158,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
 - `logs/` (0700): build and cron run logs (0600), with known secret values redacted
+- `backups/` (0700): database backups (0600). Not encrypted, so that they restore
+  without the master key; they hold whatever the apps store
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
   (0644, no secrets) and buildx's builder list
 
@@ -229,6 +231,71 @@ argument lists, never a shell string.
 A cron run is a user container like any other (same hardening, limits,
 network and egress policy), except that Docker never restarts it. Its output
 is redacted before it is written to `logs/<run ID>.run.log` (0600).
+
+## Managed databases
+
+Each managed Postgres or Redis is one container, `hanrel-<database ID>`, with
+one named volume of the same name, labelled `hanrel=1`. **No capability is
+added back**: the official images need `CHOWN`, `SETUID` and the like only to
+start as root and step down, so hanrel starts them as the unprivileged user
+they step down to (Postgres 70:70, Redis 999:1000), on a volume that user can
+write. `runtime.StartDatabase` refuses a root user. Each container has:
+
+- `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a
+  read-only rootfs, tmpfs on `/tmp` (and on Postgres' socket directory), and
+  CPU, memory and PID limits. Postgres gets a quarter of its memory limit as
+  `/dev/shm`, counted inside that limit.
+- Its project's bridge network. No port is published, not even on loopback.
+- Its volume mounted where the image declares its `VOLUME`, without Docker's
+  copy-up. No host path is mounted. Its root holds `.hanrel-initialized` once
+  the database has answered; a short lived helper container without a network
+  reads it, on a read-only mount, when `hanrel.db` says otherwise.
+- An image pinned by digest (`internal/data/engines.go`).
+
+hanrel administers a database by running the image's own client inside the
+container through the Docker API. SQL and passwords travel on stdin or in the
+environment, never in an argument list, which every local user could read in
+`ps`. The Postgres superuser has no password, so it can log in only from inside
+its container. The password is in the container's environment, as every user
+env value is, readable by whoever holds the Docker socket: the `hanrel` user.
+
+Previews never reach a server that holds production's data. A project's
+previews share a Postgres container of their own (`hanrel-ps_<id>`), built like
+the ones above with a volume of its own. It is on a network of its own and on
+those of the active previews that have a database on it, never on production's.
+Being on several bridges does not connect them: forwarding is off in the
+container (`net.ipv4.ip_forward=0`), and it has no capability to change that. A preview's role there owns one database
+and can connect to no other (`CONNECT` is revoked from `PUBLIC` on every one),
+is not a superuser, and can create no roles or databases. It can still take the
+other previews of its project down, by using up connections or memory. Disk it
+cannot use up: hanrel stops the server over its cap, when its size cannot be
+measured, or when the box runs low, which it reads from the host.
+A preview that is removed loses its login and sessions first, so nothing it did
+to its database (marking it a template, granting on it) keeps the data there. A fork's preview gets a role there only with
+the project's opt-in, and no data of production's in any case.
+
+Every container hanrel creates, of apps, jobs, builds and databases, keeps at
+most 30 MB of output (three files of 10 MB; `internal/runtime/logs_limit.go`),
+whatever the daemon's default is: a full disk would stop everything.
+
+A preview's Redis is a container of its own (`hanrel-pd_<id>`), also built like
+the ones above, on that preview's network only, with 128 MB and no volume.
+
+A `previewSeed` command runs as a user container like a cron run, with the
+preview's env, on the preview's network.
+
+A restore of Redis uses a second container of the same kind,
+`hanrel-<database ID>-load`, with no network, on a new volume that becomes
+the database's own once it has loaded. The old one is set aside until the next
+restore. A restore of Postgres runs in the
+database's container as the app's role, never as the superuser, because a dump
+can run the app's own functions while it loads. The text of a dump is never given
+to `psql`, which obeys shell commands in its input.
+
+Copies of backups go to an S3 compatible bucket a user names, straight from
+`hanrel serve`. It connects to https on public addresses only, checked on the
+address it dials, after DNS; it follows no redirect and uses no proxy
+(`internal/s3`). The bucket's secret key is sealed like an env value.
 
 ## Build checkouts
 

@@ -266,6 +266,7 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 	}
 	pids := lim.PIDs
 	hc := &container.HostConfig{
+		LogConfig:      logLimit(),
 		NetworkMode:    container.NetworkMode(netName),
 		RestartPolicy:  container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
 		CapDrop:        []string{"ALL"},
@@ -589,6 +590,7 @@ func (r *Runtime) RunOnce(ctx context.Context, s OnceSpec, log io.Writer) (exit 
 	lim := DefaultLimits
 	pids := lim.PIDs
 	hc := &container.HostConfig{
+		LogConfig:      logLimit(),
 		NetworkMode:    container.NetworkMode(netMode),
 		CapDrop:        []string{"ALL"},
 		SecurityOpt:    []string{"no-new-privileges:true"}, // daemon default seccomp

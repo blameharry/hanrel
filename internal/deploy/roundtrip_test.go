@@ -2,8 +2,10 @@ package deploy
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,6 +76,38 @@ func randomProject(t *testing.T, e env, r *rand.Rand) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, made, err := e.d.Store.CreateToken(store.Token{TeamID: e.p.TeamID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := store.Actor{TokenID: made.ID, TeamID: made.TeamID, Role: store.RoleOwner}
+	for i := range r.IntN(3) {
+		engine := []string{store.Postgres, store.Redis}[r.IntN(2)]
+		version, _ := store.DatabaseVersion(engine, "")
+		pw, err := NewPassword(e.d.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := store.DatabaseConfig{PreviewCopy: chance()}
+		if chance() {
+			c.MemoryMB, c.Backups = 128+r.Int64N(1<<20-128), 1+r.Int64N(365)
+		}
+		db, err := e.d.Store.CreateDatabase(tok, store.Database{ProjectID: e.p.ID, Name: fmt.Sprintf("db%d", i), Engine: engine, Version: version, Config: c, Password: pw}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.d.Store.SetDatabaseStatus(db.ID, store.DBAvailable, ""); err != nil {
+			t.Fatal(err)
+		}
+		for _, svc := range append(svcs, web) {
+			if chance() { // often a key that also has a value
+				key := []string{"KEY_0", "KEY_1", "DB_URL"}[r.IntN(3)]
+				if err := e.d.Store.SetLink(tok, svc, db, key, store.LinkProperties[r.IntN(len(store.LinkProperties))]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
 	for _, svc := range append(svcs, web) {
 		for i := range r.IntN(4) {
 			key, where := fmt.Sprintf("KEY_%d", i), r.IntN(3)
@@ -116,7 +150,22 @@ func (e env) state(t *testing.T) map[string]string {
 			}
 			envs = append(envs, opened)
 		}
-		out[svc.Name] = fmt.Sprintf("%s %s %s %+v %q", svc.ID, svc.Type, svc.Host, svc.Config, envs)
+		links, err := e.d.Store.ServiceLinks(svc.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var to []string
+		for _, l := range links {
+			to = append(to, l.Key+"="+l.Database.ID+"."+l.Property)
+		}
+		out[svc.Name] = fmt.Sprintf("%s %s %s %+v %q %q", svc.ID, svc.Type, svc.Host, svc.Config, envs, to)
+	}
+	dbs, err := e.d.Store.ListDatabases(e.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, db := range dbs {
+		out["database "+db.Name] = fmt.Sprintf("%s %s %s %s %x %s %+v", db.ID, db.Engine, db.Version, db.Volume, db.Password, db.Status, db.Config)
 	}
 	return out
 }
@@ -136,7 +185,17 @@ func (e env) export(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := blueprint.Export(svcs, keys)
+	dbs, err := e.d.Store.ListDatabases(e.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links := map[string][]store.Link{}
+	for _, svc := range svcs {
+		if links[svc.ID], err = e.d.Store.ServiceLinks(svc.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := blueprint.Export(svcs, keys, dbs, links)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +210,7 @@ func TestExportRoundTripProperty(t *testing.T) {
 			e := setup(t)
 			randomProject(t, e, rand.New(rand.NewPCG(seed, 1))) //nolint:gosec // G404: a fixed seed makes a failing project repeatable
 			before := e.state(t)
-			if len(before) == 0 {
+			if !slices.ContainsFunc(slices.Collect(maps.Keys(before)), func(k string) bool { return !strings.HasPrefix(k, "database ") }) {
 				t.Skip("nothing deployed")
 			}
 			file := e.export(t)

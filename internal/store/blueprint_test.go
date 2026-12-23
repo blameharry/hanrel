@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -254,4 +255,117 @@ func TestApplyBlueprintAudited(t *testing.T) {
 	require(t, err != nil, "applied without an audit entry")
 	_, err = s.GetService(p.ID, "more")
 	require(t, errors.Is(err, ErrNotFound), "the change landed: %v", err)
+}
+
+// Databases in the file are made, adopted and let go like services, never
+// deleted, and a file's link never overrides what the API set for production.
+func TestApplyBlueprintDatabases(t *testing.T) {
+	s, _ := open(t)
+	tok := mkToken(t, s, DefaultTeam, "")
+	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "shop", RepoURL: "https://github.com/a/b"})
+	web, _ := s.PrimaryService(p.ID)
+	mine, err := s.CreateDatabase(tok, Database{ProjectID: p.ID, Name: "main", Engine: Postgres, Version: "17", Password: []byte("old")}, []string{web.ID})
+	require(t, err == nil && s.SetDatabaseStatus(mine.ID, DBAvailable, "") == nil, "database: %v", err)
+	service := func(links map[string]DeclaredLink) []Declared {
+		return []Declared{{Name: "web", Type: TypeWeb, Links: links}}
+	}
+	owner := tok
+	owner.Role = RoleOwner
+	apply := func(links map[string]DeclaredLink, dbs ...DeclaredDatabase) error {
+		_, _, err := s.ApplyBlueprint(p.ID, "c1", service(links), nil, dbs...)
+		return err
+	}
+	main := DeclaredDatabase{Name: "main", Engine: Postgres, Password: []byte("new")}
+	cache := DeclaredDatabase{Name: "cache", Engine: Redis, Password: []byte("cachepw")}
+
+	require(t, apply(map[string]DeclaredLink{"DATABASE_URL": {"main", "url"}, "REDIS_HOST": {"cache", "host"}}, main, cache) == nil, "apply")
+	got, _ := s.GetDatabase(p.ID, "main")
+	require(t, got.ID == mine.ID && got.Version == "17" && string(got.Password) == "old" && got.ManagedBy == ManagedBlueprint && got.Status == DBAvailable, "adopted: %+v", got)
+	c, _ := s.GetDatabase(p.ID, "cache")
+	require(t, c.Version == "8" && c.Status == DBCreating && string(c.Password) == "cachepw", "made: %+v", c)
+	links, _ := s.ServiceLinks(web.ID)
+	require(t, len(links) == 2 && links[0].Managed && links[1].Managed && links[1].Property == "host", "links: %+v", links)
+	require(t, errors.Is(s.SetLink(tok, web, c, "DATABASE_URL", "url"), ErrManaged) && errors.Is(s.DeleteLink(tok, web, "REDIS_HOST"), ErrManaged), "a file's link changed by the API")
+	require(t, errors.Is(s.SetEnv(web.ID, EnvProduction, "DATABASE_URL", []byte("x")), ErrManaged), "a production value over a file's link")
+	require(t, s.SetEnv(web.ID, EnvPreview, "DATABASE_URL", []byte("x")) == nil, "a preview value of its own")
+
+	require(t, errors.Is(setConfig(s, owner, got, DatabaseConfig{MemoryMB: 2048}), ErrManaged), "the API changed what the file declares")
+	had := func(c DatabaseConfig) error { // what it had before a file declared it
+		raw, _ := json.Marshal(c)
+		return mustAffect(s.db.Exec(`UPDATE databases SET config = ? WHERE id = ?`, string(raw), got.ID))
+	}
+	// A file that only names a database leaves its settings alone.
+	require(t, had(DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil, "own settings")
+	require(t, apply(map[string]DeclaredLink{"DATABASE_URL": {"main", "url"}, "REDIS_HOST": {"cache", "host"}}, main, cache) == nil, "apply again")
+	got, _ = s.GetDatabase(p.ID, "main")
+	require(t, got.Config == DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true} && got.Status == DBAvailable, "a file that names no setting reset them: %+v", got)
+
+	// A file keeps previewCopy on, and never turns it on.
+	copies := func(name string) DeclaredDatabase {
+		on := true
+		return DeclaredDatabase{Name: name, Engine: Postgres, Config: DatabaseChange{PreviewCopy: &on}}
+	}
+	all := map[string]DeclaredLink{"DATABASE_URL": {"main", "url"}, "REDIS_HOST": {"cache", "host"}}
+	require(t, apply(all, copies("main"), cache) == nil, "it is on already")
+	require(t, had(DatabaseConfig{MemoryMB: 2048, Backups: 30}) == nil, "off")
+	for _, name := range []string{"main", "fresh"} {
+		err := apply(nil, copies(name))
+		require(t, errors.Is(err, validate.ErrInvalid) && strings.Contains(err.Error(), "an owner has to turn it on first"), "a file turned it on for %s: %v", name, err)
+	}
+	require(t, had(DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil, "on")
+
+	// Retention goes up by the file, never down, the default included.
+	keep := func(n int64) DeclaredDatabase { x := main; x.Config.Backups = &n; return x }
+	same := map[string]DeclaredLink{"DATABASE_URL": {"main", "url"}, "REDIS_HOST": {"cache", "host"}}
+	for _, n := range []int64{29, 1, 0} {
+		err := apply(same, keep(n), cache)
+		require(t, errors.Is(err, validate.ErrInvalid) && strings.Contains(err.Error(), "an owner has to lower it"), "retention lowered to %d: %v", n, err)
+	}
+	require(t, apply(same, keep(30), cache) == nil && apply(same, keep(40), cache) == nil, "the same, and raised")
+	got, _ = s.GetDatabase(p.ID, "main")
+	require(t, got.Config.Backups == 40, "raised: %+v", got)
+	require(t, setConfig(s, owner, got, DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil && apply(same, keep(30), cache) == nil, "an owner lowered it first")
+	require(t, s.SetDatabaseStatus(mine.ID, DBAvailable, "") == nil, "status")
+
+	// A line that repeats the API's link can be changed in the file alone, there
+	// and back, and removing it then leaves nothing behind.
+	require(t, apply(map[string]DeclaredLink{"DATABASE_URL": {"cache", "url"}}, main, cache) == nil, "changed a repeated line")
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, len(links) == 1 && links[0].Database.Name == "cache" && links[0].Managed, "changed: %+v", links)
+	require(t, apply(nil, main, cache) == nil, "removed it")
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, len(links) == 0, "left behind: %+v", links)
+	require(t, s.SetLink(tok, web, got, "DATABASE_URL", "url") == nil && apply(same, main, cache) == nil, "the API's again, and repeated")
+
+	// What cannot be is refused, and changes nothing.
+	require(t, s.SetDatabaseStatus(c.ID, DBAvailable, "") == nil, "status")
+	v16, asRedis, big := main, main, main
+	limit := int64(4096)
+	v16.Version, asRedis.Engine, big.Config.MemoryMB = "16", Redis, &limit
+	require(t, errors.Is(apply(nil, v16), validate.ErrInvalid) && errors.Is(apply(nil, asRedis), validate.ErrInvalid), "engine or version changed")
+	require(t, errors.Is(apply(nil, DeclaredDatabase{Name: "web", Engine: Redis}), ErrExists), "a service's name")
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, len(links) == 2, "a refused file changed links: %+v", links)
+
+	// A changed limit is left for the caller to bring up.
+	require(t, apply(nil, big) == nil, "limits")
+	got, _ = s.GetDatabase(p.ID, "main")
+	c, _ = s.GetDatabase(p.ID, "cache")
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, got.Status == DBCreating && got.Config.MemoryMB == 4096 && got.Config.Backups == 30 && c.ManagedBy == "" && c.Status == DBAvailable, "let go: %+v %+v", got, c)
+	// DATABASE_URL was linked through the API before the file repeated it;
+	// REDIS_HOST only ever came from the file.
+	require(t, len(links) == 1 && links[0].Key == "DATABASE_URL" && !links[0].Managed, "links after the lines were removed: %+v", links)
+	require(t, s.DeleteLink(tok, web, "DATABASE_URL") == nil, "the API's again")
+
+	// The API's own settings stand against the file.
+	require(t, s.SetEnv(web.ID, EnvProduction, "A", []byte("x")) == nil && s.SetLink(tok, web, c, "B", "url") == nil, "own")
+	require(t, errors.Is(apply(map[string]DeclaredLink{"A": {"main", "url"}}, main), validate.ErrInvalid), "over a value")
+	require(t, errors.Is(apply(map[string]DeclaredLink{"B": {"main", "url"}}, main), validate.ErrInvalid), "over a link")
+
+	// A service that leaves the file keeps running with the file's links.
+	require(t, apply(map[string]DeclaredLink{"URL": {"main", "url"}}, main) == nil, "link again")
+	_, left, err := s.ApplyBlueprint(p.ID, "c2", nil, nil)
+	links, _ = s.ServiceLinks(web.ID)
+	require(t, err == nil && len(left) == 1 && len(links) == 2 && !links[0].Managed && !links[1].Managed, "left: %v %+v %v", left, links, err)
 }
