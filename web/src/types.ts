@@ -12,6 +12,8 @@ export interface Network {
   egress?: 'enforced' | 'failing' | 'off'; egressError?: string
   /** 'low' while hanrel refuses builds and stops previews. diskError, for the box owner, has the numbers: a free space of 0 can also mean that it could not be read. */
   disk?: 'ok' | 'low'; diskError?: string
+  /** For the box owner, while the disk is low: the previews of any team that use the most, largest first. preview is a label, unique on the box. */
+  diskPreviews?: { project: string; preview: string; bytes: number }[]
 }
 /** Of something that sleeps while nobody requests it. failed: the last request could not wake it. parked: stopped to free memory. */
 export type Sleep = 'asleep' | 'waking' | 'failed' | 'parked'
@@ -58,7 +60,7 @@ export interface Run {
 /** url, live and latest are the primary service's. */
 export interface Overview extends Project { url: string; live: Deploy | null; latest: Deploy | null; services: Service[] }
 export interface Preview {
-  id: string; branch: string; url: string; state: 'active' | 'stopped' | 'closed'; pr: number; openPrs: number[]
+  id: string; branch: string; label: string; url: string; state: 'active' | 'stopped' | 'closed'; pr: number; openPrs: number[]
   fork: boolean; headSha: string; approved: boolean; lastPushAt: string; sleep?: Sleep
 }
 export interface ForkPull { pr: number; sha: string; headRepo: string; branch: string; user: string; title: string; state: string }
