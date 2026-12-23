@@ -1,0 +1,37 @@
+# /etc/systemd/system/hanrel.service, written by install/setup.sh with @UID@
+# replaced by hanrel's uid. See docs/privileges.md for every privilege.
+[Unit]
+Description=hanrel
+Documentation=https://github.com/blameharry/hanrel
+Wants=network-online.target user@@UID@.service
+After=network-online.target user@@UID@.service hanrel-egress.service
+Requires=hanrel-egress.service
+# Keep trying: at boot the rootless Docker of the user manager comes up late.
+StartLimitIntervalSec=0
+
+[Service]
+# Ready once the runtime and egress checks passed, live apps are restored,
+# and the proxy and the API answer. hanrel update relies on it.
+Type=notify
+# ponytail: a fixed limit; restoring waits up to 60 s per unhealthy app, 8 at
+# a time, so about 100 broken apps would hit it.
+TimeoutStartSec=15min
+User=hanrel
+Group=hanrel
+Environment=HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/@UID@ DOCKER_HOST=unix:///run/user/@UID@/docker.sock
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=/etc/hanrel/serve.env
+ExecStart=/usr/local/bin/hanrel serve --data /var/lib/hanrel $HANREL_SERVE_ARGS
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+StateDirectory=hanrel
+StateDirectoryMode=0700
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

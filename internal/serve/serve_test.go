@@ -287,6 +287,28 @@ func (canceledDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]li
 	return nil, context.Canceled
 }
 
+func TestNetworkMode(t *testing.T) {
+	pub := network(Options{BaseDomain: "ex.com", TLS: true}, "prev.net", true)
+	if pub.Mode != "public" || pub.GitHub != "webhook" || pub.DNSProvider != "cloudflare" || !pub.TLS || pub.PreviewDomain != "prev.net" {
+		t.Fatalf("public = %+v", pub)
+	}
+	// Run turns GitHubPoll on for Internal before this is called.
+	in := network(Options{BaseDomain: "ex.com", Internal: true, GitHubPoll: true}, "ex.com", false)
+	if in.Mode != "internal" || in.GitHub != "poll" || in.DNSProvider != "" {
+		t.Fatalf("internal = %+v", in)
+	}
+}
+
+// The advice for a box without a provider must work on that box: an internal
+// one has no API to call.
+func TestNoDNSWarningNamesLocalCommand(t *testing.T) {
+	for _, internal := range []bool{true, false} {
+		if w := noDNSWarning(Options{DataDir: "/d", Internal: internal}); !strings.Contains(w, "dns set cloudflare --data /d") {
+			t.Errorf("internal=%v: %s", internal, w)
+		}
+	}
+}
+
 func TestAppURL(t *testing.T) {
 	for _, c := range []struct {
 		tls         bool
