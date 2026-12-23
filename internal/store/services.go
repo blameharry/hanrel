@@ -335,6 +335,13 @@ func (s *Store) LiveSlotDeploy(serviceID, previewID string) (Deploy, error) {
 	return d, notFound(err)
 }
 
+// LatestDeploy returns a service's newest production deploy, whatever became
+// of it.
+func (s *Store) LatestDeploy(serviceID string) (Deploy, error) {
+	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE service_id = ? AND preview_id = '' ORDER BY created_at DESC, rowid DESC LIMIT 1`, serviceID))
+	return d, notFound(err)
+}
+
 // migrateServices turns every project of an older database into one primary
 // web service: its port and host, its deploys (each with a config snapshot)
 // and its env. projects.port exists only before it has run; the whole change

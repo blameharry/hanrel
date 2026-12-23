@@ -21,6 +21,8 @@ func serviceRoutesOf(p store.Project, svc string) []route {
 		{"POST", base + "/" + svc + "/deploys", `{}`},
 		{"GET", base + "/" + svc + "/deploys", ""},
 		{"PUT", base + "/" + svc + "/env/KEY", `{"value":"x"}`},
+		{"GET", base + "/" + svc + "/env", ""},
+		{"DELETE", base + "/" + svc + "/env/KEY", ""},
 		{"DELETE", base + "/" + svc, ""},
 	}
 }
@@ -163,7 +165,7 @@ func TestManagedServiceReadOnly(t *testing.T) {
 	}
 	for _, rt := range serviceRoutesOf(f.a, svc.Name) {
 		want := 409
-		if rt.method != "PATCH" && rt.method != "DELETE" {
+		if (rt.method != "PATCH" && rt.method != "DELETE") || strings.Contains(rt.path, "/env/") { // env stays editable
 			continue
 		}
 		if w := f.req(t, rt.method, rt.path, f.tokA, rt.body); w.Code != want {
