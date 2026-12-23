@@ -90,7 +90,12 @@ func TestPreviewGetsPreviewEnv(t *testing.T) {
 		t.Fatalf("NoEnv build env = %v", req.Env)
 	}
 
-	if _, err := e.d.Store.SetForkPreviewEnv(store.DefaultTeam, e.p.ID, true); err != nil {
+	_, tok, err := e.d.Store.CreateToken(store.Token{TeamID: store.DefaultTeam})
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := true
+	if _, err := e.d.Store.ChangeProject(store.Actor{TokenID: tok.ID, TeamID: tok.TeamID}, e.p.ID, store.ProjectChange{ForkPreviewEnv: &on}); err != nil {
 		t.Fatal(err)
 	}
 	fork.SHA = sha("d")

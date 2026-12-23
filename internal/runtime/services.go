@@ -30,6 +30,9 @@ import (
 // of unpublished services, new disks), pinned like every image hanrel names.
 const HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
 
+// helperImage is what helper runs; only a test changes it.
+var helperImage = HelperImage
+
 // Capacity returns the daemon's CPUs in thousandths and its memory in MB.
 func (r *Runtime) Capacity() (cpuMillis, memoryMB int64) {
 	return int64(r.info.NCPU) * 1000, r.info.MemTotal >> 20
@@ -196,13 +199,14 @@ func (r *Runtime) sweepScratch(ctx context.Context, v volume.Volume, age time.Du
 // no-new-privileges, the default seccomp profile, a read-only rootfs, small
 // limits. The caller discards it.
 func (r *Runtime) helper(ctx context.Context, networkMode, user string, cmd []string, mounts []mount.Mount) (string, error) {
-	if err := r.ensureImage(ctx, HelperImage); err != nil {
+	if err := r.ensureImage(ctx, helperImage); err != nil {
 		return "", err
 	}
 	pids := int64(32)
 	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config: &container.Config{Image: HelperImage, User: user, Entrypoint: cmd, Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"}},
+		Config: &container.Config{Image: helperImage, User: user, Entrypoint: cmd, Labels: map[string]string{"hanrel": "1", "hanrel.role": "helper"}},
 		HostConfig: &container.HostConfig{
+			LogConfig:      logLimit(),
 			NetworkMode:    container.NetworkMode(networkMode),
 			CapDrop:        []string{"ALL"},
 			SecurityOpt:    []string{"no-new-privileges:true"},

@@ -47,7 +47,28 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
       settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N (0 is the default)
                 --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
                 --schedule "M H DOM MON DOW" (cron, UTC) --timeout-seconds N --previews (cron) --publish-path DIR (static)
+  hanrel service set NAME SERVICE --preview-seed -- COMMAND ARG...   (run once in each new preview that has a database)
   hanrel service delete NAME SERVICE [--delete-disk]
+  hanrel db list NAME
+  hanrel db preview-servers NAME            (the Postgres the project's previews share: disk used, and why it is stopped)
+  hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [--from-backup ID] [settings]
+      gives the services (default web) DATABASE_URL or REDIS_URL from their next deploy
+      settings: --cpu-millis N --memory-mb N --pids N --backups N (scheduled backups to keep; 0 is the default)
+                --preview-copy=true|false (new previews start with a copy of the newest backup, never forks)
+  hanrel db set NAME DB [settings]          (a changed limit restarts the database)
+  hanrel db delete NAME DB [--confirm DB] [--skip-final-backup]
+  hanrel db backup NAME DB
+  hanrel db backups NAME [DB]
+  hanrel db restore NAME DB BACKUP_ID [--confirm DB]   (backs up what it replaces first)
+  hanrel db restores NAME DB                (how each restore went)
+  hanrel db delete-backup NAME BACKUP_ID
+  hanrel db volumes NAME DB                 (volumes set aside: why, and how big)
+  hanrel db delete-volume NAME DB VOLUME [--confirm DB]   (owner only)
+  hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]]
+      copies every backup to an S3 compatible bucket; the secret key is read from stdin
+  hanrel db links NAME [--service S]
+  hanrel db link NAME DB KEY [--service S] [--property url|host|port|user|password|database]
+  hanrel db unlink NAME KEY [--service S]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
   hanrel deploy NAME --all [--ref R] [--wait]    (apply hanrel.yaml at that ref and deploy every service)
   hanrel blueprint export NAME                   (print the project's services as a hanrel.yaml)
@@ -198,6 +219,7 @@ func serveCmd(args []string) error {
 	githubPoll := fs.Bool("github-poll", false, "poll GitHub instead of receiving webhooks (no public API needed)")
 	githubPollInterval := fs.Duration("github-poll-interval", 0, "with --github-poll, how often to poll (default 30s, minimum 10s)")
 	internal := fs.Bool("internal", false, "the internet cannot reach this box: certificates by DNS-01 only, and GitHub is polled")
+	previewDisk := fs.Int64("preview-postgres-gb", 10, "disk the Postgres a project's previews share may use, in GiB; over it that server is stopped")
 	previewDomain := fs.String("preview-domain", "", "previews are served at <label>.<preview-domain> (default: the base domain)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
@@ -209,6 +231,9 @@ func serveCmd(args []string) error {
 	}
 	if *baseDomain == "" {
 		return fmt.Errorf("%w: --base-domain is required", errUsage)
+	}
+	if *previewDisk < 1 || *previewDisk > 1<<20 {
+		return fmt.Errorf("%w: --preview-postgres-gb must be 1 to %d", errUsage, 1<<20)
 	}
 	if _, err := serve.PreviewDomain(*baseDomain, *previewDomain); err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
@@ -222,7 +247,8 @@ func serveCmd(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return serve.Run(ctx, serve.Options{
-		DataDir: *data, BaseDomain: *baseDomain,
+		PreviewPostgresGB: *previewDisk,
+		DataDir:           *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
 		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain, Internal: *internal, Version: version,
@@ -396,6 +422,8 @@ func (c *client) command(args []string) error {
 			_, _ = fmt.Fprintf(c.errOut, "warning: code from fork pull requests to %s (anyone on GitHub, once approved) will now see %s's preview env vars.\n", pos[0], pos[0])
 		}
 		return nil
+	case args[0] == "db" && len(args) > 1:
+		return c.dbCommand(args[1], args[2:])
 	case name == "blueprint export":
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {

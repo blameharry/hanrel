@@ -181,7 +181,8 @@ func (r *Router) DeleteAlias(host string) {
 	r.mu.Unlock()
 }
 
-// target is the host whose route serves host. The caller holds mu.
+// target is the host whose route serves host. Everything about a request
+// (route, nap, use, open connections) goes by it. The caller holds mu.
 func (r *Router) target(host string) string {
 	host = normalize(host)
 	if _, ok := r.routes[host]; !ok {
