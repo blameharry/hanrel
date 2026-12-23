@@ -194,17 +194,12 @@ func containerStarted(t *testing.T, deployID string) time.Time {
 func TestWarmNextDeploy(t *testing.T) {
 	budget := benchBudget(t)
 	dir := t.TempDir()
-	h, out, stopServe := startServe(t, dir)
+	h, stopServe := startServe(t, dir)
 	t.Cleanup(func() {
 		if err := stopServe(); err != nil {
 			t.Errorf("serve: %v", err)
 		}
 	})
-	lines := strings.Split(out.String(), "\n")
-	if len(lines) < 2 || !strings.HasPrefix(lines[0], "Admin token") {
-		t.Fatalf("serve printed no bootstrap token: %q", out.String())
-	}
-	h.token = lines[1]
 
 	src := repo(t, "next-bench")
 	var p store.Project
@@ -260,7 +255,7 @@ func TestWarmPreviewDeploy(t *testing.T) {
 
 	dir := t.TempDir()
 	var d *deploy.Deployer
-	h, out, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
+	h, stopServe := startServeOpts(t, dir, func(o *serve.Options) {
 		o.GitHubAPI, o.GitCAFile = gh.Client(), ca
 	}, func(x *deploy.Deployer) { d = x })
 	t.Cleanup(func() {
@@ -268,11 +263,6 @@ func TestWarmPreviewDeploy(t *testing.T) {
 			t.Errorf("serve: %v", err)
 		}
 	})
-	lines := strings.Split(out.String(), "\n")
-	if len(lines) < 2 || !strings.HasPrefix(lines[0], "Admin token") {
-		t.Fatalf("serve printed no bootstrap token: %q", out.String())
-	}
-	h.token = lines[1]
 	h.call(t, "POST", "/api/github/app", map[string]string{"code": "e2e-code"}, nil)
 	// The link route wants a github.com URL, so the test links in the store.
 	p, err := d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: project, RepoURL: gh.URL + "/acme/" + project + ".git", Branch: "main", Port: 3000})
