@@ -51,6 +51,9 @@ type Options struct {
 	// GitHubPollInterval (0 means 30 s, under 10 s is refused).
 	GitHubPoll         bool
 	GitHubPollInterval time.Duration
+	// Internal is for a box the internet cannot reach: certificates by
+	// DNS-01 only, and GitHub is polled whatever GitHubPoll says.
+	Internal bool
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
 	PreviewDomain string
 	// CA overrides the ACME directory (Let's Encrypt production): tests,
@@ -75,6 +78,7 @@ type Options struct {
 // Restore, so restored apps are routed one by one as they come back; the API
 // starts after Restore, so no deploy can race it.
 func Run(ctx context.Context, o Options) error {
+	o.GitHubPoll = o.GitHubPoll || o.Internal
 	poll, err := pollInterval(o.GitHubPoll, o.GitHubPollInterval)
 	if err != nil {
 		return err
@@ -191,13 +195,13 @@ func Run(ctx context.Context, o Options) error {
 	ctrl := &ghsync.Controller{Store: st, Deployer: d, GitHub: gh, PreviewDomain: d.PreviewDomainName(), MaxBuilds: 2, MaxLive: 10, IdleStop: 7 * 24 * time.Hour}
 	d.Tokens = ctrl.Token
 
-	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA, APIHost: "api." + o.BaseDomain}
+	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA, Internal: o.Internal, APIHost: "api." + o.BaseDomain}
 	var certs *proxy.Certs
 	if o.TLS {
 		if dns != nil {
 			pc.Wildcards = wildcards(o.BaseDomain, previewDomain)
 		} else {
-			slog.Warn("no DNS provider: preview hosts get no certificate; run hanrel dns set cloudflare and restart hanrel serve")
+			slog.Warn(noDNSWarning(o))
 		}
 		if certs, err = proxy.NewCerts(router, pc); err != nil {
 			return err
@@ -208,6 +212,7 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}
 	dom := &domains.Manager{Store: st, Router: router, BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, LookupTXT: net.DefaultResolver.LookupTXT}
+	dom.Internal = o.Internal
 	if certs != nil {
 		dom.Certs, dom.DNS = certs, dns != nil
 	}
@@ -228,7 +233,7 @@ func Run(ctx context.Context, o Options) error {
 	if o.Deployer != nil {
 		o.Deployer(d)
 	}
-	errc := make(chan error, 2)
+	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	previews, err := d.RestoreProduction(ctx)
@@ -264,6 +269,12 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv.Web = web.Handler()
 	apiSrv.AppURL = appURL(o.TLS, pc.HTTPListener.Addr().String(), o.HTTPSAddr)
 	apiSrv.Domains = dom
+	apiSrv.Network = network(o, previewDomain, dns != nil)
+	if o.TLS {
+		// Over HTTPS only (port 80 redirects), so a token never crosses the
+		// network in the clear. GitHub webhooks arrive here.
+		router.SetHandler(pc.APIHost, apiSrv)
+	}
 	apiLn := o.APIListener
 	if apiLn == nil {
 		if apiLn, err = net.Listen("tcp", o.APIAddr); err != nil {
@@ -272,6 +283,15 @@ func Run(ctx context.Context, o Options) error {
 	}
 	if apiLn != nil {
 		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, certs) }()
+	}
+	if apiLn != nil {
+		addrs := []net.Addr{pc.HTTPListener.Addr(), apiLn.Addr()}
+		if pc.HTTPSListener != nil {
+			addrs = append(addrs, pc.HTTPSListener.Addr())
+		}
+		if err := errors.Join(selfCheck(ctx, addrs...), notifyReady()); err != nil && ctx.Err() == nil {
+			errc <- err // stops serve: systemd sees a failed start
+		}
 	}
 	slog.Info("hanrel serving", "api", apiAddrOf(apiLn, o.APIAddr), "http", pc.HTTPListener.Addr().String(), "https", o.HTTPSAddr, "tls", o.TLS)
 	var errs []error
@@ -340,6 +360,32 @@ func PreviewDomain(base, preview string) (string, error) {
 		return "", errors.New("--preview-domain may not be the API host api." + base)
 	}
 	return preview, nil
+}
+
+// noDNSWarning says what is missing without a DNS provider. The command it
+// names works on the database directly: in internal mode nothing, the API
+// included, has a certificate yet, so no API call could fix this.
+func noDNSWarning(o Options) string {
+	what := "preview hosts get no certificate"
+	if o.Internal {
+		what = "in internal mode no host gets a certificate, the API included, so no HTTPS works"
+	}
+	return "no DNS provider: " + what + "; as the user that runs serve, run hanrel dns set cloudflare --data " + o.DataDir + " and restart serve"
+}
+
+// network describes how o makes the box reachable.
+func network(o Options, previewDomain string, dns bool) api.Network {
+	n := api.Network{Mode: "public", BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, TLS: o.TLS, GitHub: "webhook"}
+	if o.Internal {
+		n.Mode = "internal"
+	}
+	if o.GitHubPoll {
+		n.GitHub = "poll"
+	}
+	if dns {
+		n.DNSProvider = "cloudflare" // the only one dnsProvider knows
+	}
+	return n
 }
 
 // wildcards are the certificates DNS-01 obtains: the base domain's and,
