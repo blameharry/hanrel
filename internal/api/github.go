@@ -71,6 +71,7 @@ func (s *Server) githubManifest(w http.ResponseWriter, r *http.Request, _ store.
 		"url":             api,
 		"hook_attributes": map[string]any{"url": api + "/api/github/webhook", "active": !s.GitHubPoll},
 		"redirect_url":    redirect,
+		"setup_url":       api + "/new",                   // back to the repo picker after installing
 		"callback_urls":   []string{api + githubCallback}, // users signing in with GitHub
 		"public":          false,
 		"default_permissions": map[string]string{
@@ -504,6 +505,7 @@ type previewView struct {
 	Branch     string    `json:"branch"`
 	Label      string    `json:"label"`
 	Host       string    `json:"host"`
+	URL        string    `json:"url"`
 	State      string    `json:"state"`
 	PR         int       `json:"pr"`      // a fork preview's PR; 0 for a branch preview
 	OpenPRs    []int     `json:"openPrs"` // same repo PRs the branch preview serves
@@ -536,7 +538,8 @@ func (s *Server) listPreviews(w http.ResponseWriter, r *http.Request, tok store.
 				open = append(open, x.PR)
 			}
 		}
-		out = append(out, previewView{v.ID, v.Branch, v.Label, deploy.PreviewHost(v.Label, s.d.PreviewDomainName()), v.State, v.PR, open, v.Fork, v.HeadSHA, v.LastPushAt})
+		host := deploy.PreviewHost(v.Label, s.d.PreviewDomainName())
+		out = append(out, previewView{v.ID, v.Branch, v.Label, host, s.appURL(host), v.State, v.PR, open, v.Fork, v.HeadSHA, v.LastPushAt})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

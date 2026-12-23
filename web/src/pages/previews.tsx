@@ -1,0 +1,67 @@
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { Link } from 'wouter'
+import { call, currentTeam, enc, get } from '../api.ts'
+import { shortSha } from '../format.ts'
+import { problem, useAction, useDeploys, usePreviews } from '../queries.ts'
+import type { ForkPull, Overview, Preview } from '../types.ts'
+import { Ago, Button, Dialog, External, Loaded, Problem, Section, Status, useTitle } from '../ui.tsx'
+
+export function PreviewsTab({ project }: { project: Overview }) {
+  useTitle(`Previews · ${project.name}`)
+  const q = usePreviews(project.name)
+  const deploys = useDeploys(project.name).data
+  const [approving, setApproving] = useState<number | null>(null)
+  if (!project.githubRepoId) return <Section title="Previews"><p>Previews need a linked GitHub repo. Link one in the project’s <Link href={`/projects/${project.name}/settings`}>settings</Link>.</p></Section>
+  return (
+    <Section title="Previews">
+      <Loaded q={q}>{(all) => {
+        const open = all.filter((v) => v.state !== 'closed')
+        if (!open.length) return <p>Push any branch but <code>{project.branch}</code> and it gets its own address here, and in a comment on its pull request.</p>
+        return (
+          <ul className="ledger plain-rows">
+            {open.map((v) => {
+              const latest = deploys?.find((d) => d.previewId === v.id)
+              return (
+                <li key={v.id}>
+                  <div>
+                    <p className="row"><strong className="clip" translate="no">{v.branch}</strong>{v.fork && <span className="pill">Fork</span>}{prs(v).map((n) => project.githubRepo && <External key={n} href={`https://github.com/${project.githubRepo}/pull/${n}`}>#{n}</External>)}</p>
+                    <p className="muted clip">{v.state === 'stopped' ? 'Stopped after a week without pushes. Push again to bring it back.' : v.fork && !latest ? 'Waiting for someone to approve this commit' : latest && latest.status !== 'live' ? v.url.replace(/^https?:\/\//, '') : <External href={v.url}>{v.url.replace(/^https?:\/\//, '')}</External>}</p>
+                  </div>
+                  <div className="end">
+                    <span className="muted">{v.headSha && <code>{shortSha(v.headSha)}</code>} <Ago at={v.lastPushAt} /></span>
+                    {latest && <Link href={`/projects/${project.name}/deploys/${latest.id}`}><Status status={latest.status} /></Link>}
+                    {v.fork && <Button onClick={() => setApproving(v.pr)}>Review and Approve</Button>}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )
+      }}</Loaded>
+      <Dialog title={`Build pull request #${approving ?? ''}?`} open={approving !== null} onClose={() => setApproving(null)}>
+        {approving !== null && <Approve project={project} pr={approving} close={() => setApproving(null)} />}
+      </Dialog>
+    </Section>
+  )
+}
+
+const prs = (v: Preview) => (v.fork ? [v.pr] : v.openPrs)
+
+/** Shows the exact commit as GitHub has it now, and approves only that one. */
+function Approve({ project, pr, close }: { project: Overview; pr: number; close: () => void }) {
+  const url = `/projects/${enc(project.name)}/previews/${pr}`
+  const q = useQuery({ queryKey: [currentTeam(), 'fork', project.name, pr], queryFn: get<ForkPull>(url), staleTime: 0, gcTime: 0 })
+  const approve = useAction((sha: string) => call('POST', `${url}/approve`, { sha }), { inline: true, refresh: ['previews', 'deploys'], done: `Building #${pr}.`, onDone: close })
+  return (
+    <Loaded q={q} rows={2}>{(p) => (
+      <div className="stack">
+        <Problem>{problem(approve.error)}</Problem>
+        <p><strong>{p.title}</strong>, by {p.user} from <span translate="no">{p.headRepo}</span>.</p>
+        <p>This runs someone else’s code on your box. Read <External href={`https://github.com/${project.githubRepo}/pull/${pr}/files`}>the changes</External> first. {project.forkPreviewEnv ? <strong>It will get this project’s preview variables.</strong> : 'It gets none of your variables.'}</p>
+        <p>You approve commit <code>{shortSha(p.sha)}</code> only. A new push needs a new approval.</p>
+        <div className="actions"><Button onClick={close}>Cancel</Button><Button kind="main" busy={approve.isPending} onClick={() => approve.mutate(p.sha)}>Build {shortSha(p.sha)}</Button></div>
+      </div>
+    )}</Loaded>
+  )
+}

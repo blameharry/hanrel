@@ -1,0 +1,89 @@
+import { useState } from 'react'
+import { call, enc } from '../api.ts'
+import { parseEnv } from '../format.ts'
+import { problem, useAction, useEnv } from '../queries.ts'
+import type { Environment, Overview } from '../types.ts'
+import { Button, Confirm, Dialog, Loaded, Problem, Section, useTitle } from '../ui.tsx'
+
+const environments: Environment[] = ['production', 'preview']
+const label = { production: 'Production', preview: 'Preview' }
+const path = (project: string, key: string, e: Environment, more = '') => `/projects/${enc(project)}/env/${enc(key)}${more}?environment=${e}`
+
+export function VariablesTab({ project }: { project: Overview }) {
+  useTitle(`Variables · ${project.name}`)
+  const q = useEnv(project.name)
+  const [adding, setAdding] = useState<{ key: string; env: Environment } | null>(null)
+  const redeploy = useAction(() => call('POST', `/projects/${enc(project.name)}/deploys`, {}), { refresh: ['overview', 'deploys'], done: 'Deploying with the new variables.' })
+  return (
+    <Section title="Variables" side={<div className="row"><Button busy={redeploy.isPending} onClick={() => redeploy.mutate()}>Redeploy</Button><Button kind="main" onClick={() => setAdding({ key: '', env: 'production' })}>Add Variable</Button></div>}>
+      <p className="muted" style={{ marginBottom: 14 }}>Encrypted on this box. A change reaches your app on its next deploy.</p>
+      <Loaded q={q}>{(list) => {
+        const keys = [...new Set(list.map((v) => v.key))]
+        if (!keys.length) return <p>No variables yet. Add a database URL, an API key, anything your app reads from its environment.</p>
+        return (
+          <div className="scroll"><table>
+            <thead><tr><th scope="col">Name</th>{environments.map((e) => <th key={e} scope="col">{label[e]}</th>)}</tr></thead>
+            <tbody>{keys.map((k) => (
+              <tr key={k}>
+                <th scope="row" className="mono" translate="no" style={{ color: 'var(--ink)' }}>{k}</th>
+                {environments.map((e) => <td key={e}>{list.some((v) => v.key === k && v.environment === e)
+                  ? <Value project={project.name} name={k} env={e} edit={() => setAdding({ key: k, env: e })} />
+                  : <Button kind="quiet" onClick={() => setAdding({ key: k, env: e })} aria-label={`Set ${k} for ${label[e]}`}>Not set</Button>}</td>)}
+              </tr>
+            ))}</tbody>
+          </table></div>
+        )
+      }}</Loaded>
+      <Dialog title={adding?.key ? `Set ${adding.key}` : 'Add variables'} open={!!adding} onClose={() => setAdding(null)}>
+        {adding && <Editor project={project.name} start={adding} close={() => setAdding(null)} />}
+      </Dialog>
+    </Section>
+  )
+}
+
+function Value({ project, name, env, edit }: { project: string; name: string; env: Environment; edit: () => void }) {
+  const [shown, setShown] = useState<string | null>(null)
+  const [removing, setRemoving] = useState(false)
+  const reveal = useAction(() => call<{ value: string }>('POST', path(project, name, env, '/reveal')), {
+    onDone: (r) => { setShown(r.value); setTimeout(() => setShown(null), 30_000) },
+  })
+  const remove = useAction(() => call('DELETE', path(project, name, env)), { refresh: ['env'], done: `Removed ${name} from ${label[env]}.`, onDone: () => setRemoving(false) })
+  const of = `${name} for ${label[env]}`
+  return (
+    <div className="value">
+      <code translate="no">{shown ?? <span aria-label="Hidden">••••••••</span>}</code>
+      <Button kind="quiet" busy={reveal.isPending} onClick={() => (shown === null ? reveal.mutate() : setShown(null))} aria-label={`${shown === null ? 'Reveal' : 'Hide'} ${of}`}>{shown === null ? 'Reveal' : 'Hide'}</Button>
+      <Button kind="quiet" onClick={edit} aria-label={`Change ${of}`}>Change</Button>
+      <Button kind="quiet" onClick={() => setRemoving(true)} aria-label={`Remove ${of}`}>Remove</Button>
+      {removing && <Confirm title={`Remove ${name}?`} action="Remove Variable" busy={remove.isPending} onConfirm={() => remove.mutate()} onClose={() => setRemoving(false)}><p>The next {label[env].toLowerCase()} deploy starts without it. hanrel does not keep a copy of the value.</p></Confirm>}
+    </div>
+  )
+}
+
+function Editor({ project, start, close }: { project: string; start: { key: string; env: Environment }; close: () => void }) {
+  const [key, setKey] = useState(start.key)
+  const [value, setValue] = useState('')
+  const [envs, setEnvs] = useState<Environment[]>([start.env])
+  const pasted = start.key ? [] : parseEnv(key)
+  const many = pasted.length > 0
+  const save = useAction(async () => {
+    const pairs = many ? pasted : [{ key: key.trim(), value }]
+    for (const e of envs) for (const p of pairs) await call('PUT', path(project, p.key, e), { value: p.value })
+    return pairs.length
+  }, { inline: true, refresh: ['env'], done: (n) => (n === 1 ? 'Variable saved.' : `${n} variables saved.`), onDone: close })
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); save.mutate() }}>
+      <Problem>{problem(save.error)}</Problem>
+      {!start.key && <div className="field">
+        <label htmlFor="env-key">Name</label>
+        <textarea id="env-key" name="key" rows={many ? Math.min(pasted.length + 1, 10) : 1} autoComplete="off" spellCheck={false} required autoFocus placeholder="DATABASE_URL" value={key} onChange={(e) => setKey(e.target.value)} aria-describedby="env-key-note" />
+        <p className="note" id="env-key-note" role="status">{many ? `${pasted.length} ${pasted.length === 1 ? 'variable' : 'variables'} found: ${pasted.map((p) => p.key).join(', ')}` : 'Or paste a whole .env file here.'}</p>
+      </div>}
+      {!many && <div className="field"><label htmlFor="env-value">Value</label><textarea id="env-value" name="value" rows={3} autoComplete="off" spellCheck={false} autoFocus={!!start.key} value={value} onChange={(e) => setValue(e.target.value)} /></div>}
+      <fieldset><legend>Use it in</legend>
+        {environments.map((e) => <label key={e} className="check"><input type="checkbox" checked={envs.includes(e)} onChange={(x) => setEnvs(x.target.checked ? [...envs, e] : envs.filter((y) => y !== e))} /><span>{label[e]}</span></label>)}
+      </fieldset>
+      <div className="actions"><Button onClick={close}>Cancel</Button><Button kind="main" type="submit" busy={save.isPending} disabled={!envs.length || (!many && !value)}>Save</Button></div>
+    </form>
+  )
+}

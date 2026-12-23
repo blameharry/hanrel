@@ -24,6 +24,7 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 Needs Go, git, and Docker with buildx. On Linux, Docker must run in rootless mode with a seccomp profile; `serve` refuses to start otherwise (`--allow-rootful` exists for CI only). On macOS it warns and continues, for development.
 
 ```sh
+(cd web && npm ci --ignore-scripts && npm run build)   # the dashboard, embedded by the next line; needs Node 24
 go build ./cmd/hanrel
 ./hanrel serve --data "$PWD/data" --base-domain localtest \
   --http 127.0.0.1:8080 --https 127.0.0.1:8443 --api 127.0.0.1:7070
@@ -39,9 +40,19 @@ go build ./cmd/hanrel
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
 
+## Dashboard
+
+The API address also serves the dashboard: `https://api.<base-domain>`, or `http://localhost:7070` without TLS (use Chrome or Firefox there: Safari can refuse `Secure` cookies on plain http). The first visit asks for the admin token and creates the owner.
+
+It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, previews, variables, team, tokens, audit log and account security. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
+
+The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
+
+A GitHub App created before this release needs one change to return you to the dashboard after you install it: set its Setup URL to `https://api.<base-domain>/new`.
+
 ## Users and sign in
 
-The first user is the box's owner. Create it with a valid admin token, once:
+The first user is the box's owner. The dashboard creates it on the first visit, or do it here with a valid admin token, once:
 
 ```sh
 printf %s "$PASSWORD" | hanrel owner create you@example.com --name "Your Name"

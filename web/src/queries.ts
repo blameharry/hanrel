@@ -1,0 +1,83 @@
+import { QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query'
+import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
+import { running } from './format.ts'
+import type { AuditEntry, Box, Deploy, EnvKey, Invite, Me, Member, Overview, Passkey, Preview, Repo, Token } from './types.ts'
+import { toast } from './ui.tsx'
+
+/** Cached data shows at once and refreshes behind it, so navigation never waits. */
+export const makeClient = () => new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 4_000,
+      gcTime: 60 * 60_000,
+      retry: (n, e) => n < 2 && (!(e instanceof ApiError) || e.status === 0 || e.status >= 500),
+    },
+  },
+})
+
+const key = (...k: unknown[]): QueryKey => [currentTeam(), ...k]
+
+export const useMe = () => useQuery({ queryKey: ['me'], queryFn: get<Me>('/me'), retry: false, staleTime: 60_000 })
+export const useBox = () => useQuery({ queryKey: key('box'), queryFn: get<Box>('/box'), staleTime: 60_000 })
+
+const overview = () => ({ queryKey: key('overview'), queryFn: get<Overview[]>('/overview') })
+export const useOverview = () => useQuery({
+  ...overview(),
+  refetchInterval: (q) => (q.state.data?.some((p) => p.latest && running(p.latest)) ? 2_000 : 20_000),
+})
+export function useProject(name: string) {
+  const q = useOverview()
+  return { ...q, data: q.data?.find((p) => p.name === name) }
+}
+
+const deploys = (name: string) => ({ queryKey: key('deploys', name), queryFn: get<Deploy[]>(`/projects/${enc(name)}/deploys`) })
+export const useDeploys = (name: string) => useQuery({
+  ...deploys(name), refetchInterval: (q) => (q.state.data?.some(running) ? 1_500 : 15_000),
+})
+export const useDeploy = (id: string, name: string) => {
+  const qc = useQueryClient()
+  return useQuery({
+    queryKey: key('deploy', id), queryFn: get<Deploy>(`/deploys/${enc(id)}`),
+    placeholderData: () => qc.getQueryData<Deploy[]>(key('deploys', name))?.find((d) => d.id === id),
+    refetchInterval: (q) => (q.state.data && running(q.state.data) ? 1_000 : false),
+  })
+}
+export const usePreviews = (name: string) => useQuery({ queryKey: key('previews', name), queryFn: get<Preview[]>(`/projects/${enc(name)}/previews`), refetchInterval: 15_000 })
+export const useEnv = (name: string) => useQuery({ queryKey: key('env', name), queryFn: get<EnvKey[]>(`/projects/${enc(name)}/env`) })
+export const useRepos = (enabled: boolean) => useQuery({ queryKey: key('repos'), queryFn: get<Repo[]>('/github/repos'), enabled, refetchOnWindowFocus: 'always' })
+export const useMembers = () => useQuery({ queryKey: key('members'), queryFn: get<Member[]>('/members') })
+export const useInvites = (enabled: boolean) => useQuery({ queryKey: key('invites'), queryFn: get<Invite[]>('/invites'), enabled })
+export const useTokens = () => useQuery({ queryKey: key('tokens'), queryFn: get<Token[]>('/tokens') })
+export const useAudit = (before: number) => useQuery({ queryKey: key('audit', before), queryFn: get<AuditEntry[]>(`/audit${before ? `?before=${before}` : ''}`), placeholderData: (d) => d })
+export const usePasskeys = () => useQuery({ queryKey: ['passkeys'], queryFn: get<Passkey[]>('/me/passkeys') })
+
+/** Loads a project's deploys on hover or focus, before the click. */
+export function usePrefetchProject() {
+  const qc = useQueryClient()
+  return (name: string) => ({
+    onPointerEnter: () => void qc.prefetchQuery(deploys(name)),
+    onFocus: () => void qc.prefetchQuery(deploys(name)),
+  })
+}
+
+/**
+ * A change: runs it, refreshes what it touched, and announces the result. A
+ * cancelled re-auth is silent. Pass inline to show the error in a form instead.
+ */
+export function useAction<A = void, R = unknown>(run: (arg: A) => Promise<R>, o: {
+  done?: string | ((r: R, a: A) => string); refresh?: string[]; onDone?: (r: R, a: A) => void; inline?: boolean
+} = {}) {
+  const qc = useQueryClient()
+  return useMutation<R, Error, A>({
+    mutationFn: run,
+    onSuccess: (r, a) => {
+      for (const name of o.refresh ?? []) void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] === name || q.queryKey[1] === name })
+      if (o.done) toast(typeof o.done === 'string' ? o.done : o.done(r, a))
+      o.onDone?.(r, a)
+    },
+    onError: (e) => { if (!(e instanceof Cancelled) && !o.inline) toast(e.message, true) },
+  })
+}
+
+/** The message of a failed action, for a form. */
+export const problem = (e: Error | null) => (e && !(e instanceof Cancelled) ? e.message : '')

@@ -46,6 +46,30 @@ jobs:
       # node --test takes files or globs, not a bare directory.
       - run: node --test internal/build/templates/*.test.mjs
 
+  # The dashboard. Install scripts stay off: nothing in the tree needs one.
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: npm ci --ignore-scripts
+      - run: npm audit
+      - run: npm test
+      - run: npm run build
+      - name: The built dashboard fits its Content-Security-Policy
+        run: HANREL_WEB_BUILT=1 go test ./internal/web
+        working-directory: .
+
   integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
