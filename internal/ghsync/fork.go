@@ -20,6 +20,8 @@ var (
 	ErrNotHead = errors.New("not the pull request's current head commit")
 	ErrNotFork = errors.New("not a fork pull request")
 	ErrClosed  = errors.New("the pull request is closed")
+	// ErrUnlinked: the project lost its repo link after the caller read it.
+	ErrUnlinked = errors.New("the project is no longer linked to its GitHub repo")
 )
 
 type ipKey struct{}
@@ -179,6 +181,9 @@ func (c *Controller) approveEvent(ctx context.Context, p store.Project, ev githu
 		if err := c.audit(ctx, p, pr, sha, by, "needs write access"); err != nil {
 			return err
 		}
+		if pr <= 0 {
+			return nil // a replaced run of a fork PR: no PR to name in it
+		}
 		cr := gateRun(p, pr, sha, "Approval by "+mdEscape(ev.Sender)+" refused: approving needs write access to the repository.")
 		cr.ID = ev.CheckRunID
 		if err := gh.UpdateCheckRun(ctx, repoOf(p), cr); err != nil {
@@ -194,7 +199,7 @@ func (c *Controller) approveEvent(ctx context.Context, p store.Project, ev githu
 		return c.audit(ctx, p, ev.PR, sha, by, "not the current approval check run")
 	}
 	_, err = c.Approve(ctx, p, pv.PR, sha, by)
-	if errors.Is(err, ErrNotHead) || errors.Is(err, ErrNotFork) || errors.Is(err, ErrClosed) {
+	if errors.Is(err, ErrNotHead) || errors.Is(err, ErrNotFork) || errors.Is(err, ErrClosed) || errors.Is(err, ErrUnlinked) {
 		return nil // audited by Approve
 	}
 	return err
@@ -205,7 +210,7 @@ func (c *Controller) approveEvent(ctx context.Context, p store.Project, ev githu
 // approves the commit they reviewed. by is "github:<login>" (button) or
 // "token:<token id>" (CLI); the caller has checked by may approve. It fails
 // with ErrNotHead if sha is not the PR's current head, ErrNotFork if pr is
-// not a fork PR, ErrClosed if it is closed. Every approval and
+// not a fork PR, ErrClosed if it is closed, ErrUnlinked if p lost its link. Every approval and
 // refusal is audited. The build fetches refs/pull/<n>/head from the base repo
 // and must find sha there, in a throwaway fork builder, with no env unless
 // the project opted in.
@@ -229,6 +234,20 @@ func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, 
 	// preview locks if fork traffic ever makes this a bottleneck.
 	c.forkMu.Lock()
 	defer c.forkMu.Unlock()
+	// p was read before the lock: an uninstall or a reassignment may have
+	// torn its previews down since. Never revive one, nor use an
+	// installation that is now another team's.
+	repo := p.GitHubRepoID
+	if p, err = c.Store.ProjectByID(p.ID); err != nil {
+		return "", err
+	}
+	ok, err := c.mayPoll(p)
+	if err != nil {
+		return "", err
+	}
+	if !ok || p.GitHubRepoID != repo {
+		return "", errors.Join(ErrUnlinked, c.audit(ctx, p, pr, sha, by, "project not linked"))
+	}
 	pull, err := forkHead(ctx, gh, p, pr)
 	if errors.Is(err, ErrNotFork) {
 		return "", errors.Join(err, c.audit(ctx, p, pr, sha, by, "not a fork pull request"))

@@ -4,7 +4,6 @@ package e2e
 
 import (
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -16,13 +15,12 @@ import (
 // policy, and finds its data again after a restore and after serve restarted.
 func TestDatabases(t *testing.T) {
 	dir := t.TempDir()
-	h, out, stopServe := startServe(t, dir)
+	h, stopServe := startServe(t, dir)
 	t.Cleanup(func() {
 		if err := stopServe(); err != nil {
 			t.Errorf("serve: %v", err)
 		}
 	})
-	h.token = strings.Split(out.String(), "\n")[1]
 
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "db")}, &p)
@@ -66,7 +64,7 @@ func TestDatabases(t *testing.T) {
 	if err := stopServe(); err != nil {
 		t.Fatal(err)
 	}
-	h2, _, stop2 := startServe(t, dir)
+	h2, stop2 := startServe(t, dir)
 	stopServe = stop2 // the cleanups above stop whichever serve runs
 	h2.token = h.token
 	h2.available(t, base+"/main")

@@ -95,6 +95,29 @@ func (d *Deployer) addLinks(serviceID string, env map[string][]byte) error {
 	return nil
 }
 
+// dropPublic removes from dep's opened env what a database link put there that
+// is no secret: a host, port, user or database name. Redacting those would
+// blank out words like "main" and "5432" all over the logs.
+func (d *Deployer) dropPublic(dep store.Deploy, env map[string]string) error {
+	links, err := d.Store.ServiceLinks(dep.ServiceID)
+	if err != nil {
+		return fmt.Errorf("read database links: %w", err)
+	}
+	for _, l := range links {
+		if l.Property == "url" || l.Property == "password" {
+			continue
+		}
+		c, err := ProductionConn(d.Key, l.Database)
+		if err != nil {
+			return err
+		}
+		if v, err := c.Property(l.Property); err == nil && env[l.Key] == v {
+			delete(env, l.Key)
+		}
+	}
+	return nil
+}
+
 // urlPassword is the password inside a connection string, "" if v is not one.
 // An app that logs its database settings prints the parts, not the whole URL.
 func urlPassword(v string) string {

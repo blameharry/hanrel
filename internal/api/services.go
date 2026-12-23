@@ -192,7 +192,7 @@ func (s *Server) deleteService(w http.ResponseWriter, r *http.Request, tok store
 	}
 	if err != nil {
 		slog.Error("api", "op", "delete service", "service", svc.ID, "err", err)
-		writeErr(w, http.StatusInternalServerError, "the service may be deleted with its containers or images left behind (see the hanrel serve log); serve stops leftover containers when it restarts")
+		writeErr(w, http.StatusInternalServerError, "the service no longer runs, but its deletion did not finish (see the hanrel serve log); its name and host stay taken until serve restarts and finishes it")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

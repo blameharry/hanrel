@@ -29,7 +29,8 @@ func live(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(filepath.Join(t.TempDir(), "hanrel.db"))
+	file := filepath.Join(t.TempDir(), "hanrel.db")
+	st, err := store.Open(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +62,7 @@ func live(t *testing.T) fixture {
 		}
 		_ = st.Close()
 	})
-	return fixture{m: m, st: st, p: p, tok: tok}
+	return fixture{file: file, m: m, st: st, p: p, tok: tok}
 }
 
 // client runs a command in a throwaway container of db's image on network.

@@ -62,6 +62,7 @@ type Runner interface {
 	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
 	WaitUp(ctx context.Context, id string, d time.Duration) error
 	VolumeExists(ctx context.Context, name string) (bool, error)
+	Volumes(ctx context.Context) ([]string, error)
 	RemoveVolume(ctx context.Context, name string) error
 	Stop(ctx context.Context, id string) error
 	RemoveImage(ctx context.Context, ref string) error
@@ -186,10 +187,15 @@ func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
 	}
 	var vals [][]byte
 	seen := map[string]bool{}
-	for _, sealed := range envs {
+	for i, sealed := range envs {
 		env, err := d.open(sealed)
 		if err != nil {
 			return nil, err
+		}
+		if i == 0 {
+			if err := d.dropPublic(dep, env); err != nil {
+				return nil, err
+			}
 		}
 		for _, v := range env {
 			if !seen[v] {
@@ -549,29 +555,30 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return d.fail(dep, "record", err, vals)
 	}
-	// Two containers must never write one disk: the old one stops first, and
-	// comes back if the new one fails.
+	// Two containers must never write one disk: everything that may hold it
+	// stops first, and the live one comes back if the new one fails.
 	revive := func() {}
-	if hasPrev && prev.ContainerID != "" && prev.Config.DiskPath != "" && dep.Config.DiskPath != "" {
-		for _, h := range d.hosts(s, prev) {
-			d.Router.SetDown(h)
-		}
-		revive = func() {
-			if ctx.Err() != nil {
-				return // shutting down (Restore brings it back) or the service or preview is going away
+	if dep.Config.DiskPath != "" {
+		holds := hasPrev && prev.ContainerID != "" && prev.Config.DiskPath != ""
+		if holds {
+			for _, h := range d.hosts(s, prev) {
+				d.Router.SetDown(h)
 			}
-			if err := d.bringUp(ctx, s, prev); err != nil {
-				slog.Error("bring back the live deploy after a failed one", "deploy", prev.ID, "err", err)
+			revive = func() {
+				if ctx.Err() != nil {
+					return // shutting down (Restore brings it back) or the service or preview is going away
+				}
+				if err := d.bringUp(ctx, s, prev); err != nil {
+					slog.Error("bring back the live deploy after a failed one", "deploy", prev.ID, "err", err)
+				}
 			}
 		}
-		if err := d.Runner.Stop(ctx, prev.ContainerID); err != nil {
+		if err := d.freeDisk(ctx, s, dep.ID); err != nil {
 			revive()
 			return d.fail(dep, "stop the old container", err, vals)
 		}
-		prev.ContainerID, prev.Addr = "", ""
-		if err := d.Store.UpdateDeploy(prev); err != nil {
-			revive()
-			return d.fail(dep, "record", err, vals)
+		if holds {
+			prev.ContainerID, prev.Addr = "", ""
 		}
 	}
 	c, err := d.run(ctx, s, dep) // Run removes its own container on error
@@ -582,7 +589,7 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	stopNew := func() {
 		if err := d.Runner.Stop(context.WithoutCancel(ctx), c.ID); err != nil {
 			slog.Warn("stop failed deploy container", "deploy", dep.ID, "err", err)
-			return // it may still hold the disk: never start a second writer
+			return // it may still hold the disk; the next deploy or restart stops it first
 		}
 		revive()
 	}
@@ -649,6 +656,29 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	}
 	d.prune(ctx, s, dep)
 	return dep, nil
+}
+
+// freeDisk stops every container of the slot that may still mount its disk,
+// but except's: the live one, one that is draining, and one an earlier stop
+// failed on.
+func (d *Deployer) freeDisk(ctx context.Context, s slot, except string) error {
+	deps, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
+	if err != nil {
+		return err
+	}
+	for _, x := range deps {
+		if x.ID == except || x.ContainerID == "" || x.Config.DiskPath == "" {
+			continue
+		}
+		if err := d.Runner.Stop(ctx, x.ContainerID); err != nil { // one already gone is not an error
+			return fmt.Errorf("deploy %s holds the disk: %w", x.ID, err)
+		}
+		x.ContainerID, x.Addr = "", ""
+		if err := d.Store.UpdateDeploy(x); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // drain lets a replaced container finish: DrainDelay, then its open requests
@@ -781,6 +811,9 @@ func (d *Deployer) Restore(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if err := d.resumeDeletes(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	// Superseded and failed deploys whose stop never ran (a crash during the
 	// drain delay, a failed stop). Stop tolerates containers already gone.
 	retired, err := d.Store.RetiredWithContainer()
@@ -796,6 +829,9 @@ func (d *Deployer) Restore(ctx context.Context) error {
 		if err := d.Store.UpdateDeploy(x); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if err := d.sweepDisks(ctx); err != nil {
+		errs = append(errs, err)
 	}
 	// Per-push hosts of replaced preview deploys answer the retired page again.
 	routes, err := d.Store.DeployRoutes()
@@ -860,6 +896,11 @@ func (d *Deployer) bringUp(ctx context.Context, s slot, x store.Deploy) error {
 	if !running || (c.Addr == "" && store.Public(s.svc.Type)) {
 		if x.ContainerID != "" {
 			if err := d.Runner.Stop(ctx, x.ContainerID); err != nil { // frees the container name
+				return err
+			}
+		}
+		if x.Config.DiskPath != "" {
+			if err := d.freeDisk(ctx, s, x.ID); err != nil {
 				return err
 			}
 		}

@@ -42,7 +42,7 @@ func TestLinkedDatabaseEnv(t *testing.T) {
 		}
 	}
 	e.setEnv(t, "MINE", "by hand")
-	e.b.Output = "connecting with " + pw + "\n"
+	e.b.Output = "connecting to db1 port 5432 with " + pw + "\n"
 	dep, err := d.Deploy(context.Background(), p.ID, "main")
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestLinkedDatabaseEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if log := string(raw); strings.Contains(log, pw) || !strings.Contains(log, "[redacted]") {
+	if log := string(raw); strings.Contains(log, pw) || !strings.Contains(log, "connecting to db1 port 5432 with [redacted]") {
 		t.Errorf("build log: %q", log)
 	}
 }

@@ -5,6 +5,7 @@ package datatest
 import (
 	"context"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -26,7 +27,7 @@ type Runner struct {
 
 	mu         sync.Mutex
 	containers map[string]runtime.DatabaseSpec
-	volumes    map[string]bool
+	volumes    map[string]bool // whether it is marked as initialized
 	execs      []Exec
 	networks   []string
 	starts     int
@@ -57,11 +58,16 @@ func (r *Runner) StartDatabase(_ context.Context, s runtime.DatabaseSpec) error 
 	if err := r.err["StartDatabase"]; err != nil {
 		return err
 	}
+	if _, ok := r.volumes[s.Volume.Name]; !ok && !s.NewVolume {
+		return runtime.ErrVolumeMissing
+	}
 	if r.containers == nil {
 		r.containers, r.volumes = map[string]runtime.DatabaseSpec{}, map[string]bool{}
 	}
 	r.containers[s.Name] = s
-	r.volumes[s.Volume.Name] = true
+	if _, ok := r.volumes[s.Volume.Name]; !ok {
+		r.volumes[s.Volume.Name] = false
+	}
 	r.starts++
 	return nil
 }
@@ -77,6 +83,9 @@ func (r *Runner) Exec(_ context.Context, name string, s runtime.ExecSpec) error 
 	}
 	r.mu.Lock()
 	r.execs = append(r.execs, e)
+	if e.Cmd[0] == "touch" {
+		r.volumes[r.containers[name].Volume.Name] = true
+	}
 	r.mu.Unlock()
 	out := s.Stdout
 	if out == nil {
@@ -118,15 +127,27 @@ func (r *Runner) Running(name string) (runtime.DatabaseSpec, bool) {
 }
 
 // Volumes returns the volumes that exist, sorted.
-func (r *Runner) Volumes() []string {
+func (r *Runner) Volumes(context.Context) ([]string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var out []string
-	for v := range r.volumes {
-		out = append(out, v)
+	return slices.Sorted(maps.Keys(r.volumes)), nil
+}
+
+func (r *Runner) InspectVolume(_ context.Context, name string) (exists, marked bool, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	marked, exists = r.volumes[name]
+	return exists, marked, nil
+}
+
+// AddVolume makes a volume without the mark, as a cut off first start leaves.
+func (r *Runner) AddVolume(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.volumes == nil {
+		r.volumes = map[string]bool{}
 	}
-	slices.Sort(out)
-	return out
+	r.volumes[name] = false
 }
 
 // Execs returns every command run whose argv contains word.
@@ -140,4 +161,12 @@ func (r *Runner) Execs(word string) []Exec {
 		}
 	}
 	return out
+}
+
+// LoseVolume makes a volume and its container vanish, as on a new box.
+func (r *Runner) LoseVolume(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.volumes, name)
+	delete(r.containers, name)
 }

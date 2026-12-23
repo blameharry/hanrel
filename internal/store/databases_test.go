@@ -105,7 +105,17 @@ func TestDatabaseCRUD(t *testing.T) {
 	// A service takes its links with it.
 	side, _ := s.CreateService(Service{ProjectID: p.ID, Name: "side", Type: TypeWorker})
 	require(t, s.SetLink(tok, side, db, "K", "host") == nil, "link side")
-	require(t, s.DeleteService(side.ID) == nil, "delete a linked service")
+	require(t, s.MarkServiceDeleting(side.ID) == nil && s.DeleteService(side.ID) == nil, "delete a linked service")
+}
+
+func TestDatabaseCap(t *testing.T) {
+	s, _ := open(t)
+	tok := mkToken(t, s, DefaultTeam, "")
+	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "shop", RepoURL: "https://github.com/a/b"})
+	for i := range maxDatabases + 1 {
+		_, err := s.CreateDatabase(tok, Database{ProjectID: p.ID, Name: "db" + string(rune('a'+i)), Engine: Redis, Version: "8", Password: []byte("x")}, nil)
+		require(t, (i < maxDatabases && err == nil) || (i == maxDatabases && errors.Is(err, ErrTooMany)), "database %d: %v", i+1, err)
+	}
 }
 
 // Every write rechecks the token in its own transaction: one revoked, expired

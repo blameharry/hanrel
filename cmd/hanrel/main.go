@@ -29,6 +29,7 @@ import (
 
 const usage = `usage:
   hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D]
+  hanrel token bootstrap --data DIR [--force]   (run as the user hanrel serve runs as; prints a new admin token once)
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
@@ -49,6 +50,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel db backup NAME DB
   hanrel db backups NAME [DB]
   hanrel db restore NAME DB BACKUP_ID [--confirm DB]   (backs up what it replaces first)
+  hanrel db restores NAME DB                (how each restore went)
   hanrel db delete-backup NAME BACKUP_ID
   hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]]
       copies every backup to an S3 compatible bucket; the secret key is read from stdin
@@ -92,7 +94,10 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 		return fmt.Errorf("%w\n%s", errUsage, usage)
 	}
 	if args[0] == "serve" {
-		return serveCmd(args[1:], out)
+		return serveCmd(args[1:])
+	}
+	if len(args) > 1 && args[0] == "token" && args[1] == "bootstrap" {
+		return tokenBootstrapCmd(args[2:], out, errOut)
 	}
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)
@@ -151,7 +156,7 @@ func checkDataDir(dir string) error {
 	return nil
 }
 
-func serveCmd(args []string, out io.Writer) error {
+func serveCmd(args []string) error {
 	fs := newFlagSet("serve")
 	data := fs.String("data", "", "data directory (absolute)")
 	baseDomain := fs.String("base-domain", "", "apps are served at <project>.<base-domain>")
@@ -191,7 +196,7 @@ func serveCmd(args []string, out io.Writer) error {
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
 		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain,
-	}, out)
+	})
 }
 
 // ---- client ----
@@ -232,7 +237,7 @@ func newClient(in io.Reader, out, errOut io.Writer) (*client, error) {
 	}
 	tok := os.Getenv("HANREL_TOKEN")
 	if tok == "" {
-		return nil, fmt.Errorf("%w: HANREL_TOKEN is not set; use the admin token printed by the first `hanrel serve`, or one from `hanrel token create`", errUsage)
+		return nil, fmt.Errorf("%w: HANREL_TOKEN is not set; create the admin token with `hanrel token bootstrap`, or one with `hanrel token create`", errUsage)
 	}
 	return &client{base: strings.TrimSuffix(base, "/"), token: tok, in: in, out: out, errOut: errOut, hc: &http.Client{}}, nil
 }

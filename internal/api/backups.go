@@ -14,11 +14,12 @@ func (s *Server) backupRoutes() {
 	s.route("GET "+base+"/databases/{db}/backups", "databases:read", s.listBackups)
 	s.route("POST "+base+"/databases/{db}/backups", "databases:write", s.createBackup)
 	s.route("POST "+base+"/databases/{db}/restore", "databases:delete", s.restoreDatabase)
+	s.route("GET "+base+"/databases/{db}/restores", "databases:read", s.listRestores)
 	s.route("GET "+base+"/backups", "databases:read", s.listBackups)
 	s.route("DELETE "+base+"/backups/{id}", "databases:delete", s.deleteBackup)
 	s.route("GET "+base+"/backup-target", "databases:read", s.getBackupTarget)
-	s.route("PUT "+base+"/backup-target", "databases:write", s.setBackupTarget)
-	s.route("DELETE "+base+"/backup-target", "databases:write", s.deleteBackupTarget)
+	s.route("PUT "+base+"/backup-target", "backups:target", s.setBackupTarget)
+	s.route("DELETE "+base+"/backup-target", "backups:target", s.deleteBackupTarget)
 }
 
 // listBackups lists one database's backups, or the project's, which include
@@ -108,7 +109,7 @@ func (s *Server) restoreDatabase(w http.ResponseWriter, r *http.Request, tok sto
 		internal(w, "audit", err)
 		return
 	}
-	err := m.RestoreBackup(tok, db, b)
+	job, err := m.RestoreBackup(tok, db, b)
 	if errors.Is(err, data.ErrVersion) {
 		writeErr(w, http.StatusBadRequest, "backup: "+err.Error())
 		return
@@ -117,7 +118,20 @@ func (s *Server) restoreDatabase(w http.ResponseWriter, r *http.Request, tok sto
 		writeFailed(w, "restore database", err)
 		return
 	}
-	w.WriteHeader(http.StatusAccepted)
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) listRestores(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	_, db, ok := s.database(w, r, tok)
+	if !ok {
+		return
+	}
+	rs, err := s.st.ListRestores(db.ID)
+	if err != nil {
+		internal(w, "list restores", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rs)
 }
 
 func (s *Server) deleteBackup(w http.ResponseWriter, r *http.Request, tok store.Token) {
@@ -188,7 +202,7 @@ func (s *Server) setBackupTarget(w http.ResponseWriter, r *http.Request, tok sto
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.audit(r, tok, "backups:target", p.Name+" endpoint="+in.Endpoint+" bucket="+in.Bucket); err != nil {
+	if err := s.audit(r, tok, "backups:target", p.Name+" endpoint="+in.Endpoint+" bucket="+in.Bucket+" prefix="+in.Prefix); err != nil {
 		internal(w, "audit", err)
 		return
 	}
@@ -209,7 +223,12 @@ func (s *Server) deleteBackupTarget(w http.ResponseWriter, r *http.Request, tok 
 	if !ok {
 		return
 	}
-	if err := s.audit(r, tok, "backups:target", p.Name+" removed"); err != nil {
+	t, err := s.st.GetBackupTarget(p.ID)
+	if err != nil {
+		writeFailed(w, "get backup target", err)
+		return
+	}
+	if err := s.audit(r, tok, "backups:target", p.Name+" removed endpoint="+t.Endpoint+" bucket="+t.Bucket); err != nil {
 		internal(w, "audit", err)
 		return
 	}
