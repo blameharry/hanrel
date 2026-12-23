@@ -60,7 +60,7 @@ func (d *Deployer) finishDelete(ctx context.Context, svc store.Service) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	runs, err := d.Store.ListRuns(svc.ID, -1)
+	runs, err := d.Store.ListRuns(svc.ID, "", -1)
 	if err != nil {
 		return err
 	}

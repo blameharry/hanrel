@@ -56,7 +56,7 @@ func (d *Deployer) slotOf(dep store.Deploy) (slot, error) {
 
 // lockKey serializes deploys of one slot only, so the services of a project,
 // in production and in each preview, build in parallel.
-func (s slot) lockKey() string { return s.svc.ID + "/" + s.pv.ID }
+func (s slot) lockKey() string { return runKey(s.svc.ID, s.pv.ID) }
 
 func (s slot) network() string {
 	if s.pv.ID == "" {

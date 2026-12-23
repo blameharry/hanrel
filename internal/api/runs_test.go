@@ -55,7 +55,7 @@ func TestRunAuthz(t *testing.T) {
 		}
 	}
 	f.s.Wait()
-	if rs, _ := f.st.ListRuns(run.ServiceID, -1); len(rs) != 2 {
+	if rs, _ := f.st.ListRuns(run.ServiceID, "", -1); len(rs) != 2 {
 		t.Fatalf("%d runs, want the first and the allowed manual one", len(rs))
 	}
 }
