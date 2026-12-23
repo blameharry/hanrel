@@ -94,7 +94,7 @@ func TestServiceCRUD(t *testing.T) {
 	require(t, errors.Is(err, ErrNotFound), "another project's service by ID: %v", err)
 
 	got.Config.Port = 9000
-	require(t, s.SetServiceConfig(got.ID, got.Config) == nil, "set config")
+	require(t, s.SetServiceConfig(got, got.Config) == nil, "set config")
 	got, _ = s.GetService(p.ID, api.ID)
 	require(t, got.Config.Port == 9000, "config: %+v", got.Config)
 
@@ -143,7 +143,7 @@ func TestServiceHostUnique(t *testing.T) {
 
 func TestServiceConfigValidate(t *testing.T) {
 	ok := ServiceConfig{Port: 3000, HealthPath: "/healthz", Command: []string{"node", "a b", ""}, CPUMillis: 500, MemoryMB: 64, PIDs: 64}
-	require(t, ok.Validate() == nil, "valid: %v", ok.Validate())
+	require(t, ok.Validate(TypeWeb) == nil, "valid: %v", ok.Validate(TypeWeb))
 	for name, c := range map[string]ServiceConfig{
 		"port":           {Port: 70000},
 		"negative port":  {Port: -1},
@@ -156,7 +156,7 @@ func TestServiceConfigValidate(t *testing.T) {
 		"memory":         {MemoryMB: 1},
 		"pids":           {PIDs: -1},
 	} {
-		if err := c.Validate(); !errors.Is(err, validate.ErrInvalid) {
+		if err := c.Validate(TypeWeb); !errors.Is(err, validate.ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
