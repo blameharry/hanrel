@@ -120,8 +120,9 @@ func TestDeploysFromGitHubAreAudited(t *testing.T) {
 		"github:writer", "previews:approve", "web pr=5 sha="+sha("e")+" by=github:writer deploys=d_")
 }
 
-// noAudit makes every audit write fail until the returned func is called.
-func (f fixture) noAudit(t *testing.T) (again func()) {
+// noAudit makes the audit writes fail that when (SQL about NEW) names, until
+// the returned func is called.
+func (f fixture) noAudit(t *testing.T, when string) (again func()) {
 	t.Helper()
 	exec := func(q string) {
 		raw, err := sql.Open("sqlite", "file:"+filepath.Join(f.dir, "hanrel.db")+"?_pragma=busy_timeout(5000)")
@@ -133,7 +134,7 @@ func (f fixture) noAudit(t *testing.T) (again func()) {
 			t.Fatal(err)
 		}
 	}
-	exec(`CREATE TRIGGER full BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+	exec(`CREATE TRIGGER full BEFORE INSERT ON audit WHEN ` + when + ` BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
 	return func() { exec(`DROP TRIGGER full`) }
 }
 
@@ -142,7 +143,7 @@ func (f fixture) noAudit(t *testing.T) (again func()) {
 func TestPushSurvivesAFailedAudit(t *testing.T) {
 	f := setup(t)
 	for branch, action := range map[string]string{"main": "deploys:push", "feat": "previews:deploy"} {
-		again := f.noAudit(t)
+		again := f.noAudit(t, `1`)
 		f.gh.SetBranch(f.repo, branch, sha("a"))
 		ev := hook(github.Event{Kind: github.EventPush, Branch: branch, SHA: sha("a"), Sender: "ada"})
 		builds := len(f.b.Requests())
@@ -166,7 +167,7 @@ func TestPushSurvivesAFailedAudit(t *testing.T) {
 	f.b.SetFile("", "services: [{name: web, type: web, memoryMB: 512}]")
 	f.gh.SetBranch(f.repo, "main", sha("b"))
 	ev := hook(github.Event{Kind: github.EventPush, Branch: "main", SHA: sha("b"), Sender: "ada"})
-	again := f.noAudit(t)
+	again := f.noAudit(t, `NEW.action = 'blueprint:apply'`) // only that one
 	if err := f.c.Handle(context.Background(), ev); !passing(err) {
 		t.Fatalf("blueprint:apply: %v", err)
 	}
@@ -176,7 +177,7 @@ func TestPushSurvivesAFailedAudit(t *testing.T) {
 	}
 
 	// A preview goes even so, and its entry follows.
-	again = f.noAudit(t)
+	again = f.noAudit(t, `1`)
 	f.gh.DeleteBranch(f.repo, "feat")
 	gone := hook(github.Event{Kind: github.EventBranchDeleted, Branch: "feat", Sender: "ada"})
 	if err := f.c.Handle(context.Background(), gone); !passing(err) || f.preview(t, "feat").State != "closed" {
@@ -199,7 +200,7 @@ func TestFailedAuditIsRetried(t *testing.T) {
 		<-k.waits
 		k.cycle(t) // seed
 		f.gh.SetBranch(f.repo, "main", sha("a"))
-		again := f.noAudit(t)
+		again := f.noAudit(t, `1`)
 		actor := "github:ada"
 		if polled {
 			actor = "github:unknown"
