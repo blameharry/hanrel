@@ -222,9 +222,19 @@ func Run(ctx context.Context, o Options) error {
 	errc := make(chan error, 2)
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
-	if err := d.Restore(ctx); err != nil {
+	previews, err := d.RestoreProduction(ctx)
+	if err != nil {
 		slog.Warn("restore", "err", err)
 	}
+	// Previews come back beside everything else: however many of them do not
+	// come up, production is served, deployed and scheduled meanwhile.
+	previewsDone := make(chan struct{})
+	go func() {
+		defer close(previewsDone)
+		if err := previews(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("restore previews", "err", err)
+		}
+	}()
 
 	go d.RunSleep() // WaitDrains ends it and waits
 	cronDone := make(chan struct{})
@@ -278,6 +288,10 @@ func Run(ctx context.Context, o Options) error {
 	}
 	if !finished(bctx, ctrlDone, pollDone) {
 		slog.Warn("shutdown: GitHub builds still running")
+		settled = false
+	}
+	if !finished(bctx, previewsDone) {
+		slog.Warn("shutdown: previews still being restored")
 		settled = false
 	}
 	if !finished(bctx, cronDone) { // stopped with ctx; Restore fails any that did not end

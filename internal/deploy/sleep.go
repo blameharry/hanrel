@@ -662,49 +662,59 @@ func (d *Deployer) settle(s slot) {
 	defer g.mu.Unlock()
 }
 
-// restoreAsleep finds the groups that sleep at startup: a sleepable public
-// service of theirs is paused, stopped or gone. Their hosts are held, and the
-// next request wakes them; the IDs of their deploys that need nothing else
-// are returned. Whatever is stopped after a reboot comes back this way too,
-// so a box full of previews starts none of them.
+// restoreAsleep finds the groups of live that sleep at startup: a sleepable
+// public service of theirs is paused, stopped or gone. Their hosts are held,
+// and the next request wakes them; the IDs of their deploys that need nothing
+// else are returned. Whatever is stopped after a reboot comes back this way
+// too, so a box full of previews starts none of them. A group a new deploy is
+// being released into is left alone: it is up already, or about to be.
 func (d *Deployer) restoreAsleep(ctx context.Context, live []store.Deploy) (map[string]bool, error) {
 	asleep := map[string]bool{}
 	seen := map[groupKey]bool{}
+	var errs []error
 	for _, x := range live {
-		k := groupKey{x.ProjectID, x.PreviewID}
+		k := groupKey{projectID: x.ProjectID, previewID: x.PreviewID}
 		if seen[k] {
 			continue
 		}
 		seen[k] = true
-		ms, err := d.members(k)
-		if err != nil {
-			return nil, err
-		}
-		ms = sleepers(ms)
-		down := false
-		for _, m := range ms {
-			if !m.public() || down {
-				continue
-			}
-			running := false
-			if m.dep.ContainerID != "" {
-				if _, running, err = d.Runner.Inspect(ctx, m.dep.ContainerID); err != nil {
-					return nil, err
-				}
-			}
-			down = !running
-		}
-		if !down {
+		errs = append(errs, d.restoreGroupAsleep(ctx, k, asleep))
+	}
+	return asleep, errors.Join(errs...)
+}
+
+func (d *Deployer) restoreGroupAsleep(ctx context.Context, k groupKey, asleep map[string]bool) error {
+	g := d.group(k)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.busy > 0 {
+		return nil
+	}
+	ms, err := d.members(k)
+	if err != nil {
+		return err
+	}
+	ms = sleepers(ms)
+	down := false
+	for _, m := range ms {
+		if !m.public() || down {
 			continue
 		}
-		g := d.group(k)
-		g.mu.Lock()
-		g.asleep, g.since = true, time.Now()
-		d.Router.SetAsleep(d.publicHosts(ms), d.waker(k))
-		g.mu.Unlock()
-		for _, m := range ms {
-			asleep[m.dep.ID] = true
+		running := false
+		if m.dep.ContainerID != "" {
+			if _, running, err = d.Runner.Inspect(ctx, m.dep.ContainerID); err != nil {
+				return err
+			}
 		}
+		down = !running
 	}
-	return asleep, nil
+	if !down {
+		return nil
+	}
+	g.asleep, g.since = true, time.Now()
+	d.Router.SetAsleep(d.publicHosts(ms), d.waker(k))
+	for _, m := range ms {
+		asleep[m.dep.ID] = true
+	}
+	return nil
 }

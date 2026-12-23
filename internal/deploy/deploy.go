@@ -109,13 +109,13 @@ type Deployer struct {
 	locks    map[string]*sync.Mutex
 	builds   map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
 	drains   sync.WaitGroup
-	jobs     map[string]*job     // running cron runs by slot.lockKey
-	jobSlots chan struct{}       // maxJobs places, made on first use
-	cronRuns sync.WaitGroup      // runs RunCron started
-	closing  chan struct{}       // closed by WaitDrains; see closingLocked
-	groups   map[groupKey]*group // see sleep.go
-	starts   chan struct{}       // the wakeStarts turns
-	closed   bool                // set by WaitDrains; later releases stop old containers at once
+	jobs     map[string]*job        // running cron runs by slot.lockKey
+	jobSlots map[bool]chan struct{} // places for cron runs, previews' under true; made on first use
+	cronRuns sync.WaitGroup         // runs RunCron started
+	closing  chan struct{}          // closed by WaitDrains; see closingLocked
+	groups   map[groupKey]*group    // see sleep.go
+	starts   chan struct{}          // the wakeStarts turns
+	closed   bool                   // set by WaitDrains; later releases stop old containers at once
 }
 
 // closingLocked returns the channel WaitDrains closes. d.mu must be held.
@@ -817,92 +817,106 @@ func (d *Deployer) Rollback(ctx context.Context, deployID string) (store.Deploy,
 	return d.Execute(ctx, dep)
 }
 
-// Restore fails deploys interrupted by a restart, stops containers left
-// behind by retired or interrupted deploys, leaves services that sleep asleep
-// (sleep.go), and brings every other live deploy back: its container is rerun if not running, then routed once healthy (or
-// once the health check gives up). Live deploys restore concurrently, at most
-// restoreParallel at a time, and each is routed as soon as it is done.
-// Call it once at startup, before any Deploy.
+// Restore is RestoreProduction and then its previews.
 func (d *Deployer) Restore(ctx context.Context) error {
-	var errs []error
+	previews, err := d.RestoreProduction(ctx)
+	return errors.Join(err, previews(ctx))
+}
+
+// RestoreProduction brings every live production deploy back after a restart:
+// its container is rerun if not running, then routed once healthy (or once
+// the health check gives up). Services that sleep stay asleep (sleep.go). They restore concurrently, at most
+// restoreParallel at a time, and each is routed as soon as it is done. Then it
+// stops the containers retired or interrupted production deploys and cron
+// runs left behind. Everything a restart interrupted is recorded as failed.
+// Call it once at startup, before any deploy.
+//
+// The returned func does the same for previews, and finishes cut off deletes.
+// It can take long (a preview that does not come up costs a whole health
+// check), so production never waits for it: it may run beside new deploys.
+// Until it gets to a preview, its hosts answer 503.
+func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context.Context) error, err error) {
+	none := func(context.Context) error { return nil }
 	stuck, err := d.Store.InterruptedDeploys()
 	if err != nil {
-		return err
+		return none, err
 	}
+	var errs []error
 	for _, x := range stuck {
 		// A crash between Run and recording the ID leaves ContainerID empty,
-		// but the container carries the deploy's name.
-		ids := []string{x.ContainerID}
-		if p, err := d.Store.ProjectByID(x.ProjectID); err == nil {
-			ids = append(ids, containerFor(p, x))
-		}
-		for _, id := range ids {
-			if id == "" {
-				continue
-			}
-			if err := d.Runner.Stop(ctx, id); err != nil {
-				errs = append(errs, fmt.Errorf("stop interrupted deploy %s: %w", x.ID, err))
-			}
+		// but the container carries the deploy's name, and Stop takes either.
+		if p, err := d.Store.ProjectByID(x.ProjectID); err == nil && x.ContainerID == "" {
+			x.ContainerID = containerFor(p, x)
 		}
 		x.Status, x.Error = "failed", "interrupted by restart"
-		if err := d.Store.UpdateDeploy(x); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, d.Store.UpdateDeploy(x))
 	}
-	if err := d.restoreRuns(ctx); err != nil {
-		errs = append(errs, err)
-	}
-	if err := d.resumeDeletes(ctx); err != nil {
-		errs = append(errs, err)
-	}
-	// Superseded and failed deploys whose stop never ran (a crash during the
-	// drain delay, a failed stop). Stop tolerates containers already gone.
+	runs, err := d.failInterruptedRuns()
+	errs = append(errs, err)
+	// Superseded and failed deploys whose stop never ran: the ones above, a
+	// crash during the drain, a failed stop.
 	retired, err := d.Store.RetiredWithContainer()
 	if err != nil {
-		return errors.Join(append(errs, err)...)
+		return none, errors.Join(append(errs, err)...)
 	}
-	for _, x := range retired {
-		if err := d.Runner.Stop(ctx, x.ContainerID); err != nil {
-			errs = append(errs, fmt.Errorf("stop retired deploy %s: %w", x.ID, err))
-			continue
-		}
-		x.ContainerID, x.Addr = "", ""
-		if err := d.Store.UpdateDeploy(x); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if err := d.sweepDisks(ctx); err != nil {
-		errs = append(errs, err)
+	live, err := d.Store.ListLiveDeploys()
+	if err != nil {
+		return none, errors.Join(append(errs, err)...)
 	}
 	// Per-push hosts of replaced preview deploys answer the retired page again.
 	routes, err := d.Store.DeployRoutes()
 	if err != nil {
-		return errors.Join(append(errs, err)...)
+		return none, errors.Join(append(errs, err)...)
 	}
 	for _, rt := range routes {
 		if x, err := d.Store.GetDeploy(rt.DeployID); err == nil && x.Status == "superseded" {
 			d.Router.SetRetired(d.previewHost(rt.Host))
 		}
 	}
-	live, err := d.Store.ListLiveDeploys()
-	if err != nil {
-		return errors.Join(append(errs, err)...)
+	for _, x := range live {
+		if x.PreviewID == "" {
+			continue
+		}
+		if s, err := d.slotOf(x); err == nil && s.pv.State == "active" {
+			for _, h := range d.hosts(s, x) {
+				d.Router.SetDown(h)
+			}
+		}
 	}
-	asleep, err := d.restoreAsleep(ctx, live)
-	if err != nil {
-		errs = append(errs, err) // brings everything up instead
+	part := func(ctx context.Context, preview bool) []error {
+		mine := slices.DeleteFunc(slices.Clone(live), func(x store.Deploy) bool { return (x.PreviewID != "") != preview })
+		asleep, err := d.restoreAsleep(ctx, mine)
+		errs := []error{err} // it brings up instead what it could not check
+		errs = append(errs, d.restoreAll(ctx, slices.DeleteFunc(mine, func(x store.Deploy) bool { return asleep[x.ID] }))...)
+		for _, x := range retired {
+			if (x.PreviewID != "") == preview {
+				errs = append(errs, d.stopRetired(ctx, x))
+			}
+		}
+		for _, r := range runs {
+			if (r.PreviewID != "") == preview {
+				errs = append(errs, d.stopInterruptedRun(ctx, r))
+			}
+		}
+		return errs
 	}
+	errs = append(errs, part(ctx, false)...)
+	return func(ctx context.Context) error {
+		errs := part(ctx, true)
+		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepDisks(ctx))...)
+	}, errors.Join(errs...)
+}
+
+func (d *Deployer) restoreAll(ctx context.Context, live []store.Deploy) []error {
+	var errs []error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, restoreParallel)
 	for _, x := range live {
-		if asleep[x.ID] {
-			continue
-		}
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			if err := d.restore(ctx, x); err != nil {
+			if err := d.restore(ctx, x.ID); err != nil {
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("restore deploy %s: %w", x.ID, err))
 				mu.Unlock()
@@ -910,15 +924,38 @@ func (d *Deployer) Restore(ctx context.Context) error {
 		})
 	}
 	wg.Wait()
-	return errors.Join(errs...)
+	return errs
 }
 
-func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
+// stopRetired stops the container a retired deploy left, and records it. Stop
+// tolerates one already gone.
+func (d *Deployer) stopRetired(ctx context.Context, x store.Deploy) error {
+	if err := d.Runner.Stop(ctx, x.ContainerID); err != nil {
+		return fmt.Errorf("stop retired deploy %s: %w", x.ID, err)
+	}
+	x, err := d.Store.GetDeploy(x.ID) // as it is now: a new deploy's prune may have written it
+	if err != nil {
+		return err
+	}
+	x.ContainerID, x.Addr = "", ""
+	return d.Store.UpdateDeploy(x)
+}
+
+// restore brings deploy id back if it is still live: for a preview, new
+// deploys, stops and teardowns may have come first.
+func (d *Deployer) restore(ctx context.Context, id string) error {
+	x, err := d.Store.GetDeploy(id)
+	if err != nil {
+		return err
+	}
+	defer d.lock(runKey(x.ServiceID, x.PreviewID))()
+	if x, err = d.Store.GetDeploy(id); err != nil || x.Status != "live" {
+		return err
+	}
 	s, err := d.slotOf(x)
 	if err != nil {
 		return err
 	}
-	defer d.lock(s.lockKey())()
 	if s.pv.ID != "" && s.pv.State != "active" {
 		// A crash between a stop or teardown and its cleanup: finish it,
 		// never route the preview again.
@@ -926,6 +963,15 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 	}
 	if s.svc.Type == store.TypeCron {
 		return nil // the scheduler starts its runs
+	}
+	if s.svc.Type == store.TypePrivate {
+		// A request may be waking the services around it, and it with them.
+		g := d.group(s.group())
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if x, err = d.Store.GetDeploy(id); err != nil {
+			return err
+		}
 	}
 	return d.bringUp(ctx, s, x)
 }

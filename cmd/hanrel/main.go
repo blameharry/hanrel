@@ -46,7 +46,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel deploys NAME [--service S]
   hanrel rollback DEPLOY_ID
   hanrel run NAME SERVICE                   (start a cron service now)
-  hanrel runs NAME SERVICE
+  hanrel runs NAME SERVICE [--preview]
   hanrel logs DEPLOY_ID [--build] [-f]
   hanrel logs RUN_ID [-f]
   hanrel env set NAME KEY [--service S] [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
@@ -399,12 +399,19 @@ func (c *client) command(args []string) error {
 		}
 		return c.show("POST", "/api/deploys/"+esc(pos[0])+"/rollback", nil)
 	case args[0] == "run" || args[0] == "runs":
+		preview := fs.Bool("preview", false, "")
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
 			return err
 		}
 		if err := need(2, pos, args[0]+" NAME SERVICE"); err != nil {
 			return err
+		}
+		if *preview {
+			if args[0] == "run" {
+				return fmt.Errorf("%w: hanrel run starts production's service; a preview's runs start on schedule", errUsage)
+			}
+			return c.show("GET", projectPath(pos[0], pos[1])+"/runs?environment="+store.EnvPreview, nil)
 		}
 		method := map[string]string{"run": "POST", "runs": "GET"}[args[0]]
 		return c.show(method, projectPath(pos[0], pos[1])+"/runs", nil)

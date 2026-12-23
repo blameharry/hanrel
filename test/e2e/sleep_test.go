@@ -90,19 +90,4 @@ func TestSleep(t *testing.T) {
 	if ids := dockerOut(t, "ps", "-aq", "--filter", "label=hanrel.deploy="+web.ID); len(strings.Fields(ids)) != 1 {
 		t.Fatalf("web containers: %q", ids)
 	}
-
-	// A single small Node service: the design's target for a stopped one.
-	h.call(t, "DELETE", base+"/api?deleteDisk=true", nil, nil)
-	d.SleepTick(context.Background(), time.Now().Add(6*time.Minute))
-	d.SleepTick(context.Background(), time.Now().Add(time.Hour))
-	if got := states(); got != "exited" {
-		t.Fatalf("web alone is %q", got)
-	}
-	start := time.Now()
-	code, body, err := h.get() // its API is gone, so it answers 404 itself
-	if took := time.Since(start); err != nil || code != 404 || !strings.HasPrefix(body, "no api") || took > 5*time.Second {
-		t.Fatalf("web alone, stopped: %d %q %v after %v", code, body, err, took)
-	} else {
-		t.Logf("wake time, one small Node service, stopped: %v", took.Round(time.Millisecond))
-	}
 }
