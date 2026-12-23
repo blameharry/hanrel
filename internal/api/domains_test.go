@@ -331,6 +331,10 @@ func TestNetworkDiskVisibility(t *testing.T) {
 			t.Errorf("another token: %s", w.Body)
 		}
 	}
+	low = deploy.DiskStatus{Low: true, Unknown: true, Floor: 5 << 30, Detail: "cannot read"}
+	if w := boss.want(t, 200, "GET", "/api/network", ""); strings.Contains(w.Body.String(), "diskFreeBytes") || !strings.Contains(w.Body.String(), "cannot read") {
+		t.Errorf("an unreadable disk has a number: %s", w.Body)
+	}
 	low = deploy.DiskStatus{Free: 9 << 30, Floor: 5 << 30}
 	if w := boss.want(t, 200, "GET", "/api/network", ""); !strings.Contains(w.Body.String(), `"disk":"ok"`) || strings.Contains(w.Body.String(), "diskError") {
 		t.Errorf("enough: %s", w.Body)
