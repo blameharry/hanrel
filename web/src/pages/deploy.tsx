@@ -25,7 +25,7 @@ export function DeployPage({ name, id }: { name: string; id: string }) {
               <div className="row">
                 {commit && <External href={commit}>View Commit</External>}
                 {d.canRollback && !d.previewId && <RollbackButton deploy={d} name={name} follow />}
-                {d.status === 'live' && <a className="button main" href={d.url} target="_blank" rel="noreferrer">Visit</a>}
+                {d.status === 'live' && d.url && <a className="button main" href={d.url} target="_blank" rel="noreferrer">Visit</a>}
               </div>
             </div>
             <div className="row facts"><Status status={d.status} /><span className="muted">{d.previewId ? 'Preview' : 'Production'}, started <Ago at={d.createdAt} /></span></div>

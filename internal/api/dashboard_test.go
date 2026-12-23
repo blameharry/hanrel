@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -266,5 +267,51 @@ func TestOverviewServices(t *testing.T) {
 	}
 	if w := f.req(t, "GET", "/api/deploys/"+ds[0].ID, f.tokA, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"url":""`) {
 		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}
+
+// Every service's preview deploy shows the address it is served at, and none
+// if it has no host.
+func TestPreviewDeployURLs(t *testing.T) {
+	f := setup(t)
+	f.d.PreviewDomain = "preview.test"
+	types := map[string]string{"web": store.TypeWeb, "api": store.TypeWeb, "jobs": store.TypeWorker, "db": store.TypePrivate}
+	names := map[string]string{}
+	for name, typ := range types {
+		svc, err := f.st.PrimaryService(f.a.ID)
+		if name != "web" {
+			svc, err = f.st.CreateService(store.Service{ProjectID: f.a.ID, Name: name, Type: typ})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names[svc.ID] = name
+	}
+	deps, err := f.d.PreparePreview(t.Context(), f.a.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deps) != len(types) {
+		t.Fatalf("%d deploys", len(deps))
+	}
+	for _, d := range deps {
+		if _, err := f.d.Execute(t.Context(), d); err != nil {
+			t.Fatal(err)
+		}
+		var v struct{ URL string }
+		if err := json.Unmarshal(f.req(t, "GET", "/api/deploys/"+d.ID, f.tokA, "").Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		name := names[d.ServiceID]
+		if !store.Public(types[name]) {
+			if v.URL != "" {
+				t.Errorf("%s has no host but shows %s", name, v.URL)
+			}
+			continue
+		}
+		host, ok := strings.CutPrefix(v.URL, "https://")
+		if !ok || !strings.HasSuffix(host, ".preview.test") || !f.d.Router.Has(host) {
+			t.Errorf("%s shows %q, which is not served", name, v.URL)
+		}
 	}
 }

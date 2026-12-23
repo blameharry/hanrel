@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS services (
   host       TEXT NOT NULL DEFAULT '',  -- first label of the public host; '' is not public
   is_primary INTEGER NOT NULL DEFAULT 0,
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.ServiceConfig
-  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
+  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' (declared in the production branch's hanrel.yaml) makes it read only in the API
+  left_commit TEXT NOT NULL DEFAULT '',  -- the commit whose hanrel.yaml no longer declares it; that commit never redeploys it
   deleting   INTEGER NOT NULL DEFAULT 0, -- being deleted: hidden, but still holding its name and host
   created_at INTEGER NOT NULL,
   UNIQUE (project_id, name)
@@ -81,16 +82,59 @@ CREATE TABLE IF NOT EXISTS deploys (
   service_id   TEXT NOT NULL DEFAULT '', -- kept after its service is deleted
   config       TEXT NOT NULL DEFAULT '{}', -- the service's config when the deploy was made
   built_at     INTEGER NOT NULL DEFAULT 0, -- when the build ended; 0: not built (yet, or a rollback)
-  finished_at  INTEGER NOT NULL DEFAULT 0  -- when it first went live or failed
+  finished_at  INTEGER NOT NULL DEFAULT 0, -- when it first went live or failed
+  plain_env    TEXT NOT NULL DEFAULT '[]' -- JSON list of the env keys whose value is hanrel.yaml's, so not a secret
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);
+
+-- The history of cron services, the newest runs of each (deploy.keepRuns).
+CREATE TABLE IF NOT EXISTS cron_runs (
+  id           TEXT PRIMARY KEY,
+  project_id   TEXT NOT NULL REFERENCES projects(id),
+  service_id   TEXT NOT NULL,
+  deploy_id    TEXT NOT NULL,
+  preview_id   TEXT NOT NULL DEFAULT '', -- '' is production
+  trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('schedule', 'manual')),
+  status       TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+  exit_code    INTEGER,
+  error        TEXT NOT NULL DEFAULT '',
+  started_at   INTEGER NOT NULL,
+  finished_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS cron_runs_service ON cron_runs(service_id, started_at);
 
 -- Older databases (keyed by project, or without environments) are rebuilt by
 -- migrate: their keys move to the project's primary service.
 CREATE TABLE IF NOT EXISTS env (
   service_id  TEXT NOT NULL REFERENCES services(id),
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
+  key         TEXT NOT NULL,
+  sealed      BLOB NOT NULL,
+  generated   INTEGER NOT NULL DEFAULT 0, -- hanrel made the value up (generate: true) and nobody replaced it
+  PRIMARY KEY (service_id, environment, key)
+);
+
+-- Services only a branch's hanrel.yaml declares, each in that branch's preview
+-- alone. They are never read for production: no name, type, host, env or
+-- limit of theirs can get in its way. IDs share the form of services' IDs.
+CREATE TABLE IF NOT EXISTS preview_services (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  preview_id TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  type       TEXT NOT NULL CHECK (type IN ('web', 'private', 'worker', 'cron', 'static')),
+  is_primary INTEGER NOT NULL DEFAULT 0, -- serves the preview's own host
+  created_at INTEGER NOT NULL,
+  UNIQUE (preview_id, name)
+);
+
+-- The values the production branch's hanrel.yaml sets. They never touch env: a
+-- key someone set there is refused in the file, and a generated value is only
+-- covered while the file sets the key.
+CREATE TABLE IF NOT EXISTS blueprint_env (
+  service_id  TEXT NOT NULL REFERENCES services(id),
+  environment TEXT NOT NULL CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
   PRIMARY KEY (service_id, environment, key)

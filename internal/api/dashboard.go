@@ -67,13 +67,15 @@ func (s *Server) appURL(host string) string {
 }
 
 // viewDeploy shows d, a deploy of p. svc is its service, or nil once that is
-// deleted: then it has no address and nothing to roll back to.
+// deleted: then it has no address and nothing to roll back to. Only web and
+// static services have an address.
 func (s *Server) viewDeploy(p store.Project, svc *store.Service, d store.Deploy) deployView {
 	v := deployView{Deploy: d}
 	switch {
 	case svc == nil:
+	case !store.Public(svc.Type):
 	case d.PreviewID != "":
-		if l, err := deploy.DeployLabel(p.Name, d.ID); err == nil {
+		if l, err := deploy.DeployLabel(deploy.ServiceLabel(p, *svc), d.ID); err == nil {
 			v.URL = s.appURL(deploy.PreviewHost(l, s.d.PreviewDomainName()))
 		}
 	case svc.Host != "":
@@ -219,8 +221,8 @@ func (s *Server) listRepos(w http.ResponseWriter, r *http.Request, tok store.Tok
 }
 
 // importRepo is one click deploy: it creates a project for a GitHub repo,
-// links it and starts its first production deploy. A refused import leaves no
-// project behind.
+// links it and starts its first production release, answering with one of its
+// deploys. A refused import leaves no project behind.
 func (s *Server) importRepo(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	if tok.ProjectID != "" {
 		writeErr(w, http.StatusForbidden, "a project scoped token cannot create projects")
@@ -288,10 +290,19 @@ func (s *Server) importRepo(w http.ResponseWriter, r *http.Request, tok store.To
 		internal(w, "import project", err)
 		return
 	}
-	dep, err := s.d.Prepare(p.ID, p.Branch)
-	if err != nil {
-		internal(w, "prepare deploy", err)
+	// A release, not a deploy of the primary service: that would be the
+	// placeholder, and once deployed it is not hanrel.yaml's to replace.
+	deps, _, ok := s.release(w, r, tok, p, p.Branch)
+	if !ok {
 		return
 	}
-	s.start(w, r, tok, "deploys:create", p.Name+"/"+dep.ID, dep)
+	if len(deps) == 0 {
+		internal(w, "import project", errors.New("the release has no deploys"))
+		return
+	}
+	show := 0 // the primary service's, where there is one
+	if svc, err := s.st.PrimaryService(p.ID); err == nil {
+		show = max(0, slices.IndexFunc(deps, func(d store.Deploy) bool { return d.ServiceID == svc.ID }))
+	}
+	writeJSON(w, http.StatusAccepted, deps[show])
 }

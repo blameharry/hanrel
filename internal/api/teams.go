@@ -73,7 +73,8 @@ func (s *Server) link(r *http.Request, page, token string) string {
 // ---- env ----
 
 // listEnv lists the keys of both environments of a service (the primary one
-// on the project's own route). Values are never included.
+// on the project's own route), and which of them hanrel.yaml sets: those are
+// read only here. Values are never included.
 func (s *Server) listEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	_, svc, ok := s.service(w, r, tok)
 	if !ok {
@@ -82,16 +83,26 @@ func (s *Server) listEnv(w http.ResponseWriter, r *http.Request, tok store.Token
 	type entry struct {
 		Key         string `json:"key"`
 		Environment string `json:"environment"`
+		ManagedBy   string `json:"managedBy,omitempty"`
 	}
 	out := []entry{}
 	for _, e := range []string{store.EnvProduction, store.EnvPreview} {
-		env, err := s.st.Env(svc.ID, e)
+		own, err := s.st.OwnEnv(svc.ID, e)
 		if err != nil {
 			internal(w, "list env", err)
 			return
 		}
-		for k := range env {
-			out = append(out, entry{k, e})
+		file, err := s.st.BlueprintEnv(svc.ID, e)
+		if err != nil {
+			internal(w, "list env", err)
+			return
+		}
+		for k := range file {
+			delete(own, k) // a generated value the file covers
+			out = append(out, entry{k, e, store.ManagedBlueprint})
+		}
+		for k := range own {
+			out = append(out, entry{k, e, ""})
 		}
 	}
 	slices.SortFunc(out, func(a, b entry) int {
@@ -103,6 +114,15 @@ func (s *Server) listEnv(w http.ResponseWriter, r *http.Request, tok store.Token
 func (s *Server) deleteEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, svc, key, environment, ok := s.envKey(w, r, tok)
 	if !ok {
+		return
+	}
+	file, err := s.st.BlueprintEnv(svc.ID, environment)
+	if err != nil {
+		internal(w, "env", err)
+		return
+	}
+	if _, set := file[key]; set { // it would stay in effect, whatever is deleted here
+		managedEnv(w)
 		return
 	}
 	if err := s.audit(r, tok, "env:delete", auditName(p, svc)+"/"+key+" environment="+environment); err != nil {

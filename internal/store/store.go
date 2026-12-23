@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"os"
@@ -75,6 +76,9 @@ type Deploy struct {
 	// when the deploy was made. Both are set by CreateDeploy only.
 	ServiceID string        `json:"serviceId"`
 	Config    ServiceConfig `json:"config"`
+	// PlainEnv are the keys of Env whose value hanrel.yaml set: it is in the
+	// repo, so it is not redacted. Set by CreateDeploy only.
+	PlainEnv []string `json:"-"`
 	// BuiltAt is when the build ended (nil for a rollback: nothing is built),
 	// FinishedAt when the deploy first went live or failed. The store sets
 	// both; nil also means the deploy predates them.
@@ -150,7 +154,7 @@ func Open(path string) (*Store, error) {
 // migrate adds the columns later phases introduced to a database made by an
 // earlier one. schema.sql only creates missing tables.
 func migrate(db *sql.DB) error {
-	for _, c := range []struct{ table, name, def string }{
+	if err := addColumns(db, []column{
 		{"projects", "private_egress", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "github_repo_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "github_repo", "TEXT NOT NULL DEFAULT ''"},
@@ -167,16 +171,8 @@ func migrate(db *sql.DB) error {
 		{"users", "totp_step", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "github_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "github_login", "TEXT NOT NULL DEFAULT ''"},
-	} {
-		n, err := hasColumn(db, c.table, c.name)
-		if err != nil {
-			return err
-		}
-		if !n {
-			if _, err := db.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.name + ` ` + c.def); err != nil { //nolint:gosec // table, name and definition are constants above
-				return err
-			}
-		}
+	}); err != nil {
+		return err
 	}
 	if err := migrateEnv(db); err != nil {
 		return err
@@ -187,11 +183,37 @@ func migrate(db *sql.DB) error {
 	if err := migrateServices(db); err != nil {
 		return err
 	}
+	if err := addColumns(db, []column{
+		{"env", "generated", "INTEGER NOT NULL DEFAULT 0"},
+		{"services", "left_commit", "TEXT NOT NULL DEFAULT ''"},
+		{"deploys", "plain_env", "TEXT NOT NULL DEFAULT '[]'"},
+	}); err != nil {
+		return err
+	}
 	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0;
 CREATE UNIQUE INDEX IF NOT EXISTS users_github ON users(github_id) WHERE github_id != 0;
 CREATE INDEX IF NOT EXISTS deploys_preview ON deploys(preview_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_service ON deploys(service_id, preview_id, created_at);`)
 	return err
+}
+
+type column struct{ table, name, def string }
+
+// addColumns adds the columns a table does not have yet. Every field is a
+// constant of migrate.
+func addColumns(db *sql.DB, cols []column) error {
+	for _, c := range cols {
+		ok, err := hasColumn(db, c.table, c.name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if _, err := db.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.name + ` ` + c.def); err != nil { //nolint:gosec // constants, see above
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func hasColumn(db *sql.DB, table, column string) (bool, error) {
@@ -391,8 +413,19 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 		}
 		d.ServiceID, d.Config = svc.ID, svc.Config
 	}
+	return insertDeploy(s.db, d)
+}
+
+func insertDeploy(q querier, d Deploy) (Deploy, error) {
 	d.Config = d.Config.normalize()
 	cfg, err := json.Marshal(d.Config)
+	if err != nil {
+		return Deploy{}, err
+	}
+	if d.PlainEnv == nil {
+		d.PlainEnv = []string{}
+	}
+	plain, err := json.Marshal(d.PlainEnv)
 	if err != nil {
 		return Deploy{}, err
 	}
@@ -407,8 +440,8 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 		return Deploy{}, err
 	}
 	d.ID, d.CreatedAt = newID("d_"), time.Now()
-	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano(), d.PreviewID, d.ServiceID, string(cfg))
+	_, err = q.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano(), d.PreviewID, d.ServiceID, string(cfg), string(plain))
 	if err != nil {
 		return Deploy{}, fmt.Errorf("create deploy: %w", err)
 	}
@@ -446,13 +479,13 @@ func (s *Store) UpdateDeploy(d Deploy) error {
 		d.Status, t, d.Status, t, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, built_at, finished_at`
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env, built_at, finished_at`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
 	var at, built, finished int64
-	var env, cfg string
-	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &built, &finished); err != nil {
+	var env, cfg, plain string
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain, &built, &finished); err != nil {
 		return d, err
 	}
 	d.CreatedAt, d.BuiltAt, d.FinishedAt = time.Unix(0, at), optionalTime(built), optionalTime(finished)
@@ -461,6 +494,9 @@ func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	}
 	if err := json.Unmarshal([]byte(cfg), &d.Config); err != nil {
 		return d, fmt.Errorf("deploy config: %w", err)
+	}
+	if err := json.Unmarshal([]byte(plain), &d.PlainEnv); err != nil {
+		return d, fmt.Errorf("deploy plain env: %w", err)
 	}
 	d.Config = d.Config.normalize()
 	return d, nil
@@ -530,7 +566,7 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 // App, setting or TOTP secret is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM users WHERE totp_secret IS NOT NULL)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM blueprint_env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM users WHERE totp_secret IS NOT NULL)`).Scan(&n)
 	return n == 1, err
 }
 
@@ -574,8 +610,12 @@ func checkEnvironment(environment string) error {
 	return nil
 }
 
-// SetEnv stores a sealed value under a validated key in one environment of a service,
-// replacing any previous value there.
+// ErrManaged means hanrel.yaml sets this value, so the API cannot.
+var ErrManaged = errors.New("set by hanrel.yaml")
+
+// SetEnv stores a sealed value under a validated key in one environment of a
+// service, replacing any previous value there. It is refused with ErrManaged
+// while hanrel.yaml sets the key, since the file's value would hide it.
 func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error {
 	if err := checkEnvironment(environment); err != nil {
 		return err
@@ -583,16 +623,48 @@ func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error 
 	if err := validate.EnvKey(key); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed`, serviceID, environment, key, sealed)
-	return err
+	res, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) SELECT ?1, ?2, ?3, ?4
+  WHERE NOT EXISTS (SELECT 1 FROM blueprint_env WHERE service_id = ?1 AND environment = ?2 AND key = ?3)
+  ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed, generated = 0`, serviceID, environment, key, sealed)
+	if err := mustAffect(res, err); errors.Is(err, ErrNotFound) {
+		return ErrManaged
+	} else if err != nil {
+		return err
+	}
+	return nil
 }
 
-// Env returns the sealed values of one environment of a service by key.
+// Env returns the sealed values one environment of a service runs with, by
+// key: the ones set through the API with hanrel.yaml's on top.
 func (s *Store) Env(serviceID, environment string) (map[string][]byte, error) {
+	out, err := s.OwnEnv(serviceID, environment)
+	if err != nil {
+		return nil, err
+	}
+	file, err := s.BlueprintEnv(serviceID, environment)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(out, file)
+	return out, nil
+}
+
+// OwnEnv returns the values set through the API, or generated, alone: what a
+// preview starts from, since its branch's file may set others.
+func (s *Store) OwnEnv(serviceID, environment string) (map[string][]byte, error) {
+	return s.envOf(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ?`, serviceID, environment)
+}
+
+// BlueprintEnv returns the values the production branch's hanrel.yaml sets.
+func (s *Store) BlueprintEnv(serviceID, environment string) (map[string][]byte, error) {
+	return s.envOf(`SELECT key, sealed FROM blueprint_env WHERE service_id = ? AND environment = ?`, serviceID, environment)
+}
+
+func (s *Store) envOf(query, serviceID, environment string) (map[string][]byte, error) {
 	if err := checkEnvironment(environment); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ?`, serviceID, environment)
+	rows, err := s.db.Query(query, serviceID, environment)
 	if err != nil {
 		return nil, err
 	}

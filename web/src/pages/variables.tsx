@@ -36,7 +36,7 @@ export function VariablesTab({ project }: { project: Overview }) {
                 <div key={e} className="var">
                   <span className="muted">{label[e]}</span>
                   {list.some((v) => v.key === k && v.environment === e)
-                    ? <Value key={service} of={of} name={k} env={e} edit={() => setAdding({ key: k, env: e })} />
+                    ? <Value key={service} of={of} name={k} env={e} fromFile={list.some((v) => v.key === k && v.environment === e && v.managedBy === 'blueprint')} edit={() => setAdding({ key: k, env: e })} />
                     : <Button kind="quiet" onClick={() => setAdding({ key: k, env: e })} aria-label={`Set ${k} for ${label[e]}`}>Set</Button>}
                 </div>
               ))}
@@ -51,7 +51,7 @@ export function VariablesTab({ project }: { project: Overview }) {
   )
 }
 
-function Value({ of: where, name, env, edit }: { of: Of; name: string; env: Environment; edit: () => void }) {
+function Value({ of: where, name, env, fromFile, edit }: { of: Of; name: string; env: Environment; fromFile: boolean; edit: () => void }) {
   const [shown, setShown] = useState<string | null>(null)
   const [removing, setRemoving] = useState(false)
   const reveal = useAction(() => call<{ value: string }>('POST', path(where, name, env, '/reveal')), {
@@ -63,8 +63,10 @@ function Value({ of: where, name, env, edit }: { of: Of; name: string; env: Envi
     <div className="value">
       <code translate="no">{shown ?? <span aria-label="Hidden">••••••••</span>}</code>
       <Button kind="quiet" busy={reveal.isPending} onClick={() => (shown === null ? reveal.mutate() : setShown(null))} aria-label={`${shown === null ? 'Reveal' : 'Hide'} ${of}`}>{shown === null ? 'Reveal' : 'Hide'}</Button>
-      <Button kind="quiet" onClick={edit} aria-label={`Change ${of}`}>Change</Button>
-      <Button kind="quiet" onClick={() => setRemoving(true)} aria-label={`Remove ${of}`}>Remove</Button>
+      {fromFile ? <span className="muted">Set in hanrel.yaml</span> : <>
+        <Button kind="quiet" onClick={edit} aria-label={`Change ${of}`}>Change</Button>
+        <Button kind="quiet" onClick={() => setRemoving(true)} aria-label={`Remove ${of}`}>Remove</Button>
+      </>}
       {removing && <Confirm title={`Remove ${name}?`} action="Remove Variable" busy={remove.isPending} onConfirm={() => remove.mutate()} onClose={() => setRemoving(false)}><p>The next {label[env].toLowerCase()} deploy starts without it. hanrel does not keep a copy of the value.</p></Confirm>}
     </div>
   )

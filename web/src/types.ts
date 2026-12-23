@@ -28,7 +28,8 @@ export interface Preview {
 }
 export interface ForkPull { pr: number; sha: string; headRepo: string; branch: string; user: string; title: string; state: string }
 export type Environment = 'production' | 'preview'
-export interface EnvKey { key: string; environment: Environment }
+/** managedBy is 'blueprint' for a value hanrel.yaml sets: read only here. */
+export interface EnvKey { key: string; environment: Environment; managedBy?: 'blueprint' }
 export interface Repo { repo: string; defaultBranch: string; private: boolean; project: string }
 export interface Member { id: string; email: string; name: string; role: 'owner' | 'member'; joinedAt: string }
 export interface Invite { id: string; email: string; role: string; expiresAt: string }

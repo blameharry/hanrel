@@ -130,7 +130,7 @@ function Deploys({ project }: { project: Overview }) {
                     <p className="sub clip">{d.previewId ? 'Preview' : 'Production'}{names.size > 1 && <> of <span translate="no">{names.get(d.serviceId) ?? 'a deleted service'}</span></>}, <Ago at={d.createdAt} />{d.error && <>. {d.error}</>}</p>
                   </div>
                   <div className="scale"><Tape deploy={d} max={max} /></div>
-                  <div className="end">{d.canRollback && !d.previewId && <RollbackButton deploy={d} name={project.name} />}{d.previewId && d.status === 'live' && <External href={d.url} aria-label={`Open the preview of ${d.ref}`}>Open</External>}</div>
+                  <div className="end">{d.canRollback && !d.previewId && <RollbackButton deploy={d} name={project.name} />}{d.previewId && d.status === 'live' && d.url && <External href={d.url} aria-label={`Open the preview of ${d.ref}`}>Open</External>}</div>
                 </li>
               ))}
             </ol>

@@ -430,3 +430,22 @@ test('the shared clock renders once per tick, however slow a render is', async (
   await act(async () => { await new Promise((r) => setTimeout(r, 450)) })
   expect(renders).toBeLessThanOrEqual(10) // two of them: at first, on subscribing, and for each of two or three ticks
 })
+
+test('a value hanrel.yaml sets can be revealed but not changed here', async () => {
+  routes['GET /projects/web/services/web/env'] = [{ key: 'LEVEL', environment: 'production', managedBy: 'blueprint' }, { key: 'LEVEL', environment: 'preview' }]
+  open('/projects/web/variables')
+  await screen.findByText('Set in hanrel.yaml')
+  screen.getByRole('button', { name: 'Reveal LEVEL for Production' })
+  expect(screen.queryByRole('button', { name: 'Change LEVEL for Production' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Remove LEVEL for Production' })).toBeNull()
+  screen.getByRole('button', { name: 'Remove LEVEL for Preview' })
+  await accessible()
+})
+
+test('a live preview deploy without an address links nowhere', async () => {
+  routes['GET /projects/web/deploys'] = [deploy('d8', { status: 'live', previewId: 'pv1', url: '' })]
+  routes['GET /deploys/d8'] = deploy('d8', { status: 'live', previewId: 'pv1', url: '' })
+  open('/projects/web/deploys/d8')
+  await screen.findByRole('link', { name: 'All deploys of web' })
+  expect(screen.queryByRole('link', { name: /Visit/ })).toBeNull()
+})

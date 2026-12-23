@@ -6,11 +6,11 @@ import (
 	"bytes"
 	"context"
 	goruntime "runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 )
 
@@ -79,9 +79,14 @@ func TestWaitUp(t *testing.T) {
 		if err := r.WaitUp(ctx, c.ID, 2*time.Second); (err == nil) != tc.ok {
 			t.Errorf("%v: %v", tc.cmd, err)
 		}
-		start := time.Now()
-		if err := r.Stop(ctx, c.ID); err != nil || time.Since(start) > 8*time.Second {
-			t.Errorf("stop took %v with a 1 s grace: %v", time.Since(start), err)
+		// The setting, not how long Stop takes: a busy daemon needs half a
+		// minute for any stop.
+		res, err := r.cli.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
+		if err != nil || res.Container.Config.StopTimeout == nil || *res.Container.Config.StopTimeout != 1 {
+			t.Errorf("stop grace of 1 s not set: %+v %v", res.Container.Config, err)
+		}
+		if err := r.Stop(ctx, c.ID); err != nil {
+			t.Error(err)
 		}
 	}
 }
@@ -152,6 +157,45 @@ func TestDisk(t *testing.T) {
 	}
 }
 
+// A job runs once with the user container hardening, returns its exit code
+// and output, gets SIGTERM when its context ends, and never leaves a container.
+func TestRunJob(t *testing.T) {
+	r, id := setup(t, alpineImage)
+	job := func(name, script string) RunSpec {
+		s := spec(id, alpineImage)
+		s.Name += name
+		s.Port, s.Entrypoint, s.StopGrace = 0, []string{"sh", "-c", script}, 3*time.Second
+		return s
+	}
+	var log bytes.Buffer
+	exit, err := r.RunJob(context.Background(), job("-a", "grep -E 'CapEff|NoNewPrivs|Seccomp:' /proc/self/status; echo err >&2; exit 7"), &log)
+	if err != nil || exit != 7 {
+		t.Fatalf("exit %d, %v", exit, err)
+	}
+	want := []string{"CapEff:\t0000000000000000", "NoNewPrivs:\t1", "err"}
+	if r.SeccompProfile() != "unconfined" { // Docker Desktop's default; CI's daemons have the builtin one
+		want = append(want, "Seccomp:\t2")
+	}
+	for _, want := range want {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("log has no %q:\n%s", want, log.String())
+		}
+	}
+
+	log.Reset()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = r.RunJob(ctx, job("-b", "trap 'echo bye; exit 0' TERM; echo up; while :; do sleep 0.1; done"), &log)
+	if err == nil || !strings.Contains(log.String(), "bye") || time.Since(start) > 10*time.Second {
+		t.Fatalf("timed out job: %v after %v, log %q", err, time.Since(start), log.String())
+	}
+	cs, err := r.cli.ContainerList(context.Background(), client.ContainerListOptions{All: true, Filters: client.Filters{}.Add("label", testLabel+"="+id)})
+	if err != nil || len(cs.Items) != 0 {
+		t.Fatalf("%d containers left, %v", len(cs.Items), err)
+	}
+}
+
 const redisImage = "redis:7-alpine" // declares VOLUME /data
 
 // An image's VOLUMEs become empty scratch volumes any user can write, which go
@@ -211,18 +255,73 @@ func TestImageVolumes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A crash leaves a volume without its container: Volumes sweeps it, and
-	// only it.
+	// A crash leaves a volume without its container: the sweep takes it once it
+	// is old, and never one whose container may still be coming.
 	if err := r.ensureVolume(ctx, scratch, map[string]string{scratchLabel: s.Name}); err != nil {
 		t.Fatal(err)
 	}
-	names, err := r.Volumes(ctx)
-	if err != nil || slices.Contains(names, scratch) || !slices.Contains(names, disk) {
-		t.Fatalf("volumes = %v %v", names, err)
+	sweepOwn(t, r, scratch, scratchAge, true, false)
+	sweepOwn(t, r, disk, 0, true, false)
+	sweepOwn(t, r, scratch, 0, true, true)
+}
+
+// sweepOwn judges one volume of the test's own. Never Volumes with a short age:
+// it would take volumes that containers of other tests on this daemon are about
+// to use.
+func sweepOwn(t *testing.T, r *Runtime, name string, age time.Duration, wantOurs, wantSwept bool) {
+	t.Helper()
+	v, err := r.cli.VolumeInspect(context.Background(), name, client.VolumeInspectOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if has, _ := r.VolumeExists(ctx, scratch); has {
-		t.Fatal("the orphan scratch volume is still there")
+	ours, swept := r.sweepScratch(context.Background(), v.Volume, age)
+	has, err := r.VolumeExists(context.Background(), name)
+	if ours != wantOurs || swept != wantSwept || err != nil || has == wantSwept {
+		t.Fatalf("%s at age %v: ours %v, swept %v, exists %v (%v)", name, age, ours, swept, has, err)
 	}
+}
+
+// A scratch volume that lost its label (Docker makes one again without it) is
+// still removed with its container and by the sweep, and does not keep the
+// container from starting again. A stranger's volume is never touched.
+func TestScratchWithoutLabel(t *testing.T) {
+	r, id := setup(t, redisImage)
+	ctx := context.Background()
+	s := spec(id, redisImage)
+	s.Name = "hanrel-test-" + id + "-d_" + strings.Repeat(id, 3)
+	s.Port, s.StopGrace, s.Entrypoint = 0, time.Second, []string{"sleep", "60"}
+	scratch, stranger := s.Name+"-v0", "hanrel-test-"+id+"-v0"
+	bare := func(name string) {
+		t.Helper()
+		if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: name}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = r.cli.VolumeRemove(ctx, name, client.VolumeRemoveOptions{Force: true}) })
+	}
+	gone := func(when string) {
+		t.Helper()
+		if has, err := r.VolumeExists(ctx, scratch); err != nil || has {
+			t.Fatalf("%s: %v %v", when, has, err)
+		}
+	}
+	bare(scratch)
+	bare(stranger)
+	c, err := r.Run(ctx, s)
+	if err != nil {
+		t.Fatalf("start over a leftover: %v", err)
+	}
+	if err := r.Stop(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	gone("after Stop")
+	bare(scratch)
+	r.dropScratch(ctx, s.Name, []mount.Mount{{Type: mount.TypeVolume, Source: scratch}})
+	gone("dropped without its label")
+
+	bare(scratch)
+	sweepOwn(t, r, scratch, scratchAge, true, false)
+	sweepOwn(t, r, scratch, 0, true, true)
+	sweepOwn(t, r, stranger, 0, false, false)
 }
 
 // Like the web health check, the probe takes a redirect as healthy and does

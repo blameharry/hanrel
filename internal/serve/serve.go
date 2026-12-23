@@ -230,10 +230,25 @@ func Run(ctx context.Context, o Options) error {
 	errc := make(chan error, 2)
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
-	if err := d.Restore(ctx); err != nil {
+	previews, err := d.RestoreProduction(ctx)
+	if err != nil {
 		slog.Warn("restore", "err", err)
 	}
+	// Previews come back beside everything else: however many of them do not
+	// come up, production is served, deployed and scheduled meanwhile.
+	previewsDone := make(chan struct{})
+	go func() {
+		defer close(previewsDone)
+		if err := previews(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("restore previews", "err", err)
+		}
+	}()
 
+	cronDone := make(chan struct{})
+	go func() {
+		d.RunCron(ctx)
+		close(cronDone)
+	}()
 	ctrlDone := ctrl.Start(ctx) // before the API serves Approve
 	// Poll mode lists linked repos every poll; webhook mode (poll 0)
 	// reconciles at startup and every 10 minutes. Both feed ctrl's queue.
@@ -285,7 +300,15 @@ func Run(ctx context.Context, o Options) error {
 		slog.Warn("shutdown: GitHub builds still running")
 		settled = false
 	}
-	d.WaitDrains() // at most DrainDelay: no deploy can start a new drain now
+	if !finished(bctx, previewsDone) {
+		slog.Warn("shutdown: previews still being restored")
+		settled = false
+	}
+	if !finished(bctx, cronDone) { // stopped with ctx; Restore fails any that did not end
+		slog.Warn("shutdown: cron runs still running")
+		settled = false
+	}
+	d.WaitDrains() // bounded: no deploy can start a new drain now
 	return errors.Join(errs...)
 }
 

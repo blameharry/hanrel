@@ -502,9 +502,8 @@ func (blockingLogs) Logs(ctx context.Context, _ string, _ bool, _ io.Writer) err
 }
 
 func TestLogStreamEndsWithSession(t *testing.T) {
-	defer func(d time.Duration) { authRecheck = d }(authRecheck)
-	authRecheck = 10 * time.Millisecond
 	f := setup(t)
+	f.s.authRecheck = 10 * time.Millisecond
 	f.s.logs = blockingLogs{}
 	b := f.setupOwner(t)
 	done := make(chan struct{})
