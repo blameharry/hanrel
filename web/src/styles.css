@@ -180,7 +180,9 @@ dialog { border: 1px solid var(--rule); border-radius: 12px; padding: 0; backgro
 dialog::backdrop { background: #1c1b1788; }
 .dialog { padding: 24px; display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
 .dialog h2 { font-size: 22px; }
-.menu { position: relative; }
+.menu { position: relative; min-width: 0; }
+.menu > .button { max-width: 100%; }
+.top .menu .clip { max-width: min(220px, 34vw); }
 .popover { position: absolute; inset: auto; margin: 0; min-width: 210px; padding: 6px; border: 1px solid var(--rule); border-radius: 10px; background: var(--raised); color: inherit; box-shadow: 0 14px 40px #0003; position-area: bottom span-right; position-try-fallbacks: flip-inline; }
 .popover a, .popover button { display: flex; width: 100%; justify-content: space-between; gap: 14px; padding: 8px 10px; border: 0; background: none; border-radius: 6px; text-decoration: none; text-align: left; cursor: pointer; }
 .popover .button { font-weight: 400; min-height: 0; padding: 8px 10px; }

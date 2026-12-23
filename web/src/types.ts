@@ -19,7 +19,7 @@ export interface Project {
 export interface Overview extends Project { url: string; live: Deploy | null; latest: Deploy | null }
 export interface Preview {
   id: string; branch: string; url: string; state: 'active' | 'stopped' | 'closed'; pr: number; openPrs: number[]
-  fork: boolean; headSha: string; lastPushAt: string
+  fork: boolean; headSha: string; approved: boolean; lastPushAt: string
 }
 export interface ForkPull { pr: number; sha: string; headRepo: string; branch: string; user: string; title: string; state: string }
 export type Environment = 'production' | 'preview'

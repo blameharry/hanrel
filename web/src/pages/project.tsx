@@ -12,7 +12,6 @@ import { VariablesTab } from './variables.tsx'
 export function ProjectPage({ name, tab }: { name: string; tab: string }) {
   const q = useOverview()
   const { data: p } = useProject(name)
-  useTitle(name)
   if (q.data && !p) return <Empty title="No such project"><p>There is no project called {name} in this team.</p><Link className="button" href="/">Go to projects</Link></Empty>
   const base = `/projects/${name}`
   return (
@@ -51,6 +50,7 @@ interface Service { name: string; kind: string; url: string; live: Deploy | null
 const services = (p: Overview): Service[] => [{ name: p.name, kind: 'Web service', url: p.url, live: p.live, latest: p.latest }]
 
 function OverviewTab({ project }: { project: Overview }) {
+  useTitle(project.name)
   return (
     <>
       <section aria-label="Services" className="stack">{services(project).map((s) => <ServiceRow key={s.name} project={project} service={s} />)}</section>
@@ -75,10 +75,15 @@ function ServiceRow({ project, service: s }: { project: Overview; service: Servi
   )
 }
 
-/** Rolls back at once: it takes about two seconds and can itself be rolled back. */
-export function RollbackButton({ deploy, name }: { deploy: Deploy; name: string }) {
+/**
+ * Rolls back at once: it takes about two seconds and can itself be rolled
+ * back. follow goes to the new deploy, to see it through.
+ */
+export function RollbackButton({ deploy, name, follow }: { deploy: Deploy; name: string; follow?: boolean }) {
+  const [, go] = useLocation()
   const roll = useAction(() => call<Deploy>('POST', `/deploys/${enc(deploy.id)}/rollback`), {
     refresh: ['overview', 'deploys', 'deploy'], done: `Rolling ${name} back to ${shortSha(deploy.commit) || deploy.ref}.`,
+    onDone: (d) => { if (follow) go(`/projects/${name}/deploys/${d.id}`) },
   })
   return <Button busy={roll.isPending} onClick={() => roll.mutate()} aria-label={`Roll back to ${shortSha(deploy.commit) || deploy.id}`}>Roll Back</Button>
 }

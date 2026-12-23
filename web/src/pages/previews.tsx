@@ -21,17 +21,21 @@ export function PreviewsTab({ project }: { project: Overview }) {
         return (
           <ul className="ledger plain-rows">
             {open.map((v) => {
-              const latest = deploys?.find((d) => d.previewId === v.id)
+              const own = deploys?.filter((d) => d.previewId === v.id) ?? []
+              const latest = own[0]
+              // Without any deploy in the list (it holds the newest 50) an older one may still serve.
+              const serves = !latest || own.some((d) => d.status === 'live')
+              const host = v.url.replace(/^https?:\/\//, '')
               return (
                 <li key={v.id}>
                   <div>
                     <p className="row"><strong className="clip" translate="no">{v.branch}</strong>{v.fork && <span className="pill">Fork</span>}{prs(v).map((n) => project.githubRepo && <External key={n} href={`https://github.com/${project.githubRepo}/pull/${n}`}>#{n}</External>)}</p>
-                    <p className="muted clip">{v.state === 'stopped' ? 'Stopped after a week without pushes. Push again to bring it back.' : v.fork && !latest ? 'Waiting for someone to approve this commit' : latest && latest.status !== 'live' ? v.url.replace(/^https?:\/\//, '') : <External href={v.url}>{v.url.replace(/^https?:\/\//, '')}</External>}</p>
+                    <p className="muted clip">{v.state === 'stopped' ? 'Stopped after a week without pushes. Push again to bring it back.' : v.fork && !v.approved && !own.some((d) => d.status === 'live') ? 'Waiting for someone to approve this commit' : serves ? <External href={v.url}>{host}</External> : host}</p>
                   </div>
                   <div className="end">
                     <span className="muted">{v.headSha && <code>{shortSha(v.headSha)}</code>} <Ago at={v.lastPushAt} /></span>
                     {latest && <Link href={`/projects/${project.name}/deploys/${latest.id}`}><Status status={latest.status} /></Link>}
-                    {v.fork && <Button onClick={() => setApproving(v.pr)}>Review and Approve</Button>}
+                    {v.fork && !v.approved && <Button onClick={() => setApproving(v.pr)}>Review and Approve</Button>}
                   </div>
                 </li>
               )

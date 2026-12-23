@@ -562,6 +562,7 @@ type previewView struct {
 	OpenPRs    []int     `json:"openPrs"` // same repo PRs the branch preview serves
 	Fork       bool      `json:"fork"`
 	HeadSHA    string    `json:"headSha"`
+	Approved   bool      `json:"approved"` // a fork's current head was approved to build
 	LastPushAt time.Time `json:"lastPushAt"`
 }
 
@@ -590,7 +591,7 @@ func (s *Server) listPreviews(w http.ResponseWriter, r *http.Request, tok store.
 			}
 		}
 		host := deploy.PreviewHost(v.Label, s.d.PreviewDomainName())
-		out = append(out, previewView{v.ID, v.Branch, v.Label, host, s.appURL(host), v.State, v.PR, open, v.Fork, v.HeadSHA, v.LastPushAt})
+		out = append(out, previewView{v.ID, v.Branch, v.Label, host, s.appURL(host), v.State, v.PR, open, v.Fork, v.HeadSHA, v.HeadSHA != "" && v.ApprovedSHA == v.HeadSHA, v.LastPushAt})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

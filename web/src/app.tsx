@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Component, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, Redirect, Route, Switch, useLocation } from 'wouter'
 import { ApiError, call, currentTeam, hooks, setTeam } from './api.ts'
 import { ago } from './format.ts'
@@ -16,9 +16,19 @@ import { useReachable } from './reach.ts'
 import type { Me, Team } from './types.ts'
 import { Button, Dialog, Empty, Field, Loaded, Mark, Menu, Problem, Toasts, useNow } from './ui.tsx'
 
+/** The last resort: a page that breaks says so instead of going blank. */
+class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() { return { failed: true } }
+  render() {
+    if (!this.state.failed) return this.props.children
+    return <main><Empty title="This page broke"><p>That is a bug in the dashboard. Your apps are not affected.</p><a className="button" href="/">Go to projects</a></Empty></main>
+  }
+}
+
 export function App() {
   return (
-    <>
+    <Boundary>
       <Switch>
         <Route path="/login" component={LoginPage} />
         <Route path="/setup" component={SetupPage} />
@@ -28,7 +38,7 @@ export function App() {
         <Route><SignedIn /></Route>
       </Switch>
       <Toasts />
-    </>
+    </Boundary>
   )
 }
 
@@ -94,6 +104,10 @@ function Frame({ me }: { me: Me }) {
   )
 }
 
+function decoded(s: string) {
+  try { return decodeURIComponent(s) } catch { return s }
+}
+
 function Top({ me, team, choose }: { me: Me; team: Team; choose: (t: Team) => void }) {
   const [path] = useLocation()
   const project = /^\/projects\/([^/]+)/.exec(path)?.[1]
@@ -105,11 +119,11 @@ function Top({ me, team, choose }: { me: Me; team: Team; choose: (t: Team) => vo
             {me.teams.map((t) => <button key={t.id} type="button" aria-current={t.id === team.id || undefined} onClick={() => choose(t)}>{t.name}<span className="muted">{t.id === team.id ? 'current' : t.role}</span></button>)}
           </Menu>
         : <Link href="/" className="crumb wide clip">{team.name}</Link>}
-      {project && <><span className="slash" aria-hidden="true">/</span><Link href={`/projects/${project}`} className="crumb clip" translate="no">{decodeURIComponent(project)}</Link></>}
+      {project && <><span className="slash" aria-hidden="true">/</span><Link href={`/projects/${project}`} className="crumb clip" translate="no">{decoded(project)}</Link></>}
       <span className="spacer" />
       <Button kind="quiet" className="wide" onClick={openPalette}>Go to… <kbd>{/Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘K' : 'Ctrl K'}</kbd></Button>
       <Link href="/settings" className="button quiet">Settings</Link>
-      <Menu name={`Account: ${me.user.name}`} label={me.user.name}>
+      <Menu name={`Account: ${me.user.name}`} label={<span className="clip">{me.user.name}</span>}>
         <p translate="no">{me.user.email}</p>
         <Link href="/account">Account and security</Link>
         <hr />

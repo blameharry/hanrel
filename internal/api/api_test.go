@@ -780,6 +780,15 @@ func TestPreviewsListAuthz(t *testing.T) {
 	if g["label"] != "alpha-git-feat" || g["host"] != "alpha-git-feat.preview.test" || g["state"] != "active" || g["pr"] != float64(0) || g["headSha"] != strings.Repeat("a", 40) || fmt.Sprint(g["openPrs"]) != "[4]" {
 		t.Fatalf("preview = %v", g)
 	}
+	// Approved only while the approval is for the current head.
+	f.sql(t, `UPDATE previews SET fork = 1, approved_sha = head_sha`)
+	if s := f.req(t, "GET", "/api/projects/alpha/previews", f.tokA, "").Body.String(); g["approved"] != false || !strings.Contains(s, `"approved":true`) {
+		t.Fatalf("approved: %v, then %s", g["approved"], s)
+	}
+	f.sql(t, `UPDATE previews SET head_sha = 'new push'`)
+	if s := f.req(t, "GET", "/api/projects/alpha/previews", f.tokA, "").Body.String(); !strings.Contains(s, `"approved":false`) {
+		t.Fatalf("after a push: %s", s)
+	}
 	for _, banned := range []string{"env", "approvedBy", "checkRunId", "commentId"} {
 		if _, ok := g[banned]; ok {
 			t.Fatalf("preview shows %s: %v", banned, g)
