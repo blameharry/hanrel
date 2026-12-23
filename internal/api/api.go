@@ -109,9 +109,14 @@ type Server struct {
 	// Domains manages custom domains; nil answers 503 on their routes.
 	Domains *domains.Manager
 
-	ctx        context.Context
-	cancel     context.CancelFunc
-	uploads    map[string]int // uploads on the box by team, under mu
+	ctx     context.Context
+	cancel  context.CancelFunc
+	uploads map[string]int // uploads on the box by team, under mu
+	// sending cancels the uploads to a preview (previewKey) that are not deploys
+	// yet, under mu. One becomes deploys under closing's read lock, and a preview
+	// is closed under its write lock: so the upload is in, or it is cancelled.
+	sending    map[string]map[*context.CancelCauseFunc]bool
+	closing    sync.RWMutex
 	d          *deploy.Deployer
 	st         *store.Store
 	logs       LogSource
