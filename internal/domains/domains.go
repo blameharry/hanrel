@@ -82,8 +82,10 @@ func (m *Manager) Add(p store.Project, host, challenge string) (store.Domain, er
 }
 
 // Verify looks for the claim's TXT record and, when it is there, routes the
-// host to p. Verifying a verified domain does nothing.
-func (m *Manager) Verify(ctx context.Context, p store.Project, host string) (store.Domain, error) {
+// host to p. Verifying a verified domain does nothing. The lookup can take
+// seconds, so still, which says whether the caller may do this, is asked
+// after it; its error ends the call with nothing changed.
+func (m *Manager) Verify(ctx context.Context, p store.Project, host string, still func() error) (store.Domain, error) {
 	d, err := m.Store.GetDomain(p.ID, host)
 	if err != nil || !d.VerifiedAt.IsZero() {
 		return d, err
@@ -108,6 +110,9 @@ func (m *Manager) Verify(ctx context.Context, p store.Project, host string) (sto
 	// that is gone.
 	if now, err := m.Store.GetDomain(p.ID, host); err != nil || now.Token != d.Token {
 		return d, errors.Join(ErrNotProven, err)
+	}
+	if err := still(); err != nil {
+		return d, err
 	}
 	if err := m.Store.VerifyDomain(p.ID, host); err != nil {
 		return d, err
