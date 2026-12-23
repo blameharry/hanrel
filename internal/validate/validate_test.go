@@ -84,3 +84,16 @@ func TestPublicAddr(t *testing.T) {
 	}
 	require(t, errors.Is(PublicAddr(netip.Addr{}), ErrInvalid), "zero addr should be blocked")
 }
+
+func TestPaths(t *testing.T) {
+	for p, ok := range map[string]bool{"/data": true, "/var/lib/app": true, "/": false, "": false, "data": false, "/a/../b": false, "/a/": false, "/proc": false, "/proc/1": false, "/sys/x": false, "/dev": false, "/process": true, "/a:rw": false, "/a b": false} {
+		if err := MountPath(p); (err == nil) != ok {
+			t.Errorf("MountPath(%q) = %v", p, err)
+		}
+	}
+	for p, ok := range map[string]bool{"apps/api": true, "Dockerfile.prod": true, "@scope/x": true, "": false, ".": false, "..": false, "../x": false, "a/../../x": false, "/etc": false, "a//b": false, "a/": false, "-f": false, "a/./b": false, "a b": false, "..x": true} {
+		if err := RepoPath(p); (err == nil) != ok {
+			t.Errorf("RepoPath(%q) = %v", p, err)
+		}
+	}
+}

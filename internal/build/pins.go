@@ -1,6 +1,10 @@
 package build
 
-import _ "embed"
+import (
+	_ "embed"
+
+	"github.com/blameharry/hanrel/internal/runtime"
+)
 
 // Every image hanrel names is pinned by its multi-arch index digest (from
 // docker buildx imagetools inspect), so amd64 and arm64 hosts pull the same
@@ -46,7 +50,7 @@ var bunSHA256 = map[string]string{
 }
 
 // alpineImage fetches and checks the bun binary (wget, unzip, sha256sum).
-const alpineImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+const alpineImage = runtime.HelperImage
 
 // plannerDockerfile builds the image railpack prepare runs in.
 //

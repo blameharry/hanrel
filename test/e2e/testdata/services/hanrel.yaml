@@ -1,0 +1,11 @@
+services:
+  - name: web
+    type: web
+    dockerfile: Dockerfile.web
+  - name: api
+    type: private
+    port: 4000
+    healthPath: /
+    rootDir: apps/api
+    diskPath: /data
+    memoryMB: 256

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -26,6 +27,8 @@ func SystemResolver(ctx context.Context, host string) ([]netip.Addr, error) {
 
 var (
 	projectNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	mountPathRe   = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
+	repoPathRe    = regexp.MustCompile(`^[A-Za-z0-9._@][A-Za-z0-9._@/-]*$`)
 	envKeyRe      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,255}$`)
 	refRe         = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,255}$`)
 	hostRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`)
@@ -66,6 +69,29 @@ func ProjectName(s string) error {
 func ServiceName(s string) error {
 	if !projectNameRe.MatchString(s) || s == "localhost" {
 		return invalid("service name", "must be a DNS label: 1 to 63 of [a-z0-9-], not starting or ending with '-', and not \"localhost\"")
+	}
+	return nil
+}
+
+// MountPath allows an absolute, clean container path of [A-Za-z0-9._/-] that
+// is not the root and hides none of the kernel's own file systems.
+func MountPath(s string) error {
+	if len(s) > 255 || !mountPathRe.MatchString(s) || path.Clean(s) != s {
+		return invalid("mount path", "must be an absolute, clean path of [A-Za-z0-9._/-], not /")
+	}
+	for _, sys := range []string{"/proc", "/sys", "/dev"} {
+		if s == sys || strings.HasPrefix(s, sys+"/") {
+			return invalid("mount path", "must not be under "+sys)
+		}
+	}
+	return nil
+}
+
+// RepoPath allows a relative path of [A-Za-z0-9._@/-] inside a repo, with no
+// "." or ".." part and no leading '-'.
+func RepoPath(s string) error {
+	if len(s) > 255 || !repoPathRe.MatchString(s) || path.Clean(s) != s || s == "." || s == ".." || strings.HasPrefix(s, "../") {
+		return invalid("path", "must be a relative path inside the repo, of [A-Za-z0-9._@/-]")
 	}
 	return nil
 }

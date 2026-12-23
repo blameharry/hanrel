@@ -32,7 +32,7 @@ func (e env) setPreviewEnv(t *testing.T, k, v string) {
 
 func previewOK(t *testing.T, e env, pd PreviewDeploy) store.Deploy {
 	t.Helper()
-	dep, err := e.d.PreparePreview(e.p.ID, pd)
+	dep, err := prepareOne(e.d, e.p.ID, pd)
 	if err != nil {
 		t.Fatalf("prepare preview: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestPreviewGetsPreviewEnv(t *testing.T) {
 	if spec.Env["K"] != "pv" || spec.Env["PROD_ONLY"] != "" || len(spec.Env) != 2 { // K and PORT
 		t.Fatalf("run env = %v", spec.Env)
 	}
-	if spec.Network != PreviewNetwork(e.p) || spec.Network == Network(e.p) {
+	if spec.Network != previewNet(t, e) || spec.Network == Network(e.p) {
 		t.Fatalf("network = %s", spec.Network)
 	}
 
@@ -145,7 +145,7 @@ func TestPreviewDeployRoutes(t *testing.T) {
 
 	// A fork deploy builds in its own throwaway scope, on the PR host.
 	f := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat", PR: 3, Fork: true}, SHA: sha("c"), FetchRef: "refs/pull/3/head"})
-	if req := e.b.Requests()[3]; req.Scope != (build.Scope{Kind: build.ScopeFork, ID: f.ID}) {
+	if req := e.b.Requests()[3]; req.Scope != (build.Scope{Kind: build.ScopeFork, ID: f.PreviewID + "_" + sha("c")[:12]}) {
 		t.Fatalf("fork scope = %+v", req.Scope)
 	}
 	if got := served(t, e.d.Router, PreviewHost(must(PRLabel("app", 3)), "example.test")); got != containerName(f) {
@@ -175,8 +175,8 @@ func TestPreviewPruneKeepsThree(t *testing.T) {
 }
 
 type parallelBuilder struct {
+	Builder
 	prodStarted, release chan struct{}
-	inner                Builder
 }
 
 func (b *parallelBuilder) Build(ctx context.Context, r build.Request) (build.Result, error) {
@@ -188,12 +188,12 @@ func (b *parallelBuilder) Build(ctx context.Context, r build.Request) (build.Res
 			return build.Result{}, ctx.Err()
 		}
 	}
-	return b.inner.Build(ctx, r)
+	return b.Builder.Build(ctx, r)
 }
 
 func TestPreviewAndProductionParallel(t *testing.T) {
 	e := setup(t)
-	pb := &parallelBuilder{prodStarted: make(chan struct{}), release: make(chan struct{}), inner: e.b}
+	pb := &parallelBuilder{Builder: e.b, prodStarted: make(chan struct{}), release: make(chan struct{})}
 	e.d.Builder = pb
 	done := make(chan error, 1)
 	go func() {
@@ -203,7 +203,7 @@ func TestPreviewAndProductionParallel(t *testing.T) {
 	<-pb.prodStarted
 	finished := make(chan error, 1)
 	go func() {
-		dep, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
+		dep, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
 		if err == nil {
 			_, err = e.d.Execute(context.Background(), dep)
 		}
@@ -275,7 +275,7 @@ func TestRestorePreviews(t *testing.T) {
 		t.Fatalf("production host serves %q", got)
 	}
 	for _, s := range e.r.Specs() {
-		if s.Name == containerName(d2) && s.Network != PreviewNetwork(e.p) {
+		if s.Name == containerName(d2) && s.Network != previewNet(t, e) {
 			t.Fatalf("preview run off the preview network: %+v", s)
 		}
 	}
@@ -288,13 +288,13 @@ func TestPreviewHostTakenFails(t *testing.T) {
 	if _, err := e.d.Store.EnsurePreview(store.Preview{ProjectID: e.p.ID, Branch: "decoy", Label: must(PreviewLabel("app", "feat"))}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")}); err == nil || !strings.Contains(err.Error(), "host taken") {
+	if _, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")}); err == nil || !strings.Contains(err.Error(), "host taken") {
 		t.Fatalf("prepare: %v", err)
 	}
 	if len(e.b.Requests()) != 0 {
 		t.Fatal("built anyway")
 	}
-	if _, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "x"}, SHA: "main"}); err == nil {
+	if _, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "x"}, SHA: "main"}); err == nil {
 		t.Fatal("a preview needs a commit SHA")
 	}
 }
@@ -388,7 +388,7 @@ func TestStopAndTeardownPreview(t *testing.T) {
 func TestTeardownCancelsBuild(t *testing.T) {
 	e := setup(t)
 	e.b.Block = make(chan struct{})
-	dep, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
+	dep, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,7 +453,11 @@ func TestStopRacingPush(t *testing.T) {
 	d1 := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
 	pv, _ := e.d.Store.PreviewByID(d1.PreviewID)
 	branch := PreviewHost(pv.Label, "example.test")
-	unlock := e.d.lock(slot{p: e.p, pv: pv}.lockKey()) // a deploy holds the slot
+	web, err := e.d.Store.PrimaryService(e.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := e.d.lock(slot{p: e.p, svc: web, pv: pv}.lockKey()) // a deploy holds the slot
 	stopped := make(chan error, 1)
 	go func() { stopped <- e.d.StopPreview(context.Background(), pv.ID) }()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
@@ -465,7 +469,7 @@ func TestStopRacingPush(t *testing.T) {
 		}
 	}
 	e.b.SetErr(errors.New("compile error"))
-	dep2, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})
+	dep2, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,7 +489,7 @@ func TestStopRacingPush(t *testing.T) {
 
 	// A deploy registered after the push reactivated the preview is never
 	// cancelled by the stop that raced it.
-	ctx, done := e.d.track(context.Background(), pv.ID)
+	ctx, done := e.d.track(context.Background(), slot{pv: pv})
 	defer done()
 	if err := e.d.cancelRetired(pv.ID); err != nil || ctx.Err() != nil {
 		t.Fatalf("active preview's deploy cancelled: %v %v", err, ctx.Err())
@@ -495,5 +499,49 @@ func TestStopRacingPush(t *testing.T) {
 	}
 	if err := e.d.cancelRetired(pv.ID); err != nil || ctx.Err() == nil {
 		t.Fatalf("stopped preview's deploy not cancelled: %v", err)
+	}
+}
+
+// prepareOne is PreparePreview of a project with one service.
+func prepareOne(d *Deployer, projectID string, pd PreviewDeploy) (store.Deploy, error) {
+	deps, err := d.PreparePreview(context.Background(), projectID, pd)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	return deps[0], nil
+}
+
+// previewNet is the network of e's one preview.
+func previewNet(t *testing.T, e env) string {
+	t.Helper()
+	pvs, err := e.d.Store.ListPreviews(e.p.ID)
+	if err != nil || len(pvs) != 1 {
+		t.Fatalf("previews = %+v %v", pvs, err)
+	}
+	return PreviewNetwork(e.p, pvs[0])
+}
+
+// The cleanup of a stop that a push overtook leaves the preview active, with
+// whatever the push made live.
+func TestShutdownNeverStopsARevivedPreview(t *testing.T) {
+	e := setup(t)
+	d1 := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
+	if err := e.d.Store.RetirePreview(d1.PreviewID, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := e.d.slotOf(d1) // what the stop read before the push
+	if err != nil || stale.pv.State != "stopped" {
+		t.Fatalf("slot = %+v %v", stale, err)
+	}
+	d2 := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})
+	if err := e.d.shutdown(context.Background(), stale); err != nil {
+		t.Fatal(err)
+	}
+	pv, _ := e.d.Store.PreviewByID(d1.PreviewID)
+	if pv.State != "active" || status(t, e, d2.ID).Status != "live" || served(t, e.d.Router, PreviewHost(pv.Label, "example.test")) != containerName(d2) {
+		t.Fatalf("preview %s, its deploy %s", pv.State, status(t, e, d2.ID).Status)
+	}
+	if len(e.r.Running()) != 1 {
+		t.Fatalf("%d containers run, want the push's only", len(e.r.Running()))
 	}
 }

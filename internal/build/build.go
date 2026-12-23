@@ -60,7 +60,14 @@ type Request struct {
 	FetchRef string
 	// WantCommit (40 hex), when set, must equal the fetched HEAD, or Build
 	// fails before anything is detected or built.
-	WantCommit  string
+	WantCommit string
+	// RootDir is the build context, a directory of the repo ("" is its root),
+	// and Dockerfile a path below it ("" detects how to build).
+	RootDir, Dockerfile string
+	// Static builds a static site whatever the repo looks like, served from
+	// PublishDir, a path below RootDir ("" is found, see detectStatic).
+	Static      bool
+	PublishDir  string
 	Env         map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
 	CacheKey    string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
 	SecretsHash string            // hex HMAC from deploy, changes when any env value changes
@@ -102,44 +109,15 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	if !cacheKeyRe.MatchString(r.CacheKey) {
 		return Result{}, fmt.Errorf("%w: cache key: must match [a-z0-9_-]{1,64}", validate.ErrInvalid)
 	}
-	if err := validate.Ref(r.Ref); err != nil {
+	from, err := b.source(ctx, r)
+	if err != nil {
 		return Result{}, err
 	}
-	fetch := r.Ref
-	if r.FetchRef != "" {
-		if err := validate.Ref(r.FetchRef); err != nil {
-			return Result{}, err
+	for _, p := range []string{r.RootDir, r.Dockerfile, r.PublishDir} {
+		if p == "" {
+			continue
 		}
-		fetch = r.FetchRef
-	}
-	if r.WantCommit != "" && !commitRe.MatchString(r.WantCommit) {
-		return Result{}, fmt.Errorf("%w: commit: must be 40 lowercase hex chars", validate.ErrInvalid)
-	}
-	if r.FetchRef != "" && r.WantCommit == "" {
-		// A fetch ref (a fork PR head) is never trusted to name the commit.
-		return Result{}, fmt.Errorf("%w: a fetch ref needs the expected commit", validate.ErrInvalid)
-	}
-	// Tests only: AllowLocal also lets a local path or the fake GitHub on a
-	// loopback IP past the public address check and the pin.
-	local := b.AllowLocal && filepath.IsAbs(r.RepoURL)
-	loopback := b.AllowLocal && loopbackHTTPS(r.RepoURL)
-	var pin []string
-	if !local && !strings.HasPrefix(r.RepoURL, "https://") {
-		// ponytail: ssh (ssh:// and git@host:path) is refused. OpenSSH reads the
-		// hanrel user's ~/.ssh keys and config from the passwd home, so it would
-		// offer them to any host a tenant names. Private GitHub repos need no ssh:
-		// linking the repo fetches it over https with an installation token.
-		return Result{}, fmt.Errorf("%w: git url: ssh is not supported, only https repository URLs; to deploy a private GitHub repo, link the GitHub repo to the project", validate.ErrInvalid)
-	}
-	if r.GitToken != "" && local {
-		return Result{}, fmt.Errorf("%w: git token: only sent to an https repository", validate.ErrInvalid)
-	}
-	if !local && !loopback {
-		if err := validate.GitURL(ctx, r.RepoURL, b.Resolve); err != nil {
-			return Result{}, err
-		}
-		var err error
-		if pin, err = pinArgs(ctx, r.RepoURL, b.Resolve); err != nil {
+		if err := validate.RepoPath(p); err != nil {
 			return Result{}, err
 		}
 	}
@@ -167,36 +145,19 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 			return Result{}, err
 		}
 	}
-	gitEnv := childEnv(true, home)
-	if b.AllowLocal && b.GitCAFile != "" {
-		gitEnv = append(gitEnv, "GIT_SSL_CAINFO="+b.GitCAFile)
-	}
-	// Only the fetch sees the token; checkout and rev-parse never do.
-	fetchEnv := gitEnv
-	if r.GitToken != "" {
-		fetchEnv = append(slices.Clip(gitEnv), gitAuthEnv(r.RepoURL, r.GitToken)...)
-	}
-	git := func(env []string, stdout io.Writer, args ...string) error {
-		//nolint:gosec // G204: fixed binary, no shell; args are literals plus a URL and ref that passed validate.GitURL/Ref (or an absolute path or loopback URL only when AllowLocal, which only tests set).
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = src, env, stdout, log, waitDelay
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("git %s: %w", args[firstVerb(args)], err)
-		}
-		return nil
-	}
+	git := b.git(ctx, r, src, home, log)
 	var head bytes.Buffer
 	for _, step := range []struct {
-		env  []string
-		out  io.Writer
-		args []string
+		remote bool
+		out    io.Writer
+		args   []string
 	}{
-		{gitEnv, log, []string{"init", "-q"}},
-		{fetchEnv, log, fetchArgs(r.RepoURL, fetch, pin, local)},
-		{gitEnv, log, []string{"checkout", "-q", "FETCH_HEAD"}},
-		{gitEnv, &head, []string{"rev-parse", "HEAD"}},
+		{false, log, []string{"init", "-q"}},
+		{true, log, from.fetchArgs(r.RepoURL)},
+		{false, log, []string{"checkout", "-q", "FETCH_HEAD"}},
+		{false, &head, []string{"rev-parse", "HEAD"}},
 	} {
-		if err := git(step.env, step.out, step.args...); err != nil {
+		if err := git(step.remote, step.out, step.args...); err != nil {
 			return Result{}, err
 		}
 	}
@@ -205,7 +166,17 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		return Result{}, fmt.Errorf("fetched commit %s is not the expected %s", commit, r.WantCommit)
 	}
 
-	d, err := Detect(src)
+	if r.RootDir != "" {
+		if src, err = inRepo(src, r.RootDir, true); err != nil {
+			return Result{}, err
+		}
+	}
+	var d Detected
+	if r.Static {
+		d, err = detectStatic(src, r.PublishDir)
+	} else {
+		d, err = detect(src, r.Dockerfile)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -217,6 +188,9 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	dockerfile, extra := filepath.Join(src, "Dockerfile"), []string(nil)
 	switch d.Kind {
 	case KindDockerfile:
+		if r.Dockerfile != "" {
+			dockerfile = filepath.Join(src, filepath.FromSlash(r.Dockerfile))
+		}
 	case KindNext, KindStatic:
 		// gen sits outside src: the generated files are never in the build context.
 		gen := filepath.Join(tmp, "gen")
@@ -256,6 +230,168 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: commit}, nil
+}
+
+// source is where a validated request fetches from: the ref, git's pin to the
+// checked address, and whether it is a test's local path.
+type source struct {
+	ref   string
+	pin   []string
+	local bool
+}
+
+func (f source) fetchArgs(repoURL string, extra ...string) []string {
+	return fetchArgs(repoURL, f.ref, f.pin, f.local, extra...)
+}
+
+// source validates r's refs, URL and token, and pins its host.
+func (b *Builder) source(ctx context.Context, r Request) (from source, err error) {
+	if err := validate.Ref(r.Ref); err != nil {
+		return source{}, err
+	}
+	from.ref = r.Ref
+	if r.FetchRef != "" {
+		if err := validate.Ref(r.FetchRef); err != nil {
+			return source{}, err
+		}
+		from.ref = r.FetchRef
+	}
+	if r.WantCommit != "" && !commitRe.MatchString(r.WantCommit) {
+		return source{}, fmt.Errorf("%w: commit: must be 40 lowercase hex chars", validate.ErrInvalid)
+	}
+	if r.FetchRef != "" && r.WantCommit == "" {
+		// A fetch ref (a fork PR head) is never trusted to name the commit.
+		return source{}, fmt.Errorf("%w: a fetch ref needs the expected commit", validate.ErrInvalid)
+	}
+	// Tests only: AllowLocal also lets a local path or the fake GitHub on a
+	// loopback IP past the public address check and the pin.
+	from.local = b.AllowLocal && filepath.IsAbs(r.RepoURL)
+	loopback := b.AllowLocal && loopbackHTTPS(r.RepoURL)
+	if !from.local && !strings.HasPrefix(r.RepoURL, "https://") {
+		// ponytail: ssh (ssh:// and git@host:path) is refused. OpenSSH reads the
+		// hanrel user's ~/.ssh keys and config from the passwd home, so it would
+		// offer them to any host a tenant names. Private GitHub repos need no ssh:
+		// linking the repo fetches it over https with an installation token.
+		return source{}, fmt.Errorf("%w: git url: ssh is not supported, only https repository URLs; to deploy a private GitHub repo, link the GitHub repo to the project", validate.ErrInvalid)
+	}
+	if r.GitToken != "" && from.local {
+		return source{}, fmt.Errorf("%w: git token: only sent to an https repository", validate.ErrInvalid)
+	}
+	if !from.local && !loopback {
+		if err := validate.GitURL(ctx, r.RepoURL, b.Resolve); err != nil {
+			return source{}, err
+		}
+		if from.pin, err = pinArgs(ctx, r.RepoURL, b.Resolve); err != nil {
+			return source{}, err
+		}
+	}
+	return from, nil
+}
+
+// git returns a runner of git in src with an empty home. Only a remote call
+// gets the token, in its env.
+func (b *Builder) git(ctx context.Context, r Request, src, home string, log io.Writer) func(remote bool, stdout io.Writer, args ...string) error {
+	gitEnv := childEnv(true, home)
+	if b.AllowLocal && b.GitCAFile != "" {
+		gitEnv = append(gitEnv, "GIT_SSL_CAINFO="+b.GitCAFile)
+	}
+	// Only the fetch sees the token; checkout and rev-parse never do.
+	fetchEnv := gitEnv
+	if r.GitToken != "" {
+		fetchEnv = append(slices.Clip(gitEnv), gitAuthEnv(r.RepoURL, r.GitToken)...)
+	}
+	return func(remote bool, stdout io.Writer, args ...string) error {
+		env := gitEnv
+		if remote {
+			env = fetchEnv
+		}
+		//nolint:gosec // G204: fixed binary, no shell; args are literals plus a URL and ref that passed validate.GitURL/Ref (or an absolute path or loopback URL only when AllowLocal, which only tests set).
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = src, env, stdout, log, waitDelay
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("git %s: %w", args[firstVerb(args)], err)
+		}
+		return nil
+	}
+}
+
+// ReadFile returns the regular file name (a hanrel constant) at the root of
+// r's commit, and that commit. ok is false when there is none. Only the
+// commit's tree and that one file are downloaded, when the server can filter.
+// A file over limit bytes is an error.
+func (b *Builder) ReadFile(ctx context.Context, r Request, name string, limit int64) (data []byte, commit string, ok bool, err error) {
+	from, err := b.source(ctx, r)
+	if err != nil {
+		return nil, "", false, err
+	}
+	log := r.Log
+	if log == nil {
+		log = io.Discard
+	}
+	tmp, err := b.mkTemp("hanrel-file-")
+	if err != nil {
+		return nil, "", false, err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	home, src := filepath.Join(tmp, "home"), filepath.Join(tmp, "src")
+	for _, d := range []string{home, src} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			return nil, "", false, err
+		}
+	}
+	git := b.git(ctx, r, src, home, log)
+	var head, entry bytes.Buffer
+	if err := git(false, log, "init", "-q"); err != nil {
+		return nil, "", false, err
+	}
+	if err := git(true, log, from.fetchArgs(r.RepoURL, "--filter=blob:none")...); err != nil {
+		return nil, "", false, err
+	}
+	if err := git(false, &head, "rev-parse", "FETCH_HEAD"); err != nil {
+		return nil, "", false, err
+	}
+	commit = strings.TrimSpace(head.String())
+	if r.WantCommit != "" && commit != r.WantCommit {
+		return nil, "", false, fmt.Errorf("fetched commit %s is not the expected %s", commit, r.WantCommit)
+	}
+	if err := git(false, &entry, "ls-tree", "FETCH_HEAD", "--", name); err != nil {
+		return nil, "", false, err
+	}
+	fields := strings.Fields(entry.String()) // mode, type, object, name
+	if len(fields) == 0 {
+		return nil, commit, false, nil
+	}
+	if len(fields) != 4 || !strings.HasPrefix(fields[0], "100") || !commitRe.MatchString(fields[2]) {
+		return nil, "", false, fmt.Errorf("%w: %s: must be a regular file", validate.ErrInvalid, name)
+	}
+	// The object comes from the server now if the fetch left it out, so this
+	// call gets the token and the pin as well.
+	out := &limitedBuffer{left: limit}
+	args := append(from.config(), "cat-file", "blob", fields[2])
+	if err := git(true, out, args...); err != nil {
+		if out.over {
+			return nil, "", false, fmt.Errorf("%w: %s: larger than %d bytes", validate.ErrInvalid, name, limit)
+		}
+		return nil, "", false, err
+	}
+	return out.buf.Bytes(), commit, true, nil
+}
+
+// limitedBuffer fails the write that would take it over left bytes. The
+// buffer is not embedded: io.Copy would use its ReadFrom and skip the check.
+type limitedBuffer struct {
+	buf  bytes.Buffer
+	left int64
+	over bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if int64(len(p)) > l.left {
+		l.over = true
+		return 0, errors.New("too large")
+	}
+	l.left -= int64(len(p))
+	return l.buf.Write(p)
 }
 
 // buildEnv is the env a build gets as BuildKit secrets. Railpack builds get
@@ -343,17 +479,23 @@ func firstVerb(args []string) int {
 	return i
 }
 
-// fetchArgs builds the git fetch argv. Redirects are refused so a pinned
-// https fetch (and its auth header) cannot be bounced to an unvalidated host.
-// credential.helper is emptied so no helper is asked for or stores a credential.
-func fetchArgs(repoURL, ref string, pin []string, local bool) []string {
+// config is the git -c options every call that talks to the server gets.
+// Redirects are refused so a pinned https fetch (and its auth header) cannot
+// be bounced to an unvalidated host. credential.helper is emptied so no
+// helper is asked for or stores a credential.
+func (f source) config() []string {
 	file := "never"
-	if local {
+	if f.local {
 		file = "always"
 	}
-	args := []string{"-c", "protocol.ext.allow=never", "-c", "protocol.ssh.allow=never", "-c", "protocol.file.allow=" + file, "-c", "http.followRedirects=false", "-c", "credential.helper="}
-	args = append(args, pin...)
-	return append(args, "fetch", "--depth", "1", "--no-tags", "--", repoURL, ref)
+	return append([]string{"-c", "protocol.ext.allow=never", "-c", "protocol.ssh.allow=never", "-c", "protocol.file.allow=" + file, "-c", "http.followRedirects=false", "-c", "credential.helper="}, f.pin...)
+}
+
+// fetchArgs builds the git fetch argv; extra are options of hanrel's own.
+func fetchArgs(repoURL, ref string, pin []string, local bool, extra ...string) []string {
+	args := append(source{pin: pin, local: local}.config(), "fetch", "--depth", "1", "--no-tags")
+	args = append(args, extra...)
+	return append(args, "--", repoURL, ref)
 }
 
 // gitAuthEnv is the env that gives git an Authorization header for token,

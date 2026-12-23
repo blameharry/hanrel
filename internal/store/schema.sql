@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS services (
   host       TEXT NOT NULL DEFAULT '',  -- first label of the public host; '' is not public
   is_primary INTEGER NOT NULL DEFAULT 0,
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.ServiceConfig
-  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
+  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' (declared in the production branch's hanrel.yaml) makes it read only in the API
+  left_commit TEXT NOT NULL DEFAULT '',  -- the commit whose hanrel.yaml no longer declares it; that commit never redeploys it
   deleting   INTEGER NOT NULL DEFAULT 0, -- being deleted: hidden, but still holding its name and host
   created_at INTEGER NOT NULL,
   UNIQUE (project_id, name)
@@ -79,16 +80,61 @@ CREATE TABLE IF NOT EXISTS deploys (
   created_at   INTEGER NOT NULL,
   preview_id   TEXT NOT NULL DEFAULT '', -- '' is production; migrate adds it to older databases
   service_id   TEXT NOT NULL DEFAULT '', -- kept after its service is deleted
-  config       TEXT NOT NULL DEFAULT '{}' -- the service's config when the deploy was made
+  config       TEXT NOT NULL DEFAULT '{}', -- the service's config when the deploy was made
+  built_at     INTEGER NOT NULL DEFAULT 0, -- when the build ended; 0: not built (yet, or a rollback)
+  finished_at  INTEGER NOT NULL DEFAULT 0, -- when it first went live or failed
+  plain_env    TEXT NOT NULL DEFAULT '[]' -- JSON list of the env keys whose value is hanrel.yaml's, so not a secret
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);
+
+-- The history of cron services, the newest runs of each (deploy.keepRuns).
+CREATE TABLE IF NOT EXISTS cron_runs (
+  id           TEXT PRIMARY KEY,
+  project_id   TEXT NOT NULL REFERENCES projects(id),
+  service_id   TEXT NOT NULL,
+  deploy_id    TEXT NOT NULL,
+  preview_id   TEXT NOT NULL DEFAULT '', -- '' is production
+  trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('schedule', 'manual')),
+  status       TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+  exit_code    INTEGER,
+  error        TEXT NOT NULL DEFAULT '',
+  started_at   INTEGER NOT NULL,
+  finished_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS cron_runs_service ON cron_runs(service_id, started_at);
 
 -- Older databases (keyed by project, or without environments) are rebuilt by
 -- migrate: their keys move to the project's primary service.
 CREATE TABLE IF NOT EXISTS env (
   service_id  TEXT NOT NULL REFERENCES services(id),
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
+  key         TEXT NOT NULL,
+  sealed      BLOB NOT NULL,
+  generated   INTEGER NOT NULL DEFAULT 0, -- hanrel made the value up (generate: true) and nobody replaced it
+  PRIMARY KEY (service_id, environment, key)
+);
+
+-- Services only a branch's hanrel.yaml declares, each in that branch's preview
+-- alone. They are never read for production: no name, type, host, env or
+-- limit of theirs can get in its way. IDs share the form of services' IDs.
+CREATE TABLE IF NOT EXISTS preview_services (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  preview_id TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  type       TEXT NOT NULL CHECK (type IN ('web', 'private', 'worker', 'cron', 'static')),
+  is_primary INTEGER NOT NULL DEFAULT 0, -- serves the preview's own host
+  created_at INTEGER NOT NULL,
+  UNIQUE (preview_id, name)
+);
+
+-- The values the production branch's hanrel.yaml sets. They never touch env: a
+-- key someone set there is refused in the file, and a generated value is only
+-- covered while the file sets the key.
+CREATE TABLE IF NOT EXISTS blueprint_env (
+  service_id  TEXT NOT NULL REFERENCES services(id),
+  environment TEXT NOT NULL CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
   PRIMARY KEY (service_id, environment, key)
@@ -134,6 +180,9 @@ CREATE TABLE IF NOT EXISTS routes (
   deploy_id  TEXT NOT NULL DEFAULT ''
 );
 
+-- actions is a JSON list; ["*"] is an admin token, every action of the
+-- running release. user_id is the user who made it (directly or through
+-- another token): the token never outlives or exceeds that user's membership.
 CREATE TABLE IF NOT EXISTS tokens (
   id         TEXT PRIMARY KEY,
   team_id    TEXT NOT NULL REFERENCES teams(id),
@@ -141,8 +190,81 @@ CREATE TABLE IF NOT EXISTS tokens (
   actions    TEXT NOT NULL,
   hash       TEXT NOT NULL UNIQUE,
   expires_at INTEGER NOT NULL,
-  revoked_at INTEGER
+  revoked_at INTEGER,
+  user_id    TEXT NOT NULL DEFAULT '', -- '' is no user (bootstrap); migrate adds it to older databases
+  name       TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0 -- 0 is unknown (made by an older release)
 );
+
+-- password_hash is argon2id with its parameters. totp_secret is sealed, NULL
+-- when TOTP is off; totp_step is the last 30 s step a code was accepted for,
+-- so no code works twice. github_id is the linked account's immutable id (0:
+-- none), unique by an index migrate creates.
+CREATE TABLE IF NOT EXISTS users (
+  id            TEXT PRIMARY KEY,
+  email         TEXT NOT NULL UNIQUE, -- lower case
+  name          TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  totp_secret   BLOB,
+  totp_step     INTEGER NOT NULL DEFAULT 0,
+  github_id     INTEGER NOT NULL DEFAULT 0,
+  github_login  TEXT NOT NULL DEFAULT ''
+);
+
+-- WebAuthn credentials: credential is the library's JSON record (public key,
+-- sign counter), credential_id its id in hex.
+CREATE TABLE IF NOT EXISTS passkeys (
+  id            TEXT PRIMARY KEY,
+  user_id       TEXT NOT NULL REFERENCES users(id),
+  credential_id TEXT NOT NULL UNIQUE,
+  name          TEXT NOT NULL,
+  credential    TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  used_at       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
+
+CREATE TABLE IF NOT EXISTS memberships (
+  user_id    TEXT NOT NULL REFERENCES users(id),
+  team_id    TEXT NOT NULL REFERENCES teams(id),
+  role       TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, team_id)
+);
+CREATE INDEX IF NOT EXISTS memberships_team ON memberships(team_id);
+
+-- Pending invites, by the hash of the token in the link. A row is deleted
+-- when it is accepted or revoked; the audit log keeps the history.
+CREATE TABLE IF NOT EXISTS invites (
+  id         TEXT PRIMARY KEY,
+  hash       TEXT NOT NULL UNIQUE,
+  team_id    TEXT NOT NULL REFERENCES teams(id),
+  email      TEXT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  UNIQUE (team_id, email)
+);
+
+-- Pending account resets, one per user, by the hash of the token in the link.
+CREATE TABLE IF NOT EXISTS resets (
+  user_id    TEXT PRIMARY KEY REFERENCES users(id),
+  hash       TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL
+);
+
+-- Browser sessions, by the SHA-256 of the cookie value. reauth_at is the last
+-- explicit re-auth (0: none; a login does not count).
+CREATE TABLE IF NOT EXISTS sessions (
+  hash       TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  seen_at    INTEGER NOT NULL,
+  reauth_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
 
 CREATE TABLE IF NOT EXISTS audit (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
