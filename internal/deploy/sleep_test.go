@@ -493,10 +493,11 @@ func TestCompanionSleepsWithPreview(t *testing.T) {
 			t.Error("awake while everything is paused")
 		}
 		old := e.d.group(groupKey{projectID: e.p.ID, previewID: web.PreviewID, deployID: "dep_old"})
+		old.asleep = false
 		if !e.d.Awake(e.p.ID, web.PreviewID) {
 			t.Error("asleep while a replaced deploy of it is awake")
 		}
-		old.asleep, old.halted = true, true
+		old.asleep = true
 		sharedUp = 0
 		served(t, e.d.Router, branch)
 		if sharedUp != 1 || !e.d.Awake(e.p.ID, web.PreviewID) {
