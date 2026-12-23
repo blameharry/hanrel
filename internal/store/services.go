@@ -109,6 +109,11 @@ type ServiceConfig struct {
 	// Sleep is when the service sleeps while nobody requests it: "" in
 	// previews only, "on" in production too, "off" never.
 	Sleep string `json:"sleep" yaml:"sleep,omitempty"`
+	// NextCacheRedis names a managed Redis, linked to the service, for the
+	// entries of a Next.js cache; "" keeps them in the cache volume. A full Redis
+	// evicts any key with a TTL, so the cache can cost an app that shares it its
+	// own, such as sessions: it should have a Redis to itself.
+	NextCacheRedis string `json:"nextCacheRedis" yaml:"nextCacheRedis,omitempty"`
 }
 
 // Public reports whether services of type typ are served on a host.
@@ -158,6 +163,14 @@ func (c ServiceConfig) Validate(typ string) error {
 		return bad("sleep", `must be "on", "off" or empty`)
 	case c.Sleep != "" && !listens(typ):
 		return bad("sleep", "a "+typ+" never sleeps")
+	}
+	if c.NextCacheRedis != "" {
+		if typ != TypeWeb && typ != TypePrivate {
+			return bad("nextCacheRedis", "only a web or private service takes one")
+		}
+		if err := validate.ServiceName(c.NextCacheRedis); err != nil {
+			return bad("nextCacheRedis", "must be the name of a database of the project")
+		}
 	}
 	if c.TimeoutSeconds < 0 || c.TimeoutSeconds > 24*60*60 {
 		return bad("timeoutSeconds", "must be 1 to 86400, or 0 for the default")

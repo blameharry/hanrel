@@ -25,6 +25,7 @@ services:
     drainSeconds: 60
     diskPath: /data
     sleep: on
+    nextCacheRedis: pages
     env:
       - key: LOG_LEVEL
         value: info
@@ -47,7 +48,7 @@ func TestParse(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := f.Services[0]
-	want := store.ServiceConfig{Port: 8080, HealthPath: "/healthz", Command: []string{"node", "server.js", "a b"}, RootDir: "apps/site", Dockerfile: "Dockerfile.prod", CPUMillis: 500, MemoryMB: 256, PIDs: 100, DrainSeconds: 60, DiskPath: "/data", Sleep: store.SleepOn}
+	want := store.ServiceConfig{Port: 8080, HealthPath: "/healthz", Command: []string{"node", "server.js", "a b"}, RootDir: "apps/site", Dockerfile: "Dockerfile.prod", CPUMillis: 500, MemoryMB: 256, PIDs: 100, DrainSeconds: 60, DiskPath: "/data", Sleep: store.SleepOn, NextCacheRedis: "pages"}
 	if len(f.Services) != 5 || s.Name != "site" || !reflect.DeepEqual(s.ServiceConfig, want) || !f.Services[2].Previews || f.Services[4].Port != 4000 {
 		t.Fatalf("file = %+v", f)
 	}

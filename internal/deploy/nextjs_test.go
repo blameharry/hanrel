@@ -3,9 +3,12 @@ package deploy
 import (
 	"context"
 	"encoding/base64"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -72,4 +75,57 @@ func TestNextCacheVolume(t *testing.T) {
 	if left, _ := e.r.Volumes(ctx); slices.Contains(left, nextCachePrefix+svc.ID) {
 		t.Fatalf("after deleting the service: %v", left)
 	}
+}
+
+// The cache uses a Redis only when the service names one it is linked to with
+// the password: on a full one, visitors could push out the app's own keys.
+func TestNextRedisIsOptIn(t *testing.T) {
+	e := setup(t)
+	d := e.d
+	_, made, err := d.Store.CreateToken(store.Token{TeamID: e.p.TeamID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := store.Actor{TokenID: made.ID, TeamID: made.TeamID}
+	sealed, err := secrets.Seal(d.Key, []byte("00112233445566778899aabbccddeeff"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	web, _ := d.Store.PrimaryService(e.p.ID)
+	dbs := map[string]store.Database{}
+	for _, name := range []string{"app", "pages"} {
+		if dbs[name], err = d.Store.CreateDatabase(tok, store.Database{ProjectID: e.p.ID, Name: name, Engine: store.Redis, Version: "8", Password: sealed}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const note = "nextCacheRedis: the service has no link"
+	check := func(when, want string, wantNote bool) {
+		t.Helper()
+		dep := deployOK(t, e)
+		specs := e.r.Specs()
+		if got := specs[len(specs)-1].Env[nextRedisKey]; got != want {
+			t.Errorf("%s: %q, want %q", when, got, want)
+		}
+		log, err := os.ReadFile(BuildLogPath(e.dataDir, dep.ID))
+		if err != nil || strings.Contains(string(log), note) != wantNote {
+			t.Errorf("%s: build log %q, %v", when, log, err)
+		}
+	}
+	link := func(db, key, property string) {
+		t.Helper()
+		if err := d.Store.SetLink(tok, web, dbs[db], key, property); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link("app", "REDIS_URL", "url")
+	check("linked, but not asked for", "", false)
+	web.Config.NextCacheRedis = "pages"
+	if err := d.Store.SetServiceConfig(web, web.Config); err != nil {
+		t.Fatal(err)
+	}
+	check("asked for, but not linked", "", true)
+	link("pages", "PAGES_HOST", "host")
+	check("linked without the password", "", true)
+	link("pages", "PAGES_URL", "url")
+	check("asked for and linked", "redis://default:00112233445566778899aabbccddeeff@pages:6379/0#"+web.ID, false)
 }
