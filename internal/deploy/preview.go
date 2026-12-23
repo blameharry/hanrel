@@ -485,6 +485,7 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 		return err
 	}
 	revived := state == "active"
+	d.settle(s)
 	deps, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
 	if err != nil {
 		return err
@@ -519,9 +520,12 @@ func (d *Deployer) clean(ctx context.Context, s slot, deps []store.Deploy, image
 			continue
 		}
 		for i, h := range d.hosts(s, x) {
-			if i > 0 || !keepHost {
+			if i == 0 && !keepHost {
 				d.Router.Delete(h)
 			}
+		}
+		if s.pv.ID != "" {
+			x = d.dropReplaced(ctx, s, x, d.Router.Delete)
 		}
 		changed := false
 		if x.ContainerID != "" {

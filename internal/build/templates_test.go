@@ -312,7 +312,7 @@ func TestStaticTemplateRender(t *testing.T) {
 			if install == "" || strings.Contains(install, "type=secret") {
 				t.Errorf("install RUN missing or has a secret mount: %q", install)
 			}
-			if !strings.Contains(df, "hanrel: no out, dist or build directory after the build") {
+			if !strings.Contains(df, "hanrel: no out, dist or build directory with an index.html after the build") {
 				t.Error("no output dir check")
 			}
 			finalFrom(t, df)
