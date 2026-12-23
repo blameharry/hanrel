@@ -31,11 +31,11 @@ INSERT INTO env VALUES ('p_old', 'A', x'01'), ('p_old', 'B', x'02');`)
 	for range 2 { // the second open finds the database migrated already
 		s, err := Open(path)
 		require(t, err == nil, "open: %v", err)
-		prod, err := s.Env("p_old", EnvProduction)
+		prod, err := s.Env(primary(t, s, "p_old"), EnvProduction)
 		require(t, err == nil && len(prod) == 2 && bytes.Equal(prod["A"], []byte{1}) && bytes.Equal(prod["B"], []byte{2}), "production: %v %v", prod, err)
-		pv, err := s.Env("p_old", EnvPreview)
+		pv, err := s.Env(primary(t, s, "p_old"), EnvPreview)
 		require(t, err == nil && len(pv) == 0, "preview: %v %v", pv, err)
-		live, err := s.LiveDeploy("p_old")
+		live, err := s.LiveDeploy(primary(t, s, "p_old"))
 		require(t, err == nil && live.ID == "d_old" && live.PreviewID == "", "old deploy is production: %+v %v", live, err)
 		require(t, s.Close() == nil, "close")
 	}
@@ -44,12 +44,12 @@ INSERT INTO env VALUES ('p_old', 'A', x'01'), ('p_old', 'B', x'02');`)
 func TestEnvEnvironments(t *testing.T) {
 	s, _ := open(t)
 	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
-	require(t, s.SetEnv(p.ID, EnvProduction, "K", []byte("prod")) == nil && s.SetEnv(p.ID, EnvPreview, "K", []byte("pv")) == nil, "set")
-	require(t, s.SetEnv(p.ID, "staging", "K", []byte("x")) != nil, "unknown environment must fail")
-	prod, _ := s.Env(p.ID, EnvProduction)
-	pv, _ := s.Env(p.ID, EnvPreview)
+	require(t, s.SetEnv(primary(t, s, p.ID), EnvProduction, "K", []byte("prod")) == nil && s.SetEnv(primary(t, s, p.ID), EnvPreview, "K", []byte("pv")) == nil, "set")
+	require(t, s.SetEnv(primary(t, s, p.ID), "staging", "K", []byte("x")) != nil, "unknown environment must fail")
+	prod, _ := s.Env(primary(t, s, p.ID), EnvProduction)
+	pv, _ := s.Env(primary(t, s, p.ID), EnvPreview)
 	require(t, string(prod["K"]) == "prod" && string(pv["K"]) == "pv" && len(prod) == 1 && len(pv) == 1, "env: %v %v", prod, pv)
-	_, err := s.Env(p.ID, "staging")
+	_, err := s.Env(primary(t, s, p.ID), "staging")
 	require(t, err != nil, "unknown environment read must fail")
 }
 
@@ -86,7 +86,7 @@ func TestPreviewCRUD(t *testing.T) {
 	prod, _ := s.CreateDeploy(Deploy{ProjectID: p.ID, Ref: "main"})
 	pd, _ := s.CreateDeploy(Deploy{ProjectID: p.ID, PreviewID: pv.ID, Ref: "feat"})
 	require(t, s.PromoteDeploy(prod.ID, "") == nil && s.PromoteDeploy(pd.ID, "") == nil, "promote")
-	live, err := s.LiveDeploy(p.ID)
+	live, err := s.LiveDeploy(primary(t, s, p.ID))
 	require(t, err == nil && live.ID == prod.ID, "production live: %+v %v", live, err)
 	live, err = s.LivePreviewDeploy(pv.ID)
 	require(t, err == nil && live.ID == pd.ID && live.PreviewID == pv.ID, "preview live: %+v %v", live, err)
@@ -131,7 +131,8 @@ func TestRouteHostUnique(t *testing.T) {
 	// has such a name keeps its host: the preview is refused.
 	_, err = s.CreateProject(Project{TeamID: DefaultTeam, Name: "web-git-feat-a-abcdef", RepoURL: "https://github.com/a/d"})
 	require(t, err != nil, "a project named like a preview host must be refused")
-	_, err = s.db.Exec(`INSERT INTO projects (id, team_id, name, repo_url, branch, port, created_at) VALUES ('p_legacy', 'default', 'foo-git-bar', 'https://github.com/a/e', 'main', 3000, 1)`)
+	_, err = s.db.Exec(`INSERT INTO projects (id, team_id, name, repo_url, branch, created_at) VALUES ('p_legacy', 'default', 'foo-git-bar', 'https://github.com/a/e', 'main', 1);
+INSERT INTO services (id, project_id, name, type, host, is_primary, created_at) VALUES ('s_legacy', 'p_legacy', 'web', 'web', 'foo-git-bar', 1, 1)`)
 	require(t, err == nil, "legacy project: %v", err)
 	foo, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "foo", RepoURL: "https://github.com/a/f"})
 	_, err = s.EnsurePreview(Preview{ProjectID: foo.ID, Branch: "bar", Label: "foo-git-bar"})
@@ -191,7 +192,7 @@ func TestRetirePreview(t *testing.T) {
 	if _, err := s.LivePreviewDeploy(b.ID); err != nil {
 		t.Fatalf("other preview touched: %v", err)
 	}
-	if _, err := s.LiveDeploy(p.ID); err != nil {
+	if _, err := s.LiveDeploy(primary(t, s, p.ID)); err != nil {
 		t.Fatalf("production touched: %v", err)
 	}
 	_, err = s.Route("web-dpl-b")

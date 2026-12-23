@@ -40,7 +40,9 @@ inside the `hanrel` user's namespace, so access to the socket is equivalent to
 being the `hanrel` user, not root. A container escape lands as an unprivileged
 user. All Docker calls live in `internal/runtime`, and every user container
 gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
-limits of 1 CPU, 1 GiB memory and 512 PIDs. `crun` is used when the daemon has
+limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others
+(a container always has all three limits). A service's command is an argument
+list passed to the Docker API as the entrypoint, never a shell string. `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
 `.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
@@ -96,7 +98,7 @@ setuid helpers the daemon needs.
 Owned by `hanrel`, mode 0700, created on first start. It holds:
 
 - `builds/` (0700): one temp directory per running build, removed when it ends
-- the SQLite database (mode 0600): projects, deploys, sealed env values,
+- the SQLite database (mode 0600): projects, services, deploys, sealed env values,
   token hashes, argon2id password hashes, session id hashes, sealed
   TOTP secrets, passkey public keys, and the append-only audit log
 - the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if

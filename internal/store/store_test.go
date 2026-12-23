@@ -26,6 +26,14 @@ func open(t *testing.T) (*Store, string) {
 	return s, path
 }
 
+// primary is the ID of a project's primary service.
+func primary(t *testing.T, s *Store, projectID string) string {
+	t.Helper()
+	svc, err := s.PrimaryService(projectID)
+	require(t, err == nil, "primary service of %s: %v", projectID, err)
+	return svc.ID
+}
+
 func TestProjectTeamScoped(t *testing.T) {
 	s, _ := open(t)
 	teamB, err := s.CreateTeam("b")
@@ -63,9 +71,9 @@ func TestLiveDeploy(t *testing.T) {
 	d2.Status, d2.Error = "failed", "health check failed"
 	require(t, s.UpdateDeploy(d1) == nil && s.UpdateDeploy(d2) == nil, "update")
 
-	live, err := s.LiveDeploy(p.ID)
+	live, err := s.LiveDeploy(primary(t, s, p.ID))
 	require(t, err == nil && live.ID == d1.ID && live.Addr == "127.0.0.1:4000", "live: %+v %v", live, err)
-	list, err := s.ListDeploys(p.ID, 10)
+	list, err := s.ListDeploys(p.ID, "", 10)
 	require(t, err == nil && len(list) == 2 && list[0].ID == d2.ID && list[1].ID == d1.ID, "order: %+v %v", list, err)
 	all, err := s.ListLiveDeploys()
 	require(t, err == nil && len(all) == 1 && all[0].ID == d1.ID, "all live: %v", err)
@@ -111,9 +119,9 @@ func TestPromoteDeployAtomic(t *testing.T) {
 func TestEnv(t *testing.T) {
 	s, _ := open(t)
 	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
-	require(t, s.SetEnv(p.ID, EnvProduction, "A", []byte{1}) == nil && s.SetEnv(p.ID, EnvProduction, "A", []byte{2}) == nil, "set")
-	require(t, s.SetEnv(p.ID, EnvProduction, "1X", []byte{3}) != nil, "invalid key must fail")
-	env, err := s.Env(p.ID, EnvProduction)
+	require(t, s.SetEnv(primary(t, s, p.ID), EnvProduction, "A", []byte{1}) == nil && s.SetEnv(primary(t, s, p.ID), EnvProduction, "A", []byte{2}) == nil, "set")
+	require(t, s.SetEnv(primary(t, s, p.ID), EnvProduction, "1X", []byte{3}) != nil, "invalid key must fail")
+	env, err := s.Env(primary(t, s, p.ID), EnvProduction)
 	require(t, err == nil && len(env) == 1 && bytes.Equal(env["A"], []byte{2}), "env: %v %v", env, err)
 }
 
@@ -213,7 +221,7 @@ func TestHasSealedData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s2.SetEnv(p2.ID, EnvProduction, "K", []byte("sealed")); err != nil {
+	if err := s2.SetEnv(primary(t, s2, p2.ID), EnvProduction, "K", []byte("sealed")); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := s2.HasSealedData(); err != nil || !got {

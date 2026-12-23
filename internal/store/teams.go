@@ -328,10 +328,10 @@ ORDER BY t.created_at DESC, t.rowid DESC`, teamID, projectID, projectID, userID,
 	return out, rows.Err()
 }
 
-// DeleteEnv removes a key from one environment of a project.
-func (s *Store) DeleteEnv(projectID, environment, key string) error {
+// DeleteEnv removes a key from one environment of a service.
+func (s *Store) DeleteEnv(serviceID, environment, key string) error {
 	if err := checkEnvironment(environment); err != nil {
 		return err
 	}
-	return mustAffect(s.db.Exec(`DELETE FROM env WHERE project_id = ? AND environment = ? AND key = ?`, projectID, environment, key))
+	return mustAffect(s.db.Exec(`DELETE FROM env WHERE service_id = ? AND environment = ? AND key = ?`, serviceID, environment, key))
 }

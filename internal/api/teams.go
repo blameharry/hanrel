@@ -16,9 +16,12 @@ func (s *Server) teamRoutes() {
 	s.route("GET /api/tokens", "tokens:create", s.listTokens)
 	s.route("GET /api/projects/{name}/env", "env:read", s.listEnv)
 	s.route("DELETE /api/projects/{name}/env/{key}", "env:write", s.deleteEnv)
+	s.route("GET /api/projects/{name}/services/{service}/env", "env:read", s.listEnv)
+	s.route("DELETE /api/projects/{name}/services/{service}/env/{key}", "env:write", s.deleteEnv)
 	s.route("POST /api/resets", "settings:admin", owner(s.createReset))
 
 	s.userRoute("POST /api/projects/{name}/env/{key}/reveal", store.RoleMember, s.revealEnv)
+	s.userRoute("POST /api/projects/{name}/services/{service}/env/{key}/reveal", store.RoleMember, s.revealEnv)
 	s.userRoute("GET /api/members", store.RoleMember, s.listMembers)
 	s.userRoute("PATCH /api/members/{user}", store.RoleOwner, s.setRole)
 	s.userRoute("DELETE /api/members/{user}", store.RoleMember, s.removeMember) // a member: only themselves
@@ -69,9 +72,10 @@ func (s *Server) link(r *http.Request, page, token string) string {
 
 // ---- env ----
 
-// listEnv lists the keys of both environments. Values are never included.
+// listEnv lists the keys of both environments of a service (the primary one
+// on the project's own route). Values are never included.
 func (s *Server) listEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, ok := s.project(w, r, tok)
+	_, svc, ok := s.service(w, r, tok)
 	if !ok {
 		return
 	}
@@ -81,7 +85,7 @@ func (s *Server) listEnv(w http.ResponseWriter, r *http.Request, tok store.Token
 	}
 	out := []entry{}
 	for _, e := range []string{store.EnvProduction, store.EnvPreview} {
-		env, err := s.st.Env(p.ID, e)
+		env, err := s.st.Env(svc.ID, e)
 		if err != nil {
 			internal(w, "list env", err)
 			return
@@ -97,15 +101,15 @@ func (s *Server) listEnv(w http.ResponseWriter, r *http.Request, tok store.Token
 }
 
 func (s *Server) deleteEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, key, environment, ok := s.envKey(w, r, tok)
+	p, svc, key, environment, ok := s.envKey(w, r, tok)
 	if !ok {
 		return
 	}
-	if err := s.audit(r, tok, "env:delete", p.Name+"/"+key+" environment="+environment); err != nil {
+	if err := s.audit(r, tok, "env:delete", auditName(p, svc)+"/"+key+" environment="+environment); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.DeleteEnv(p.ID, environment, key); err != nil {
+	if err := s.st.DeleteEnv(svc.ID, environment, key); err != nil {
 		internal(w, "delete env", err)
 		return
 	}
@@ -115,16 +119,16 @@ func (s *Server) deleteEnv(w http.ResponseWriter, r *http.Request, tok store.Tok
 // revealEnv shows one value, to a signed in user who just re-authenticated.
 // The audit entry is written before the value is opened.
 func (s *Server) revealEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, key, environment, ok := s.envKey(w, r, tok)
+	p, svc, key, environment, ok := s.envKey(w, r, tok)
 	if !ok {
 		return
 	}
-	env, err := s.st.Env(p.ID, environment)
+	env, err := s.st.Env(svc.ID, environment)
 	if err != nil {
 		internal(w, "reveal env", err)
 		return
 	}
-	if err := s.audit(r, tok, "env:reveal", p.Name+"/"+key+" environment="+environment); err != nil {
+	if err := s.audit(r, tok, "env:reveal", auditName(p, svc)+"/"+key+" environment="+environment); err != nil {
 		internal(w, "audit", err)
 		return
 	}
@@ -136,31 +140,31 @@ func (s *Server) revealEnv(w http.ResponseWriter, r *http.Request, tok store.Tok
 	writeJSON(w, http.StatusOK, map[string]string{"value": string(v)})
 }
 
-// envKey resolves a set env key of a project in tok's scope.
-func (s *Server) envKey(w http.ResponseWriter, r *http.Request, tok store.Token) (store.Project, string, string, bool) {
-	p, ok := s.project(w, r, tok)
+// envKey resolves a set env key of a service in tok's scope.
+func (s *Server) envKey(w http.ResponseWriter, r *http.Request, tok store.Token) (p store.Project, svc store.Service, key, environment string, ok bool) {
+	p, svc, ok = s.service(w, r, tok)
 	if !ok {
-		return p, "", "", false
+		return p, svc, "", "", false
 	}
-	environment, ok := environmentOf(w, r)
+	environment, ok = environmentOf(w, r)
 	if !ok {
-		return p, "", "", false
+		return p, svc, "", "", false
 	}
-	key := r.PathValue("key")
+	key = r.PathValue("key")
 	if err := validate.EnvKey(key); err != nil {
 		writeErr(w, http.StatusBadRequest, "key: "+err.Error())
-		return p, "", "", false
+		return p, svc, "", "", false
 	}
-	env, err := s.st.Env(p.ID, environment)
+	env, err := s.st.Env(svc.ID, environment)
 	if err != nil {
 		internal(w, "env", err)
-		return p, "", "", false
+		return p, svc, "", "", false
 	}
 	if _, set := env[key]; !set {
 		writeErr(w, http.StatusNotFound, "env key not found")
-		return p, "", "", false
+		return p, svc, "", "", false
 	}
-	return p, key, environment, true
+	return p, svc, key, environment, true
 }
 
 // ---- tokens ----

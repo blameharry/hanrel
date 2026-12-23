@@ -8,7 +8,8 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 
 - Projects from **https** git repos (no ssh). A repo with a `Dockerfile` at the root is built as is; Next.js, static sites and anything Railpack can plan build with zero config (see [Zero config builds](#zero-config-builds)). Git URLs are validated and pinned to public addresses.
 - Builds run in rootless BuildKit containers scoped per team (production), per project (branch previews) and per fork pull request (throwaway), so builds never share a cache across those lines (see [Build containers](#build-containers)).
-- Every app container runs rootless, with all capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits of 1 CPU, 1 GiB memory and 512 PIDs, published on loopback only.
+- Every app container runs rootless, with all capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others, published on loopback only.
+- Several web services per project, each with its own host, deploys, env, command and limits (see [Services](#services)).
 - Zero downtime deploys: the new container must pass a health check before traffic moves; the old one is drained for 2 seconds, then stopped.
 - Rollback to any of the newest 10 images, without rebuilding.
 - GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
@@ -88,6 +89,7 @@ hanrel env list myapp                          # keys only
 hanrel env rm myapp DATABASE_URL [--preview]
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
+hanrel service create myapp api --port 4000 -- node api.js   # a second web service, at myapp-api.<base-domain>
 hanrel logs DEPLOY_ID [--build] [-f]
 hanrel rollback DEPLOY_ID
 hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30] [--name ci]
@@ -101,9 +103,38 @@ printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard 
 
 `env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
 
-`deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on the project's port, which is also passed in as `PORT`.
+`deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on its service's port, which is also passed in as `PORT`.
 
-Deploys are immutable: each one keeps a sealed snapshot of the env at deploy time. Env changes apply to the next deploy only, and a rollback restores the old image together with its env.
+Deploys are immutable: each one keeps a sealed snapshot of the env, and the service settings, at deploy time. Env and settings changes apply to the next deploy only, and a rollback restores the old image together with both.
+
+## Services
+
+A project runs one or more services. It is created with one, the **primary** service `web`, served at `<project>.<base-domain>`; `hanrel deploy NAME` and `hanrel env set NAME KEY` without `--service` act on it. Only the type `web` exists so far.
+
+```sh
+hanrel service list myapp
+hanrel service create myapp api --port 4000 --health-path /healthz -- node api.js
+hanrel service set myapp api --memory-mb 512 --cpu-millis 500
+hanrel deploy myapp --service api
+printf '%s' "$KEY" | hanrel env set myapp API_KEY --service api
+hanrel service delete myapp api
+```
+
+| Setting (flag, JSON) | Meaning | Default |
+|---|---|---|
+| `--port`, `port` | where the container listens, also passed as `PORT` | 3000 |
+| `--health-path`, `healthPath` | must answer under 400 before a deploy goes live | any answer under 500 on `/` |
+| `-- CMD ARG...`, `command` | replaces the image's entrypoint and command. A list of arguments, never a shell string | the image's own |
+| `--cpu-millis`, `cpuMillis` | CPU limit, 1000 is one CPU (50 to 256000) | 1000 |
+| `--memory-mb`, `memoryMB` | memory limit, no extra swap (16 to 1048576) | 1024 |
+| `--pids`, `pids` | process limit (8 to 32768) | 512 |
+
+- Another web service is served at `<project>-<service>.<base-domain>`. Project names and service hosts are one namespace: a host that is already taken is refused with 409. The combined label is at most 48 characters and follows the project name rules.
+- Env belongs to one service. A service never sees another's.
+- A push to the production branch deploys every service of the project. Previews run the primary service only for now.
+- `service set` changes only what it names, and applies at the next deploy. `service delete` stops the service and removes its route, env and images; its deploys stay listed. The name and host stay taken until its last deploy has ended. The primary service cannot be deleted.
+- API: `GET` and `POST /api/projects/{name}/services`, `GET`, `PATCH` and `DELETE /api/projects/{name}/services/{service}`, and under the latter `deploys` (`GET`, `POST`) and `env/{key}` (`PUT`), with the same actions as the project's own routes. Changes are audited as `services:create`, `services:update` and `services:delete`.
+- Upgrading: each existing project becomes one primary service with the same port, host, env and deploys the first time the new version starts. Running containers are not restarted. The database cannot be opened by an older hanrel afterwards, so back it up first.
 
 ## Private network egress
 
@@ -125,9 +156,9 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | Action | Allows |
 |---|---|
 | `projects:create` | create projects (team wide tokens only) |
-| `projects:read` | list projects |
-| `projects:update` | change project settings (private egress, GitHub link) |
-| `deploys:create` | deploy a project |
+| `projects:read` | list projects and their services |
+| `projects:update` | change project settings (private egress, GitHub link), and create, change and delete services. With `deploys:create` it can run any command in a service (`command`), so the two together can read its env values |
+| `deploys:create` | deploy a project's services |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
 | `env:write` | set env values (values are write only) |
@@ -142,7 +173,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
-- Project creation and updates, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
+- Project and service creation, changes and deletion, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
 
 ## Connect GitHub
 

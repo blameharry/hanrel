@@ -38,7 +38,8 @@ type Project struct {
 	Name    string `json:"name"`
 	RepoURL string `json:"repoUrl"`
 	Branch  string `json:"branch"`
-	Port    int    `json:"port"`
+	// Port is the primary service's port: set by CreateProject, then only read.
+	Port int `json:"port"`
 	// PrivateEgress lets the project's runtime containers (never its builds)
 	// reach private network ranges; see egress.NS.SyncOptIn.
 	PrivateEgress bool `json:"privateEgress"`
@@ -70,6 +71,10 @@ type Deploy struct {
 	CreatedAt time.Time         `json:"createdAt"`
 	// PreviewID is the preview the deploy belongs to; "" is production.
 	PreviewID string `json:"previewId"`
+	// ServiceID is the service it deploys, and Config how that service ran
+	// when the deploy was made. Both are set by CreateDeploy only.
+	ServiceID string        `json:"serviceId"`
+	Config    ServiceConfig `json:"config"`
 }
 
 // Token.ProjectID "" means the token covers the whole team.
@@ -147,6 +152,8 @@ func migrate(db *sql.DB) error {
 		{"projects", "installation_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "fork_preview_env", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
+		{"deploys", "service_id", "TEXT NOT NULL DEFAULT ''"},
+		{"deploys", "config", "TEXT NOT NULL DEFAULT '{}'"},
 		{"tokens", "name", "TEXT NOT NULL DEFAULT ''"},
 		{"tokens", "created_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "totp_secret", "BLOB"},
@@ -170,9 +177,13 @@ func migrate(db *sql.DB) error {
 	if err := migrateTokens(db); err != nil {
 		return err
 	}
+	if err := migrateServices(db); err != nil {
+		return err
+	}
 	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0;
 CREATE UNIQUE INDEX IF NOT EXISTS users_github ON users(github_id) WHERE github_id != 0;
-CREATE INDEX IF NOT EXISTS deploys_preview ON deploys(preview_id, created_at);`)
+CREATE INDEX IF NOT EXISTS deploys_preview ON deploys(preview_id, created_at);
+CREATE INDEX IF NOT EXISTS deploys_service ON deploys(service_id, preview_id, created_at);`)
 	return err
 }
 
@@ -186,7 +197,7 @@ func hasColumn(db *sql.DB, table, column string) (bool, error) {
 // the environment column, every existing key in production. SQLite cannot
 // change a primary key in place.
 func migrateEnv(db *sql.DB) error {
-	if ok, err := hasColumn(db, "env", "environment"); err != nil || ok {
+	if ok, err := hasColumn(db, "env", "environment"); err != nil || ok { // also every env table keyed by service
 		return err
 	}
 	tx, err := db.Begin()
@@ -244,7 +255,9 @@ func (s *Store) CreateTeam(name string) (string, error) {
 	return id, err
 }
 
-// CreateProject validates the name, which is globally unique because it is the subdomain.
+// CreateProject validates the name, which is globally unique because it is the
+// subdomain, and creates the project with its primary service (p.Port, 3000
+// if 0). A name another service's host uses is ErrHostTaken.
 func (s *Store) CreateProject(p Project) (Project, error) {
 	if err := validate.ProjectName(p.Name); err != nil {
 		return Project{}, err
@@ -255,22 +268,25 @@ func (s *Store) CreateProject(p Project) (Project, error) {
 	if err := validate.Ref(p.Branch); err != nil {
 		return Project{}, err
 	}
-	if p.Port == 0 {
-		p.Port = 3000
-	}
-	if p.Port < 1 || p.Port > 65535 {
-		return Project{}, fmt.Errorf("%w: port", validate.ErrInvalid)
-	}
 	p.ID, p.CreatedAt = newID("p_"), time.Now()
-	_, err := s.db.Exec(`INSERT INTO projects (id, team_id, name, repo_url, branch, port, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.TeamID, p.Name, p.RepoURL, p.Branch, p.Port, p.CreatedAt.UnixNano())
+	tx, err := s.db.Begin()
 	if err != nil {
+		return Project{}, err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if _, err := tx.Exec(`INSERT INTO projects (id, team_id, name, repo_url, branch, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		p.ID, p.TeamID, p.Name, p.RepoURL, p.Branch, p.CreatedAt.UnixNano()); err != nil {
 		return Project{}, fmt.Errorf("create project: %w", err)
 	}
-	return p, nil
+	svc, err := insertService(tx, Service{ProjectID: p.ID, Name: PrimaryName, Type: TypeWeb, Host: p.Name, Primary: true, Config: ServiceConfig{Port: p.Port}})
+	if err != nil {
+		return Project{}, err
+	}
+	p.Port = svc.Config.Port
+	return p, tx.Commit()
 }
 
-const projectCols = `id, team_id, name, repo_url, branch, port, private_egress, github_repo_id, github_repo, installation_id, fork_preview_env, created_at`
+const projectCols = `id, team_id, name, repo_url, branch, COALESCE((SELECT json_extract(config, '$.port') FROM services WHERE project_id = projects.id AND is_primary = 1), 0), private_egress, github_repo_id, github_repo, installation_id, fork_preview_env, created_at`
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
@@ -351,7 +367,21 @@ func (s *Store) projects(query string, args ...any) ([]Project, error) {
 	return out, rows.Err()
 }
 
+// CreateDeploy records a deploy. Without a ServiceID it is one of the
+// project's primary service, with that service's current config.
 func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
+	if d.ServiceID == "" {
+		svc, err := s.PrimaryService(d.ProjectID)
+		if err != nil {
+			return Deploy{}, fmt.Errorf("primary service: %w", err)
+		}
+		d.ServiceID, d.Config = svc.ID, svc.Config
+	}
+	d.Config = d.Config.withDefaults()
+	cfg, err := json.Marshal(d.Config)
+	if err != nil {
+		return Deploy{}, err
+	}
 	if d.Status == "" {
 		d.Status = "building"
 	}
@@ -363,8 +393,8 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 		return Deploy{}, err
 	}
 	d.ID, d.CreatedAt = newID("d_"), time.Now()
-	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano(), d.PreviewID)
+	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano(), d.PreviewID, d.ServiceID, string(cfg))
 	if err != nil {
 		return Deploy{}, fmt.Errorf("create deploy: %w", err)
 	}
@@ -397,19 +427,23 @@ func (s *Store) UpdateDeploy(d Deploy) error {
 		d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id`
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
 	var at int64
-	var env string
-	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID); err != nil {
+	var env, cfg string
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg); err != nil {
 		return d, err
 	}
 	d.CreatedAt = time.Unix(0, at)
 	if err := json.Unmarshal([]byte(env), &d.Env); err != nil {
 		return d, fmt.Errorf("deploy env snapshot: %w", err)
 	}
+	if err := json.Unmarshal([]byte(cfg), &d.Config); err != nil {
+		return d, fmt.Errorf("deploy config: %w", err)
+	}
+	d.Config = d.Config.withDefaults()
 	return d, nil
 }
 
@@ -435,19 +469,14 @@ func (s *Store) GetDeploy(id string) (Deploy, error) {
 	return d, notFound(err)
 }
 
-// ListDeploys returns up to limit deploys, newest first.
-func (s *Store) ListDeploys(projectID string, limit int) ([]Deploy, error) {
-	return s.deploys(`WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`, projectID, limit)
+// ListDeploys returns up to limit deploys of a project, or of one of its
+// services when serviceID is not empty, newest first.
+func (s *Store) ListDeploys(projectID, serviceID string, limit int) ([]Deploy, error) {
+	return s.deploys(`WHERE project_id = ? AND (? = '' OR service_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?`, projectID, serviceID, serviceID, limit)
 }
 
-// LiveDeploy returns the newest live production deploy of a project.
-func (s *Store) LiveDeploy(projectID string) (Deploy, error) {
-	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE project_id = ? AND preview_id = '' AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`, projectID))
-	return d, notFound(err)
-}
-
-// ListSlotDeploys returns every deploy of one preview of a project, or of its
-// production when previewID is "", newest first.
+// ListSlotDeploys returns every deploy, of every service, of one preview of a
+// project, or of its production when previewID is "", newest first.
 func (s *Store) ListSlotDeploys(projectID, previewID string) ([]Deploy, error) {
 	return s.deploys(`WHERE project_id = ? AND preview_id = ? ORDER BY created_at DESC, rowid DESC`, projectID, previewID)
 }
@@ -517,25 +546,25 @@ func checkEnvironment(environment string) error {
 	return nil
 }
 
-// SetEnv stores a sealed value under a validated key in one environment,
+// SetEnv stores a sealed value under a validated key in one environment of a service,
 // replacing any previous value there.
-func (s *Store) SetEnv(projectID, environment, key string, sealed []byte) error {
+func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error {
 	if err := checkEnvironment(environment); err != nil {
 		return err
 	}
 	if err := validate.EnvKey(key); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`INSERT INTO env (project_id, environment, key, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (project_id, environment, key) DO UPDATE SET sealed = excluded.sealed`, projectID, environment, key, sealed)
+	_, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed`, serviceID, environment, key, sealed)
 	return err
 }
 
-// Env returns the sealed values of one environment of a project by key.
-func (s *Store) Env(projectID, environment string) (map[string][]byte, error) {
+// Env returns the sealed values of one environment of a service by key.
+func (s *Store) Env(serviceID, environment string) (map[string][]byte, error) {
 	if err := checkEnvironment(environment); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT key, sealed FROM env WHERE project_id = ? AND environment = ?`, projectID, environment)
+	rows, err := s.db.Query(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ?`, serviceID, environment)
 	if err != nil {
 		return nil, err
 	}
