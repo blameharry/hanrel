@@ -319,6 +319,7 @@ func TestWakingPreviewGivesWay(t *testing.T) {
 	pv, branch := e.preview(t, "a")
 	e.asleepForLong()
 	hanging := e.hang(func(name string) bool { return name == containerName(pv) })
+	e.d.ReclaimWait = time.Second
 	e.memory(8)
 	answer := make(chan int, 1)
 	go func() { code, _ := fetch(e.d.Router, branch); answer <- code }()
@@ -327,7 +328,7 @@ func TestWakingPreviewGivesWay(t *testing.T) {
 	// reclaim has to wait for this one.
 	idle := e.d.StopIdle
 	e.d.StopIdle = func(ctx context.Context) bool {
-		time.Sleep(reclaimWait)
+		time.Sleep(e.d.ReclaimWait)
 		e.d.StopIdle = idle
 		return false
 	}
@@ -389,32 +390,26 @@ func TestReclaimPassesOverLockedPreviews(t *testing.T) {
 	defer g.mu.Unlock()
 	e.calls()
 
-	e.memory(8) // and two previews: production fits once one is gone
-	start := time.Now()
+	e.d.ReclaimWait = time.Hour // longer than a request is held: it must not wait at all
+	e.memory(8)                 // and two previews: production fits once one is gone
 	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
 		t.Fatalf("production answers %q", got)
-	}
-	if took := time.Since(start); took > reclaimWait/2 {
-		t.Fatalf("waited %v for a preview it did not need", took)
 	}
 	e.want(t, "the free one goes", "halt "+free.ID+", start "+prod.ID)
 
 	// Now only the locked one could give memory. Two wakes at once: each gives
 	// up after a few seconds, and nobody waits for the lock.
 	e.asleepProduction(t)
+	e.d.ReclaimWait = 100 * time.Millisecond
 	e.memory(9)
-	start = time.Now()
 	codes := make(chan int, 2)
 	for _, h := range []string{e.host, other.host} {
 		go func() { code, _ := fetch(e.d.Router, h); codes <- code }()
 	}
 	for range 2 {
 		if code := <-codes; code != http.StatusServiceUnavailable {
-			t.Fatalf("answered %d", code)
+			t.Fatalf("answered %d, want 503; 504 is a wake that waited for the lock", code)
 		}
-	}
-	if took := time.Since(start); took > 3*reclaimWait {
-		t.Fatalf("two production wakes took %v", took)
 	}
 	if got := e.calls(); strings.Contains(got, locked.ID) || strings.Contains(got, otherProd.ID) {
 		t.Fatalf("touched %q", got)

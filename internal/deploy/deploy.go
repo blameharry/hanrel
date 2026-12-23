@@ -96,6 +96,10 @@ type Deployer struct {
 	// it synchronously without waiting.
 	DrainDelay   time.Duration
 	BuildTimeout time.Duration // 0 means 30 minutes
+	// ReclaimWait is how long production, making room, waits in all for
+	// previews that are busy changing before it goes on without them. 0 means
+	// 3 seconds.
+	ReclaimWait time.Duration
 	// Egress checks the egress policy before every build and every
 	// container start (deploys, rollbacks, Restore); an error refuses them.
 	// nil skips it: dev Macs and --allow-rootful CI.
