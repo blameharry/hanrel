@@ -54,9 +54,9 @@ func (d *Deployer) stopReplaced(ctx context.Context, s slot, prev store.Deploy) 
 	defer g.mu.Unlock()
 	if ms, err := d.members(k); err == nil && len(ms) == 1 { // else torn down or pruned meanwhile
 		d.keepURL(s, prev, true)
+		d.finishRequests(ctx, prev.Addr) // its URL took new ones during the drain
 	}
 	g.asleep, g.halted = true, true
-	d.finishRequests(ctx, prev.Addr)
 	if err := d.Runner.Stop(ctx, prev.ContainerID); err != nil {
 		slog.Warn("stop superseded container", "deploy", prev.ID, "err", err)
 		return
