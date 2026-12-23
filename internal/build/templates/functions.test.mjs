@@ -198,7 +198,7 @@ test("static files", async () => {
 test("the repo root is never published", () => {
   const source = { "api/x.js": echo("x"), "lib/db.js": "secret" };
   for (const [files, opts, want] of [
-    [{ ...source, "index.html": "home" }, {}, /move the site's files to public/],
+    [{ ...source, "index.html": "home" }, {}, /Move index.html and its assets to public\/; api\/ stays where it is/],
     [{ ...source, "index.html": "home", "_site/index.html": "built" }, { built: true }, /made no out, dist or build/],
     [source, { built: true }, /made no out, dist or build/],
   ]) {

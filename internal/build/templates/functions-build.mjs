@@ -107,7 +107,7 @@ if (!site && built) {
   fail("the build script made no out, dist or build directory, and there is no public directory. hanrel serves nothing else next to api/: write the site to one of them, or remove the build script if api/ is all there is");
 }
 if (!site && lstatSync(join(app, "index.html"), { throwIfNoEntry: false })) {
-  fail("index.html is in the repo root, next to the source of the functions. hanrel does not publish the root when there is an api/: move the site's files to public/");
+  fail("index.html is in the repo root, next to the source of the functions. hanrel does not publish the root when there is an api/. Move index.html and its assets to public/; api/ stays where it is");
 }
 mkdirSync(join(out, "public"), { recursive: true });
 if (site) {
