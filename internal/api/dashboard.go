@@ -66,13 +66,20 @@ func (s *Server) appURL(host string) string {
 	return "https://" + host
 }
 
-func (s *Server) viewDeploy(p store.Project, d store.Deploy) deployView {
-	v := deployView{Deploy: d, CanRollback: d.Status == "superseded" && d.Image != ""}
-	if d.PreviewID == "" {
-		v.URL = s.appURL(deploy.Host(p, s.d.BaseDomain))
-	} else if l, err := deploy.DeployLabel(p.Name, d.ID); err == nil {
-		v.URL = s.appURL(deploy.PreviewHost(l, s.d.PreviewDomainName()))
+// viewDeploy shows d, a deploy of p. svc is its service, or nil once that is
+// deleted: then it has no address and nothing to roll back to.
+func (s *Server) viewDeploy(p store.Project, svc *store.Service, d store.Deploy) deployView {
+	v := deployView{Deploy: d}
+	switch {
+	case svc == nil:
+	case d.PreviewID != "":
+		if l, err := deploy.DeployLabel(p.Name, d.ID); err == nil {
+			v.URL = s.appURL(deploy.PreviewHost(l, s.d.PreviewDomainName()))
+		}
+	case svc.Host != "":
+		v.URL = s.appURL(svc.Host + "." + s.d.BaseDomain)
 	}
+	v.CanRollback = svc != nil && d.Status == "superseded" && d.Image != ""
 	return v
 }
 
@@ -88,8 +95,8 @@ func lacks(w http.ResponseWriter, tok store.Token, actions ...string) bool {
 	return false
 }
 
-// overview lists the projects in tok's scope with what each serves now and
-// its newest production deploy. It shows both, so it needs both actions.
+// overview lists the projects in tok's scope and their services, each with
+// what serves now and its newest production deploy. It shows both, so it needs both actions.
 func (s *Server) overview(w http.ResponseWriter, _ *http.Request, tok store.Token) {
 	if lacks(w, tok, "projects:read") {
 		return
@@ -99,29 +106,52 @@ func (s *Server) overview(w http.ResponseWriter, _ *http.Request, tok store.Toke
 		internal(w, "overview", err)
 		return
 	}
-	type entry struct {
-		store.Project
-		URL    string      `json:"url"`
+	type serviceView struct {
+		store.Service
+		URL    string      `json:"url"` // "" when it has no public host
 		Live   *deployView `json:"live"`
 		Latest *deployView `json:"latest"`
+	}
+	type entry struct {
+		store.Project
+		// The primary service's.
+		URL      string        `json:"url"`
+		Live     *deployView   `json:"live"`
+		Latest   *deployView   `json:"latest"`
+		Services []serviceView `json:"services"`
 	}
 	out := []entry{}
 	for _, p := range ps {
 		if tok.ProjectID != "" && p.ID != tok.ProjectID {
 			continue
 		}
-		e := entry{Project: p, URL: s.appURL(deploy.Host(p, s.d.BaseDomain))}
-		for slot, get := range map[**deployView]func(string) (store.Deploy, error){&e.Live: s.st.LiveDeploy, &e.Latest: s.st.LatestDeploy} {
-			d, err := get(p.ID)
-			if errors.Is(err, store.ErrNotFound) {
-				continue
+		svcs, err := s.st.ListServices(p.ID)
+		if err != nil {
+			internal(w, "overview", err)
+			return
+		}
+		e := entry{Project: p, Services: []serviceView{}}
+		for _, svc := range svcs {
+			v := serviceView{Service: svc}
+			if svc.Host != "" {
+				v.URL = s.appURL(svc.Host + "." + s.d.BaseDomain)
 			}
-			if err != nil {
-				internal(w, "overview", err)
-				return
+			for slot, get := range map[**deployView]func(string) (store.Deploy, error){&v.Live: s.st.LiveDeploy, &v.Latest: s.st.LatestDeploy} {
+				d, err := get(svc.ID)
+				if errors.Is(err, store.ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					internal(w, "overview", err)
+					return
+				}
+				dv := s.viewDeploy(p, &svc, d)
+				*slot = &dv
 			}
-			v := s.viewDeploy(p, d)
-			*slot = &v
+			if svc.Primary {
+				e.URL, e.Live, e.Latest = v.URL, v.Live, v.Latest
+			}
+			e.Services = append(e.Services, v)
 		}
 		out = append(out, e)
 	}
@@ -251,7 +281,7 @@ func (s *Server) importRepo(w http.ResponseWriter, r *http.Request, tok store.To
 	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "repo: already linked to another project")
 		return
-	case err != nil && strings.Contains(err.Error(), "UNIQUE"):
+	case errors.Is(err, store.ErrHostTaken) || (err != nil && strings.Contains(err.Error(), "UNIQUE")):
 		writeErr(w, http.StatusConflict, "name: already taken")
 		return
 	case err != nil:

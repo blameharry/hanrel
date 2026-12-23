@@ -135,6 +135,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.authRoutes()
 	s.teamRoutes()
 	s.dashboardRoutes()
+	s.serviceRoutes()
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })
