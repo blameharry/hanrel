@@ -145,7 +145,7 @@ func TestPreviewDeployRoutes(t *testing.T) {
 
 	// A fork deploy builds in its own throwaway scope, on the PR host.
 	f := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat", PR: 3, Fork: true}, SHA: sha("c"), FetchRef: "refs/pull/3/head"})
-	if req := e.b.Requests()[3]; req.Scope != (build.Scope{Kind: build.ScopeFork, ID: f.ID}) {
+	if req := e.b.Requests()[3]; req.Scope != (build.Scope{Kind: build.ScopeFork, ID: f.PreviewID + "_" + sha("c")[:12]}) {
 		t.Fatalf("fork scope = %+v", req.Scope)
 	}
 	if got := served(t, e.d.Router, PreviewHost(must(PRLabel("app", 3)), "example.test")); got != containerName(f) {

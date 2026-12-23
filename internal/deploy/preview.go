@@ -76,14 +76,17 @@ func (s slot) disk() string {
 }
 
 // scope is the builder of dep: the team's for production, the project's
-// preview builder for previews, a throwaway one per fork deploy. Never the
+// preview builder for previews, a throwaway one per push of a fork. Never the
 // team's for a preview.
 func (s slot) scope(dep store.Deploy) build.Scope {
 	switch {
 	case s.pv.ID == "":
 		return build.Scope{Kind: build.ScopeTeam, ID: s.p.TeamID}
 	case s.pv.Fork:
-		return build.Scope{Kind: build.ScopeFork, ID: dep.ID}
+		// One builder per push: its services build the same approved commit, so
+		// they share nothing they could not see anyway, and ten services do not
+		// take ten builders' CPU and memory.
+		return build.Scope{Kind: build.ScopeFork, ID: s.pv.ID + "_" + dep.Commit[:12]}
 	}
 	return build.Scope{Kind: build.ScopePreview, ID: s.p.ID}
 }
