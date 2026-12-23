@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blameharry/hanrel/internal/domains"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -141,6 +142,43 @@ func TestReleaseDomain(t *testing.T) {
 	}
 }
 
+// Whoever lost their access while hanrel waited for DNS verifies nothing: a
+// removed member, a signed out session and a revoked token alike.
+func TestVerifyDomainChecksCallerAfterLookup(t *testing.T) {
+	for name, lose := range map[string]func(fixture, *testing.T){
+		"removed member": func(f fixture, t *testing.T) { f.sql(t, `DELETE FROM memberships WHERE user_id = 'u_m@example.test'`) },
+		"signed out":     func(f fixture, t *testing.T) { f.sql(t, `DELETE FROM sessions WHERE user_id = 'u_m@example.test'`) },
+		"revoked token":  func(f fixture, t *testing.T) { f.sql(t, `UPDATE tokens SET revoked_at = 1 WHERE id = ?`, f.tokAID) },
+		"nothing":        nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.setupOwner(t)
+			b := f.user(t, "m@example.test", store.DefaultTeam, store.RoleMember)
+			d, err := f.s.Domains.Add(f.a, "www.shop.org", store.ChallengeHTTP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, value := domains.Record(d)
+			f.s.Domains.LookupTXT = func(context.Context, string) ([]string, error) {
+				if lose != nil {
+					lose(f, t)
+				}
+				return []string{value}, nil
+			}
+			var code int
+			if name == "revoked token" {
+				code = f.req(t, "POST", domainsPath+"/www.shop.org/verify", f.tokA, "").Code
+			} else {
+				code = b.do(t, "POST", domainsPath+"/www.shop.org/verify", "").Code
+			}
+			if want := lose == nil; (code == 200) != want || (!want && code != 403) || f.d.Router.Has("www.shop.org") != want {
+				t.Fatalf("%d, routed %t", code, f.d.Router.Has("www.shop.org"))
+			}
+		})
+	}
+}
+
 func TestNetworkAPI(t *testing.T) {
 	f := setup(t)
 	f.s.Network = Network{Mode: "internal", BaseDomain: "example.test", GitHub: "poll"}
@@ -170,5 +208,46 @@ func TestNetworkAPI(t *testing.T) {
 		if w := f.req(t, "GET", "/api/network", tok, ""); strings.Contains(w.Body.String(), "v1.2.3") {
 			t.Errorf("a token or nobody sees the version: %s", w.Body)
 		}
+	}
+}
+
+func TestDomainStatusAPI(t *testing.T) {
+	f := setup(t)
+	f.setupOwner(t)
+	member := f.user(t, "m@example.test", store.DefaultTeam, store.RoleMember)
+	other := f.user(t, "b@example.test", f.teamB, store.RoleOwner)
+	d, err := f.s.Domains.Add(f.a, "www.shop.org", store.ChallengeHTTP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = domainsPath + "/www.shop.org/status"
+	if w := member.want(t, 200, "GET", path, ""); !strings.Contains(w.Body.String(), `"record":"missing"`) {
+		t.Fatalf("pending: %s", w.Body)
+	}
+	if err := f.st.VerifyDomain(f.a.ID, d.Host); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "GET", path, f.tokScop, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"address":"here","addresses":["203.0.113.7"],"certificate":"off"`) {
+		t.Fatalf("verified: %d %s", w.Code, w.Body)
+	}
+	other.want(t, 404, "GET", path, "")
+	none, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"deploys:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, ProjectID: f.a2.ID, Actions: AllActions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		tok  string
+		want int
+	}{"another team": {f.tokB, 404}, "another project": {elsewhere, 404}, "no action": {none, 403}, "nobody": {"", 401}} {
+		if w := f.req(t, "GET", path, tc.tok, ""); w.Code != tc.want {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	if w := f.req(t, "GET", "/api/projects/alpha2/domains/www.shop.org/status", f.tokA, ""); w.Code != 404 {
+		t.Errorf("through a project that does not hold it: %d", w.Code)
 	}
 }

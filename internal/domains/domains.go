@@ -31,6 +31,7 @@ type Router interface {
 type Certs interface {
 	ManageDNS(ctx context.Context, host string) error
 	Forget(host string)
+	Certificate(ctx context.Context, host string) (expires time.Time, failed string)
 }
 
 // Manager serializes changes, so the store, the router and the certificates
@@ -44,6 +45,8 @@ type Manager struct {
 	Internal                  bool  // HTTP-01 cannot work: every domain uses DNS-01
 	// LookupTXT is net.DefaultResolver.LookupTXT outside tests.
 	LookupTXT func(ctx context.Context, name string) ([]string, error)
+	// LookupHost is net.DefaultResolver.LookupHost outside tests.
+	LookupHost func(ctx context.Context, host string) ([]string, error)
 
 	mu sync.Mutex
 }
@@ -92,8 +95,10 @@ func (m *Manager) Add(p store.Project, host, challenge string) (store.Domain, er
 }
 
 // Verify looks for the claim's TXT record and, when it is there, routes the
-// host to p. Verifying a verified domain does nothing.
-func (m *Manager) Verify(ctx context.Context, p store.Project, host string) (store.Domain, error) {
+// host to p. Verifying a verified domain does nothing. The lookup can take
+// seconds, so still, which says whether the caller may do this, is asked
+// after it; its error ends the call with nothing changed.
+func (m *Manager) Verify(ctx context.Context, p store.Project, host string, still func() error) (store.Domain, error) {
 	d, err := m.Store.GetDomain(p.ID, host)
 	if err != nil || !d.VerifiedAt.IsZero() {
 		return d, err
@@ -104,7 +109,7 @@ func (m *Manager) Verify(ctx context.Context, p store.Project, host string) (sto
 	// The trailing dot keeps the resolver's search domains out: a match in
 	// the box's own search domain would prove nothing about host.
 	got, err := m.LookupTXT(lctx, name+".")
-	if de, ok := errors.AsType[*net.DNSError](err); err != nil && (!ok || !de.IsNotFound) {
+	if err != nil && !notFound(err) {
 		// The error names the box's resolver: for the log, not the caller.
 		slog.Warn("custom domain lookup", "name", name, "err", err)
 		return d, fmt.Errorf("%w: looking up TXT %s failed; try again later", ErrNotProven, name)
@@ -119,6 +124,9 @@ func (m *Manager) Verify(ctx context.Context, p store.Project, host string) (sto
 	if now, err := m.Store.GetDomain(p.ID, host); err != nil || now.Token != d.Token {
 		return d, errors.Join(ErrNotProven, err)
 	}
+	if err := still(); err != nil {
+		return d, err
+	}
 	if err := m.Store.VerifyDomain(p.ID, host); err != nil {
 		return d, err
 	}
@@ -127,6 +135,89 @@ func (m *Manager) Verify(ctx context.Context, p store.Project, host string) (sto
 	}
 	m.up(p, d)
 	return d, nil
+}
+
+// Status is what Check found out about a domain.
+type Status struct {
+	// Record is the TXT record of a pending domain: "found", "missing",
+	// "different" (there is one with another value) or "unknown" (the lookup
+	// failed). "" once verified: it is not looked at again.
+	Record string `json:"record,omitempty"`
+	// Address is where a verified domain points: "here", "elsewhere" (which
+	// can be a proxy in front of this box), "missing" or "unknown".
+	Address string `json:"address,omitempty"`
+	// Addresses are this box's own, for the A and AAAA records of a
+	// verified domain.
+	Addresses []string `json:"addresses"`
+	// Certificate is of a verified domain: "active", "waiting", "failed" or
+	// "off" (serve runs without TLS). Failure says why the newest attempt
+	// failed, also while an older certificate is still active.
+	Certificate string     `json:"certificate,omitempty"`
+	Failure     string     `json:"failure,omitempty"`
+	ExpiresAt   *time.Time `json:"expiresAt,omitempty"`
+}
+
+// Check looks at a domain's DNS records and certificate and changes nothing.
+// Where a host points is looked up, and told, only once its owner is proven:
+// the box's resolver may know names that others must not learn about.
+func (m *Manager) Check(ctx context.Context, p store.Project, host string) (Status, error) {
+	d, err := m.Store.GetDomain(p.ID, host)
+	if err != nil {
+		return Status{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	s := Status{Addresses: []string{}}
+	if d.VerifiedAt.IsZero() {
+		name, want := Record(d)
+		got, err := m.LookupTXT(ctx, name+".")
+		switch {
+		case slices.Contains(got, want):
+			s.Record = "found"
+		case err != nil && !notFound(err):
+			s.Record = "unknown"
+		case len(got) > 0:
+			s.Record = "different"
+		default:
+			s.Record = "missing"
+		}
+		return s, nil
+	}
+	own, err := m.LookupHost(ctx, deploy.Host(p, m.BaseDomain)+".")
+	if err == nil {
+		s.Addresses = own
+	}
+	got, err := m.LookupHost(ctx, d.Host+".")
+	switch {
+	case err != nil && !notFound(err), len(own) == 0:
+		s.Address = "unknown"
+	case len(got) == 0:
+		s.Address = "missing"
+	case slices.ContainsFunc(got, func(a string) bool { return slices.Contains(own, a) }):
+		s.Address = "here"
+	default:
+		s.Address = "elsewhere"
+	}
+	if m.Certs == nil {
+		s.Certificate = "off"
+		return s, nil
+	}
+	expires, failed := m.Certs.Certificate(ctx, d.Host)
+	s.Failure = failed
+	switch {
+	case !expires.IsZero():
+		s.Certificate, s.ExpiresAt = "active", &expires
+	case failed != "":
+		s.Certificate = "failed"
+	default:
+		s.Certificate = "waiting"
+	}
+	return s, nil
+}
+
+func notFound(err error) bool {
+	de, ok := errors.AsType[*net.DNSError](err)
+	return ok && de.IsNotFound
 }
 
 // Remove drops p's claim and stops serving the host.

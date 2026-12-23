@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/blameharry/hanrel/internal/cron"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
@@ -113,6 +115,8 @@ func (s *Server) overview(w http.ResponseWriter, _ *http.Request, tok store.Toke
 		URL    string      `json:"url"` // "" when it has no public host
 		Live   *deployView `json:"live"`
 		Latest *deployView `json:"latest"`
+		// NextRun is when a cron service runs next, by the schedule that is live.
+		NextRun *time.Time `json:"nextRun,omitempty"`
 	}
 	type entry struct {
 		store.Project
@@ -149,6 +153,13 @@ func (s *Server) overview(w http.ResponseWriter, _ *http.Request, tok store.Toke
 				}
 				dv := s.viewDeploy(p, &svc, d)
 				*slot = &dv
+			}
+			if svc.Type == store.TypeCron && v.Live != nil {
+				if sched, err := cron.Parse(v.Live.Config.Schedule); err == nil {
+					if at := sched.Next(time.Now()); !at.IsZero() {
+						v.NextRun = &at
+					}
+				}
 			}
 			if svc.Primary {
 				e.URL, e.Live, e.Latest = v.URL, v.Live, v.Latest

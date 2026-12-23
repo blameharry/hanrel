@@ -2,7 +2,7 @@ import { QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } fro
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AuditEntry, Box, Deploy, EnvKey, Invite, Me, Member, Network, Overview, Passkey, Preview, Repo, Token } from './types.ts'
+import type { AuditEntry, Box, Deploy, Domain, DomainStatus, EnvKey, Environment, Invite, Me, Member, Network, Overview, Passkey, Preview, Repo, Run, Service, Token } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -45,6 +45,19 @@ export const useDeploy = (id: string, name: string) => {
     refetchInterval: (q) => (q.state.data && running(q.state.data) ? 1_000 : false),
   })
 }
+export const useRuns = (name: string, service: string, env: Environment) => useQuery({
+  queryKey: key('runs', name, service, env), queryFn: get<Run[]>(`/projects/${enc(name)}/services/${enc(service)}/runs?environment=${env}`),
+  refetchInterval: (q) => (q.state.data?.some((r) => r.status === 'running') ? 1_500 : 15_000),
+})
+export const useRun = (id: string) => useQuery({
+  queryKey: key('run', id), queryFn: get<Run>(`/runs/${enc(id)}`), refetchInterval: (q) => (q.state.data?.status === 'running' ? 1_000 : false),
+})
+export const useDomains = (name: string) => useQuery({ queryKey: key('domains', name), queryFn: get<Domain[]>(`/projects/${enc(name)}/domains`) })
+/** Looks again while something is still to happen, more often while someone waits for it. */
+export const useDomainStatus = (name: string, host: string, enabled: boolean) => useQuery({
+  queryKey: key('domain', name, host), queryFn: get<DomainStatus>(`/projects/${enc(name)}/domains/${enc(host)}/status`), enabled,
+  refetchInterval: (q) => (q.state.data?.address === 'here' && ['active', 'off'].includes(q.state.data.certificate ?? '') ? 300_000 : 10_000),
+})
 export const usePreviews = (name: string) => useQuery({ queryKey: key('previews', name), queryFn: get<Preview[]>(`/projects/${enc(name)}/previews`), refetchInterval: 15_000 })
 export const useEnv = (name: string, service: string) => useQuery({ queryKey: key('env', name, service), queryFn: get<EnvKey[]>(`/projects/${enc(name)}/services/${enc(service)}/env`) })
 export const useRepos = (enabled: boolean) => useQuery({ queryKey: key('repos'), queryFn: get<Repo[]>('/github/repos'), enabled, refetchOnWindowFocus: 'always' })
@@ -70,6 +83,21 @@ export function useOnChange(state: string | undefined, ...refresh: string[]) {
   }, [qc, state, names])
 }
 
+/**
+ * Puts a service hanrel just returned into the loaded overview, or takes a
+ * deleted one out, so the next page never shows what was before the change.
+ */
+export function usePutService(project: string) {
+  const qc = useQueryClient()
+  const put = (change: (p: Overview) => Service[]) => qc.setQueryData<Overview[]>(key('overview'), (all) => all?.map((p) => (p.name === project ? { ...p, services: change(p) } : p)))
+  return {
+    put: (s: Service) => put((p) => (p.services.some((x) => x.id === s.id)
+      ? p.services.map((x) => (x.id === s.id ? { ...x, ...s } : x))
+      : [...p.services, { ...s, live: null, latest: null, url: s.host && p.url.replace(/^(https?:\/\/)[^.]+/, `$1${s.host}`) }])),
+    drop: (id: string) => put((p) => p.services.filter((x) => x.id !== id)),
+  }
+}
+
 /** Loads a project's deploys on hover or focus, before the click. */
 export function usePrefetchProject() {
   const qc = useQueryClient()
@@ -82,13 +110,16 @@ export function usePrefetchProject() {
 /**
  * A change: runs it, refreshes what it touched, and announces the result. A
  * cancelled re-auth is silent. Pass inline to show the error in a form instead.
+ * Calls while one is under way are ignored: isPending turns a button off only
+ * at the next render, and the second click of a double click comes before that.
  */
 export function useAction<A = void, R = unknown>(run: (arg: A) => Promise<R>, o: {
   done?: string | ((r: R, a: A) => string); refresh?: string[]; onDone?: (r: R, a: A) => void; inline?: boolean
 } = {}) {
   const qc = useQueryClient()
-  return useMutation<R, Error, A>({
-    mutationFn: run,
+  const busy = useRef(false)
+  const action = useMutation<R, Error, A>({
+    mutationFn: async (a) => { try { return await run(a) } finally { busy.current = false } },
     networkMode: 'always',
     // After a failure too: part of it may have happened.
     onSettled: () => {
@@ -100,7 +131,26 @@ export function useAction<A = void, R = unknown>(run: (arg: A) => Promise<R>, o:
     },
     onError: (e) => { if (!(e instanceof Cancelled) && !o.inline) toast(e.message, true) },
   })
+  const mutate = (a: A) => {
+    if (busy.current) return
+    busy.current = true
+    action.mutate(a)
+  }
+  return { ...action, mutate }
 }
 
 /** The message of a failed action, for a form. */
 export const problem = (e: Error | null) => (e && !(e instanceof Cancelled) ? e.message : '')
+
+/**
+ * The field a refused change is about, and why in plain words. hanrel names it
+ * as in "Config: invalid input: healthPath: must be ...". null for an error
+ * that is about no field of the form.
+ */
+export function fieldProblem(e: Error | null, fields: string[]): { field: string; text: string } | null {
+  const parts = problem(e).split(': ')
+  const at = parts.findIndex((p) => fields.some((f) => f.toLowerCase() === p.toLowerCase()))
+  if (at < 0 || at > 2 || at === parts.length - 1) return null
+  const text = parts.slice(at + 1).join(': ').replace(/^(invalid input|service name|mount path|repo path|path): /i, '').replace(/^(service name|mount path|repo path|path): /i, '')
+  return { field: fields.find((f) => f.toLowerCase() === parts[at]!.toLowerCase())!, text: text.charAt(0).toUpperCase() + text.slice(1) }
+}

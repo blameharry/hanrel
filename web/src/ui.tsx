@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type ButtonHT
 import { Link, useLocation } from 'wouter'
 import { ago, duration, running, spans, when } from './format.ts'
 import { useReachable } from './reach.ts'
-import type { Deploy, DeployStatus } from './types.ts'
+import type { Deploy, DeployStatus, RunStatus } from './types.ts'
 
 /** The h with eyes. look moves the pupils: it watches builds and looks away from errors. */
 export function Mark({ size = 28, look = 'ahead' }: { size?: number; look?: 'ahead' | 'down' | 'up' }) {
@@ -68,11 +68,11 @@ export function Dialog({ title, open, onClose, children }: { title: string; open
 }
 
 /** Asks before something that cannot be undone. */
-export function Confirm({ title, action, busy, onConfirm, onClose, children }: { title: string; action: string; busy?: boolean; onConfirm: () => void; onClose: () => void; children: ReactNode }) {
+export function Confirm({ title, action, kind = 'danger', busy, onConfirm, onClose, children }: { title: string; action: string; kind?: 'danger' | 'main'; busy?: boolean; onConfirm: () => void; onClose: () => void; children: ReactNode }) {
   return (
     <Dialog title={title} open onClose={onClose}>
       <div className="stack">{children}</div>
-      <div className="actions"><Button onClick={onClose}>Cancel</Button><Button kind="danger" busy={busy} onClick={onConfirm}>{action}</Button></div>
+      <div className="actions"><Button onClick={onClose}>Cancel</Button><Button kind={kind} busy={busy} onClick={onConfirm}>{action}</Button></div>
     </Dialog>
   )
 }
@@ -89,14 +89,14 @@ export function Menu({ label, name, children }: { label: ReactNode; name: string
   )
 }
 
-const words: Record<DeployStatus, string> = { building: 'Building', starting: 'Starting', live: 'Live', failed: 'Failed', superseded: 'Replaced' }
+const words: Record<DeployStatus | RunStatus, string> = { running: 'Running', succeeded: 'Succeeded', building: 'Building', starting: 'Starting', live: 'Live', failed: 'Failed', superseded: 'Replaced' }
 /**
  * Shape and word as well as color, so status never depends on color alone.
  * Without a connection it says what the status was, not what it is.
  */
-export function Status({ status }: { status: DeployStatus }) {
+export function Status({ status }: { status: DeployStatus | RunStatus }) {
   const { down } = useReachable()
-  if (down && status !== 'failed' && status !== 'superseded') return <span className="status stale"><i aria-hidden="true" />Was {words[status].toLowerCase()}</span>
+  if (down && status !== 'failed' && status !== 'superseded' && status !== 'succeeded') return <span className="status stale"><i aria-hidden="true" />Was {words[status].toLowerCase()}</span>
   return <span className={`status ${status}`}><i aria-hidden="true" />{words[status]}</span>
 }
 
