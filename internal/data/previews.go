@@ -655,8 +655,20 @@ func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) erro
 		}
 	}
 	if !needed {
-		if needed, err = m.holdsOthers(ctx, p.ServerID, on); err != nil {
+		// Unless the whole project is going, which nothing takes back: then a
+		// server that does not even start must not hold it up.
+		pv, err := m.Store.PreviewByID(p.PreviewID)
+		if err != nil {
 			return err
+		}
+		project, err := m.Store.ProjectByID(pv.ProjectID)
+		if err != nil {
+			return err
+		}
+		if project.DeleteStage != store.DeleteRemoving {
+			if needed, err = m.holdsOthers(ctx, p.ServerID, on); err != nil {
+				return err
+			}
 		}
 	}
 	if !needed {
