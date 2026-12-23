@@ -103,7 +103,7 @@ func TestStartBuilderHardening(t *testing.T) {
 	if hc.RestartPolicy.Name != "no" {
 		t.Errorf("restart policy %q", hc.RestartPolicy.Name)
 	}
-	for _, p := range []string{"/run/user/1000", "/home/user/.local/tmp", "/tmp"} {
+	for _, p := range []string{"/run/user/1000", "/home/user/.local/tmp", "/tmp", builderStateDir + "/runc-overlayfs/executor", builderStateDir + "/runc-fuse-overlayfs/executor", builderStateDir + "/runc-native/executor"} {
 		if _, ok := hc.Tmpfs[p]; !ok {
 			t.Errorf("no tmpfs on %s: %v", p, hc.Tmpfs)
 		}

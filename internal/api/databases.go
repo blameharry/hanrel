@@ -324,7 +324,7 @@ func (s *Server) updateDatabase(w http.ResponseWriter, r *http.Request, tok stor
 	if !ok {
 		return
 	}
-	if err := s.audit(r, tok, "databases:update", p.Name+"/"+db.Name+note); err != nil {
+	if err := s.audit(r, tok, "databases:update", p.Name+"/"+db.Name+changes(patch)+note); err != nil {
 		internal(w, "audit", err)
 		return
 	}

@@ -941,7 +941,7 @@ func TestApproveAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := es[0]; e.Action != "previews:approve" || e.Actor != "token:"+f.tokAID || e.Target != "alpha pr=6 sha="+a+" by=token:"+f.tokAID || e.IP != "192.0.2.1" {
+	if e := es[0]; e.Action != "previews:approve" || e.Actor != "token:"+f.tokAID || !strings.HasPrefix(e.Target, "alpha pr=6 sha="+a+" by=token:"+f.tokAID+" deploys=d_") || e.IP != "192.0.2.1" {
 		t.Fatalf("audit = %+v", e)
 	}
 	if !strings.HasSuffix(es[1].Target, "refused: pull request is closed") || !strings.Contains(es[2].Target, "pr=7 sha="+a) || !strings.Contains(es[3].Target, "sha="+b) || !strings.Contains(es[3].Target, "refused: not the head commit") {

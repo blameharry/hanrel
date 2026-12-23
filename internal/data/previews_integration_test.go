@@ -317,6 +317,11 @@ func TestPreviewCannotEscapeTheCap(t *testing.T) {
 		t.Fatal(out)
 	}
 	_, _ = cl.run(t, deploy.Network(f.p), image, "psql", "-XAtqw", prod.URL(), "-c", "SELECT 'secretrow' FROM nowhere")
+	_, _ = cl.run(t, deploy.Network(f.p), image, "psql", "-XAtqw", prod.URL(), "-c", "CREATE TABLE u (v text UNIQUE); INSERT INTO u VALUES ('secretrow')", "-c", "INSERT INTO u VALUES ('secretrow')", // DETAIL
+		"-c", "DO $$ BEGIN EXECUTE 'SELECT ''secretrow'' FROM nowhere'; END $$") // QUERY and CONTEXT
+	if out, _ := docker("logs", Container(db.ID)); !strings.Contains(out, "duplicate key value") {
+		t.Error("production's log has no errors at all")
+	}
 	t.Cleanup(func() { _, _ = docker("rm", "-f", cl[deploy.Network(f.p)]) })
 	for _, name := range []string{srv, Container(db.ID)} {
 		if out, err := docker("logs", name); err != nil || len(out) > 100_000 || strings.Contains(out, "secretrow") {
