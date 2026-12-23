@@ -2,7 +2,7 @@ package main
 
 import "fmt"
 
-// domainsCommand runs hanrel domains add, list, verify and remove.
+// domainsCommand runs hanrel domains add, list, verify, remove and release.
 func (c *client) domainsCommand(sub string, args []string) error {
 	fs := newFlagSet("domains " + sub)
 	challenge := ""
@@ -32,5 +32,8 @@ func (c *client) domainsCommand(sub string, args []string) error {
 	case sub == "remove" && len(pos) == 2:
 		return c.call("DELETE", base()+"/"+esc(pos[1]), nil, nil)
 	}
-	return fmt.Errorf("%w: hanrel domains add NAME HOST [--challenge http-01|dns-01] | list NAME | verify NAME HOST | remove NAME HOST", errUsage)
+	if sub == "release" && len(pos) == 1 {
+		return c.call("DELETE", "/api/domains/"+esc(pos[0]), nil, nil)
+	}
+	return fmt.Errorf("%w: hanrel domains add NAME HOST [--challenge http-01|dns-01] | list NAME | verify NAME HOST | remove NAME HOST | release HOST", errUsage)
 }

@@ -52,6 +52,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel domains list NAME
   hanrel domains verify NAME HOST
   hanrel domains remove NAME HOST
+  hanrel domains release HOST               (box owner: take HOST from the project holding it, so its new owner can verify it)
   hanrel dns set cloudflare                 (box owner: API token read from stdin; restart hanrel serve to apply)
 `
 

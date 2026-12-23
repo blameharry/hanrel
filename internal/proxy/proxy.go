@@ -239,10 +239,16 @@ func NewCerts(r *Router, c Config) (*Certs, error) {
 			return m.demand, nil
 		},
 	})
+	decide := decision(r, c)
 	storage := &certmagic.FileStorage{Path: certDir}
 	m.demand = certmagic.New(m.cache, certmagic.Config{
-		Storage:  storage,
-		OnDemand: &certmagic.OnDemandConfig{DecisionFunc: decision(r, c)},
+		Storage: storage,
+		OnDemand: &certmagic.OnDemandConfig{DecisionFunc: func(ctx context.Context, name string) error {
+			if m.isCustom(name) {
+				return errors.New("this custom domain uses DNS-01 only")
+			}
+			return decide(ctx, name)
+		}},
 	})
 	m.http = certmagic.NewACMEIssuer(m.demand, certmagic.ACMEIssuer{CA: ca, Email: c.Email, Agreed: true})
 	m.demand.Issuers = []certmagic.Issuer{m.http}
@@ -269,22 +275,24 @@ func (m *Certs) Manage(ctx context.Context) error {
 }
 
 // ManageDNS obtains (in the background) and maintains a certificate for
-// host by DNS-01. Without a DNS provider it fails.
+// host by DNS-01, and keeps it off the on demand path. Without a DNS provider
+// it fails, and the host then gets no certificate at all.
 func (m *Certs) ManageDNS(ctx context.Context, host string) error {
-	if m.wild == nil {
-		return errors.New("no DNS provider")
-	}
-	m.UnmanageDNS(host)
+	m.Forget(host)
 	ctx, cancel := context.WithCancel(ctx)
 	m.mu.Lock()
 	m.custom[normalize(host)] = cancel
 	m.mu.Unlock()
+	if m.wild == nil {
+		return errors.New("no DNS provider")
+	}
 	return m.wild.ManageAsync(ctx, []string{normalize(host)})
 }
 
-// UnmanageDNS stops obtaining, renewing and serving host's certificate. It
-// does nothing for a host ManageDNS does not hold.
-func (m *Certs) UnmanageDNS(host string) {
+// Forget stops obtaining, renewing and serving host's certificate, whichever
+// challenge it came from. An on demand host gets one again only if the
+// decision still allows it.
+func (m *Certs) Forget(host string) {
 	host = normalize(host)
 	m.mu.Lock()
 	cancel, ok := m.custom[host]
@@ -292,8 +300,8 @@ func (m *Certs) UnmanageDNS(host string) {
 	m.mu.Unlock()
 	if ok {
 		cancel()
-		m.cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: host}})
 	}
+	m.cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: host}})
 }
 
 func (m *Certs) isCustom(host string) bool {

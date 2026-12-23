@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -75,6 +76,21 @@ func TestDomainOneVerifiedHolder(t *testing.T) {
 	}
 	if err := s.VerifyDomain(b.ID, host); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("verify of another project's claim = %v", err)
+	}
+}
+
+func TestDomainLimit(t *testing.T) {
+	s, a, b := domainFixture(t)
+	for i := range maxDomains {
+		if _, err := s.AddDomain(a.ID, fmt.Sprintf("h%d.shop.org", i), ChallengeHTTP); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.AddDomain(a.ID, "more.shop.org", ChallengeHTTP); !errors.Is(err, ErrTooMany) {
+		t.Fatalf("over the limit = %v", err)
+	}
+	if _, err := s.AddDomain(b.ID, "more.shop.org", ChallengeHTTP); err != nil {
+		t.Fatalf("another project is limited too: %v", err)
 	}
 }
 

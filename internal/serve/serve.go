@@ -206,8 +206,8 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}
 	dom := &domains.Manager{Store: st, Router: router, BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, LookupTXT: net.DefaultResolver.LookupTXT}
-	if certs != nil && dns != nil {
-		dom.Certs = certs
+	if certs != nil {
+		dom.Certs, dom.DNS = certs, dns != nil
 	}
 	if err := dom.Load(); err != nil {
 		return fmt.Errorf("custom domains: %w", err)

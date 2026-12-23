@@ -89,3 +89,54 @@ func TestDomainLifecycleAPI(t *testing.T) {
 		}
 	}
 }
+
+// The box owner frees a host whose domain changed hands; the new owner then
+// verifies it. Nobody else can, and both teams see it in their audit log.
+func TestReleaseDomain(t *testing.T) {
+	f := setup(t)
+	bravo, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "bravo", RepoURL: "https://203.0.113.10/x/b.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host, path = "www.shop.org", "/api/domains/www.shop.org"
+	if w := f.req(t, "DELETE", path, f.tokA, ""); w.Code != 404 {
+		t.Fatalf("nobody holds it: %d", w.Code)
+	}
+	if _, err := f.st.AddDomain(bravo.ID, host, store.ChallengeHTTP); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.VerifyDomain(bravo.ID, host); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.Domains.Load(); err != nil {
+		t.Fatal(err)
+	}
+	f.d.Router.Set("bravo.example.test", "127.0.0.1:1")
+	noAdmin, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"projects:update"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		tok  string
+		code int
+	}{"holder's team": {f.tokB, 404}, "project scoped": {f.tokScop, 404}, "without settings:admin": {noAdmin, 403}} {
+		if w := f.req(t, "DELETE", path, c.tok, ""); w.Code != c.code || !f.d.Router.Has(host) {
+			t.Errorf("%s: %d", name, w.Code)
+		}
+	}
+	if w := f.req(t, "DELETE", path, f.tokA, ""); w.Code != 204 || f.d.Router.Has(host) {
+		t.Fatalf("release: %d %s", w.Code, w.Body)
+	}
+	for _, team := range []string{store.DefaultTeam, f.teamB} {
+		es, err := f.st.ListAudit(team, 1)
+		if err != nil || len(es) != 1 || es[0].Action != "domains:release" || es[0].Target != "bravo "+host {
+			t.Errorf("audit of %s = %+v, %v", team, es, err)
+		}
+	}
+	if _, err := f.st.AddDomain(f.a.ID, host, store.ChallengeHTTP); err != nil {
+		t.Fatalf("the new owner cannot claim it: %v", err)
+	}
+	if err := f.st.VerifyDomain(f.a.ID, host); err != nil {
+		t.Fatal(err)
+	}
+}

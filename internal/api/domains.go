@@ -47,9 +47,11 @@ func (s *Server) domainErr(w http.ResponseWriter, what string, err error) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "this project already has the domain")
+	case errors.Is(err, store.ErrTooMany):
+		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrHostTaken):
 		// Not whose: the caller may be in another team.
-		writeErr(w, http.StatusConflict, "the domain is in use by another project")
+		writeErr(w, http.StatusConflict, "the domain is in use by another project; if that project no longer owns it, the box owner can release it (hanrel domains release)")
 	case errors.Is(err, domains.ErrNotProven):
 		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 	default:
@@ -150,6 +152,29 @@ func (s *Server) removeDomain(w http.ResponseWriter, r *http.Request, tok store.
 	}
 	if err := s.Domains.Remove(p, host); err != nil {
 		s.domainErr(w, "remove domain", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// releaseDomain is the box owner's: it takes a verified host from whichever
+// project holds it. Both the owner's team and the holder's see it in their
+// audit log.
+func (s *Server) releaseDomain(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	if s.Domains == nil {
+		writeErr(w, http.StatusServiceUnavailable, "custom domains are not configured on this server")
+		return
+	}
+	host := domainHost(r.PathValue("host"))
+	err := s.Domains.Release(host, func(p store.Project) error {
+		target := p.Name + " " + host
+		if err := s.audit(r, tok, "domains:release", target); err != nil || p.TeamID == tok.TeamID {
+			return err
+		}
+		return s.st.Audit(store.AuditEntry{TeamID: p.TeamID, Actor: "box owner", Action: "domains:release", Target: target, IP: remoteIP(r)})
+	})
+	if err != nil {
+		s.domainErr(w, "release domain", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

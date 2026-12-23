@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"sync"
 	"time"
@@ -29,7 +30,7 @@ type Router interface {
 // Certs is satisfied by *proxy.Certs.
 type Certs interface {
 	ManageDNS(ctx context.Context, host string) error
-	UnmanageDNS(host string)
+	Forget(host string)
 }
 
 // Manager serializes changes, so the store, the router and the certificates
@@ -38,9 +39,8 @@ type Manager struct {
 	Store                     *store.Store
 	Router                    Router
 	BaseDomain, PreviewDomain string
-	// Certs obtains DNS-01 certificates; nil (no TLS, or no DNS provider)
-	// refuses that challenge.
-	Certs Certs
+	Certs                     Certs // nil without TLS
+	DNS                       bool  // there is a DNS provider: DNS-01 works
 	// LookupTXT is net.DefaultResolver.LookupTXT outside tests.
 	LookupTXT func(ctx context.Context, name string) ([]string, error)
 
@@ -75,7 +75,7 @@ func (m *Manager) Add(p store.Project, host, challenge string) (store.Domain, er
 	switch {
 	case challenge != store.ChallengeHTTP && challenge != store.ChallengeDNS:
 		return store.Domain{}, fmt.Errorf("%w: challenge: must be %s or %s", validate.ErrInvalid, store.ChallengeHTTP, store.ChallengeDNS)
-	case challenge == store.ChallengeDNS && m.Certs == nil:
+	case challenge == store.ChallengeDNS && (m.Certs == nil || !m.DNS):
 		return store.Domain{}, fmt.Errorf("%w: challenge: %s needs TLS and a DNS provider (hanrel dns set), and that provider's token must cover the domain's zone", validate.ErrInvalid, store.ChallengeDNS)
 	}
 	return m.Store.AddDomain(p.ID, host, challenge)
@@ -94,8 +94,10 @@ func (m *Manager) Verify(ctx context.Context, p store.Project, host string) (sto
 	// The trailing dot keeps the resolver's search domains out: a match in
 	// the box's own search domain would prove nothing about host.
 	got, err := m.LookupTXT(lctx, name+".")
-	if err != nil {
-		return d, fmt.Errorf("%w: looking up TXT %s: %v", ErrNotProven, name, err)
+	if de, ok := errors.AsType[*net.DNSError](err); err != nil && (!ok || !de.IsNotFound) {
+		// The error names the box's resolver: for the log, not the caller.
+		slog.Warn("custom domain lookup", "name", name, "err", err)
+		return d, fmt.Errorf("%w: looking up TXT %s failed; try again later", ErrNotProven, name)
 	}
 	if !slices.Contains(got, want) {
 		return d, fmt.Errorf("%w: TXT %s does not have the value %s", ErrNotProven, name, want)
@@ -128,14 +130,43 @@ func (m *Manager) Remove(p store.Project, host string) error {
 	if err := m.Store.DeleteDomain(p.ID, host); err != nil {
 		return err
 	}
-	if d.VerifiedAt.IsZero() {
-		return nil // the host may be another project's by now: leave its route alone
-	}
-	m.Router.DeleteAlias(host)
-	if m.Certs != nil {
-		m.Certs.UnmanageDNS(host)
+	if !d.VerifiedAt.IsZero() { // otherwise the host may be another project's by now
+		m.down(host)
 	}
 	return nil
+}
+
+// Release removes the verified claim on host, whichever project holds it, so
+// that its current owner can verify it. For the box owner: a domain can
+// change hands while its old project keeps the claim. audit runs once the
+// holder is known and before anything changes; its error stops the release.
+func (m *Manager) Release(host string, audit func(holder store.Project) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, err := m.Store.VerifiedDomain(host)
+	if err != nil {
+		return err
+	}
+	p, err := m.Store.ProjectByID(d.ProjectID)
+	if err != nil {
+		return err
+	}
+	if err := audit(p); err != nil {
+		return err
+	}
+	if err := m.Store.DeleteDomain(p.ID, host); err != nil {
+		return err
+	}
+	m.down(host)
+	return nil
+}
+
+// down stops routing host and drops its certificate.
+func (m *Manager) down(host string) {
+	m.Router.DeleteAlias(host)
+	if m.Certs != nil {
+		m.Certs.Forget(host)
+	}
 }
 
 // Load routes every verified domain, at startup.
@@ -168,11 +199,10 @@ func (m *Manager) up(p store.Project, d store.Domain) {
 		return // HTTP-01: issued on the first request
 	}
 	if m.Certs == nil {
-		slog.Warn("custom domain uses dns-01 but there is no DNS provider: no certificate", "host", d.Host)
-		return
+		return // no TLS
 	}
 	// Issuance outlives the request that verified the domain.
 	if err := m.Certs.ManageDNS(context.Background(), d.Host); err != nil {
-		slog.Warn("custom domain certificate", "host", d.Host, "err", err)
+		slog.Warn("no certificate for custom domain", "host", d.Host, "err", err)
 	}
 }

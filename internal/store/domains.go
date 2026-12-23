@@ -43,6 +43,13 @@ func scanDomain(row interface{ Scan(...any) error }) (Domain, error) {
 	return d, nil
 }
 
+// maxDomains caps a project's domains. Every name costs an order at the
+// box's one ACME account, whose limits all teams share.
+const maxDomains = 50
+
+// ErrTooMany means the project is at maxDomains.
+var ErrTooMany = fmt.Errorf("a project can have at most %d domains", maxDomains)
+
 // AddDomain records a pending claim with a fresh token. ErrExists: the
 // project already has this host. ErrHostTaken: another project holds it
 // verified. A pending claim elsewhere is no obstacle, so nobody can squat a
@@ -69,6 +76,13 @@ func (s *Store) AddDomain(projectID, host, challenge string) (Domain, error) {
 	case held > 0:
 		return Domain{}, ErrHostTaken
 	}
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM domains WHERE project_id = ?`, projectID).Scan(&n); err != nil {
+		return Domain{}, err
+	}
+	if n >= maxDomains {
+		return Domain{}, ErrTooMany
+	}
 	if _, err := tx.Exec(`INSERT INTO domains (`+domainCols+`) VALUES (?, ?, ?, ?, 0, ?)`, d.ProjectID, d.Host, d.Challenge, d.Token, d.CreatedAt.UnixNano()); err != nil {
 		return Domain{}, fmt.Errorf("add domain: %w", err)
 	}
@@ -78,6 +92,13 @@ func (s *Store) AddDomain(projectID, host, challenge string) (Domain, error) {
 // GetDomain finds host among projectID's domains only.
 func (s *Store) GetDomain(projectID, host string) (Domain, error) {
 	d, err := scanDomain(s.db.QueryRow(`SELECT `+domainCols+` FROM domains WHERE project_id = ? AND host = ?`, projectID, host))
+	return d, notFound(err)
+}
+
+// VerifiedDomain finds the one verified claim on host, in any project. It is
+// not team scoped: only the box owner's release uses it.
+func (s *Store) VerifiedDomain(host string) (Domain, error) {
+	d, err := scanDomain(s.db.QueryRow(`SELECT `+domainCols+` FROM domains WHERE host = ? AND verified_at != 0`, host))
 	return d, notFound(err)
 }
 

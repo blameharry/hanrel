@@ -3,8 +3,10 @@ package domains
 import (
 	"context"
 	"errors"
+	"net"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/blameharry/hanrel/internal/proxy"
@@ -19,7 +21,7 @@ func (f *fakeCerts) ManageDNS(_ context.Context, h string) error {
 	return nil
 }
 
-func (f *fakeCerts) UnmanageDNS(h string) {
+func (f *fakeCerts) Forget(h string) {
 	f.managed = slices.DeleteFunc(f.managed, func(x string) bool { return x == h })
 }
 
@@ -113,7 +115,7 @@ func TestReservedAndChallenge(t *testing.T) {
 func TestDNSChallengeAndLoad(t *testing.T) {
 	m, _, txt, a, _ := fixture(t)
 	certs := &fakeCerts{}
-	m.Certs = certs
+	m.Certs, m.DNS = certs, true
 	for _, h := range []string{"www.shop.org", "app.later.io"} {
 		d, err := m.Add(a, h, store.ChallengeDNS)
 		if err != nil {
@@ -132,7 +134,7 @@ func TestDNSChallengeAndLoad(t *testing.T) {
 	}
 	r2, c2 := proxy.NewRouter(), &fakeCerts{}
 	r2.Set("alpha.later.io", "127.0.0.1:1")
-	m2 := &Manager{Store: m.Store, Router: r2, Certs: c2, BaseDomain: "later.io"}
+	m2 := &Manager{Store: m.Store, Router: r2, Certs: c2, DNS: true, BaseDomain: "later.io"}
 	if err := m2.Load(); err != nil {
 		t.Fatal(err)
 	}
@@ -141,5 +143,19 @@ func TestDNSChallengeAndLoad(t *testing.T) {
 	}
 	if err := m2.Remove(a, "www.shop.org"); err != nil || len(c2.managed) != 0 {
 		t.Fatalf("remove: %v, managed %v", err, c2.managed)
+	}
+}
+
+// A lookup that breaks says so without naming the box's resolver.
+func TestVerifyHidesResolver(t *testing.T) {
+	m, _, _, a, _ := fixture(t)
+	if _, err := m.Add(a, "www.shop.org", store.ChallengeHTTP); err != nil {
+		t.Fatal(err)
+	}
+	m.LookupTXT = func(context.Context, string) ([]string, error) {
+		return nil, &net.DNSError{Err: "server misbehaving", Name: "_hanrel.www.shop.org", Server: "10.1.2.3:53"}
+	}
+	if _, err := m.Verify(context.Background(), a, "www.shop.org"); !errors.Is(err, ErrNotProven) || strings.Contains(err.Error(), "10.1.2.3") {
+		t.Fatalf("err = %v", err)
 	}
 }

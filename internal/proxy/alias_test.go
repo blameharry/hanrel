@@ -81,8 +81,22 @@ func TestCustomDomainCertificates(t *testing.T) {
 	if got, err := tc.GetCertificate(hello); err != nil || !slices.Equal(got.Leaf.DNSNames, []string{"www.shop.org"}) {
 		t.Fatalf("dns-01 certificate not served: %v", err)
 	}
-	certs.UnmanageDNS("www.shop.org")
+	certs.Forget("www.shop.org")
 	if ctx.Err() == nil || certs.isCustom("www.shop.org") {
-		t.Fatal("UnmanageDNS left issuance running")
+		t.Fatal("Forget left issuance running")
+	}
+
+	// Without a DNS provider a dns-01 domain gets nothing: never HTTP-01.
+	plain, err := NewCerts(r, Config{DataDir: t.TempDir(), Email: "a@ex.com", CA: ca.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Stop()
+	if err := plain.ManageDNS(context.Background(), "www.shop.org"); err == nil {
+		t.Fatal("ManageDNS without a provider succeeded")
+	}
+	before := hits.Load()
+	if _, err := plain.TLSConfig().GetCertificate(hello); err == nil || hits.Load() != before {
+		t.Fatalf("a dns-01 domain fell back to on demand: %v, %d CA requests", err, hits.Load()-before)
 	}
 }
