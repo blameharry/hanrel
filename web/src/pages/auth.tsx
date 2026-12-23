@@ -109,7 +109,7 @@ export function SetupPage() {
       <p>You are the first one here, so you become its owner. The admin token proves the box is yours.</p>
       <form onSubmit={(e) => { e.preventDefault(); setup.mutate() }}>
         <Problem>{problem(setup.error)}</Problem>
-        <Field label="Admin token" type="password" name="token" autoComplete="off" spellCheck={false} required hint="hanrel gave it to you when it was installed." value={f.token} onChange={(e) => set({ ...f, token: e.target.value })} />
+        <Field label="Admin token" type="password" name="token" autoComplete="off" spellCheck={false} required hint={<>Do not have one? Run <code>hanrel token bootstrap</code> on the box.</>} value={f.token} onChange={(e) => set({ ...f, token: e.target.value })} />
         <Field label="Your name" name="name" autoComplete="name" maxLength={100} required value={f.name} onChange={(e) => set({ ...f, name: e.target.value })} />
         <Field label="Email" type="email" name="email" autoComplete="username" spellCheck={false} required value={f.email} onChange={(e) => set({ ...f, email: e.target.value })} />
         <NewPassword value={f.password} onChange={(password) => set({ ...f, password })} />

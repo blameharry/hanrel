@@ -140,7 +140,8 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `deploys:create` | deploy a project |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
-| `env:write` | set env values (values are write only) |
+| `env:read` | list env keys (never values) |
+| `env:write` | set and remove env values (values are write only) |
 | `logs:read` | stream build and runtime logs, redacted |
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |

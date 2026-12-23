@@ -141,7 +141,7 @@ const actionWords: Record<string, string> = {
   'auth:login': 'Signed in', 'auth:logout': 'Signed out', 'auth:logout_others': 'Signed out other sessions', 'auth:failed': 'Failed a sign in', 'auth:reauth': 'Confirmed identity', 'auth:setup': 'Set up the box', 'auth:password': 'Changed password', 'auth:reset_link': 'Got a reset link', 'auth:reset': 'Reset password',
   'auth:totp_on': 'Added an authenticator app', 'auth:totp_off': 'Removed the authenticator app', 'auth:passkey_add': 'Added a passkey', 'auth:passkey_remove': 'Removed a passkey', 'auth:github_link': 'Linked GitHub', 'auth:github_unlink': 'Unlinked GitHub',
   'projects:create': 'Created a project', 'projects:update': 'Changed a project', 'projects:github': 'Linked a repo', 'deploys:create': 'Deployed', 'deploys:rollback': 'Rolled back', 'env:write': 'Set a variable', 'env:delete': 'Removed a variable', 'env:reveal': 'Revealed a variable',
-  'tokens:create': 'Created a token', 'tokens:revoke': 'Revoked a token', 'members:join': 'Joined', 'members:role': 'Changed a role', 'members:remove': 'Removed a member', 'invites:create': 'Invited', 'invites:revoke': 'Cancelled an invite', 'teams:create': 'Created a team', 'teams:rename': 'Renamed the team', 'resets:create': 'Made a reset link',
+  'tokens:create': 'Created a token', 'tokens:bootstrap': 'Made an admin token on the box', 'tokens:revoke': 'Revoked a token', 'members:join': 'Joined', 'members:role': 'Changed a role', 'members:remove': 'Removed a member', 'invites:create': 'Invited', 'invites:revoke': 'Cancelled an invite', 'teams:create': 'Created a team', 'teams:rename': 'Renamed the team', 'resets:create': 'Made a reset link',
   'github:app': 'Connected GitHub', 'github:assign': 'Assigned an installation', 'settings:dns': 'Set the DNS token', 'previews:approve': 'Approved a fork preview',
 }
 
@@ -165,7 +165,7 @@ function Audit() {
   )
 }
 
-const who = (e: AuditEntry) => e.actorName || (e.actor.startsWith('t_') ? 'API token' : e.actor || 'hanrel')
+const who = (e: AuditEntry) => e.actorName || (e.actor.startsWith('t_') ? 'API token' : e.actor === 'local' ? 'Someone on the box' : e.actor || 'hanrel')
 
 function BoxSettings({ me }: { me: Me }) {
   const box = useBox()
