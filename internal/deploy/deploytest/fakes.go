@@ -614,6 +614,17 @@ func (r *Runner) SetRunErr(err error) {
 	r.mu.Unlock()
 }
 
+// ContainerNames returns the name of every container, running or not.
+func (r *Runner) ContainerNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var names []string
+	for _, c := range r.containers {
+		names = append(names, c.spec.Name)
+	}
+	return names
+}
+
 // Running returns the IDs of running containers.
 func (r *Runner) Running() []string {
 	r.mu.Lock()

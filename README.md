@@ -149,7 +149,8 @@ The client commands live in the same binary. They read `HANREL_URL` (default `ht
 export HANREL_TOKEN=<admin token>
 hanrel project create myapp --repo https://github.com/you/myapp.git [--branch main] [--port 3000]
 hanrel project list
-hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false]
+hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false] [--branch release]
+hanrel project delete myapp                    # asks for the name; owners only
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
 printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # the preview environment
 hanrel env list myapp                          # keys only
@@ -306,6 +307,23 @@ services:
 - **Previews** run the file of their own commit, and a branch's file reaches nothing but that branch's preview. Services it adds or gives another type exist only there and never get in production's way; they start without variables set through the API. Each preview gets its own generated values, the same on every push. CPU, memory, processes, cron timeouts and `drainSeconds` are lowered to what the same service has in production, or to the defaults if it has none, and the build log says so. A preview has at most five services more than the project, or ten. A fork pull request's `hanrel.yaml` is not read: forks run the project's own services and settings.
 - Services start side by side, in no set order. Make a service that needs another retry.
 
+## Deleting a project, changing its branch, deleting a team
+
+**Deleting a project** (`hanrel project delete`, `DELETE /api/projects/{name}?confirm=<name>`; `projects:delete`, owners only) answers 202 and goes on in the background:
+
+1. It takes a final backup of every database, while everything still runs. If one fails, the deletion ends there: nothing was deleted, the project works as before, and `deleteError` says why. `--skip-final-backup` (`&skipFinalBackup=true`) does without. What is written after a database's backup is lost.
+2. Then it removes the services, previews, disks, databases, images, network, logs, domains, certificates, variables, tokens made for the project, history and GitHub link. There is no way back from here. If something stops it, `deleting` stays true with a `deleteError`; delete the project again, or restart hanrel, and it goes on where it was.
+
+- While `deleting` is true, a request that changes the project answers 409, and pushes are ignored.
+- The name, hosts, domains and repo are free once the project is gone, not before.
+- **All backups of its databases stay**, on this server and in the bucket, with the bucket settings, until an owner deletes them. The audit log stays too.
+- hanrel does not touch the repo, except for its own comment on open pull requests.
+- The team's production build cache is shared, so layers of the project age out of it. It is removed with the team's last project.
+
+**Changing the production branch** (`hanrel project set myapp --branch release`, `PATCH` with `{"branch": "release"}`; `projects:branch`, owners only) deploys nothing by itself: the next push to that branch does, or `hanrel deploy myapp`, and `hanrel.yaml` is read from there from then on. A preview of that branch is closed. The old branch gets a preview at its next push, like any other. For a linked repo the branch must exist.
+
+**Deleting a team** (`DELETE /api/teams/{id}?confirm=<name>`) needs an owner who is signed in, not a token, so the CLI cannot do it. It is refused while the team has a project or backups of a deleted one, and always for the default team. Members keep their accounts; invites, tokens and the assignment of GitHub installations go.
+
 ## Databases
 
 ```sh
@@ -426,6 +444,8 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `projects:create` | create projects (team wide tokens only) |
 | `projects:read` | list projects and their services |
 | `projects:update` | change project settings (private egress, GitHub link), and create, change and delete services. With `deploys:create` it can run any command in a service (`command`), so the two together can read its env values |
+| `projects:delete` | delete a project with everything in it; owners only, and someone signed in confirms their password first |
+| `projects:branch` | change the production branch (with `projects:update`); owners only, with the same confirmation |
 | `deploys:create` | deploy a project's services |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |

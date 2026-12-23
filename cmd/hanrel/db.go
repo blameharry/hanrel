@@ -177,7 +177,7 @@ func (c *client) dbCommand(verb string, args []string) error {
 // confirmName asks for a database's name on stdin unless --confirm gave it.
 func (c *client) confirmName(name string, confirm *string, what string) error {
 	if *confirm == "" {
-		_, _ = fmt.Fprintf(c.errOut, "This %s.\nType the database's name to go on: ", what)
+		_, _ = fmt.Fprintf(c.errOut, "This %s.\nType %s to go on: ", what, name)
 		_, _ = fmt.Fscanln(c.in, confirm) // no answer is a wrong answer
 	}
 	if *confirm != name {
