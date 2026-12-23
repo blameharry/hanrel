@@ -64,13 +64,53 @@ type Database struct {
 // DatabaseConfig holds a database's limits and how many scheduled backups to
 // keep. 0 is the default: 1 CPU, 1024 MB, 512 PIDs, 7 backups.
 type DatabaseConfig struct {
-	CPUMillis int64 `json:"cpuMillis" yaml:"cpuMillis,omitempty"`
-	MemoryMB  int64 `json:"memoryMB" yaml:"memoryMB,omitempty"`
-	PIDs      int64 `json:"pids" yaml:"pids,omitempty"`
-	Backups   int64 `json:"backups" yaml:"backups,omitempty"`
+	CPUMillis int64 `json:"cpuMillis"`
+	MemoryMB  int64 `json:"memoryMB"`
+	PIDs      int64 `json:"pids"`
+	Backups   int64 `json:"backups"`
 	// PreviewCopy fills a new preview's database from the newest backup of
 	// production instead of leaving it empty. Never for a fork.
-	PreviewCopy bool `json:"previewCopy" yaml:"previewCopy,omitempty"`
+	PreviewCopy bool `json:"previewCopy"`
+}
+
+// DatabaseChange is the part of a DatabaseConfig a hanrel.yaml names: what it
+// leaves out (nil) stays as it is.
+type DatabaseChange struct {
+	CPUMillis   *int64 `yaml:"cpuMillis,omitempty"`
+	MemoryMB    *int64 `yaml:"memoryMB,omitempty"`
+	PIDs        *int64 `yaml:"pids,omitempty"`
+	Backups     *int64 `yaml:"backups,omitempty"`
+	PreviewCopy *bool  `yaml:"previewCopy,omitempty"`
+}
+
+// On returns c with the change made.
+func (d DatabaseChange) On(c DatabaseConfig) DatabaseConfig {
+	for _, x := range []struct{ to, from *int64 }{{&c.CPUMillis, d.CPUMillis}, {&c.MemoryMB, d.MemoryMB}, {&c.PIDs, d.PIDs}, {&c.Backups, d.Backups}} {
+		if x.from != nil {
+			*x.to = *x.from
+		}
+	}
+	if d.PreviewCopy != nil {
+		c.PreviewCopy = *d.PreviewCopy
+	}
+	return c
+}
+
+// ChangeTo is the change that names every setting of c that is not the default.
+func ChangeTo(c DatabaseConfig) DatabaseChange {
+	var d DatabaseChange
+	for _, x := range []struct {
+		to   **int64
+		from int64
+	}{{&d.CPUMillis, c.CPUMillis}, {&d.MemoryMB, c.MemoryMB}, {&d.PIDs, c.PIDs}, {&d.Backups, c.Backups}} {
+		if x.from != 0 {
+			*x.to = &x.from
+		}
+	}
+	if c.PreviewCopy {
+		d.PreviewCopy = &c.PreviewCopy
+	}
+	return d
 }
 
 // Validate checks every field against its range.
@@ -363,7 +403,7 @@ func (s *Store) DeleteDatabase(id string) error {
 
 // ServiceLinks returns a service's links by key.
 func (s *Store) ServiceLinks(serviceID string) ([]Link, error) {
-	rows, err := s.db.Query(`SELECT `+databaseCols+`, l.key, l.property, l.managed FROM database_links l JOIN databases d ON d.id = l.database_id WHERE l.service_id = ? ORDER BY l.key`, serviceID)
+	rows, err := s.db.Query(`SELECT `+databaseCols+`, l.key, l.property, l.managed != 0 FROM database_links l JOIN databases d ON d.id = l.database_id WHERE l.service_id = ? ORDER BY l.key`, serviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -404,7 +444,7 @@ ON CONFLICT (service_id, key) DO UPDATE SET database_id = excluded.database_id, 
 // unmanaged is ErrManaged if hanrel.yaml set the link of a service's key.
 func unmanaged(tx *sql.Tx, serviceID, key string) error {
 	var managed bool
-	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM database_links WHERE service_id = ? AND key = ? AND managed = 1)`, serviceID, key).Scan(&managed)
+	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM database_links WHERE service_id = ? AND key = ? AND managed != 0)`, serviceID, key).Scan(&managed)
 	if err == nil && managed {
 		return ErrManaged
 	}

@@ -37,12 +37,12 @@ type File struct {
 }
 
 // Database declares one managed database. Its settings have the names they
-// have in the API.
+// have in the API; one left out stays as it is.
 type Database struct {
 	Name                 string `yaml:"name"`
 	Engine               string `yaml:"engine"`
 	Version              string `yaml:"version,omitempty"`
-	store.DatabaseConfig `yaml:",inline"`
+	store.DatabaseChange `yaml:",inline"`
 }
 
 // Service declares one service. Its settings have the names they have in the
@@ -114,7 +114,7 @@ func Parse(data []byte) (File, error) {
 		if _, err := store.DatabaseVersion(d.Engine, d.Version); err != nil {
 			return File{}, bad("database %s: %s", d.Name, reason(err))
 		}
-		if err := d.Validate(); err != nil {
+		if err := d.On(store.DatabaseConfig{}).Validate(); err != nil {
 			return File{}, bad("database %s: %s", d.Name, reason(err))
 		}
 	}
@@ -234,7 +234,7 @@ func (s Service) Links() map[string]store.DeclaredLink {
 func Export(svcs []store.Service, env map[string]map[string][]string, dbs []store.Database, links map[string][]store.Link) ([]byte, error) {
 	var f File
 	for _, db := range dbs {
-		f.Databases = append(f.Databases, Database{Name: db.Name, Engine: db.Engine, Version: db.Version, DatabaseConfig: db.Config})
+		f.Databases = append(f.Databases, Database{Name: db.Name, Engine: db.Engine, Version: db.Version, DatabaseChange: store.ChangeTo(db.Config)})
 	}
 	for _, svc := range svcs {
 		s := Service{Name: svc.Name, Type: svc.Type, ServiceConfig: svc.Config}

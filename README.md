@@ -204,7 +204,7 @@ hanrel db delete myapp main                               # asks for the name; t
 
 ### In hanrel.yaml
 
-- A database made through the API is taken over by the file that names it, with its data and password. Its engine and version cannot change there.
+- A database made through the API is taken over by the file that names it, with its data, password and settings: a setting the file does not name stays as it is. Its engine and version cannot change there. A link the file repeats is the API's again when its line goes.
 - Taking a database out of the file **never deletes it**: it keeps running and becomes editable.
 - A file cannot take a key from a database if that key already has a production value or another link set through the API: the push is refused and says so.
 - A branch that adds a database cannot be previewed until the database runs, since previews use the project's own server: merge that part first, or make the database with `hanrel db create`.

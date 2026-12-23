@@ -231,7 +231,7 @@ CREATE TABLE IF NOT EXISTS database_links (
   key         TEXT NOT NULL,
   database_id TEXT NOT NULL REFERENCES databases(id),
   property    TEXT NOT NULL,
-  managed     INTEGER NOT NULL DEFAULT 0, -- set by hanrel.yaml
+  managed     INTEGER NOT NULL DEFAULT 0, -- 0: the API's, 1: hanrel.yaml's, 2: the API's, and hanrel.yaml declares it too
   PRIMARY KEY (service_id, key)
 );
 CREATE INDEX IF NOT EXISTS database_links_database ON database_links(database_id);

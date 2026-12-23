@@ -578,7 +578,7 @@ func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error 
 	}
 	res, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) SELECT ?1, ?2, ?3, ?4
   WHERE NOT EXISTS (SELECT 1 FROM blueprint_env WHERE service_id = ?1 AND environment = ?2 AND key = ?3)
-    AND NOT EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND ?2 = 'production' AND key = ?3 AND managed = 1)
+    AND NOT EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND ?2 = 'production' AND key = ?3 AND managed != 0)
   ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed, generated = 0`, serviceID, environment, key, sealed)
 	if err := mustAffect(res, err); errors.Is(err, ErrNotFound) {
 		return ErrManaged

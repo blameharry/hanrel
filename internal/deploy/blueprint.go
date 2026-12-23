@@ -119,7 +119,7 @@ func (d *Deployer) databases(f *blueprint.File) ([]store.DeclaredDatabase, error
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, store.DeclaredDatabase{Name: x.Name, Engine: x.Engine, Version: x.Version, Config: x.DatabaseConfig, Password: pw})
+		out = append(out, store.DeclaredDatabase{Name: x.Name, Engine: x.Engine, Version: x.Version, Config: x.DatabaseChange, Password: pw})
 	}
 	return out, nil
 }
@@ -269,7 +269,8 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 			return out, err
 		}
 		for _, x := range f.Databases {
-			if why := d.overBox(store.ServiceConfig{CPUMillis: x.CPUMillis, MemoryMB: x.MemoryMB, PIDs: x.PIDs}, d.databaseLimits(p.ID, x.Name)); why != "" {
+			c := x.On(store.DatabaseConfig{})
+			if why := d.overBox(store.ServiceConfig{CPUMillis: c.CPUMillis, MemoryMB: c.MemoryMB, PIDs: c.PIDs}, d.databaseLimits(p.ID, x.Name)); why != "" {
 				return refuse(got, fmt.Errorf("%s: database %s: %s", blueprint.Name, x.Name, why))
 			}
 		}

@@ -17,7 +17,7 @@ import (
 type DeclaredDatabase struct {
 	Name, Engine string
 	Version      string // "" keeps what is there, or is the default for a new one
-	Config       DatabaseConfig
+	Config       DatabaseChange
 	Password     []byte
 }
 
@@ -42,11 +42,12 @@ func applyDatabases(tx *sql.Tx, projectID string, decl []DeclaredDatabase) (map[
 }
 
 func applyDatabase(tx *sql.Tx, projectID string, d DeclaredDatabase) (string, error) {
-	cfg, err := json.Marshal(d.Config)
-	if err != nil {
-		return "", err
-	}
 	cur, err := scanDatabase(tx.QueryRow(`SELECT `+databaseCols+` FROM databases d WHERE d.project_id = ? AND d.name = ?`, projectID, d.Name))
+	config := d.Config.On(cur.Config) // of a new one, on the defaults
+	cfg, merr := json.Marshal(config)
+	if merr != nil {
+		return "", merr
+	}
 	if errors.Is(err, ErrNotFound) {
 		if taken, err := nameTaken(tx, projectID, d.Name); err != nil {
 			return "", err
@@ -80,15 +81,26 @@ func applyDatabase(tx *sql.Tx, projectID string, d DeclaredDatabase) (string, er
 		return "", fmt.Errorf("%w: is version %s, which cannot change; restore a backup of it into a new database of version %s", validate.ErrInvalid, cur.Version, d.Version)
 	}
 	_, err = tx.Exec(`UPDATE databases SET managed_by = ?, config = ?,
-  status = CASE WHEN status = 'failed' OR (status = 'available' AND ?) THEN 'creating' ELSE status END WHERE id = ?`, ManagedBlueprint, string(cfg), cur.Config != d.Config, cur.ID)
+  status = CASE WHEN status = 'failed' OR (status = 'available' AND ?) THEN 'creating' ELSE status END WHERE id = ?`, ManagedBlueprint, string(cfg), cur.Config != config, cur.ID)
 	return cur.ID, err
 }
+
+// Values of database_links.managed besides 0, a link of the API's.
+const (
+	linkOfFile   = 1 // hanrel.yaml made it
+	linkRepeated = 2 // the API made it, and hanrel.yaml declares the same
+)
 
 // applyLinks makes a service's file links what d declares. Like a value, a
 // link never overrides what someone set through the API for production: that is
 // refused. A preview value set through the API stays, and wins in previews.
 func applyLinks(tx *sql.Tx, serviceID string, d Declared, ids map[string]string) error {
-	if _, err := tx.Exec(`DELETE FROM database_links WHERE service_id = ? AND managed = 1`, serviceID); err != nil {
+	// A link the file made goes with its line; one the API made first, and the
+	// file only repeated (linkRepeated), goes back to being the API's.
+	if _, err := tx.Exec(`DELETE FROM database_links WHERE service_id = ? AND managed = ?`, serviceID, linkOfFile); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE database_links SET managed = 0 WHERE service_id = ?`, serviceID); err != nil {
 		return err
 	}
 	for _, key := range slices.Sorted(maps.Keys(d.Links)) {
@@ -107,8 +119,8 @@ func applyLinks(tx *sql.Tx, serviceID string, d Declared, ids map[string]string)
 		if _, err := tx.Exec(`DELETE FROM env WHERE service_id = ? AND key = ? AND generated = 1`, serviceID, key); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO database_links (service_id, key, database_id, property, managed) VALUES (?, ?, ?, ?, 1)
-ON CONFLICT (service_id, key) DO UPDATE SET managed = 1`, serviceID, key, ids[l.Database], l.Property); err != nil {
+		if _, err := tx.Exec(`INSERT INTO database_links (service_id, key, database_id, property, managed) VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (service_id, key) DO UPDATE SET managed = ?`, serviceID, key, ids[l.Database], l.Property, linkOfFile, linkRepeated); err != nil {
 			return err
 		}
 	}

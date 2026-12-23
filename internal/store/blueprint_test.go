@@ -275,10 +275,17 @@ func TestApplyBlueprintDatabases(t *testing.T) {
 	require(t, errors.Is(s.SetEnv(web.ID, EnvProduction, "DATABASE_URL", []byte("x")), ErrManaged), "a production value over a file's link")
 	require(t, s.SetEnv(web.ID, EnvPreview, "DATABASE_URL", []byte("x")) == nil, "a preview value of its own")
 
+	// A file that only names a database leaves its settings alone.
+	require(t, s.SetDatabaseConfig(tok, got, DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true}) == nil, "own settings")
+	require(t, apply(map[string]DeclaredLink{"DATABASE_URL": {"main", "url"}, "REDIS_HOST": {"cache", "host"}}, main, cache) == nil, "apply again")
+	got, _ = s.GetDatabase(p.ID, "main")
+	require(t, got.Config == DatabaseConfig{MemoryMB: 2048, Backups: 30, PreviewCopy: true} && got.Status == DBAvailable, "a file that names no setting reset them: %+v", got)
+
 	// What cannot be is refused, and changes nothing.
 	require(t, s.SetDatabaseStatus(c.ID, DBAvailable, "") == nil, "status")
 	v16, asRedis, big := main, main, main
-	v16.Version, asRedis.Engine, big.Config.MemoryMB = "16", Redis, 4096
+	limit := int64(4096)
+	v16.Version, asRedis.Engine, big.Config.MemoryMB = "16", Redis, &limit
 	require(t, errors.Is(apply(nil, v16), validate.ErrInvalid) && errors.Is(apply(nil, asRedis), validate.ErrInvalid), "engine or version changed")
 	require(t, errors.Is(apply(nil, DeclaredDatabase{Name: "web", Engine: Redis}), ErrExists), "a service's name")
 	links, _ = s.ServiceLinks(web.ID)
@@ -289,7 +296,11 @@ func TestApplyBlueprintDatabases(t *testing.T) {
 	got, _ = s.GetDatabase(p.ID, "main")
 	c, _ = s.GetDatabase(p.ID, "cache")
 	links, _ = s.ServiceLinks(web.ID)
-	require(t, got.Status == DBCreating && got.Config.MemoryMB == 4096 && c.ManagedBy == "" && c.Status == DBAvailable && len(links) == 0, "let go: %+v %+v %+v", got, c, links)
+	require(t, got.Status == DBCreating && got.Config.MemoryMB == 4096 && got.Config.Backups == 30 && c.ManagedBy == "" && c.Status == DBAvailable, "let go: %+v %+v", got, c)
+	// DATABASE_URL was linked through the API before the file repeated it;
+	// REDIS_HOST only ever came from the file.
+	require(t, len(links) == 1 && links[0].Key == "DATABASE_URL" && !links[0].Managed, "links after the lines were removed: %+v", links)
+	require(t, s.DeleteLink(tok, web, "DATABASE_URL") == nil, "the API's again")
 
 	// The API's own settings stand against the file.
 	require(t, s.SetEnv(web.ID, EnvProduction, "A", []byte("x")) == nil && s.SetLink(tok, web, c, "B", "url") == nil, "own")
