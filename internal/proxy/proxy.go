@@ -150,8 +150,7 @@ func (r *Router) Set(host, upstreamAddr string) {
 }
 
 // SetRetired makes host answer 410 with RetiredBody and no upstream.
-// ponytail: per-push URLs of replaced deploys are retired, not served; Phase 6
-// wakes them from their kept image.
+// It is the end of a per-push URL whose image is gone, or that has a disk.
 func (r *Router) SetRetired(host string) {
 	r.mu.Lock()
 	r.unroute(host)

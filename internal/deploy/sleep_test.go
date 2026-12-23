@@ -29,6 +29,9 @@ func (e env) calls() string {
 
 func (e env) want(t *testing.T, what, want string) {
 	t.Helper()
+	parts := strings.Split(want, ", ")
+	slices.Sort(parts)
+	want = strings.Join(parts, ", ")
 	if got := e.calls(); got != want {
 		t.Fatalf("%s: %q, want %q", what, got, want)
 	}
@@ -123,7 +126,6 @@ func TestSleepGroup(t *testing.T) {
 			if !worker {
 				names = append(names, verb+" "+id["api"])
 			}
-			slices.Sort(names)
 			return strings.Join(names, ", ")
 		}
 		e.calls()
@@ -412,9 +414,7 @@ func TestWakeNeedsMemory(t *testing.T) {
 	if served(t, e.d.Router, hosts[0]) == "" {
 		t.Fatal("did not wake after making room")
 	}
-	want := []string{"halt " + ids[1], "start " + ids[0]}
-	slices.Sort(want)
-	e.want(t, "make room", strings.Join(want, ", "))
+	e.want(t, "make room", "halt "+ids[1]+", start "+ids[0])
 
 	e.d.Memory = func() (uint64, uint64) { return 5, 100 }
 	if code, _ := fetch(e.d.Router, hosts[1]); code != http.StatusServiceUnavailable {
