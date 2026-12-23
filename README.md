@@ -213,6 +213,7 @@ hanrel service delete myapp api
 | `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
 | `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
 | `--sleep auto\|on\|off`, `sleep` (`""`, `"on"`, `"off"`) | when a web, static or private service [sleeps](#sleep): in previews only, in production too, or never | previews only |
+| `--next-cache-redis`, `nextCacheRedis` | Next.js only: the managed Redis for its [cache](#nextjs-caching-and-deploys). A full Redis evicts the app's own keys with a TTL too, such as sessions: use one that holds nothing else | none, the cache is on disk |
 | `--disk-path`, `diskPath` | mounts the service's persistent disk there | no disk |
 | `--schedule`, `schedule` | cron only, required: minute, hour, day of month, month, day of week, in **UTC** | |
 | `--timeout-seconds`, `timeoutSeconds` | cron only: ends a run (1 to 86400) | 3600 |
@@ -500,9 +501,14 @@ Next keeps ISR pages, `fetch` and `unstable_cache` data and `use cache` entries 
 
 - `next build` never reuses `fetch` results of an earlier build: it could bring back what `revalidateTag` removed since.
 - The cache is bounded: 512 MB per service, what was not read for longest goes first. If the volume is full the app renders without it, and if there is none to use Next caches in memory only.
-- **Visitors cannot use it against each other.** Only the app invalidates: a made up `x-prerender-revalidate` header is ignored. A new entry stays in a quarter of the room until it is asked for again a minute later, so a flood of made up paths or queries replaces itself, not what is in use. Pictures from `next/image` have 256 MB of their own in the container; set `images.maximumDiskCacheSize` for another size (Next 15 and 16). A route handler of yours that revalidates whatever path it is given still needs its own check of who calls it.
+- **Visitors cannot use it against each other.** Only the app invalidates: a made up `x-prerender-revalidate` header is ignored. A new entry stays in a quarter of the room until it is asked for again a minute later, so a flood of paths or queries asked for once only replaces itself. Paths a visitor asks for again a minute apart do get through, and can then push out what nobody reads for some minutes: those pages are rendered again, never wrong. Whoever can switch on draft mode can also call `res.revalidate()`, by Next's design, so protect the route that does it. Pictures from `next/image` have 256 MB of their own in the container; set `images.maximumDiskCacheSize` for another size (Next 15 and 16). A route handler of yours that revalidates whatever path it is given still needs its own check of who calls it.
 - A file of an older build stays downloadable until newer builds push it out. If a secret got into a browser file (`NEXT_PUBLIC_*`), replace the secret: a new deploy alone does not take the file away.
 - The server action key does not change by itself. To replace a leaked one, set `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` (`openssl rand -base64 32`) and deploy.
+- **In a Redis, if you ask for it.** The volume is the default and the better place on one box: it is faster, and it already survives deploys and is shared by both containers. `hanrel service set myapp web --next-cache-redis pages` (`nextCacheRedis: pages` in `hanrel.yaml`) keeps entries in the managed Redis `pages` instead, which must be linked to the service with its URL or password.
+  - **Give it a Redis of its own** (`hanrel db create myapp pages --engine redis`). A Redis that is full evicts any key with a TTL, whoever wrote it. If the app keeps sessions in the same one, the cache costs them room, and a visitor who asks for many pages twice can sign out thousands of users. Sharing is safe only while a quarter of its memory stays free.
+  - The cache takes at most that quarter by its own count, and follows within minutes when the Redis is resized. Every key starts with `hanrel:next:` and has a TTL of a day from its last read.
+  - Only entries asked for again after a minute go there. New ones, those over 1 MB and every invalidation stay in the volume, so a Redis that is slow, down or emptied costs speed only, and nothing invalidated comes back with it. Its backups include the entries.
+  - A preview uses its own Redis of that name.
 - A preview has a cache of its own, deleted when it closes. Nothing is shared between production, previews or projects.
 - Setting the service's `command` to `node server.js` works, but skips the step that keeps older browser files. A disk mounted at `/hanrel-cache` takes the cache's place.
 

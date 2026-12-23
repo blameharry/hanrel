@@ -114,7 +114,7 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 	}
 	var buf bytes.Buffer
 	err := dockerfiles.ExecuteTemplate(&buf, name, map[string]any{
-		"Image": nodeImage, "CacheKey": cacheKey, "PM": d.PM, "App": appDir, "CacheTarget": p.cacheTarget,
+		"Image": nodeImage, "CacheKey": cacheKey, "PM": d.PM, "App": appDir, "Branches": d.Branches, "CacheTarget": p.cacheTarget,
 		"Corepack": p.corepack, "PMEnv": p.env, "Install": install, "Setup": p.setup,
 		"BuildCmd": buildCmd, "Secrets": secretKeys, "Build": d.Build, "Publish": d.Publish, "Nginx": nginxImage,
 		"Bun": d.PM == PMBun, "Alpine": alpineImage, "BunVersion": bunVersion, "BunAMD64": bunSHA256["amd64"], "BunARM64": bunSHA256["arm64"],

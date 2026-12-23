@@ -13,7 +13,7 @@ const serviceUsage = `service list NAME
   hanrel service delete NAME SERVICE [--delete-disk]
 settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N
           --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
-          --sleep auto|on|off
+          --sleep auto|on|off   --next-cache-redis DATABASE (Next.js; "" is the default, no Redis)
           --schedule "M H DOM MON DOW" --timeout-seconds N --previews (cron)   --publish-path DIR (static)`
 
 // serviceCommand runs hanrel service <verb>. Everything after "--" is the
@@ -40,6 +40,7 @@ func (c *client) serviceCommand(verb string, args []string) error {
 	publish := fs.String("publish-path", "", "")
 	previews := fs.Bool("previews", false, "")
 	sleep := fs.String("sleep", "", "")
+	nextRedis := fs.String("next-cache-redis", "", "")
 	typ, deleteDisk := "web", false
 	if verb == "create" {
 		fs.StringVar(&typ, "type", typ, "")
@@ -68,7 +69,7 @@ func (c *client) serviceCommand(verb string, args []string) error {
 		value any
 	}{"port": {"port", *port}, "health-path": {"healthPath", *health}, "cpu-millis": {"cpuMillis", *cpu}, "memory-mb": {"memoryMB", *memory}, "pids": {"pids", *pids},
 		"root-dir": {"rootDir", *root}, "dockerfile": {"dockerfile", *dockerfile}, "drain-seconds": {"drainSeconds", *drain}, "disk-path": {"diskPath", *disk},
-		"schedule": {"schedule", *schedule}, "timeout-seconds": {"timeoutSeconds", *timeout}, "publish-path": {"publishPath", *publish}, "previews": {"previews", *previews}, "sleep": {"sleep", *sleep}}
+		"schedule": {"schedule", *schedule}, "timeout-seconds": {"timeoutSeconds", *timeout}, "publish-path": {"publishPath", *publish}, "previews": {"previews", *previews}, "sleep": {"sleep", *sleep}, "next-cache-redis": {"nextCacheRedis", *nextRedis}}
 	// Only flags that were given: 0 is a value (back to the default).
 	fs.Visit(func(f *flag.Flag) {
 		if v, ok := values[f.Name]; ok {
@@ -82,6 +83,9 @@ func (c *client) serviceCommand(verb string, args []string) error {
 	settings := verb == "create" || verb == "set"
 	if len(pos) != want || (len(config) > 0 && !settings) || (verb == "set" && len(config) == 0) {
 		return bad()
+	}
+	if *nextRedis != "" {
+		_, _ = fmt.Fprintf(c.errOut, "warning: a full Redis evicts any key with a TTL. If the app keeps sessions or other data of its own in %s, visitors can push them out through the cache. Give the cache a Redis of its own.\n", *nextRedis)
 	}
 	path := "/api/projects/" + esc(pos[0]) + "/services"
 	switch verb {
