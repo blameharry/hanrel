@@ -15,10 +15,11 @@ import (
 func TestLinkedDatabaseEnv(t *testing.T) {
 	e := setup(t)
 	d, p := e.d, e.p
-	_, tok, err := d.Store.CreateToken(store.Token{TeamID: p.TeamID})
+	_, made, err := d.Store.CreateToken(store.Token{TeamID: p.TeamID})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tok := store.Actor{TokenID: made.ID, TeamID: made.TeamID}
 	const pw = "00112233445566778899aabbccddeeff"
 	sealed, err := secrets.Seal(d.Key, []byte(pw))
 	if err != nil {

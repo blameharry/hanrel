@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/volume"
 	"github.com/moby/moby/client"
 
 	"github.com/blameharry/hanrel/internal/validate"
@@ -30,6 +32,11 @@ const HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444
 
 // helperImage is what helper runs; only a test changes it.
 var helperImage = HelperImage
+
+// Capacity returns the daemon's CPUs in thousandths and its memory in MB.
+func (r *Runtime) Capacity() (cpuMillis, memoryMB int64) {
+	return int64(r.info.NCPU) * 1000, r.info.MemTotal >> 20
+}
 
 // Volume is a named volume mounted read write at Path.
 type Volume struct{ Name, Path string }
@@ -107,7 +114,7 @@ func (r *Runtime) scratchVolumes(ctx context.Context, name, image string, disk *
 			return nil, fmt.Errorf("the image declares the VOLUME %s inside the disk path %s; use %s as the disk path", p, disk.Path, p)
 		}
 		vol := fmt.Sprintf("%s-v%d", name, i)
-		if err := r.RemoveVolume(ctx, vol); err != nil { // left by a crash
+		if err := r.removeScratch(ctx, vol); err != nil { // left by a crash
 			return out, err
 		}
 		out = append(out, mount.Mount{Type: mount.TypeVolume, Source: vol, Target: p, VolumeOptions: &mount.VolumeOptions{NoCopy: true}})
@@ -118,37 +125,74 @@ func (r *Runtime) scratchVolumes(ctx context.Context, name, image string, disk *
 	return out, nil
 }
 
-// dropScratch removes the scratch volumes among mounts, after their container.
+// dropScratch removes the scratch volumes among mounts, after their container
+// name. A failure is only logged: the container is gone, which is what callers
+// ask for, and the next start's sweep (Volumes) tries again.
 func (r *Runtime) dropScratch(ctx context.Context, name string, mounts []mount.Mount) {
 	for _, m := range mounts {
 		if m.Type == mount.TypeVolume && strings.HasPrefix(m.Source, name+"-v") {
-			if err := r.RemoveVolume(context.WithoutCancel(ctx), m.Source); err != nil {
+			if err := r.removeScratch(context.WithoutCancel(ctx), m.Source); err != nil {
 				slog.Warn("remove scratch volume", "volume", m.Source, "err", err)
 			}
 		}
 	}
 }
 
+// removeScratch removes a scratch volume named after one of hanrel's own
+// containers. That name is the proof it is hanrel's: the label can be missing,
+// since Docker makes a volume again, without it, when a container mounts one
+// that was removed.
+func (r *Runtime) removeScratch(ctx context.Context, name string) error {
+	if _, err := r.cli.VolumeRemove(ctx, name, client.VolumeRemoveOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("remove volume %s: %w", name, err)
+	}
+	return nil
+}
+
+// scratchNameRe is the name of a scratch volume of a deploy's or a cron run's
+// container. The random 96 bit ID in it is why no one else's volume matches.
+var scratchNameRe = regexp.MustCompile(`^(hanrel-[a-z0-9-]+-[dr]_[0-9a-f]{24})-v[0-9]+$`)
+
+// scratchAge is how old a scratch volume without a container must be to count as
+// left over. A new one has none yet: it is made right before its container,
+// maybe by a deploy running beside the sweep, and were it removed in between,
+// Docker would make it again without its label and writable only by root.
+const scratchAge = time.Hour
+
 // Volumes returns the names of every volume hanrel made, and first removes the
-// scratch ones whose container is gone.
+// scratch ones whose container is gone, also those that lost their label.
 func (r *Runtime) Volumes(ctx context.Context) ([]string, error) {
-	res, err := r.cli.VolumeList(ctx, client.VolumeListOptions{Filters: client.Filters{}.Add("label", "hanrel=1")})
+	res, err := r.cli.VolumeList(ctx, client.VolumeListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list volumes: %w", err)
 	}
 	var names []string
 	for _, v := range res.Items {
-		if c := v.Labels[scratchLabel]; c != "" {
-			if _, err := r.cli.ContainerInspect(ctx, c, client.ContainerInspectOptions{}); cerrdefs.IsNotFound(err) {
-				if err := r.RemoveVolume(ctx, v.Name); err != nil {
-					slog.Warn("remove scratch volume", "volume", v.Name, "err", err)
-				}
-				continue
-			}
+		if ours, swept := r.sweepScratch(ctx, v, scratchAge); ours && !swept {
+			names = append(names, v.Name)
 		}
-		names = append(names, v.Name)
 	}
 	return names, nil
+}
+
+// sweepScratch reports whether v is hanrel's, and removes it if it is a scratch
+// volume at least age old whose container does not exist.
+func (r *Runtime) sweepScratch(ctx context.Context, v volume.Volume, age time.Duration) (ours, swept bool) {
+	ours, owner := v.Labels["hanrel"] == "1", v.Labels[scratchLabel]
+	if m := scratchNameRe.FindStringSubmatch(v.Name); m != nil && !ours {
+		ours, owner = true, m[1]
+	}
+	made, err := time.Parse(time.RFC3339, v.CreatedAt)
+	if !ours || owner == "" || err != nil || time.Since(made) < age {
+		return ours, false
+	}
+	if _, err := r.cli.ContainerInspect(ctx, owner, client.ContainerInspectOptions{}); !cerrdefs.IsNotFound(err) {
+		return true, false
+	}
+	if err := r.removeScratch(ctx, v.Name); err != nil { // Docker refuses one that is in use
+		slog.Warn("remove scratch volume", "volume", v.Name, "err", err)
+	}
+	return true, true
 }
 
 // helper creates and starts a hardened helper container: no capabilities,
@@ -372,4 +416,75 @@ func (r *Runtime) WaitUp(ctx context.Context, id string, d time.Duration) error 
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+// RunJob runs s to completion as a hardened user container that is never
+// restarted, copies its output to log and returns its exit code. The
+// container is removed on every path. When ctx ends it gets SIGTERM and
+// s.StopGrace (10 s by default), then ctx's error is returned.
+func (r *Runtime) RunJob(ctx context.Context, s RunSpec, log io.Writer) (exit int, err error) {
+	if s.Port != 0 {
+		return 0, errors.New("a job publishes no port")
+	}
+	cfg, hc, nc, err := r.userContainer(ctx, s)
+	if err != nil {
+		return 0, err
+	}
+	defer r.dropScratch(ctx, s.Name, hc.Mounts) // runs after the discard below
+	hc.RestartPolicy = container.RestartPolicy{Name: container.RestartPolicyDisabled}
+	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc, NetworkingConfig: nc})
+	if err != nil {
+		return 0, fmt.Errorf("create container: %w", err)
+	}
+	defer r.discard(ctx, res.ID)
+	// The wait and the log copy outlive ctx, so the output and exit of a job
+	// that stops in its grace are still read; discard ends both.
+	bg, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	wait := r.cli.ContainerWait(bg, res.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
+	if _, err := r.cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+		return 0, fmt.Errorf("start container: %w", err)
+	}
+	copied := make(chan error, 1)
+	go func() { copied <- r.Logs(bg, res.ID, true, log) }()
+	stopped := false
+	for {
+		select {
+		case w := <-wait.Result:
+			select { // the last lines
+			case err = <-copied:
+			case <-time.After(5 * time.Second):
+				cancel()
+				<-copied // log is the caller's again once this returns
+			}
+			switch {
+			case stopped:
+				return int(w.StatusCode), ctx.Err()
+			case w.Error != nil:
+				return 0, errors.New(w.Error.Message)
+			case err != nil:
+				return int(w.StatusCode), fmt.Errorf("job log: %w", err)
+			}
+			return int(w.StatusCode), nil
+		case err := <-wait.Error:
+			cancel()
+			<-copied
+			return 0, fmt.Errorf("wait for job: %w", err)
+		case <-doneUnless(ctx, stopped):
+			stopped = true
+			if _, err := r.cli.ContainerStop(bg, res.ID, client.ContainerStopOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
+				cancel()
+				<-copied
+				return 0, errors.Join(ctx.Err(), fmt.Errorf("stop job: %w", err))
+			}
+		}
+	}
+}
+
+// doneUnless is ctx's Done, or nil (never ready) once stopped.
+func doneUnless(ctx context.Context, stopped bool) <-chan struct{} {
+	if stopped {
+		return nil
+	}
+	return ctx.Done()
 }

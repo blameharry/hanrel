@@ -9,11 +9,12 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - Projects from **https** git repos (no ssh). A repo with a `Dockerfile` at the root is built as is; Next.js, static sites and anything Railpack can plan build with zero config (see [Zero config builds](#zero-config-builds)). Git URLs are validated and pinned to public addresses.
 - Builds run in rootless BuildKit containers scoped per team (production), per project (branch previews) and per fork pull request (throwaway), so builds never share a cache across those lines (see [Build containers](#build-containers)).
 - Every app container runs rootless, with all capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others, published on loopback only.
-- Several services per project: web services with their own hosts, private services reachable only by name inside the project, and background workers, each with its own deploys, env, command, limits and optional persistent disk (see [Services](#services)).
+- Several services per project: web services with their own hosts, private services reachable only by name inside the project, background workers, cron jobs and static sites, each with its own deploys, env, command, limits and optional persistent disk (see [Services](#services)).
 - Zero downtime deploys: the new container must pass a health check before traffic moves; the old one finishes its open requests, then gets SIGTERM.
 - Rollback to any of the newest 10 images, without rebuilding.
 - GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
 - Push to deploy and previews: the production branch deploys on push, every other branch and pull request gets a preview with a branch URL and per push URLs, a check run and a PR comment (see [Previews](#previews)). Fork pull requests build only after a maintainer approves the exact commit.
+- Custom domains with a DNS ownership check and automatic certificates (see [Custom domains](#custom-domains)).
 - Webhooks, or polling for a box GitHub cannot reach, with a reconcile pass that catches up missed deliveries.
 - Env values per environment (production and preview), sealed with AES-256-GCM under a 0600 key file, never returned by the API, and redacted from build and runtime logs.
 - Scoped, expiring API tokens (only SHA-256 hashes stored) and an append-only audit log.
@@ -25,6 +26,7 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 Needs Go, git, and Docker with buildx. On Linux, Docker must run in rootless mode with a seccomp profile; `serve` refuses to start otherwise (`--allow-rootful` exists for CI only). On macOS it warns and continues, for development.
 
 ```sh
+(cd web && npm ci --ignore-scripts && npm run build)   # the dashboard, embedded by the next line; needs Node 24
 go build ./cmd/hanrel
 ./hanrel serve --data "$PWD/data" --base-domain localtest \
   --http 127.0.0.1:8080 --https 127.0.0.1:8443 --api 127.0.0.1:7070
@@ -35,9 +37,54 @@ go build ./cmd/hanrel
 - The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard when there is one, otherwise its own, obtained on demand). With `--tls` the API speaks only HTTPS, on a loopback address too, so point the CLI at `HANREL_URL=https://api.<base-domain>`; the default `http://127.0.0.1:7070` then fails.
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
 - `--preview-domain D` serves previews under another domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain).
-- `serve` never prints a token (under systemd its output is kept by journald). Create the admin token yourself, once `serve` has started for the first time: `hanrel token bootstrap --data DIR`, run as the user `serve` runs as (`sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel`). It prints a token for the default team with every action and a 90 day expiry, once, stores only its hash, and is audited as `tokens:bootstrap`. While a valid token exists it refuses; if you lost yours, `--force` creates another. After every token expired or was revoked it works again, without a restart.
+- An admin token holds every action, including ones later releases add. Tokens you create list their actions and never gain any; the API refuses to grant "every action". Bootstrap tokens from older releases are upgraded the first time this release opens the database.
+- `serve` never prints a token (under systemd its output is kept by journald). Create the admin token yourself, once `serve` has started for the first time: `hanrel token bootstrap --data DIR`, run as the user `serve` runs as (`sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel`). It prints a token for the default team with every action and a 90 day expiry, once, stores only its hash, and is audited as `tokens:bootstrap`. While a valid token exists it refuses; if you lost yours, `--force` creates another. After every token expired or was revoked it works again, without a restart. After replacing the binary, restart `serve` before running it: the command migrates the database, and the old `serve` still running may not cope with the new schema.
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
+
+## Dashboard
+
+The API address also serves the dashboard: `https://api.<base-domain>`, or `http://localhost:7070` without TLS (use Chrome or Firefox there: Safari can refuse `Secure` cookies on plain http). The first visit asks for the admin token and creates the owner.
+
+It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, previews, variables, team, tokens, audit log and account security. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
+
+The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
+
+A GitHub App created before this release needs one change to return you to the dashboard after you install it: set its Setup URL to `https://api.<base-domain>/new`.
+
+## Users and sign in
+
+The first user is the box's owner. The dashboard creates it on the first visit, or do it here with a valid admin token, once:
+
+```sh
+printf %s "$PASSWORD" | hanrel owner create you@example.com --name "Your Name"
+```
+
+Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or on loopback without TLS) and get a session cookie.
+
+- **Passwords** are at least 12 characters, hashed with argon2id (64 MiB, 3 passes).
+- **Sessions** live in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Only a hash is stored. A session ends after 24 hours without use, or 14 days after login, and gets a new id at every login and re-auth. Changing the password ends every other session.
+- **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them.
+- **Re-auth**: revealing a secret, creating a token, changing the password, and anything about members, invites or teams needs the password again within the last 5 minutes. A login does not count.
+- **TOTP**: an authenticator app can be added as a second step after a password or GitHub login. Each code works once. The secret is sealed with the master key and shown once, at setup. 10 codes per 15 minutes per user.
+- **Passkeys** sign in on their own, with no password or code: they must verify the user (fingerprint, face or PIN). A passkey belongs to the host it was made on, and needs a host name: use `http://localhost:7070`, not `127.0.0.1`, without TLS.
+- **GitHub**: a signed in user links their GitHub account in settings, then can sign in with it. GitHub login never creates a user and never matches by email. hanrel uses the box's GitHub App for it and keeps no GitHub user token. An App created before this release needs its callback URL added by hand: in the App's settings on GitHub, add `https://api.<base-domain>/auth/github` under Callback URL.
+- **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account, and 10 re-auths a minute per user.
+- **Late requests**: a request is authorized after its whole body arrived (30 seconds at most), and the riskiest changes check their caller again as they are written, so nobody keeps rights by holding a request open.
+- **Roles**: an `owner` can do everything in the team; a `member` everything but the audit log, box settings and deleting databases. A token made by a user never exceeds that user's current role and stops working when the user leaves the team.
+- Someone in several teams names one per request in the `X-Hanrel-Team` header.
+
+**Invites.** An owner invites an address with a role (`POST /api/invites`) and gets a one-time link, good for 7 days. hanrel sends no email: hand the link over yourself. A new user picks a name and password; someone who already has an account signs in first. Demoting or removing an owner cancels the invites they made. A team always keeps at least one owner.
+
+**Locked out.** The box owner makes a one-time link, good for 24 hours, that sets a new password, ends every session of that user, and removes their TOTP, passkeys and GitHub link. The admin token can do it too, which is the owner's own way back in: Changing the password some other way cancels the link.
+
+```sh
+hanrel user reset you@example.com
+```
+
+**Secrets.** Env values belong to one service and are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
+
+Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in, or of the default team for a user in none. Failed logins to addresses without an account are recorded there too, without the address. `GET /api/audit?before=ID` pages back through it.
 
 ## CLI
 
@@ -50,12 +97,15 @@ hanrel project list
 hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false]
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
 printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # the preview environment
+hanrel env list myapp                          # keys only
+hanrel env rm myapp DATABASE_URL [--preview]
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
 hanrel service create myapp api --port 4000 -- node api.js   # a second web service, at myapp-api.<base-domain>
 hanrel logs DEPLOY_ID [--build] [-f]
 hanrel rollback DEPLOY_ID
-hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30]
+hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30] [--name ci]
+hanrel token list
 hanrel token revoke TOKEN_ID
 hanrel audit
 hanrel previews list myapp
@@ -78,6 +128,8 @@ A project runs one or more services. It is created with one, the **primary** ser
 | `web` | `<project>-<service>.<base-domain>` | yes | `healthPath` answers under 400, or `/` under 500 without one |
 | `private` | none | yes, on the project network only | `healthPath` answers with success, or the port accepts a TCP connection without one |
 | `worker` | none | none | it has run for 5 seconds without exiting |
+| `cron` | none | none | its image is built; nothing runs until the schedule says so |
+| `static` | `<project>-<service>.<base-domain>` | nginx, managed by hanrel | like `web` |
 
 Web and private services reach each other at `http://<service>:<port>` on the project's own network. A private service publishes no port on the host. A running container gets its name at its next deploy after the upgrade that added this.
 
@@ -86,6 +138,8 @@ hanrel service list myapp
 hanrel service create myapp api --port 4000 --health-path /healthz -- node api.js
 hanrel service create myapp internal --type private --port 4000 --root-dir apps/internal --disk-path /data
 hanrel service create myapp jobs --type worker --drain-seconds 120 -- node worker.js
+hanrel service create myapp digest --type cron --schedule "0 6 * * *" -- node digest.js
+hanrel service create myapp docs --type static --root-dir docs --publish-path dist
 hanrel service set myapp api --memory-mb 512 --cpu-millis 500
 hanrel deploy myapp --service api
 printf '%s' "$KEY" | hanrel env set myapp API_KEY --service api
@@ -104,6 +158,14 @@ hanrel service delete myapp api
 | `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
 | `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
 | `--disk-path`, `diskPath` | mounts the service's persistent disk there | no disk |
+| `--schedule`, `schedule` | cron only, required: minute, hour, day of month, month, day of week, in **UTC** | |
+| `--timeout-seconds`, `timeoutSeconds` | cron only: ends a run (1 to 86400) | 3600 |
+| `--previews`, `previews` | cron only: run it in previews too | false |
+| `--publish-path`, `publishPath` | static only: the directory to serve, as a path inside `rootDir` | `out`, `dist` or `build` after a build, else `rootDir` if it is a plain site |
+
+**Cron jobs.** Each run is a fresh container of the live deploy, with its env, settings and disk, on the project network. A schedule field is `*`, `n`, `a-b` or a list of these, each with an optional `/step`; names and `@daily` are not supported. A run still going when the next is due makes hanrel skip that one, and minutes missed while hanrel is down are not made up. At most 5 production runs go at a time on the box, and apart from them 2 of previews; the others wait, listed as running, and their timeout starts when they do. A run is not retried, and restarting hanrel ends it. `hanrel run NAME SERVICE` starts one now, `hanrel runs NAME SERVICE` lists them with exit codes, and `hanrel logs RUN_ID [-f]` shows the output, redacted. The newest 100 production runs of a service are kept, and apart from them the newest 100 of its previews (`hanrel runs NAME SERVICE --preview`, `?environment=preview`), with up to 10 MiB of output each. API: `POST` (`deploys:create`) and `GET` (`deploys:read`) `/api/projects/{name}/services/{service}/runs`, `GET /api/runs/{id}` and `GET /api/runs/{id}/logs?follow=1` (`logs:read`).
+
+**Static sites.** hanrel runs the `build` script of `package.json` if there is one, then serves the result as described in [Zero config builds](#zero-config-builds). Without one, set `publishPath`: hanrel serves `rootDir` itself only if it has an `index.html` and no `package.json`, `Dockerfile` or other language's files, and otherwise fails the deploy, so source code is never published by accident. Custom headers and redirects are not supported yet.
 
 **Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
 
@@ -113,10 +175,53 @@ hanrel service delete myapp api
 
 - Another web service is served at `<project>-<service>.<base-domain>`. Project names and service hosts are one namespace: a host that is already taken is refused with 409. The combined label is at most 48 characters and follows the project name rules.
 - Env belongs to one service. A service never sees another's.
-- A push to the production branch deploys every service of the project. Previews run the primary service only for now.
+- A push to the production branch deploys every service of the project (see [Blueprint](#blueprint)), and a push to any other branch builds a preview of all of them (see [Previews](#previews)).
 - `service set` changes only what it names, and applies at the next deploy. `service delete` stops the service and removes its route, env and images; its deploys stay listed. The name and host stay taken until its last deploy has ended. The primary service cannot be deleted.
 - API: `GET` and `POST /api/projects/{name}/services`, `GET`, `PATCH` and `DELETE /api/projects/{name}/services/{service}`, and under the latter `deploys` (`GET`, `POST`) and `env/{key}` (`PUT`), with the same actions as the project's own routes. The body of `POST` is `{"name", "type", "config"}`, and of `PATCH` the settings to change. Changes are audited as `services:create`, `services:update` and `services:delete`.
 - Upgrading: each existing project becomes one primary service with the same port, host, env and deploys the first time the new version starts. Running containers are not restarted. The database cannot be opened by an older hanrel afterwards, so back it up first.
+
+## Blueprint
+
+A `hanrel.yaml` at the root of the repo declares the project's services. A push to the production branch applies it and deploys everything in it; so does `hanrel deploy NAME --all [--ref R]` (`POST /api/projects/{name}/releases`, needs `deploys:create` and `projects:update`). Importing a repo in the dashboard applies it too. The dashboard marks the variables it sets as read only.
+
+```yaml
+services:
+  - name: web
+    type: web
+    healthPath: /healthz
+    env:
+      - key: LOG_LEVEL
+        value: info            # not a secret: it is in the repo, and shows in logs
+        previewValue: debug    # optional, for previews
+      - key: STRIPE_KEY
+        sync: false            # set with hanrel env set; production refuses to deploy without it
+      - key: DEBUG_TOKEN
+        sync: false
+        previewOnly: true      # production does without it
+      - key: SESSION_SECRET
+        generate: true         # 32 random bytes, made once for production and once for previews
+  - name: api
+    type: private
+    port: 4000
+    rootDir: apps/api
+    diskPath: /data
+  - name: digest
+    type: cron
+    schedule: "0 6 * * *"
+    command: [node, digest.js]
+    previews: true
+```
+
+- Every setting has the name it has in the JSON column of the table above. Unknown keys, repeated keys and wrong types are errors: check a file with `hanrel blueprint check`, which needs no server.
+- `hanrel blueprint export NAME` (`GET /api/projects/{name}/blueprint`, `projects:read`) prints the file for the project as it is. It lists env keys as `sync: false`, never values, and marks the ones only previews have with `previewOnly: true`. Committing it changes nothing about the project.
+- **The file wins.** Services and env values it declares are read only through the API (409). A key that already has a value set through the API cannot also get one in the file: the deploy fails and names the key, and the API's value is never touched. Mark the key `sync: false` to use it. Env vars it does not mention, and `sync: false` and generated ones, are still set through the API. Services made through the API stay editable and deploy along with the declared ones.
+- **A file manages only what it names.** A service of the same name and type made through the API is adopted: it keeps its host and variables and takes its settings from the file. The same name with another type is refused, and nothing of the file is applied.
+- **The project's own host** (`<project>.<base-domain>`) is the primary service's, called `web`, so name your main service `web`. Under another name it gets that host only if the primary was never used (never deployed, no variables, disk or custom domain set) or is in the file already, and only if it is the file's one new `web` or `static` service. Otherwise it is a service of its own, at `<project>-<service>.<base-domain>`.
+- **Removing a service from the file does not touch it.** It is not deployed or deleted by that commit: it runs on as it is, becomes editable, and keeps the file's last values as its own variables. The release lists it under `left`, and the service says which commit dropped it in `leftBlueprint`. Later pushes deploy it like any service made through the API; `hanrel service delete` removes it.
+- A file cannot give a service more than the box has room for: every CPU, three quarters of the memory, 8192 processes. A service that already has more, set through the API, keeps it.
+- A file that is wrong, or that cannot be read, changes nothing. It shows up as a failed deploy of the primary service, or as a failed check run on a branch.
+- **Previews** run the file of their own commit, and a branch's file reaches nothing but that branch's preview. Services it adds or gives another type exist only there and never get in production's way; they start without variables set through the API. Each preview gets its own generated values, the same on every push. CPU, memory, processes and cron timeouts are lowered to what the same service has in production, or to the defaults if it has none, and the build log says so. A preview has at most five services more than the project, or ten. A fork pull request's `hanrel.yaml` is not read: forks run the project's own services and settings.
+- Services start side by side, in no set order. Make a service that needs another retry.
 
 ## Databases
 
@@ -165,7 +270,8 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `deploys:create` | deploy a project's services |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
-| `env:write` | set env values (values are write only) |
+| `env:read` | list env keys (never values) |
+| `env:write` | set and remove env values (values are write only) |
 | `logs:read` | stream build and runtime logs, redacted |
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |
@@ -174,13 +280,13 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `previews:approve` | approve a fork pull request's preview build |
 | `databases:read` | list databases and links (never credentials) |
 | `databases:write` | create databases, change their limits, link them to services |
-| `databases:delete` | delete databases with their data |
+| `databases:delete` | delete databases with their data; owners only, and someone signed in confirms their password first |
 
-- Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), create a new admin token holding every action with `hanrel token bootstrap --data DIR --force`, then revoke the old one (`hanrel token revoke ID`). A general way to extend existing admin tokens comes with the Phase 9 auth work.
+- A token made with `hanrel token create` holds the actions it was given and never grants itself more: after an upgrade that adds an action (such as `projects:update`), create a new token for it. Admin tokens hold new actions at once (see [Running serve locally](#running-serve-locally)).
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
-- Project and service creation, changes and deletion, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
+- Project and service creation, changes and deletion, applied blueprints, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
 
 ## Connect GitHub
 
@@ -297,10 +403,10 @@ Needs one `/etc/subuid` and one `/etc/subgid` range of at least 65536 ids for th
 Once a project is linked to its GitHub repo (`hanrel github link`), pushes deploy themselves:
 
 - A push to the project's branch (`main` by default) is a production deploy of exactly the pushed commit.
-- A push to any other branch builds that commit as the branch's preview. Pushing the same commit again does nothing.
+- A push to any other branch builds that commit as the branch's preview: every web, static, private and worker service, on a network of its own where they find each other by name as in production. A cron service runs in previews only with `--previews` (`"previews": true`). Pushing the same commit again does nothing.
 - Before deploying, hanrel asks GitHub whether the pushed commit is still the branch's head, so a replayed old delivery never redeploys an old commit.
 - At most 2 preview builds run at a time on the box (production builds do not count). A push to a branch whose previous build is still waiting for a slot cancels that build; a build that already started is never cancelled.
-- Every preview build gets a check run, `hanrel / <project>`, on its commit: in progress while it builds, then success (its details link is the branch URL) or failure (with the error and the last 50 lines of the build log, redacted). A cancelled build's check run is marked cancelled.
+- Every preview build gets a check run, `hanrel / <project>`, on its commit, covering all of its services: in progress while it builds, then success (its details link is the branch URL) or failure (with the error and the last 50 lines of the build log, redacted). A cancelled build's check run is marked cancelled.
 - Each pull request from a branch of the same repo gets its own comment per project (a branch heading two PRs gets two), created once and edited after every build while the PR is open: the branch URL, the newest push's URL, its commit and status. A reopened PR's comment is edited again, never duplicated. Branch names, fork owners and any other text from GitHub users reach Markdown only as one inline code span, so they never render as links, mentions, issue refs, entities or HTML. A PR whose head is the production branch gets no preview and no comment.
 - Pull requests from forks build only after a maintainer approves that exact commit. See [Fork pull requests](#fork-pull-requests).
 - Preview build logs and check runs are redacted with the preview's own env only. Production values are never redacted there, so preview code cannot use a check run to confirm a guessed production secret.
@@ -349,10 +455,11 @@ Previews live under the preview domain, one DNS label per host:
 - Branch: `<project>-git-<branch>`, when the branch is already a lowercase label of `[a-z0-9-]` that fits. Any other branch becomes `<project>-git-<slug>-<h6>`: the slug is the branch lowercased with every run outside `[a-z0-9]` turned into one `-`, truncated to fit, and `h6` is the first 6 hex of the branch's SHA-256. Branches named `pr-<n>`, and branches that already end in 6 hex characters, always take the hashed form, so no branch can claim a pull request's or another branch's host.
 - Pull request: `<project>-git-pr-<n>`.
 - Deploy: `<project>-dpl-<10 base32 characters of the deploy ID's SHA-256>`.
+- Another public service has the same hosts with `<project>-<service>` in place of `<project>`, such as `<project>-<service>-git-<branch>`.
 
 A branch URL always serves the newest deploy of that branch. A per-push (deploy) URL serves exactly that deploy and never other code: once a newer push to the same branch is live, the older per-push URL answers `410 Gone` with `This deploy was replaced. The branch URL serves the latest one.` The images of a preview's last 3 deploys are kept. A host, once handed to a branch, pull request or deploy, is never given to anything else: a branch whose label collides with another (or with a project's own name) gets no preview.
 
-Env has two environments. Production deploys get `production` (the default for `hanrel env set` and `PUT /api/projects/{name}/env/{key}`); previews get `preview` only (`hanrel env set NAME KEY --preview`, or `?environment=preview`), never a production value. Fork pull request previews get no env at all unless the project opts in with `hanrel project set NAME --fork-preview-env=true` (`PATCH /api/projects/{name}` `{"forkPreviewEnv": true}`, audited), which warns that code from forks will see the preview env vars. Previews run on their own network, `hanrel-<project>_pv`, and never get private egress, even when the project has opted in.
+Env has two environments. Production deploys get `production` (the default for `hanrel env set` and `PUT /api/projects/{name}/env/{key}`); previews get `preview` only (`hanrel env set NAME KEY --preview`, or `?environment=preview`), never a production value. Fork pull request previews get no env at all unless the project opts in with `hanrel project set NAME --fork-preview-env=true` (`PATCH /api/projects/{name}` `{"forkPreviewEnv": true}`, audited), which warns that code from forks will see the preview env vars. Each preview runs on its own network, `hanrel-<project>_pv_<id>`, and never gets private egress, even when the project has opted in.
 
 Reserved project names: besides `api`, a name may not contain `-git-` or `-dpl-`, may not end in `-git` or `-dpl`, and may not have `--` as characters 3 and 4 (`xn--` and the other reserved LDH labels). Preview URLs need names of at most 48 characters. Projects created before these rules keep working; serve logs a warning for each at startup. There is no rename yet: recreate such a project under a new name before using previews.
 
@@ -365,9 +472,26 @@ Previews are served from DNS-01 wildcard certificates, `*.<base-domain>` and, wi
 3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
 4. Restart `hanrel serve --tls`. The token is read at startup; changing it needs a restart.
 
-With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard once it is issued. Preview hosts are never issued a certificate of their own. Production hosts and `api.<base-domain>` fall back to their own on demand HTTP-01 certificate while no wildcard is available (the first issuance after `dns set`, which can take minutes, a wrong token, or a Cloudflare outage), so turning DNS on never takes production HTTPS or the remote API down; a host that fell back keeps renewing its own certificate. Hosts outside the wildcards (custom domains, later) get one on demand by HTTP-01, only when routed. The token must be 20 to 256 printable characters; a wrong one shows up as wildcard issuance errors in serve's log. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
+With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard once it is issued. Preview hosts are never issued a certificate of their own. Production hosts and `api.<base-domain>` fall back to their own on demand HTTP-01 certificate while no wildcard is available (the first issuance after `dns set`, which can take minutes, a wrong token, or a Cloudflare outage), so turning DNS on never takes production HTTPS or the remote API down; a host that fell back keeps renewing its own certificate. Hosts outside the wildcards are custom domains (see [Custom domains](#custom-domains)). The token must be 20 to 256 printable characters; a wrong one shows up as wildcard issuance errors in serve's log. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
 
 `--preview-domain` puts previews on another domain. By default previews share the base domain, so preview code (any branch, or an approved fork) can set a cookie for `<base-domain>` that every production app receives, and could plant a session or CSRF cookie there. A separate preview domain stops that, as long as it is its own registrable domain (`example-preview.com`, not `preview.example.com` or a sibling under `example.com`, which can still set cookies for `example.com`; serve warns when one domain is inside the other). It must be a lowercase domain name and may not be `api.<base-domain>`. Previews never get a host or certificate on the base domain then, and production never gets one on the preview domain.
+
+## Custom domains
+
+```sh
+hanrel domains add shop www.example.com      # prints a TXT record: _hanrel.www.example.com = hanrel-verify=...
+hanrel domains verify shop www.example.com   # once the record is in place
+hanrel domains list shop
+hanrel domains remove shop www.example.com
+```
+
+A custom domain serves the production deploy of the project's primary service, through every later deploy and rollback. The API is `POST` and `GET /api/projects/{name}/domains`, `POST .../domains/{host}/verify` and `DELETE .../domains/{host}` (`projects:update`, and `projects:read` to list), audited as `domains:add`, `domains:verify` and `domains:remove`.
+
+- **Ownership comes first.** Until the TXT record holds the project's own random value, the host is not routed and no certificate is requested. An A or CNAME record pointing at the box proves nothing, because every project's domains point at the same box. The record is checked when you run `verify`, not again later.
+- **One holder.** A pending claim blocks nobody. Once a project has verified a host, no other project or team can add or verify it (`409`) until the holder removes it. If a domain changes hands, its old project keeps receiving the traffic until it removes the domain, or until the box owner runs `hanrel domains release HOST` (`DELETE /api/domains/{host}`, `settings:admin` in the default team, audited as `domains:release` in both teams). The new owner can then verify it.
+- **Names at or under the base domain and the preview domain are refused**: hanrel serves those itself. That includes the bare base domain.
+- **Certificates.** `--challenge http-01` (the default) obtains one on the first HTTPS request, so point the domain at the box first and keep port 80 reachable. `--challenge dns-01` obtains one right after verification and needs no inbound port, but the box's DNS provider token must cover the domain's zone. It never falls back to HTTP-01.
+- A project can have 50 domains, because all teams share the box's Let's Encrypt account limits. Wildcard custom domains are not supported.
 
 ## Known limitations
 

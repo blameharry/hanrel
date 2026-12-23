@@ -40,10 +40,11 @@ func live(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, tok, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam})
+	_, made, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tok := store.Actor{TokenID: made.ID, TeamID: made.TeamID}
 	m := &Manager{Store: st, Runner: rt, Key: make([]byte, 32)}
 	t.Cleanup(func() {
 		m.Wait()

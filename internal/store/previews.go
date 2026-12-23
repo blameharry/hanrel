@@ -227,6 +227,47 @@ func (s *Store) LivePreviewDeploy(previewID string) (Deploy, error) {
 	return d, notFound(err)
 }
 
+// SettleRetired retires what went live in preview id since RetirePreview, if
+// the preview is still stopped or closed, and returns its state. It never
+// changes the state: a push may have made the preview active again, and then
+// nothing of it is touched.
+func (s *Store) SettleRetired(id string) (state string, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if err := tx.QueryRow(`SELECT state FROM previews WHERE id = ?`, id).Scan(&state); err != nil {
+		return "", notFound(err)
+	}
+	if state == "active" {
+		return state, nil
+	}
+	for _, q := range []string{
+		`UPDATE deploys SET status = 'superseded' WHERE preview_id = ? AND status = 'live'`,
+		`DELETE FROM routes WHERE preview_id = ? AND deploy_id != ''`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return "", err
+		}
+	}
+	return state, tx.Commit()
+}
+
+// SupersedeSlot retires a service's live deploy in one preview.
+func (s *Store) SupersedeSlot(serviceID, previewID string) error {
+	_, err := s.db.Exec(`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND preview_id = ? AND status = 'live'`, serviceID, previewID)
+	return err
+}
+
+// DropServiceRoutes frees the hosts a service that is being deleted claimed in
+// one preview: its branch host (label) and those of its deploys. Its routes
+// must be gone from the router already.
+func (s *Store) DropServiceRoutes(serviceID, previewID, label string) error {
+	_, err := s.db.Exec(`DELETE FROM routes WHERE preview_id = ? AND ((deploy_id = '' AND host = ?) OR deploy_id IN (SELECT id FROM deploys WHERE service_id = ? AND preview_id = ?))`, previewID, label, serviceID, previewID)
+	return err
+}
+
 // PreviewPR is a pull request a preview serves, with hanrel's comment on it
 // (CommentID 0: not posted yet).
 type PreviewPR struct {

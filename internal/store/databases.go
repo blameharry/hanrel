@@ -29,8 +29,8 @@ const (
 // maxDatabases caps the servers of one project: each holds memory all the time.
 const maxDatabases = 10
 
-// ErrTooMany means the project has as many databases as it may.
-var ErrTooMany = fmt.Errorf("a project may have at most %d databases", maxDatabases)
+// ErrTooManyDatabases means the project has as many databases as it may.
+var ErrTooManyDatabases = fmt.Errorf("a project may have at most %d databases", maxDatabases)
 
 // ErrDeleting means the database is being deleted.
 var ErrDeleting = errors.New("the database is being deleted")
@@ -95,16 +95,16 @@ type Link struct {
 	Database Database `json:"database"`
 }
 
-// recheck refuses a write inside its own transaction unless by is still valid
-// and still covers projectID: the request's first check can be as old as its
-// body took to arrive. The caller sees ErrNotFound, as for a foreign project.
-// ponytail: knows API tokens only. Browser sessions (phase 9) act with a user
-// ID and are refused here until this also reads their membership.
-func recheck(tx *sql.Tx, by Token, projectID string) error {
+// recheck checks by again inside a write's own transaction, and that projectID
+// is still one it reaches: in its team, and the token's own if it is limited to
+// one. A project out of reach is ErrNotFound, lost access ErrActor.
+func recheck(tx *sql.Tx, by Actor, projectID string) error {
+	if err := by.check(tx); err != nil {
+		return err
+	}
 	var ok bool
-	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM tokens t JOIN projects p ON p.team_id = t.team_id
-WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND p.id = ? AND (t.project_id = '' OR t.project_id = p.id))`,
-		by.ID, now(), projectID).Scan(&ok)
+	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM projects WHERE id = ?1 AND team_id = ?2)
+AND NOT EXISTS (SELECT 1 FROM tokens WHERE id = ?3 AND (team_id != ?2 OR project_id NOT IN ('', ?1)))`, projectID, by.TeamID, by.TokenID).Scan(&ok)
 	if err == nil && !ok {
 		return ErrNotFound
 	}
@@ -112,7 +112,7 @@ WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND p.id = ? AND (t
 }
 
 // write runs f in a transaction after recheck.
-func (s *Store) write(by Token, projectID string, f func(*sql.Tx) error) error {
+func (s *Store) write(by Actor, projectID string, f func(*sql.Tx) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -157,8 +157,8 @@ func nameTaken(q querier, projectID, name string) (bool, error) {
 // each of services (IDs) under DefaultLinkKey, except where that key is linked
 // already: ServiceLinks tells. The caller has checked engine and version. A
 // name a service or database of the project has is ErrExists; one database
-// over the cap is ErrTooMany.
-func (s *Store) CreateDatabase(by Token, d Database, services []string) (Database, error) {
+// over the cap is ErrTooManyDatabases.
+func (s *Store) CreateDatabase(by Actor, d Database, services []string) (Database, error) {
 	if err := validate.ServiceName(d.Name); err != nil {
 		return Database{}, err
 	}
@@ -181,7 +181,7 @@ func (s *Store) CreateDatabase(by Token, d Database, services []string) (Databas
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM databases WHERE project_id = ?`, d.ProjectID).Scan(&n); err != nil {
 			return err
 		} else if n >= maxDatabases {
-			return ErrTooMany
+			return ErrTooManyDatabases
 		}
 		if _, err := tx.Exec(`INSERT INTO databases (id, project_id, name, engine, version, config, password, volume, status, managed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			d.ID, d.ProjectID, d.Name, d.Engine, d.Version, string(cfg), d.Password, d.Volume, d.Status, d.ManagedBy, d.CreatedAt.UnixNano()); err != nil {
@@ -238,7 +238,7 @@ func (s *Store) ListDatabases(projectID string) ([]Database, error) {
 }
 
 // SetDatabaseConfig replaces a database's limits.
-func (s *Store) SetDatabaseConfig(by Token, d Database, c DatabaseConfig) error {
+func (s *Store) SetDatabaseConfig(by Actor, d Database, c DatabaseConfig) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
@@ -273,7 +273,7 @@ func (s *Store) SetDatabaseInitialized(id string) error {
 
 // BeginDeleteDatabase marks a database deleting and drops its links, so no
 // later deploy gets its credentials. From here on it only goes away.
-func (s *Store) BeginDeleteDatabase(by Token, d Database) error {
+func (s *Store) BeginDeleteDatabase(by Actor, d Database) error {
 	return s.write(by, d.ProjectID, func(tx *sql.Tx) error {
 		if err := mustAffect(tx.Exec(`UPDATE databases SET status = 'deleting', error = '' WHERE id = ? AND project_id = ?`, d.ID, d.ProjectID)); err != nil {
 			return err
@@ -308,7 +308,7 @@ func (s *Store) ServiceLinks(serviceID string) ([]Link, error) {
 
 // SetLink links key of svc to a property of db, replacing what key was linked
 // to. Both must belong to one project.
-func (s *Store) SetLink(by Token, svc Service, db Database, key, property string) error {
+func (s *Store) SetLink(by Actor, svc Service, db Database, key, property string) error {
 	if err := validate.EnvKey(key); err != nil {
 		return err
 	}
@@ -326,7 +326,7 @@ ON CONFLICT (service_id, key) DO UPDATE SET database_id = excluded.database_id, 
 }
 
 // DeleteLink removes the link of svc's env var key.
-func (s *Store) DeleteLink(by Token, svc Service, key string) error {
+func (s *Store) DeleteLink(by Actor, svc Service, key string) error {
 	return s.write(by, svc.ProjectID, func(tx *sql.Tx) error {
 		return mustAffect(tx.Exec(`DELETE FROM database_links WHERE service_id = ? AND key = ?`, svc.ID, key))
 	})

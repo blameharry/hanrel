@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
@@ -31,6 +32,26 @@ func previewProject(project string) error {
 		return fmt.Errorf("%w: project name: preview URLs need names of at most %d characters", validate.ErrInvalid, maxPreviewProject)
 	}
 	return nil
+}
+
+// ServiceLabel is the label a service's hosts derive from: the project name
+// for the primary, <project>-<service> for any other.
+func ServiceLabel(p store.Project, svc store.Service) string {
+	if svc.Primary {
+		return p.Name
+	}
+	return p.Name + "-" + svc.Name
+}
+
+// BranchLabel is the label of svc's branch (or pull request) host in pv.
+func BranchLabel(p store.Project, svc store.Service, pv store.Preview) (string, error) {
+	switch {
+	case svc.Primary && pv.Label != "":
+		return pv.Label, nil
+	case pv.PR != 0:
+		return PRLabel(ServiceLabel(p, svc), pv.PR)
+	}
+	return PreviewLabel(ServiceLabel(p, svc), pv.Branch)
 }
 
 // PreviewLabel is the branch label: <project>-git-<slug> when branch is already a

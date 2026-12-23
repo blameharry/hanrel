@@ -16,6 +16,7 @@ import (
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
+	"github.com/blameharry/hanrel/internal/domains"
 	"github.com/blameharry/hanrel/internal/ghsync"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
@@ -56,6 +57,7 @@ func setup(t *testing.T) fixture {
 	t.Cleanup(r.Close)
 	d := &deploy.Deployer{Store: st, Builder: &deploytest.Builder{}, Runner: r, Router: proxy.NewRouter(), Key: make([]byte, 32), BaseDomain: "example.test", DataDir: dir}
 	s := New(d, fakeLogs{})
+	s.Domains = &domains.Manager{Store: st, Router: d.Router, BaseDomain: d.BaseDomain, LookupTXT: func(context.Context, string) ([]string, error) { return nil, nil }}
 	t.Cleanup(s.Wait) // runs before the store closes
 
 	f := fixture{s: s, st: st, d: d}
@@ -152,10 +154,16 @@ func projectRoutes(p store.Project, dep store.Deploy) []route {
 		{"PATCH", "/api/projects/" + p.Name, `{"privateEgress":true}`},
 		{"PATCH", "/api/projects/" + p.Name, `{"forkPreviewEnv":true}`},
 		{"PUT", "/api/projects/" + p.Name + "/env/KEY?environment=preview", `{"value":"x"}`},
+		{"GET", "/api/projects/" + p.Name + "/env", ""},
+		{"DELETE", "/api/projects/" + p.Name + "/env/KEY", ""},
 		{"PUT", "/api/projects/" + p.Name + "/github", `{"repo":"x/` + p.Name + `"}`},
 		{"GET", "/api/projects/" + p.Name + "/previews", ""},
 		{"POST", "/api/projects/" + p.Name + "/previews/6/approve", `{"sha":"` + strings.Repeat("a", 40) + `"}`},
 		{"GET", "/api/projects/" + p.Name + "/previews/6", ""},
+		{"POST", "/api/projects/" + p.Name + "/domains", `{"host":"www.shop.org"}`},
+		{"GET", "/api/projects/" + p.Name + "/domains", ""},
+		{"POST", "/api/projects/" + p.Name + "/domains/www.shop.org/verify", ""},
+		{"DELETE", "/api/projects/" + p.Name + "/domains/www.shop.org", ""},
 		{"GET", "/api/deploys/" + dep.ID, ""},
 		{"POST", "/api/deploys/" + dep.ID + "/rollback", ""},
 		{"GET", "/api/deploys/" + dep.ID + "/logs", ""},
@@ -497,7 +505,10 @@ func TestJSONCamelCase(t *testing.T) {
 }
 
 // blockingBuilder builds until its context is cancelled.
-type blockingBuilder struct{ started chan struct{} }
+type blockingBuilder struct {
+	*deploytest.Builder // ReadFile
+	started             chan struct{}
+}
 
 func (b blockingBuilder) Build(ctx context.Context, _ build.Request) (build.Result, error) {
 	close(b.started)
@@ -509,7 +520,7 @@ func (b blockingBuilder) Build(ctx context.Context, _ build.Request) (build.Resu
 // finished, so serve can close the store after it.
 func TestShutdownWaitsForDeploys(t *testing.T) {
 	f := setup(t)
-	bb := blockingBuilder{started: make(chan struct{})}
+	bb := blockingBuilder{Builder: &deploytest.Builder{}, started: make(chan struct{})}
 	f.d.Builder = bb
 	w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`)
 	var dep store.Deploy
@@ -747,10 +758,11 @@ func TestForkPreviewEnvToggle(t *testing.T) {
 
 func TestPreviewsListAuthz(t *testing.T) {
 	f := setup(t)
-	pv, err := f.d.PreparePreview(f.a.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	pvs, err := f.d.PreparePreview(context.Background(), f.a.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pv := pvs[0]
 	p, err := f.st.GetPreview(store.DefaultTeam, f.a.ID, pv.PreviewID)
 	if err != nil {
 		t.Fatal(err)
@@ -777,6 +789,15 @@ func TestPreviewsListAuthz(t *testing.T) {
 	g := got[0]
 	if g["label"] != "alpha-git-feat" || g["host"] != "alpha-git-feat.preview.test" || g["state"] != "active" || g["pr"] != float64(0) || g["headSha"] != strings.Repeat("a", 40) || fmt.Sprint(g["openPrs"]) != "[4]" {
 		t.Fatalf("preview = %v", g)
+	}
+	// Approved only while the approval is for the current head.
+	f.sql(t, `UPDATE previews SET fork = 1, approved_sha = head_sha`)
+	if s := f.req(t, "GET", "/api/projects/alpha/previews", f.tokA, "").Body.String(); g["approved"] != false || !strings.Contains(s, `"approved":true`) {
+		t.Fatalf("approved: %v, then %s", g["approved"], s)
+	}
+	f.sql(t, `UPDATE previews SET head_sha = 'new push'`)
+	if s := f.req(t, "GET", "/api/projects/alpha/previews", f.tokA, "").Body.String(); !strings.Contains(s, `"approved":false`) {
+		t.Fatalf("after a push: %s", s)
 	}
 	for _, banned := range []string{"env", "approvedBy", "checkRunId", "commentId"} {
 		if _, ok := g[banned]; ok {
