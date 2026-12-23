@@ -173,6 +173,9 @@ func Run(ctx context.Context, o Options) error {
 		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
 	go builders.Run(ctx)
+	if err := auditServer(st, key, o.running()); err != nil {
+		return fmt.Errorf("audit log: %w", err)
+	}
 	if has, err := st.HasValidToken(); err != nil {
 		return err
 	} else if !has {

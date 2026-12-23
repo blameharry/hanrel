@@ -243,7 +243,8 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 	}
 	var svcs []store.Service
 	need := map[string][]string{} // by service ID, the sync: false keys production must have
-	entry := store.AuditEntry{TeamID: p.TeamID, Actor: "hanrel", Action: "blueprint:apply", Target: p.Name + " commit=" + got}
+	by := startedBy(ctx)
+	entry := store.AuditEntry{TeamID: p.TeamID, Actor: by.Actor, IP: by.IP, Action: "blueprint:apply", Target: p.Name + " commit=" + got}
 	if f == nil {
 		if slices.ContainsFunc(before, func(s store.Service) bool { return s.ManagedBy == store.ManagedBlueprint }) {
 			if _, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, nil, &entry); err != nil {
