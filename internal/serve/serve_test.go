@@ -316,3 +316,20 @@ func (canceledDNS) AppendRecords(context.Context, string, []libdns.Record) ([]li
 func (canceledDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
 	return nil, context.Canceled
 }
+
+func TestAppURL(t *testing.T) {
+	for _, c := range []struct {
+		tls         bool
+		http, https string
+		want        string
+	}{
+		{false, "127.0.0.1:8080", ":443", "http://web.test:8080"},
+		{false, "[::]:80", ":443", "http://web.test"},
+		{true, "[::]:80", ":443", "https://web.test"},
+		{true, "[::]:80", "127.0.0.1:8443", "https://web.test:8443"},
+	} {
+		if got := appURL(c.tls, c.http, c.https)("web.test"); got != c.want {
+			t.Errorf("%+v: %s", c, got)
+		}
+	}
+}

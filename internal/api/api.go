@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,6 +58,10 @@ type Server struct {
 	GitHubPoll bool
 	// GitHubWeb is where users authorize, https://github.com; tests replace it.
 	GitHubWeb string
+	// AppURL is where an app host is reached; nil means https://host. Web
+	// serves the dashboard on every path outside /api/; nil serves none.
+	AppURL func(host string) string
+	Web    http.Handler
 	// Enqueue hands a verified webhook event to the event controller; false
 	// means its queue is full. nil answers 503 on the webhook route.
 	Enqueue func(github.Event) bool
@@ -122,6 +127,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/projects/{name}/previews/{pr}/approve", "previews:approve", s.approvePreview)
 	s.authRoutes()
 	s.teamRoutes()
+	s.dashboardRoutes()
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })
@@ -169,14 +175,18 @@ func (s *Server) route(pattern, action string, h handler) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
+	if r.TLS != nil {
+		h.Set("Strict-Transport-Security", "max-age=31536000")
+	}
+	if s.Web != nil && !strings.HasPrefix(r.URL.Path, "/api/") {
+		s.Web.ServeHTTP(w, r)
+		return
+	}
 	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
-	if r.TLS != nil {
-		h.Set("Strict-Transport-Security", "max-age=31536000")
-	}
 	// GitHub authenticates webhooks by signature, not bearer token, and its
 	// payloads can exceed the 1 MiB API cap.
 	if r.Method == http.MethodPost && r.URL.Path == webhookPath {

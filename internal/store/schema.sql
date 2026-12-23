@@ -60,7 +60,9 @@ CREATE TABLE IF NOT EXISTS deploys (
   error        TEXT NOT NULL DEFAULT '',
   env          TEXT NOT NULL DEFAULT '{}', -- JSON of key to sealed value; never plaintext
   created_at   INTEGER NOT NULL,
-  preview_id   TEXT NOT NULL DEFAULT '' -- '' is production; migrate adds it to older databases
+  preview_id   TEXT NOT NULL DEFAULT '', -- '' is production; migrate adds it to older databases
+  built_at     INTEGER NOT NULL DEFAULT 0, -- when the build ended; 0: not built (yet, or a rollback)
+  finished_at  INTEGER NOT NULL DEFAULT 0  -- when it first went live or failed
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);

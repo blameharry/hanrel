@@ -1,0 +1,161 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/blameharry/hanrel/internal/github/githubtest"
+	"github.com/blameharry/hanrel/internal/store"
+)
+
+func TestOverview(t *testing.T) {
+	f := setup(t)
+	type view struct {
+		ID, Status, URL     string
+		BuiltAt, FinishedAt *string
+		CanRollback         bool
+	}
+	get := func(tok string) (out []struct {
+		Name, URL    string
+		Live, Latest *view
+	}) {
+		w := f.req(t, "GET", "/api/overview", tok, "")
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		return out
+	}
+	all := get(f.tokA)
+	if len(all) != 2 || all[0].Name != "alpha" || all[0].URL != "https://alpha.example.test" || all[0].Live == nil || all[0].Live.ID != f.depA.ID || all[0].Latest == nil || all[1].Live != nil || all[1].Latest != nil {
+		t.Fatalf("%+v", all)
+	}
+	if l := all[0].Live; l.BuiltAt == nil || l.FinishedAt == nil || l.CanRollback {
+		t.Fatalf("live: %+v", l)
+	}
+	if one := get(f.tokScop); len(one) != 1 || one[0].Name != "alpha" {
+		t.Fatalf("scoped: %+v", one)
+	}
+	if none := get(f.tokB); len(none) != 0 {
+		t.Fatalf("team B: %+v", none)
+	}
+
+	// A second deploy makes the first one a rollback target; the rollback
+	// itself never builds.
+	f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`)
+	f.s.Wait()
+	f.req(t, "POST", "/api/deploys/"+f.depA.ID+"/rollback", f.tokA, "")
+	f.s.Wait()
+	var ds []view
+	w := f.req(t, "GET", "/api/projects/alpha/deploys", f.tokA, "")
+	if err := json.Unmarshal(w.Body.Bytes(), &ds); err != nil || len(ds) != 3 {
+		t.Fatal(w.Body)
+	}
+	if r := ds[0]; r.Status != "live" || r.BuiltAt != nil || r.FinishedAt == nil || r.CanRollback || !ds[1].CanRollback || !ds[2].CanRollback {
+		t.Fatalf("%+v", ds)
+	}
+}
+
+func TestBox(t *testing.T) {
+	f := setup(t)
+	f.s.GitHub = githubtest.New(t).Client()
+	a, b := f.req(t, "GET", "/api/box", f.tokA, "").Body.String(), f.req(t, "GET", "/api/box", f.tokB, "").Body.String()
+	if !strings.Contains(a, `"boxOwner":true`) || !strings.Contains(a, `"dns":false`) || !strings.Contains(a, `"github":null`) || !strings.Contains(b, `"boxOwner":false`) || strings.Contains(b, `"dns"`) {
+		t.Fatalf("%s %s", a, b)
+	}
+	f.req(t, "POST", "/api/github/app", f.tokA, `{"code":"c"}`)
+	if s := f.req(t, "GET", "/api/box", f.tokB, "").Body.String(); !strings.Contains(s, `/installations/new"`) {
+		t.Fatal(s)
+	}
+}
+
+// The repo picker and import stay inside the team's installations.
+func TestImport(t *testing.T) {
+	f := setup(t)
+	gh := githubtest.New(t)
+	f.s.GitHub = gh.Client()
+	gh.AddRepo("acme", "web", 42, 7)
+	gh.AddRepo("acme", "docs", 43, 7)
+	gh.AddRepo("other", "secret", 44, 8)
+	if w := f.req(t, "GET", "/api/github/repos", f.tokA, ""); w.Code != 409 {
+		t.Fatalf("without an App: %d", w.Code)
+	}
+	f.req(t, "POST", "/api/github/app", f.tokA, `{"code":"c"}`)
+	if w := f.req(t, "PUT", "/api/github/installations/8/team", f.tokA, `{"team":"`+f.teamB+`"}`); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	list := func(tok string) string { return f.req(t, "GET", "/api/github/repos", tok, "").Body.String() }
+	if a, b := list(f.tokA), list(f.tokB); !strings.Contains(a, "acme/web") || strings.Contains(a, "secret") || strings.Contains(b, "acme") || !strings.Contains(b, "other/secret") {
+		t.Fatalf("A %s\nB %s", a, b)
+	}
+	const body = `{"repo":"acme/web","name":"shop"}`
+	for name, c := range map[string]struct {
+		tok, body string
+		code      int
+	}{
+		"another team's repo": {f.tokA, `{"repo":"other/secret","name":"shop"}`, 404},
+		"team B":              {f.tokB, body, 404},
+		"scoped token":        {f.tokScop, body, 403},
+		"bad repo":            {f.tokA, `{"repo":"acme","name":"shop"}`, 400},
+		"bad name":            {f.tokA, `{"repo":"acme/web","name":"Shop!"}`, 400},
+		"taken name":          {f.tokA, `{"repo":"acme/web","name":"alpha"}`, 409},
+	} {
+		if w := f.req(t, "POST", "/api/import", c.tok, c.body); w.Code != c.code {
+			t.Errorf("%s: %d %s, want %d", name, w.Code, w.Body, c.code)
+		}
+	}
+	if w := f.req(t, "GET", "/api/github/repos", f.tokScop, ""); w.Code != 403 {
+		t.Errorf("scoped picker: %d", w.Code)
+	}
+	narrow, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"projects:create", "projects:update"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "POST", "/api/import", narrow, body); w.Code != 403 {
+		t.Errorf("without deploys:create: %d", w.Code)
+	}
+	if _, err := f.st.GetProject(store.DefaultTeam, "shop"); err == nil {
+		t.Fatal("a refused import left a project")
+	}
+	w := f.req(t, "POST", "/api/import", f.tokA, body)
+	if w.Code != 202 || field(t, w, "status") != "building" {
+		t.Fatalf("import: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	p, err := f.st.GetProject(store.DefaultTeam, "shop")
+	if err != nil || p.GitHubRepoID != 42 || p.Branch != "main" {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if w := f.req(t, "POST", "/api/import", f.tokA, `{"repo":"acme/web","name":"shop2"}`); w.Code != 409 {
+		t.Fatalf("second import: %d", w.Code)
+	}
+	if s := list(f.tokA); !strings.Contains(s, `"project":"shop"`) {
+		t.Fatal(s)
+	}
+}
+
+func TestManifestDashboardRedirect(t *testing.T) {
+	f := setup(t)
+	own := f.setupOwner(t)
+	for redirect, code := range map[string]int{
+		apiOrigin + "/settings/github":                  200,
+		apiOrigin + "/settings/github?x=1":              400,
+		"https://alpha.example.test/settings/github":    400,
+		"https://api.example.test.evil/settings/github": 400,
+	} {
+		own.want(t, code, "GET", "/api/github/manifest?redirect="+url.QueryEscape(redirect), "")
+	}
+}
+
+func TestWebOutsideAPI(t *testing.T) {
+	f := setup(t)
+	f.s.Web = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("app")) })
+	if w := f.req(t, "GET", "/projects/x", "", ""); w.Code != 200 || w.Body.String() != "app" {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "GET", "/api/projects", "", ""); w.Code != 401 {
+		t.Fatalf("api: %d", w.Code)
+	}
+}

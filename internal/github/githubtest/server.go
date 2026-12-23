@@ -118,6 +118,7 @@ func New(t *testing.T) *Server {
 	mux.HandleFunc("POST /app-manifests/{code}/conversions", s.conversion)
 	mux.HandleFunc("GET /app/installations", s.app(s.installations))
 	mux.HandleFunc("POST /app/installations/{id}/access_tokens", s.app(s.accessToken))
+	mux.HandleFunc("GET /installation/repositories", s.installationRepos)
 	mux.HandleFunc("GET /repos/{owner}/{name}/installation", s.app(s.repoInstallation))
 	mux.HandleFunc("GET /repos/{owner}/{name}", s.repo("metadata", "read", s.getRepo))
 	mux.HandleFunc("GET /repos/{owner}/{name}/branches", s.repo("contents", "read", s.listBranches))
@@ -443,6 +444,25 @@ func (s *Server) installations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// installationRepos lists the repos of the installation a token belongs to.
+func (s *Server) installationRepos(w http.ResponseWriter, r *http.Request) {
+	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.tokens[tok]
+	if !ok || time.Now().After(g.expires) {
+		fail(w, http.StatusUnauthorized, "Bad credentials")
+		return
+	}
+	list := []map[string]any{}
+	for _, id := range slices.Sorted(maps.Keys(s.repos)) {
+		if x := s.repos[id]; x.Installation == g.inst {
+			list = append(list, map[string]any{"id": x.ID, "name": x.Name, "private": true, "default_branch": x.DefaultBranch, "owner": map[string]string{"login": x.Owner}})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total_count": len(list), "repositories": list})
+}
+
 func (s *Server) accessToken(w http.ResponseWriter, r *http.Request) {
 	inst, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -454,7 +474,7 @@ func (s *Server) accessToken(w http.ResponseWriter, r *http.Request) {
 		Repositories  []string          `json:"repositories"`
 		Permissions   map[string]string `json:"permissions"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Permissions) == 0 || len(req.RepositoryIDs)+len(req.Repositories) == 0 {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Permissions) == 0 || (len(req.RepositoryIDs)+len(req.Repositories) == 0 && !maps.Equal(req.Permissions, map[string]string{"metadata": "read"})) {
 		fail(w, http.StatusUnprocessableEntity, "the fake requires repository and permission scoping")
 		return
 	}

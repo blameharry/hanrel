@@ -54,6 +54,20 @@ func (s *Store) GitHubApp(key []byte) (app github.App, webhookSecret []byte, slu
 	return app, webhookSecret, slug, nil
 }
 
+// GitHubSlug returns the App's slug.
+func (s *Store) GitHubSlug() (string, error) {
+	var slug string
+	err := s.db.QueryRow(`SELECT slug FROM github_app WHERE id = 1`).Scan(&slug)
+	return slug, notFound(err)
+}
+
+// RepoLinked reports whether any project, in any team, is linked to a repo.
+func (s *Store) RepoLinked(repoID int64) (bool, error) {
+	var linked bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM projects WHERE github_repo_id = ?)`, repoID).Scan(&linked)
+	return linked, err
+}
+
 // GitHubOAuth opens the App's client id and secret, for signing users in.
 func (s *Store) GitHubOAuth(key []byte) (clientID, clientSecret string, err error) {
 	var sealed []byte

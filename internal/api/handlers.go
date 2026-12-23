@@ -112,20 +112,27 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request, tok store
 		bad("port", "must be 1 to 65535")
 		return
 	}
-	if err := s.audit(r, tok, "projects:create", in.Name); err != nil {
-		internal(w, "audit", err)
-		return
+	if p, ok := s.newProject(w, r, tok, store.Project{TeamID: tok.TeamID, Name: in.Name, RepoURL: in.RepoURL, Branch: in.Branch, Port: in.Port}); ok {
+		writeJSON(w, http.StatusCreated, p)
 	}
-	p, err := s.st.CreateProject(store.Project{TeamID: tok.TeamID, Name: in.Name, RepoURL: in.RepoURL, Branch: in.Branch, Port: in.Port})
+}
+
+// newProject audits and creates a validated project.
+func (s *Server) newProject(w http.ResponseWriter, r *http.Request, tok store.Token, p store.Project) (store.Project, bool) {
+	if err := s.audit(r, tok, "projects:create", p.Name); err != nil {
+		internal(w, "audit", err)
+		return p, false
+	}
+	p, err := s.st.CreateProject(p)
 	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
 		writeErr(w, http.StatusConflict, "name: already taken")
-		return
+		return p, false
 	}
 	if err != nil {
 		internal(w, "create project", err)
-		return
+		return p, false
 	}
-	writeJSON(w, http.StatusCreated, p)
+	return p, true
 }
 
 func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request, tok store.Token) {
@@ -274,15 +281,16 @@ func (s *Server) listDeploys(w http.ResponseWriter, r *http.Request, tok store.T
 		internal(w, "list deploys", err)
 		return
 	}
-	if ds == nil {
-		ds = []store.Deploy{}
+	out := []deployView{}
+	for _, d := range ds {
+		out = append(out, s.viewDeploy(p, d))
 	}
-	writeJSON(w, http.StatusOK, ds)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) getDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	if dep, _, ok := s.deploy(w, r, tok); ok {
-		writeJSON(w, http.StatusOK, dep)
+	if dep, p, ok := s.deploy(w, r, tok); ok {
+		writeJSON(w, http.StatusOK, s.viewDeploy(p, dep))
 	}
 }
 

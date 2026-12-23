@@ -521,7 +521,9 @@ one per deploy.
 - **The GitHub API** (`api.github.com`) once a GitHub App is set up: App
   JWT calls (installation tokens, installations), and installation token
   calls for branches, pull requests, check runs, PR comments and
-  collaborator permissions. See The GitHub App below.
+  collaborator permissions. The repo picker mints one token per listing that
+  covers a whole installation but can read metadata only; every other token
+  names a single repo. See The GitHub App below.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
   On-demand issuance is default deny: only hosts with a live deployment get
   one (or the API host), and never a preview host. Production and API hosts

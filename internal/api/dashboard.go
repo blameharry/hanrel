@@ -1,0 +1,246 @@
+package api
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/store"
+	"github.com/blameharry/hanrel/internal/validate"
+)
+
+// githubCreated is the dashboard page GitHub sends the browser back to after
+// it created the box's App.
+const githubCreated = "/settings/github"
+
+func (s *Server) dashboardRoutes() {
+	s.route("GET /api/box", "projects:read", s.box)
+	s.route("GET /api/overview", "deploys:read", s.overview)
+	s.route("GET /api/github/repos", "projects:create", s.listRepos)
+	s.route("POST /api/import", "projects:create", s.importRepo)
+}
+
+// box describes the box for the dashboard: its domains and whether GitHub is
+// connected. Only the box owner learns whether a DNS token is set.
+func (s *Server) box(w http.ResponseWriter, _ *http.Request, tok store.Token) {
+	out := map[string]any{
+		"baseDomain": s.d.BaseDomain, "previewDomain": s.d.PreviewDomainName(), "boxOwner": boxOwner(tok),
+		"githubPoll": s.GitHubPoll, "github": nil,
+	}
+	slug, err := s.st.GitHubSlug()
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		internal(w, "github app", err)
+		return
+	}
+	if err == nil {
+		out["github"] = map[string]string{"slug": slug, "installUrl": "https://github.com/apps/" + slug + "/installations/new"}
+	}
+	if boxOwner(tok) {
+		_, err := s.st.Setting(s.d.Key, store.SettingDNS)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			internal(w, "dns setting", err)
+			return
+		}
+		out["dns"] = err == nil
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// deployView is a deploy with where it is served and whether it can be
+// rolled back to.
+type deployView struct {
+	store.Deploy
+	URL         string `json:"url"`
+	CanRollback bool   `json:"canRollback"`
+}
+
+// appURL is where a host is reached: https on the usual port unless serve
+// says otherwise.
+func (s *Server) appURL(host string) string {
+	if s.AppURL != nil {
+		return s.AppURL(host)
+	}
+	return "https://" + host
+}
+
+func (s *Server) viewDeploy(p store.Project, d store.Deploy) deployView {
+	v := deployView{Deploy: d, CanRollback: d.Status == "superseded" && d.Image != ""}
+	if d.PreviewID == "" {
+		v.URL = s.appURL(deploy.Host(p, s.d.BaseDomain))
+	} else if l, err := deploy.DeployLabel(p.Name, d.ID); err == nil {
+		v.URL = s.appURL(deploy.PreviewHost(l, s.d.PreviewDomainName()))
+	}
+	return v
+}
+
+// overview lists the projects in tok's scope with what each serves now and
+// its newest production deploy.
+func (s *Server) overview(w http.ResponseWriter, _ *http.Request, tok store.Token) {
+	ps, err := s.st.ListProjects(tok.TeamID)
+	if err != nil {
+		internal(w, "overview", err)
+		return
+	}
+	type entry struct {
+		store.Project
+		URL    string      `json:"url"`
+		Live   *deployView `json:"live"`
+		Latest *deployView `json:"latest"`
+	}
+	out := []entry{}
+	for _, p := range ps {
+		if tok.ProjectID != "" && p.ID != tok.ProjectID {
+			continue
+		}
+		e := entry{Project: p, URL: s.appURL(deploy.Host(p, s.d.BaseDomain))}
+		for slot, get := range map[**deployView]func(string) (store.Deploy, error){&e.Live: s.st.LiveDeploy, &e.Latest: s.st.LatestDeploy} {
+			d, err := get(p.ID)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				internal(w, "overview", err)
+				return
+			}
+			v := s.viewDeploy(p, d)
+			*slot = &v
+		}
+		out = append(out, e)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// listRepos lists the GitHub repos tok's team can import: those of the
+// installations bound to it and, for the box owner, of unbound ones.
+func (s *Server) listRepos(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	if tok.ProjectID != "" {
+		writeErr(w, http.StatusForbidden, "a project scoped token cannot create projects")
+		return
+	}
+	gh, ok := s.appClient(w)
+	if !ok {
+		return
+	}
+	failed := func(err error) {
+		slog.Error("api", "op", "list repos", "err", err)
+		writeErr(w, http.StatusBadGateway, "could not list repositories on GitHub; try again")
+	}
+	insts, err := gh.Installations(r.Context())
+	if err != nil {
+		failed(err)
+		return
+	}
+	ps, err := s.st.ListProjects(tok.TeamID)
+	if err != nil {
+		internal(w, "list projects", err)
+		return
+	}
+	linked := map[int64]string{}
+	for _, p := range ps {
+		if p.GitHubRepoID != 0 {
+			linked[p.GitHubRepoID] = p.Name
+		}
+	}
+	type entry struct {
+		Repo          string `json:"repo"`
+		DefaultBranch string `json:"defaultBranch"`
+		Private       bool   `json:"private"`
+		Project       string `json:"project"` // the team's project already linked to it
+	}
+	out := []entry{}
+	for _, i := range insts {
+		team, err := s.st.InstallationTeam(i.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			internal(w, "installation team", err)
+			return
+		}
+		if i.Suspended || (err == nil && team != tok.TeamID) || (err != nil && !boxOwner(tok)) {
+			continue
+		}
+		repos, err := gh.InstallationRepos(r.Context(), i.ID)
+		if err != nil {
+			failed(err)
+			return
+		}
+		for _, x := range repos {
+			out = append(out, entry{x.Owner + "/" + x.Name, x.DefaultBranch, x.Private, linked[x.ID]})
+		}
+	}
+	slices.SortFunc(out, func(a, b entry) int { return strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)) })
+	writeJSON(w, http.StatusOK, out)
+}
+
+// importRepo is one click deploy: it creates a project for a GitHub repo,
+// links it and starts its first production deploy. Everything that can be
+// refused is checked before the project is created.
+func (s *Server) importRepo(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	if tok.ProjectID != "" {
+		writeErr(w, http.StatusForbidden, "a project scoped token cannot create projects")
+		return
+	}
+	for _, a := range []string{"projects:update", "deploys:create"} {
+		if !slices.Contains(tok.Actions, a) {
+			writeErr(w, http.StatusForbidden, "token lacks "+a)
+			return
+		}
+	}
+	var in struct {
+		Repo   string `json:"repo"`
+		Name   string `json:"name"`
+		Branch string `json:"branch"`
+		Port   int    `json:"port"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	m := ghRepo.FindStringSubmatch(in.Repo)
+	if m == nil || m[2] == "." || m[2] == ".." {
+		writeErr(w, http.StatusBadRequest, "repo: must be owner/name")
+		return
+	}
+	if err := validate.ProjectName(in.Name); err != nil {
+		writeErr(w, http.StatusBadRequest, "name: "+err.Error())
+		return
+	}
+	if in.Port == 0 {
+		in.Port = 3000
+	}
+	if in.Port < 1 || in.Port > 65535 {
+		writeErr(w, http.StatusBadRequest, "port: must be 1 to 65535")
+		return
+	}
+	repo, isOwner, ok := s.coveredRepo(w, r, tok, in.Repo)
+	if !ok {
+		return
+	}
+	if in.Branch == "" {
+		in.Branch = repo.DefaultBranch
+	}
+	if err := validate.Ref(in.Branch); err != nil {
+		writeErr(w, http.StatusBadRequest, "branch: "+err.Error())
+		return
+	}
+	if taken, err := s.st.RepoLinked(repo.ID); err != nil {
+		internal(w, "repo linked", err)
+		return
+	} else if taken {
+		writeErr(w, http.StatusConflict, "repo: already linked to another project")
+		return
+	}
+	p, ok := s.newProject(w, r, tok, store.Project{TeamID: tok.TeamID, Name: in.Name, RepoURL: "https://github.com/" + repo.Owner + "/" + repo.Name, Branch: in.Branch, Port: in.Port})
+	if !ok {
+		return
+	}
+	if p, ok = s.linkRepo(w, r, tok, p, repo, isOwner); !ok {
+		return
+	}
+	dep, err := s.d.Prepare(p.ID, p.Branch)
+	if err != nil {
+		internal(w, "prepare deploy", err)
+		return
+	}
+	s.start(w, r, tok, "deploys:create", p.Name+"/"+dep.ID, dep)
+}
