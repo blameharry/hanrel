@@ -78,8 +78,8 @@ export function Backups({ project, db }: { project: Overview; db: Database }) {
       <p className="muted" style={{ marginBottom: 14 }}>
         hanrel takes one every night after 03:00 UTC. {target === null ? <>They are only on this box, on the same disk as the database: set a <Link href={`/projects/${project.name}/databases`}>bucket</Link> to survive losing it.</> : target && <>Each is copied to the bucket <span translate="no">{target.bucket}</span>.</>}
       </p>
-      {last && unfinished(last) && <p className="notice" role="status">Restoring the backup{of(last.backupId)}. The database is not available until that is done.</p>}
-      {last?.status === 'failed' && !db.error && <p className="note bad" style={{ marginBottom: 14 }}>The last restore{of(last.backupId)} did not work, and changed nothing: {sentence(last.error)}</p>}
+      {last && unfinished(last) && <p className="notice" role="status">{last.fresh ? <>Loading the backup{of(last.backupId)} into it. It is ready when that is done.</> : <>Restoring the backup{of(last.backupId)}. If the database was available, it keeps answering with its old data until that is done, and <strong>what is written to it now is lost</strong>.</>}</p>}
+      {last?.status === 'failed' && !db.error && <p className="note bad" style={{ marginBottom: 14 }}>The last restore{of(last.backupId)} did not work: {sentence(last.error)}</p>}
       {last?.status === 'done' && !last.fresh && <p className="note" style={{ marginBottom: 14 }}>Last restored {last.finishedAt && when(last.finishedAt)}, to the backup{of(last.backupId)}.</p>}
       <Loaded q={{ ...q, data: list }} rows={3}>{(mine) => (mine.length
         ? <BackupList project={project} list={mine} actions={(b) => <Button disabled={!owner || !works} onClick={() => { restore.reset(); setRestoring(b) }} aria-label={`Restore the backup of ${when(b.startedAt)}`}>Restore</Button>} />
@@ -159,6 +159,7 @@ const reasons: Record<AsideVolume['reason'], string> = {
   unfinished: 'Left over from a first start that did not finish.',
   data: 'It holds data of this database, but is not the one in use.',
 }
+const unsure = 'It holds data of this database. hanrel cannot tell whether it is the current one.'
 /** Disk space the database no longer uses. Nothing when there is none. */
 export function OldVolumes({ project, db }: { project: Overview; db: Database }) {
   const { data } = useVolumes(project.name, db.name)
@@ -166,19 +167,22 @@ export function OldVolumes({ project, db }: { project: Overview; db: Database })
   const [deleting, setDeleting] = useState<AsideVolume | null>(null)
   const remove = useAction((v: AsideVolume) => call('DELETE', `${base(project.name)}/databases/${enc(db.name)}/volumes/${enc(v.name)}`), { inline: true, refresh: ['volumes', 'databases'], done: 'Deleted the volume.', onDone: () => setDeleting(null) })
   if (!data?.length) return null
+  // Only a database that runs has a volume that is surely the current one.
+  const sure = db.status === 'available'
+  const what = (v: AsideVolume) => (v.reason === 'data' && !sure ? unsure : reasons[v.reason])
   const size = (v: AsideVolume) => (v.sizeBytes === null ? 'size unknown' : bytes(v.sizeBytes))
   return (
-    <Section title="Old volumes">
-      <p className="muted" style={{ marginBottom: 14 }}>Disk space that this database no longer uses. It is freed when the database is deleted, or here.</p>
+    <Section title={sure ? 'Old volumes' : 'Volumes'}>
+      <p className="muted" style={{ marginBottom: 14 }}>{sure ? 'Disk space that this database no longer uses. It is freed when the database is deleted, or here.' : 'What is on the disk for this database. One of these can hold its live data: do not delete one unless you know what is in it.'}</p>
       <ul className="ledger plain-rows">{data.map((v) => (
         <li key={v.name}>
-          <div><p>{reasons[v.reason]}</p><p className="muted"><code translate="no">{v.name}</code>, {size(v)}{/* Go's zero time: Docker does not know */ !v.createdAt.startsWith('0001') && `, from ${when(v.createdAt)}`}</p></div>
+          <div><p>{what(v)}</p><p className="muted"><code translate="no">{v.name}</code>, {size(v)}{/* Go's zero time: Docker does not know */ !v.createdAt.startsWith('0001') && `, from ${when(v.createdAt)}`}</p></div>
           <div className="end"><Button disabled={!owner} onClick={() => { remove.reset(); setDeleting(v) }} aria-label={`Delete the volume ${v.name}`}>Delete</Button></div>
         </li>
       ))}</ul>
       {!owner && <p className="note" style={{ marginTop: 14 }}>{ownersOnly} delete one.</p>}
       {deleting && <Irreversible title="Delete this volume?" name={db.name} action="Delete Volume" busy={remove.isPending} error={remove.error} onClose={() => setDeleting(null)} onConfirm={() => remove.mutate(deleting)}>
-        <p>This deletes <code translate="no">{deleting.name}</code> ({size(deleting)}) with everything in it. {deleting.reason === 'unfinished' ? 'It never held data of yours.' : 'It is not a backup, and there may be no other copy of what only it holds.'} It cannot be undone.</p>
+        <p>This deletes <code translate="no">{deleting.name}</code> ({size(deleting)}) with everything in it. {deleting.reason === 'unfinished' ? 'It never held data of yours.' : deleting.reason === 'data' && !sure ? <><strong>hanrel cannot tell whether this is the current data of {db.name}.</strong> If it is, you lose everything since the last backup.</> : 'It is not a backup, and there may be no other copy of what only it holds.'} It cannot be undone.</p>
       </Irreversible>}
     </Section>
   )
