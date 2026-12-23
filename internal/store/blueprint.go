@@ -63,9 +63,10 @@ func match(rows []Service, decl []Declared) ([]*Service, error) {
 // ApplyBlueprint makes projectID's services what decl declares, in one
 // transaction, and returns the declared ones in order. Declared services
 // become read only in the API, with exactly the env values the file sets on
-// top of the ones set through the API. A service the file no longer declares
-// keeps running and becomes editable again, without the file's values.
-func (s *Store) ApplyBlueprint(projectID string, decl []Declared) ([]Service, error) {
+// top of the ones set through the API, which stay stored. A service the file
+// no longer declares keeps running and becomes editable again, without the
+// file's values. entry, if not nil, is recorded in the same transaction.
+func (s *Store) ApplyBlueprint(projectID string, decl []Declared, entry *AuditEntry) ([]Service, error) {
 	p, err := s.ProjectByID(projectID)
 	if err != nil {
 		return nil, err
@@ -90,7 +91,7 @@ func (s *Store) ApplyBlueprint(projectID string, decl []Declared) ([]Service, er
 		if _, err := tx.Exec(`UPDATE services SET managed_by = '' WHERE id = ?`, r.ID); err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(`DELETE FROM env WHERE service_id = ? AND managed = 1`, r.ID); err != nil {
+		if _, err := tx.Exec(`DELETE FROM blueprint_env WHERE service_id = ?`, r.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -124,17 +125,22 @@ func (s *Store) ApplyBlueprint(projectID string, decl []Declared) ([]Service, er
 			}
 			out[i] = svc
 		}
-		if _, err := tx.Exec(`DELETE FROM env WHERE service_id = ? AND managed = 1`, out[i].ID); err != nil {
+		if _, err := tx.Exec(`DELETE FROM blueprint_env WHERE service_id = ?`, out[i].ID); err != nil {
 			return nil, err
 		}
 		for environment, vals := range d.Values {
 			for k, v := range vals {
-				if _, err := tx.Exec(`INSERT INTO env (service_id, environment, key, sealed, managed) VALUES (?, ?, ?, ?, 1) ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed, managed = 1`, out[i].ID, environment, k, v); err != nil {
+				if _, err := tx.Exec(`INSERT INTO blueprint_env (service_id, environment, key, sealed) VALUES (?, ?, ?, ?)`, out[i].ID, environment, k, v); err != nil {
 					return nil, err
 				}
 			}
 		}
 		if err := setDefaults(tx, out[i].ID, d.Defaults); err != nil {
+			return nil, err
+		}
+	}
+	if entry != nil {
+		if err := audit(tx, *entry); err != nil {
 			return nil, err
 		}
 	}
@@ -144,7 +150,7 @@ func (s *Store) ApplyBlueprint(projectID string, decl []Declared) ([]Service, er
 func setDefaults(q querier, serviceID string, defaults map[string]map[string][]byte) error {
 	for environment, vals := range defaults {
 		for k, v := range vals {
-			if _, err := q.Exec(`INSERT INTO env (service_id, environment, key, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (service_id, environment, key) DO NOTHING`, serviceID, environment, k, v); err != nil {
+			if _, err := q.Exec(`INSERT INTO env (service_id, environment, key, sealed, generated) VALUES (?, ?, ?, ?, 1) ON CONFLICT (service_id, environment, key) DO NOTHING`, serviceID, environment, k, v); err != nil {
 				return err
 			}
 		}
@@ -201,19 +207,33 @@ func (s *Store) PreviewServices(projectID string, decl []Declared) ([]Service, e
 }
 
 // DropPreviewServices deletes projectID's preview services that no open
-// preview deployed and that hold no env (someone may have set a value ahead
-// of the merge).
+// preview deployed and that hold no env anyone set (someone may have set a
+// value ahead of the merge; a generated one does not count).
 func (s *Store) DropPreviewServices(projectID string) error {
-	_, err := s.db.Exec(`DELETE FROM services WHERE project_id = ? AND managed_by = 'preview'
-  AND NOT EXISTS (SELECT 1 FROM env WHERE service_id = services.id)
-  AND NOT EXISTS (SELECT 1 FROM deploys d JOIN previews v ON v.id = d.preview_id WHERE d.service_id = services.id AND v.state != 'closed')`, projectID)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	const gone = `SELECT id FROM services WHERE project_id = ? AND managed_by = 'preview' AND deleting = 0
+  AND NOT EXISTS (SELECT 1 FROM env WHERE service_id = services.id AND generated = 0)
+  AND NOT EXISTS (SELECT 1 FROM deploys d JOIN previews v ON v.id = d.preview_id WHERE d.service_id = services.id AND v.state != 'closed')`
+	for _, q := range []string{
+		`DELETE FROM env WHERE generated = 1 AND service_id IN (` + gone + `)`,
+		`DELETE FROM cron_runs WHERE service_id IN (` + gone + `)`,
+		`DELETE FROM services WHERE id IN (` + gone + `)`,
+	} {
+		if _, err := tx.Exec(q, projectID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // EnvKeys returns the keys of every environment of projectID's services, by
 // service ID. Never a value.
 func (s *Store) EnvKeys(projectID string) (map[string][]string, error) {
-	rows, err := s.db.Query(`SELECT DISTINCT e.service_id, e.key FROM env e JOIN services s ON s.id = e.service_id WHERE s.project_id = ? ORDER BY e.key`, projectID)
+	rows, err := s.db.Query(`SELECT e.service_id, e.key FROM (SELECT service_id, key FROM env UNION SELECT service_id, key FROM blueprint_env) e JOIN services s ON s.id = e.service_id WHERE s.project_id = ? ORDER BY e.key`, projectID)
 	if err != nil {
 		return nil, err
 	}

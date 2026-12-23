@@ -181,7 +181,7 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 		}
 		if slices.ContainsFunc(all, func(s store.Service) bool { return s.ManagedBy == store.ManagedBlueprint }) {
 			// The file is gone: its services stay, editable again.
-			if _, err := d.Store.ApplyBlueprint(p.ID, nil); err != nil {
+			if _, err := d.Store.ApplyBlueprint(p.ID, nil, nil); err != nil {
 				return nil, err
 			}
 			if all, err = d.Store.ListServices(p.ID); err != nil {
@@ -194,11 +194,9 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 		if err != nil {
 			return nil, err
 		}
-		if svcs, err = d.Store.ApplyBlueprint(p.ID, decl); err != nil {
+		entry := store.AuditEntry{TeamID: p.TeamID, Actor: "hanrel", Action: "blueprint:apply", Target: p.Name + " commit=" + got}
+		if svcs, err = d.Store.ApplyBlueprint(p.ID, decl, &entry); err != nil {
 			return d.refused(primary, "", ref, got, fmt.Errorf("%s: %w", blueprint.Name, err))
-		}
-		if err := d.Store.Audit(store.AuditEntry{TeamID: p.TeamID, Actor: "hanrel", Action: "blueprint:apply", Target: p.Name + " commit=" + got}); err != nil {
-			return nil, err
 		}
 		for i, s := range f.Services {
 			for _, e := range s.Env {

@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -188,5 +189,53 @@ func TestPreviewBadBlueprint(t *testing.T) {
 	}
 	if err := e.d.SettlePreview(context.Background(), deps); err != nil || len(e.r.Running()) != 1 {
 		t.Fatalf("settle: %v, %d running, want the last good one", err, len(e.r.Running()))
+	}
+}
+
+// Values from the file are in the repo: only the others are redacted, also
+// after the file changed.
+func TestBlueprintValuesNotRedacted(t *testing.T) {
+	e := setup(t)
+	web, _ := e.d.Store.PrimaryService(e.p.ID)
+	if err := e.d.Store.SetEnv(web.ID, store.EnvProduction, "TOKEN", sealFor(t, e, "s3cret-token")); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Store.SetEnv(web.ID, store.EnvProduction, "LEVEL", sealFor(t, e, "hidden-below")); err != nil {
+		t.Fatal(err)
+	}
+	e.b.SetFile("", `services: [{name: web, type: web, env: [{key: LEVEL, value: info}]}]`)
+	dep := e.release(t, strings.Repeat("a", 40))["web"]
+	pv := e.previewStack(t, "feat", "b")[0]
+	e.b.SetFile("", "")
+	e.release(t, strings.Repeat("c", 40))
+	values := func(id string) string {
+		d, err := e.d.Store.GetDeploy(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vals, err := e.d.SecretValues(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(bytes.Join(vals, []byte(" ")))
+	}
+	if got := values(dep.ID); strings.Contains(got, "info") || !strings.Contains(got, "s3cret-token") || !strings.Contains(got, "hidden-below") {
+		t.Fatalf("production redacts %q", got)
+	}
+	if got := values(pv.ID); got != "" {
+		t.Fatalf("preview redacts %q", got)
+	}
+}
+
+// A service whose preview cannot be prepared is named in the check run.
+func TestPreviewHostTakenIsReported(t *testing.T) {
+	e := setup(t)
+	e.typed(t, "docs", store.TypeStatic, store.ServiceConfig{})
+	if err := e.d.Store.ClaimRoute(store.Route{Host: "app-docs-git-feat", ProjectID: "p_other", PreviewID: "pv_other"}); err != nil {
+		t.Fatal(err)
+	}
+	deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	if err != nil || len(deps) != 1 || deps[0].Status != "failed" || !strings.Contains(deps[0].Error, "service docs") {
+		t.Fatalf("deploys = %+v %v", deps, err)
 	}
 }

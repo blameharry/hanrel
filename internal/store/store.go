@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"time"
@@ -74,6 +75,9 @@ type Deploy struct {
 	// when the deploy was made. Both are set by CreateDeploy only.
 	ServiceID string        `json:"serviceId"`
 	Config    ServiceConfig `json:"config"`
+	// PlainEnv are the keys of Env whose value hanrel.yaml set: it is in the
+	// repo, so it is not redacted. Set by CreateDeploy only.
+	PlainEnv []string `json:"-"`
 }
 
 // Token.ProjectID "" means the token covers the whole team.
@@ -152,7 +156,10 @@ func migrate(db *sql.DB) error {
 	if err := migrateServices(db); err != nil {
 		return err
 	}
-	if err := addColumns(db, []column{{"env", "managed", "INTEGER NOT NULL DEFAULT 0"}}); err != nil {
+	if err := addColumns(db, []column{
+		{"env", "generated", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "plain_env", "TEXT NOT NULL DEFAULT '[]'"},
+	}); err != nil {
 		return err
 	}
 	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0;
@@ -375,6 +382,13 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 	if err != nil {
 		return Deploy{}, err
 	}
+	if d.PlainEnv == nil {
+		d.PlainEnv = []string{}
+	}
+	plain, err := json.Marshal(d.PlainEnv)
+	if err != nil {
+		return Deploy{}, err
+	}
 	if d.Status == "" {
 		d.Status = "building"
 	}
@@ -386,8 +400,8 @@ func (s *Store) CreateDeploy(d Deploy) (Deploy, error) {
 		return Deploy{}, err
 	}
 	d.ID, d.CreatedAt = newID("d_"), time.Now()
-	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano(), d.PreviewID, d.ServiceID, string(cfg))
+	_, err = s.db.Exec(`INSERT INTO deploys (id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.ProjectID, d.Ref, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, string(env), d.CreatedAt.UnixNano(), d.PreviewID, d.ServiceID, string(cfg), string(plain))
 	if err != nil {
 		return Deploy{}, fmt.Errorf("create deploy: %w", err)
 	}
@@ -420,13 +434,13 @@ func (s *Store) UpdateDeploy(d Deploy) error {
 		d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config`
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
 	var at int64
-	var env, cfg string
-	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg); err != nil {
+	var env, cfg, plain string
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain); err != nil {
 		return d, err
 	}
 	d.CreatedAt = time.Unix(0, at)
@@ -435,6 +449,9 @@ func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	}
 	if err := json.Unmarshal([]byte(cfg), &d.Config); err != nil {
 		return d, fmt.Errorf("deploy config: %w", err)
+	}
+	if err := json.Unmarshal([]byte(plain), &d.PlainEnv); err != nil {
+		return d, fmt.Errorf("deploy plain env: %w", err)
 	}
 	d.Config = d.Config.normalize()
 	return d, nil
@@ -495,7 +512,7 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 // App or setting is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM blueprint_env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings)`).Scan(&n)
 	return n == 1, err
 }
 
@@ -543,8 +560,8 @@ func checkEnvironment(environment string) error {
 var ErrManaged = errors.New("set by hanrel.yaml")
 
 // SetEnv stores a sealed value under a validated key in one environment of a
-// service, replacing any previous value there but one hanrel.yaml sets
-// (ErrManaged).
+// service, replacing any previous value there. It is refused with ErrManaged
+// while hanrel.yaml sets the key, since the file's value would hide it.
 func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error {
 	if err := checkEnvironment(environment); err != nil {
 		return err
@@ -552,7 +569,9 @@ func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error 
 	if err := validate.EnvKey(key); err != nil {
 		return err
 	}
-	res, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed WHERE managed = 0`, serviceID, environment, key, sealed)
+	res, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) SELECT ?1, ?2, ?3, ?4
+  WHERE NOT EXISTS (SELECT 1 FROM blueprint_env WHERE service_id = ?1 AND environment = ?2 AND key = ?3)
+  ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed, generated = 0`, serviceID, environment, key, sealed)
 	if err := mustAffect(res, err); errors.Is(err, ErrNotFound) {
 		return ErrManaged
 	} else if err != nil {
@@ -561,22 +580,37 @@ func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error 
 	return nil
 }
 
-// Env returns the sealed values of one environment of a service by key.
+// Env returns the sealed values one environment of a service runs with, by
+// key: the ones set through the API with hanrel.yaml's on top.
 func (s *Store) Env(serviceID, environment string) (map[string][]byte, error) {
-	return s.env(serviceID, environment, true)
+	out, err := s.OwnEnv(serviceID, environment)
+	if err != nil {
+		return nil, err
+	}
+	file, err := s.BlueprintEnv(serviceID, environment)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(out, file)
+	return out, nil
 }
 
-// OwnEnv is Env without the values hanrel.yaml set: what a preview starts
-// from, since its branch may set others.
+// OwnEnv returns the values set through the API, or generated, alone: what a
+// preview starts from, since its branch's file may set others.
 func (s *Store) OwnEnv(serviceID, environment string) (map[string][]byte, error) {
-	return s.env(serviceID, environment, false)
+	return s.envOf(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ?`, serviceID, environment)
 }
 
-func (s *Store) env(serviceID, environment string, managed bool) (map[string][]byte, error) {
+// BlueprintEnv returns the values the production branch's hanrel.yaml sets.
+func (s *Store) BlueprintEnv(serviceID, environment string) (map[string][]byte, error) {
+	return s.envOf(`SELECT key, sealed FROM blueprint_env WHERE service_id = ? AND environment = ?`, serviceID, environment)
+}
+
+func (s *Store) envOf(query, serviceID, environment string) (map[string][]byte, error) {
 	if err := checkEnvironment(environment); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ? AND (managed = 0 OR ?)`, serviceID, environment, managed)
+	rows, err := s.db.Query(query, serviceID, environment)
 	if err != nil {
 		return nil, err
 	}
@@ -655,11 +689,13 @@ func (s *Store) HasValidToken() (bool, error) {
 }
 
 // Audit appends an entry. Triggers reject any UPDATE or DELETE on the table.
-func (s *Store) Audit(e AuditEntry) error {
+func (s *Store) Audit(e AuditEntry) error { return audit(s.db, e) }
+
+func audit(q querier, e AuditEntry) error {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
-	_, err := s.db.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
+	_, err := q.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
 		e.TeamID, e.Actor, e.Action, e.Target, e.IP, e.At.UnixNano())
 	return err
 }

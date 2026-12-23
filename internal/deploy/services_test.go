@@ -650,7 +650,7 @@ func TestForkPreviewOneBuilder(t *testing.T) {
 	}
 	builders := map[string]int{}
 	for _, commit := range []string{"a", "b"} {
-		deps, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "x", PR: 7, Fork: true}, SHA: strings.Repeat(commit, 40), FetchRef: "refs/pull/7/head"})
+		deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "x", PR: 7, Fork: true}, SHA: strings.Repeat(commit, 40), FetchRef: "refs/pull/7/head"})
 		if err != nil || len(deps) != 10 {
 			t.Fatalf("%d deploys, %v", len(deps), err)
 		}

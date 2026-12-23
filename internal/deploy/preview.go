@@ -195,7 +195,7 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 			err = d.Store.ClaimRoute(store.Route{Host: l, ProjectID: p.ID, PreviewID: pv.ID})
 		}
 		if err != nil {
-			return nil, fmt.Errorf("service %s: %w", svc.Name, err)
+			return d.refused(svc, pv.ID, ref, pd.SHA, fmt.Errorf("service %s: %w", svc.Name, err)) // for the check run
 		}
 	}
 	var deps []store.Deploy
@@ -215,22 +215,25 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 // preparePreviewService records svc's deploy. Its env is what the API set for
 // previews plus values, what the commit's hanrel.yaml sets.
 func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv store.Preview, ref string, pd PreviewDeploy, values map[string][]byte) (store.Deploy, error) {
-	snap := map[string][]byte{}
+	snap, plain := map[string][]byte{}, []string(nil)
 	if !pd.NoEnv && (!pv.Fork || p.ForkPreviewEnv) {
 		var err error
-		read := d.Store.Env
-		if values != nil {
-			read = d.Store.OwnEnv // production's file may set values this commit's does not
+		if values == nil {
+			// No file at this commit, so production's applies.
+			if values, err = d.Store.BlueprintEnv(svc.ID, store.EnvPreview); err != nil {
+				return store.Deploy{}, fmt.Errorf("read env: %w", err)
+			}
 		}
-		if snap, err = read(svc.ID, store.EnvPreview); err != nil {
+		if snap, err = d.Store.OwnEnv(svc.ID, store.EnvPreview); err != nil {
 			return store.Deploy{}, fmt.Errorf("read env: %w", err)
 		}
 		maps.Copy(snap, values)
+		plain = slices.Sorted(maps.Keys(values))
 		if _, err := d.open(snap); err != nil {
 			return store.Deploy{}, err
 		}
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, ServiceID: svc.ID, Config: svc.Config, PreviewID: pv.ID, Ref: ref, Commit: pd.SHA, Status: "building", Env: snap})
+	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, ServiceID: svc.ID, Config: svc.Config, PreviewID: pv.ID, Ref: ref, Commit: pd.SHA, Status: "building", Env: snap, PlainEnv: plain})
 	if err != nil {
 		return store.Deploy{}, err
 	}

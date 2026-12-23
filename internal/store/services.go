@@ -352,6 +352,7 @@ func (s *Store) DeleteService(id string) error {
 	for _, q := range []string{
 		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
 		`DELETE FROM env WHERE service_id = ? AND service_id IN (SELECT id FROM services WHERE deleting = 1)`,
+		`DELETE FROM blueprint_env WHERE service_id = ? AND service_id IN (SELECT id FROM services WHERE deleting = 1)`,
 		`DELETE FROM cron_runs WHERE service_id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
@@ -410,7 +411,7 @@ ALTER TABLE projects DROP COLUMN port;`); err != nil {
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
-  managed     INTEGER NOT NULL DEFAULT 0,
+  generated   INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (service_id, environment, key)
 );
 INSERT INTO env_new (service_id, environment, key, sealed)

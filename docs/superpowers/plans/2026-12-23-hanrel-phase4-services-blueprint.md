@@ -96,7 +96,7 @@ Runs once, in one transaction, when `projects.port` still exists: each project g
 
 ## Blueprint (PR 5)
 
-`services.managed_by` is `blueprint` for a service the production branch's file declares, and `preview` for one only another branch declares (no production host, never deployed to production, dropped when its last preview closes). `env.managed` marks a value the file sets. Routes: `POST /api/projects/{name}/releases` (`{"ref"}`, answers `{"deploys": [...]}`) and `GET /api/projects/{name}/blueprint`. `Deployer.PrepareRelease` and `PreparePreview` are the two places that read the file; phase 5 resolves `fromDatabase` where `Deployer.declared` seals the file's values.
+`services.managed_by` is `blueprint` for a service the production branch's file declares, and `preview` for one only another branch declares (no production host, never deployed to production, dropped when its last preview closes). The values the file sets live in `blueprint_env` (same key as `env`) and win over `env` while they exist; `env` itself is never changed by the file. `env.generated` marks a `generate: true` value nobody replaced, and `deploys.plain_env` the keys of a deploy that need no redaction. Read a service's env with `Store.Env`, or `OwnEnv` for what the API may list and delete. Routes: `POST /api/projects/{name}/releases` (`{"ref"}`, answers `{"deploys": [...]}`) and `GET /api/projects/{name}/blueprint`. `Deployer.PrepareRelease` and `PreparePreview` are the two places that read the file; phase 5 resolves `fromDatabase` where `Deployer.declared` seals the file's values.
 
 
 ```yaml

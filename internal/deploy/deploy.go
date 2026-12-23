@@ -179,17 +179,21 @@ func (d *Deployer) open(sealed map[string][]byte) (map[string]string, error) {
 // preview code that prints a guessed production secret must not learn from
 // a "[redacted]" in its check run that the guess was right.
 func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
-	envs := []map[string][]byte{dep.Env}
+	// Values hanrel.yaml sets are in the repo. Redacting them would only blank
+	// every "info" in the log of a service with LOG_LEVEL: info.
+	snap := maps.Clone(dep.Env)
+	for _, k := range dep.PlainEnv {
+		delete(snap, k)
+	}
+	envs := []map[string][]byte{snap}
 	if dep.PreviewID == "" {
-		prod, err := d.Store.Env(dep.ServiceID, store.EnvProduction)
-		if err != nil {
-			return nil, fmt.Errorf("read env: %w", err)
+		for _, environment := range []string{store.EnvProduction, store.EnvPreview} {
+			own, err := d.Store.OwnEnv(dep.ServiceID, environment)
+			if err != nil {
+				return nil, fmt.Errorf("read env: %w", err)
+			}
+			envs = append(envs, own)
 		}
-		pv, err := d.Store.Env(dep.ServiceID, store.EnvPreview)
-		if err != nil {
-			return nil, fmt.Errorf("read env: %w", err)
-		}
-		envs = append(envs, prod, pv)
 	}
 	var vals [][]byte
 	seen := map[string]bool{}
@@ -250,10 +254,14 @@ func (d *Deployer) prepare(svc store.Service, ref, commit string) (store.Deploy,
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
 	}
+	file, err := d.Store.BlueprintEnv(svc.ID, store.EnvProduction)
+	if err != nil {
+		return store.Deploy{}, fmt.Errorf("read env: %w", err)
+	}
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: svc.ProjectID, ServiceID: svc.ID, Config: svc.Config, Ref: ref, Commit: commit, Status: "building", Env: snap})
+	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: svc.ProjectID, ServiceID: svc.ID, Config: svc.Config, Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: slices.Sorted(maps.Keys(file))})
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -304,7 +312,7 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	// remove the image; Execute then fails the deploy at container start.
 	// Once inserted, the starting row keeps its image safe from prune.
 	// The target's env and config snapshots come along: a rollback restores the whole deploy.
-	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, ServiceID: target.ServiceID, Config: target.Config, PreviewID: target.PreviewID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
+	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, ServiceID: target.ServiceID, Config: target.Config, PreviewID: target.PreviewID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env, PlainEnv: target.PlainEnv})
 }
 
 // Execute runs a deploy from Prepare or PreparePreview (build, then release)

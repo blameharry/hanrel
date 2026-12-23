@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS deploys (
   created_at   INTEGER NOT NULL,
   preview_id   TEXT NOT NULL DEFAULT '', -- '' is production; migrate adds it to older databases
   service_id   TEXT NOT NULL DEFAULT '', -- kept after its service is deleted
-  config       TEXT NOT NULL DEFAULT '{}' -- the service's config when the deploy was made
+  config       TEXT NOT NULL DEFAULT '{}', -- the service's config when the deploy was made
+  plain_env    TEXT NOT NULL DEFAULT '[]' -- JSON list of the env keys whose value is hanrel.yaml's, so not a secret
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);
@@ -107,7 +108,18 @@ CREATE TABLE IF NOT EXISTS env (
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
-  managed     INTEGER NOT NULL DEFAULT 0, -- the value is hanrel.yaml's, read only in the API
+  generated   INTEGER NOT NULL DEFAULT 0, -- hanrel made the value up (generate: true) and nobody replaced it
+  PRIMARY KEY (service_id, environment, key)
+);
+
+-- The values the production branch's hanrel.yaml sets. They win over env's while
+-- the file has them, and never touch it: taking a line out of the file brings
+-- the value set through the API back.
+CREATE TABLE IF NOT EXISTS blueprint_env (
+  service_id  TEXT NOT NULL REFERENCES services(id),
+  environment TEXT NOT NULL CHECK (environment IN ('production', 'preview')),
+  key         TEXT NOT NULL,
+  sealed      BLOB NOT NULL,
   PRIMARY KEY (service_id, environment, key)
 );
 
