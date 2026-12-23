@@ -3,7 +3,6 @@
 package serve
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -73,7 +72,7 @@ func TestProxyServesDuringRestore(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Options{DataDir: dir, BaseDomain: "localtest", AllowRootful: true, HTTPListener: httpLn, APIListener: apiLn}, &bytes.Buffer{})
+		done <- Run(ctx, Options{DataDir: dir, BaseDomain: "localtest", AllowRootful: true, HTTPListener: httpLn, APIListener: apiLn})
 	}()
 	defer func() {
 		cancel()
