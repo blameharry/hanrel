@@ -8,6 +8,14 @@ on:
 permissions:
   contents: read
 
+# A newer commit cancels the run in progress for the same branch (or pull
+# request) and event; push and pull_request runs never cancel each other.
+# Every run on main gets a group of its own: in a shared one GitHub would drop
+# a waiting run even with cancel-in-progress off.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   lint:
     runs-on: ubuntu-24.04
