@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -272,6 +273,83 @@ func TestCSRF(t *testing.T) {
 	b.want(t, 200, "PATCH", "/api/projects/alpha", `{"forkPreviewEnv":true}`)
 	b.origin = "http://localhost:3000"
 	b.want(t, 403, "PATCH", "/api/projects/alpha", `{"forkPreviewEnv":true}`)
+}
+
+// TestForeignPagesReachNoRoute walks every registered route, so a new one
+// cannot miss the check. A sibling app at <project>.<base> is the same site:
+// its requests carry the session cookie, and telling 200 from 404 would show
+// it which names exist.
+func TestForeignPagesReachNoRoute(t *testing.T) {
+	f := setup(t)
+	b := f.setupOwner(t)
+	wildcard := regexp.MustCompile(`\{[^}]+\}`)
+	patterns := slices.Concat(f.s.mux.patterns, f.s.authMux.patterns)
+	if len(patterns) < 60 {
+		t.Fatalf("only %d routes", len(patterns))
+	}
+	hostile := map[string]string{"same-site": "https://alpha2.example.test", "cross-site": "https://evil.test"}
+	refused := func(w *httptest.ResponseRecorder) bool {
+		return w.Code == 403 && strings.Contains(w.Body.String(), "cross-origin")
+	}
+	for _, p := range patterns {
+		method, path, ok := strings.Cut(p, " ")
+		if !ok {
+			method, path = "GET", "/api/no-such-route" // the default deny
+		}
+		path = strings.ReplaceAll(path, "{name}", "alpha")
+		path = wildcard.ReplaceAllString(path, "1")
+		methods := []string{method}
+		if method == "GET" {
+			methods = append(methods, "HEAD")
+		}
+		for _, m := range methods {
+			for site, origin := range hostile {
+				// Browsers send no Origin with a plain GET, such as an image.
+				for _, o := range []string{origin, ""} {
+					x := *b
+					x.site, x.origin = site, o
+					if w := x.do(t, m, path, "{}"); !refused(w) {
+						t.Errorf("%s %s from %s %q: %d %s", m, path, site, o, w.Code, w.Body)
+					}
+				}
+			}
+		}
+		if method != "GET" {
+			continue
+		}
+		// Our own pages, an address typed by hand and older browsers go on.
+		for _, site := range []string{"same-origin", "none", ""} {
+			x := *b
+			x.site, x.origin = site, ""
+			if w := x.do(t, method, path, ""); refused(w) {
+				t.Errorf("%s %s from %q: refused", method, path, site)
+			}
+		}
+		r := httptest.NewRequest(method, path, nil)
+		r.RemoteAddr = b.ip
+		r.Header.Set("Authorization", "Bearer "+f.tokA)
+		r.Header.Set("Sec-Fetch-Site", "cross-site")
+		w := httptest.NewRecorder()
+		f.s.ServeHTTP(w, r)
+		if refused(w) {
+			t.Errorf("%s %s with a token: refused", method, path)
+		}
+	}
+
+	// A log stream opened by the dashboard still works.
+	logs := "/api/deploys/" + f.depA.ID + "/logs"
+	b.origin = ""
+	if w := b.want(t, 200, "GET", logs+"?follow=1", ""); w.Body.Len() == 0 {
+		t.Error("empty log stream")
+	}
+	// Pages of the dashboard may be opened from anywhere, as GitHub does
+	// after a login. They are the same for everyone.
+	f.s.Web = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	b.site = "cross-site"
+	for _, p := range []string{"/", "/auth/github?code=x&state=y", "/assets/app.js", "/projects/alpha"} {
+		b.want(t, 200, "GET", p, "")
+	}
+	b.want(t, 403, "GET", "/api/projects", "")
 }
 
 func TestLoginFailures(t *testing.T) {

@@ -94,8 +94,8 @@ type Server struct {
 	logs       LogSource
 	resolve    validate.Resolver
 	allowLocal bool
-	mux        *http.ServeMux
-	authMux    *http.ServeMux // sign in and account routes; each checks its own caller
+	mux        routes
+	authMux    routes // sign in and account routes; each checks its own caller
 	limits     ipLimiter
 	// authRecheck is how often a long lived response checks its caller again.
 	// Tests lower it before the first request.
@@ -114,7 +114,7 @@ type Server struct {
 // paths are accepted, come from d.Builder when it is a *build.Builder (the
 // production one never allows local paths; only the e2e test does).
 func New(d *deploy.Deployer, logs LogSource) *Server {
-	s := &Server{GitHubWeb: "https://github.com", d: d, st: d.Store, logs: logs, mux: http.NewServeMux(), authMux: http.NewServeMux(), resolve: validate.SystemResolver, authRecheck: 30 * time.Second}
+	s := &Server{GitHubWeb: "https://github.com", d: d, st: d.Store, logs: logs, resolve: validate.SystemResolver, authRecheck: 30 * time.Second}
 	s.loginIPs.burst, s.loginAccounts.burst = loginIPBurst, loginAccountBurst
 	s.totpTries.per = 15 * time.Minute
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -185,6 +185,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 }
 
+// routes is a mux that remembers its patterns, so a test can walk every
+// registered route. http.ServeMux has no way to list them.
+type routes struct {
+	mux      http.ServeMux
+	patterns []string
+}
+
+func (m *routes) HandleFunc(pattern string, h http.HandlerFunc) {
+	m.patterns = append(m.patterns, pattern)
+	m.mux.HandleFunc(pattern, h)
+}
+
 type tokenKey struct{}
 
 type handler func(w http.ResponseWriter, r *http.Request, tok store.Token)
@@ -220,14 +232,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.webhook(w, r)
 		return
 	}
+	// Here, before either mux, so no route can miss it.
+	if r.Header.Get("Authorization") == "" && foreignPage(r) {
+		writeErr(w, http.StatusForbidden, crossOrigin)
+		return
+	}
 	if r.ContentLength > maxBody {
 		writeErr(w, http.StatusRequestEntityTooLarge, "request body over 1 MiB")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 
-	if _, pattern := s.authMux.Handler(r); pattern != "" {
-		s.authMux.ServeHTTP(w, r)
+	if _, pattern := s.authMux.mux.Handler(r); pattern != "" {
+		s.authMux.mux.ServeHTTP(w, r)
 		return
 	}
 	authed, ok := s.authenticate(w, r)
@@ -245,7 +262,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.mux.ServeHTTP(w, authed)
+	s.mux.mux.ServeHTTP(w, authed)
 }
 
 // bodyTimeout is how long a client may take to send a request body.
