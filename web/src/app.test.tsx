@@ -6,6 +6,7 @@ import { beforeEach, expect, test, vi } from 'vitest'
 import { App } from './app.tsx'
 import { makeClient } from './queries.ts'
 import type { Deploy } from './types.ts'
+import { useNow } from './ui.tsx'
 
 const user = { id: 'u_1', email: 'olive@acme.dev', name: 'Olive', totp: false, githubLogin: '' }
 const me = { user, teams: [{ id: 'default', name: 'Acme', role: 'owner' }] }
@@ -414,4 +415,18 @@ test('a preview keeps its link while an older deploy still serves', async () => 
   open('/projects/web/previews')
   expect((await screen.findByRole('link', { name: /web-git-redesign/ })).getAttribute('href')).toBe('https://web-git-redesign.acme.dev')
   expect(screen.queryByText(/Waiting for someone to approve/)).toBeNull() // approved, but too old for the list
+})
+
+test('the shared clock renders once per tick, however slow a render is', async () => {
+  let renders = 0
+  function Slow() {
+    useNow(true)
+    renders++
+    const until = Date.now() + 3 // time passes while it renders
+    while (Date.now() < until);
+    return null
+  }
+  render(<><Slow /><Slow /></>)
+  await act(async () => { await new Promise((r) => setTimeout(r, 450)) })
+  expect(renders).toBeLessThanOrEqual(10) // two of them: at first, on subscribing, and for each of two or three ticks
 })
