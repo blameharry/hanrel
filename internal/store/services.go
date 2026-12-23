@@ -29,6 +29,12 @@ var ServiceTypes = []string{TypeWeb, TypePrivate, TypeWorker, TypeCron, TypeStat
 // MaxServices is the most services a project, or its hanrel.yaml, has.
 const MaxServices = 50
 
+// Values of ServiceConfig.Sleep besides "".
+const (
+	SleepOn  = "on"
+	SleepOff = "off"
+)
+
 // PrimaryName is the name of the service every project is created with.
 const PrimaryName = "web"
 
@@ -100,6 +106,9 @@ type ServiceConfig struct {
 	// with its env, before the service first starts there: migrations and
 	// sample data. It is an argv, and runs only if the preview has a database.
 	PreviewSeed []string `json:"previewSeed" yaml:"previewSeed,omitempty"`
+	// Sleep is when the service sleeps while nobody requests it: "" in
+	// previews only, "on" in production too, "off" never.
+	Sleep string `json:"sleep" yaml:"sleep,omitempty"`
 }
 
 // Public reports whether services of type typ are served on a host.
@@ -143,6 +152,12 @@ func (c ServiceConfig) Validate(typ string) error {
 		}
 	case c.Schedule != "" || c.TimeoutSeconds != 0 || c.Previews:
 		return bad("schedule", "only a cron service takes a schedule, timeoutSeconds and previews")
+	}
+	switch {
+	case c.Sleep != "" && c.Sleep != SleepOn && c.Sleep != SleepOff:
+		return bad("sleep", `must be "on", "off" or empty`)
+	case c.Sleep != "" && !listens(typ):
+		return bad("sleep", "a "+typ+" never sleeps")
 	}
 	if c.TimeoutSeconds < 0 || c.TimeoutSeconds > 24*60*60 {
 		return bad("timeoutSeconds", "must be 1 to 86400, or 0 for the default")
@@ -460,6 +475,18 @@ func (s *Store) LiveSlotDeploy(serviceID, previewID string) (Deploy, error) {
 func (s *Store) LatestDeploy(serviceID string) (Deploy, error) {
 	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE service_id = ? AND preview_id = '' ORDER BY created_at DESC, rowid DESC LIMIT 1`, serviceID))
 	return d, notFound(err)
+}
+
+// LiveGroup returns the live deploys of a project in one preview, or in
+// production when previewID is "".
+func (s *Store) LiveGroup(projectID, previewID string) ([]Deploy, error) {
+	return s.deploys(`WHERE project_id = ? AND preview_id = ? AND status = 'live' ORDER BY created_at, rowid`, projectID, previewID)
+}
+
+// SetContainer records the container a deploy runs in, and nothing else:
+// unlike UpdateDeploy it cannot bring back a status that changed meanwhile.
+func (s *Store) SetContainer(deployID, containerID, addr string) error {
+	return mustAffect(s.db.Exec(`UPDATE deploys SET container_id = ?, addr = ? WHERE id = ?`, containerID, addr, deployID))
 }
 
 // migrateServices turns every project of an older database into one primary

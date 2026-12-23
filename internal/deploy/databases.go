@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +23,14 @@ const (
 	PostgresAdmin = "postgres"
 	PostgresApp   = "app"
 )
+
+// NewPassword is a new random database password, sealed: 48 hex characters, so
+// it needs no quoting in SQL, a URL or a config file.
+func NewPassword(key []byte) ([]byte, error) {
+	b := make([]byte, 24)
+	rand.Read(b)
+	return secrets.Seal(key, []byte(hex.EncodeToString(b)))
+}
 
 // Conn is how a service reaches a managed database: the one place that knows.
 // The host resolves only on the project's own network, and the connection is
@@ -156,6 +166,7 @@ func (d *Deployer) previewData(ctx context.Context, s slot, dep store.Deploy, va
 	if d.Data == nil || s.pv.ID == "" {
 		return nil
 	}
+	defer d.keepAwake(ctx, s, false)() // a seed takes longer than an idle server stays up
 	has, err := d.Data.ReadyPreview(ctx, s.pv)
 	if err != nil {
 		return err
@@ -190,6 +201,22 @@ func (d *Deployer) previewData(ctx context.Context, s slot, dep store.Deploy, va
 		return errors.Join(fmt.Errorf("previewSeed: %w", err), d.Data.ResetPreview(s.pv.ID))
 	}
 	return d.Store.SetSeeded(s.pv.ID, s.svc.ID)
+}
+
+// stopSeeds stops what is left of the seed commands of interrupted deploys.
+func (d *Deployer) stopSeeds(ctx context.Context, stuck []store.Deploy) error {
+	var errs []error
+	for _, x := range stuck {
+		if x.PreviewID == "" {
+			continue
+		}
+		p, err := d.Store.ProjectByID(x.ProjectID)
+		if err == nil {
+			err = d.Runner.Stop(ctx, containerFor(p, x)+seedSuffix)
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // link sets the env var of each of a service's links to its property of what

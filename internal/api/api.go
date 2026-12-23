@@ -395,6 +395,16 @@ func internal(w http.ResponseWriter, what string, err error) {
 	writeErr(w, http.StatusInternalServerError, "internal error")
 }
 
+// unmarshal reads a patch into v, which keeps the fields it does not name.
+func unmarshal(patch json.RawMessage, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(patch))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("%w: bad JSON body: %w", validate.ErrInvalid, err)
+	}
+	return nil
+}
+
 // decode reads one JSON object with unknown fields rejected. An empty body
 // decodes as {} when emptyOK. It writes the error response and returns false
 // on failure.

@@ -69,6 +69,10 @@ type Runner interface {
 	Volumes(ctx context.Context) ([]string, error)
 	RemoveVolume(ctx context.Context, name string) error
 	Stop(ctx context.Context, id string) error
+	Pause(ctx context.Context, id string) error
+	Unpause(ctx context.Context, id string) (bool, error)
+	Halt(ctx context.Context, id string) error
+	Start(ctx context.Context, id string) (runtime.Container, error)
 	RemoveImage(ctx context.Context, ref string) error
 }
 
@@ -96,6 +100,14 @@ type Deployer struct {
 	Tokens func(ctx context.Context, p store.Project) (string, error)
 	// Data gives previews their databases; nil gives them none.
 	Data PreviewData
+	// Memory returns the box's available and total memory in bytes; a wake
+	// starts nothing while under a tenth is free. nil skips the check.
+	Memory func() (avail, total uint64)
+	// Companions returns the containers of a preview that are not services of
+	// its project, such as its own Redis. They sleep and wake with it (see
+	// Companion). It is never called for production, whose databases never
+	// sleep. nil: there are none.
+	Companions func(ctx context.Context, projectID, previewID string) ([]Companion, error)
 
 	mu       sync.Mutex
 	locks    map[string]*sync.Mutex
@@ -105,6 +117,8 @@ type Deployer struct {
 	jobSlots map[bool]chan struct{} // places for cron runs, previews' under true; made on first use
 	cronRuns sync.WaitGroup         // runs RunCron started
 	closing  chan struct{}          // closed by WaitDrains; see closingLocked
+	groups   map[groupKey]*group    // see sleep.go
+	starts   chan struct{}          // the wakeStarts turns
 	closed   bool                   // set by WaitDrains; later releases stop old containers at once
 }
 
@@ -610,6 +624,9 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 			return d.fail(dep, "route", err, vals)
 		}
 	}
+	if s.svc.Type != store.TypeCron {
+		defer d.keepAwake(ctx, s, dep.Config.DiskPath != "")()
+	}
 	prev, err := d.live(s)
 	hasPrev := err == nil
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -673,35 +690,11 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 		return d.fail(dep, "health check", err, vals)
 	}
 
-	hosts := d.hosts(s, dep)
-	for _, h := range hosts {
-		d.Router.Set(h, c.Addr)
-	}
-	unroute := func() {
-		for i, h := range hosts {
-			if i == 0 && hasPrev { // the production or branch host
-				d.Router.Set(h, prev.Addr)
-			} else {
-				d.Router.Delete(h)
-			}
-		}
-	}
-	prevID := ""
-	if hasPrev {
-		prevID = prev.ID
-	}
-	// One transaction, so a crash can never leave the service with no live deploy.
-	if err := d.Store.PromoteDeploy(dep.ID, prevID); err != nil {
-		unroute()
+	if prev, err = d.switchTo(s, dep, prev); err != nil {
 		stopNew()
 		return d.fail(dep, "record", err, vals)
 	}
 	dep.Status = "live"
-	if hasPrev && s.pv.ID != "" {
-		if old := d.hosts(s, prev); len(old) == 2 {
-			d.Router.SetRetired(old[1])
-		}
-	}
 
 	// The old container is stopped only once the store agrees the new one is
 	// live, so a failure above never leaves the project with nothing running.
@@ -726,6 +719,35 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	}
 	d.prune(ctx, s, dep)
 	return dep, nil
+}
+
+// switchTo makes dep live and routes to it, in place of prev (zero without
+// one). It returns prev as it is now: a request may have woken it, into
+// another container, while dep was starting.
+func (d *Deployer) switchTo(s slot, dep, prev store.Deploy) (store.Deploy, error) {
+	g := d.group(s.group())
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if prev.ID != "" {
+		var err error
+		if prev, err = d.Store.GetDeploy(prev.ID); err != nil {
+			return prev, err
+		}
+	}
+	// One transaction, so a crash can never leave the service with no live deploy.
+	if err := d.Store.PromoteDeploy(dep.ID, prev.ID); err != nil {
+		return prev, err
+	}
+	for _, h := range d.hosts(s, dep) {
+		d.Router.Set(h, dep.Addr)
+	}
+	g.asleep, g.halted = false, false
+	if prev.ID != "" && s.pv.ID != "" {
+		if old := d.hosts(s, prev); len(old) == 2 {
+			d.Router.SetRetired(old[1])
+		}
+	}
+	return prev, nil
 }
 
 // freeDisk stops every container of the slot that may still mount its disk,
@@ -857,7 +879,7 @@ func (d *Deployer) Restore(ctx context.Context) error {
 
 // RestoreProduction brings every live production deploy back after a restart:
 // its container is rerun if not running, then routed once healthy (or once
-// the health check gives up). They restore concurrently, at most
+// the health check gives up). Services that sleep stay asleep (sleep.go). They restore concurrently, at most
 // restoreParallel at a time, and each is routed as soon as it is done. Then it
 // stops the containers retired or interrupted production deploys and cron
 // runs left behind. Everything a restart interrupted is recorded as failed.
@@ -916,7 +938,10 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 		}
 	}
 	part := func(ctx context.Context, preview bool) []error {
-		errs := d.restoreAll(ctx, slices.DeleteFunc(slices.Clone(live), func(x store.Deploy) bool { return (x.PreviewID != "") != preview }))
+		mine := slices.DeleteFunc(slices.Clone(live), func(x store.Deploy) bool { return (x.PreviewID != "") != preview })
+		asleep, err := d.restoreAsleep(ctx, mine)
+		errs := []error{err} // it brings up instead what it could not check
+		errs = append(errs, d.restoreAll(ctx, slices.DeleteFunc(mine, func(x store.Deploy) bool { return asleep[x.ID] }))...)
 		for _, x := range retired {
 			if (x.PreviewID != "") == preview {
 				errs = append(errs, d.stopRetired(ctx, x))
@@ -931,7 +956,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 	}
 	errs = append(errs, part(ctx, false)...)
 	return func(ctx context.Context) error {
-		errs := part(ctx, true)
+		errs := append(part(ctx, true), d.stopSeeds(ctx, stuck))
 		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepDisks(ctx))...)
 	}, errors.Join(errs...)
 }
@@ -993,6 +1018,15 @@ func (d *Deployer) restore(ctx context.Context, id string) error {
 	if s.svc.Type == store.TypeCron {
 		return nil // the scheduler starts its runs
 	}
+	if s.svc.Type == store.TypePrivate {
+		// A request may be waking the services around it, and it with them.
+		g := d.group(s.group())
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if x, err = d.Store.GetDeploy(id); err != nil {
+			return err
+		}
+	}
 	return d.bringUp(ctx, s, x)
 }
 
@@ -1021,6 +1055,7 @@ func (d *Deployer) bringUp(ctx context.Context, s slot, x store.Deploy) error {
 				return err
 			}
 		}
+		d.wakeCompanions(ctx, s.group())
 		if c, err = d.run(ctx, s, x); err != nil {
 			return errors.New(redact(err.Error(), vals))
 		}

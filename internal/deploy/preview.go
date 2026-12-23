@@ -498,6 +498,7 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 		return err
 	}
 	revived := state == "active"
+	d.settle(s)
 	deps, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
 	if err != nil {
 		return err

@@ -394,7 +394,22 @@ func (m *Manager) cleanBackups() error {
 
 // StartSchedule takes the nightly backups until Shutdown. A night missed while
 // hanrel was down is made up when it is back. Call it after Restore.
-func (m *Manager) StartSchedule() { m.background(m.runSchedule) }
+// It also puts idle preview servers to sleep.
+func (m *Manager) StartSchedule() {
+	m.background(m.runSchedule)
+	m.background(func(ctx context.Context) {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-t.C:
+				m.SleepServers(ctx, now)
+			}
+		}
+	})
+}
 
 func (m *Manager) runSchedule(ctx context.Context) {
 	t := time.NewTicker(10 * time.Minute)

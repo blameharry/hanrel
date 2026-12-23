@@ -191,26 +191,46 @@ func (m *Manager) readyPostgres(ctx context.Context, serverID string, pv store.P
 	if err != nil {
 		return err
 	}
-	var names []string
-	network := ""
 	for _, p := range all {
-		if p.ServerID != serverID {
-			continue
-		}
-		if !p.Ready {
+		if p.ServerID == serverID && !p.Ready {
 			if err := m.makePreview(ctx, p); err != nil {
 				return err
 			}
 		}
-		names, network = append(names, p.Name), p.Network
 	}
-	if network == "" {
-		return nil
-	}
-	if err := m.Runner.EnsureNetwork(ctx, network); err != nil {
+	return m.connectServer(ctx, serverID, pv.ID)
+}
+
+// connectServer puts a running preview server on the network of every active
+// preview that has a database on it: starting it can mean a new container,
+// which is on none, while others are awake. Only previewID's has to work. The
+// caller holds the server's lock.
+func (m *Manager) connectServer(ctx context.Context, serverID, previewID string) error {
+	on, err := m.Store.ServerDatabases(serverID)
+	if err != nil {
 		return err
 	}
-	return m.Runner.ConnectNetwork(ctx, Container(serverID), network, names...)
+	names, networks := map[string][]string{}, map[string]string{}
+	for _, p := range on {
+		if !p.Replaced {
+			names[p.PreviewID], networks[p.PreviewID] = append(names[p.PreviewID], p.Name), p.Network
+		}
+	}
+	for id, network := range networks {
+		pv, err := m.Store.PreviewByID(id)
+		if err == nil && pv.State == "active" {
+			if err = m.Runner.EnsureNetwork(ctx, network); err == nil {
+				err = m.Runner.ConnectNetwork(ctx, Container(serverID), network, names[id]...)
+			}
+		}
+		if err != nil && id == previewID {
+			return err
+		}
+		if err != nil {
+			slog.Warn("connect the preview server", "preview", id, "err", err)
+		}
+	}
+	return nil
 }
 
 // startServer starts a preview server if it is not running. One that never came
@@ -401,6 +421,9 @@ func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) erro
 		return m.removeServer(ctx, p.ServerID)
 	}
 	if err := m.startServer(ctx, p.ServerID); err != nil {
+		return err
+	}
+	if err := m.connectServer(ctx, p.ServerID, ""); err != nil {
 		return err
 	}
 	m.touchServer(p.ServerID)

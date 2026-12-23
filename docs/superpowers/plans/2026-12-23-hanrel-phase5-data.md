@@ -47,7 +47,8 @@ CREATE TABLE restores (                  -- one row per request, consumed once
 );
 CREATE TABLE backup_targets (project_id PRIMARY KEY, endpoint, region, bucket, prefix, access_key, secret BLOB /* sealed */);
 -- PR 3
-CREATE TABLE preview_databases (preview_id, database_id, password BLOB /* sealed */, network, ready, PRIMARY KEY (preview_id, database_id));
+CREATE TABLE preview_servers (id, project_id, version, password BLOB /* sealed */, ready, UNIQUE (project_id, version));
+CREATE TABLE preview_databases (id, preview_id, name, engine, version, server_id, password BLOB /* sealed */, network, copy_from, ready, replaced); -- one live row per preview and name
 CREATE TABLE preview_seeds (preview_id, service_id);  -- where previewSeed has run
 ```
 
@@ -77,7 +78,7 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 
 1. **Databases.** The first two tables, runtime, links, API, CLI, start after a restart.
 2. **Backups.** Nightly and manual, retention, S3, restore, final backup on delete, new database from a backup.
-3. **Previews.** A Postgres database and role per preview, seed command, optional copy from a backup, teardown. Redis for previews follows on its own, once its design question is answered.
+3. **Previews.** A Postgres server per project for its previews with a database and role for each, a Redis per preview, sleep with the previews (phase 6), seed command, optional copy from a backup, teardown.
 4. **Blueprint.** `databases:` and `fromDatabase:`, after the blueprint PR.
 
 ## Backups and restore
@@ -102,7 +103,14 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 | Major version fixed at creation; move with a backup and a new database | A major upgrade in place can lose data | Upgrades take minutes of downtime by hand |
 | Minor versions change only when hanrel's pins do; the container is recreated at the next start | Pinned digests; security fixes arrive with hanrel releases | A restart of each database per hanrel upgrade that moves a pin |
 | `previewSeed` runs once per preview, not on every push | Most seed scripts insert rows and fail the second time | Migrations of later pushes need the app to run them at start |
-| A fork's preview has no database unless forks get the preview env | It would put unreviewed code on production's Postgres server, even with a role of its own | A fork PR of an app that needs a database fails until the project opts in |
+| Previews have a Postgres server of their own per project, never production's (Harshit's decision) | Preview code, forks included, must not share a server with production's data | Up to 768 MB per project with awake previews; see the design doc |
+| One preview server per Postgres major version in use | A preview should run the version production runs | A project with two versions has two servers |
+| The preview server is shared, so a preview only wakes it; hanrel puts it to sleep when no preview that uses it is awake | One preview falling asleep must not stop it under another | It runs up to 6 minutes longer than the last preview |
+| `previewCopy` loads the newest backup and never dumps production | A dump holds a lock that blocks migrations and loads production once per push of a new branch | The copy is up to a day old, and a database without a backup cannot be copied yet |
+| Turning `previewCopy` on needs an owner who confirmed it is them, or a token with `databases:delete` | It shows production's data to the code of every branch | Members ask an owner |
+| A preview server whose volume is lost starts empty | It holds only what previews put there | Those previews are seeded again at their next push |
+| A preview's Redis has 128 MB and evicts any key | It is a cache for one preview | An app that uses Redis as a store can lose data in a preview |
+| A fork's preview has no Postgres unless forks get the preview env; it always gets a Redis | A Redis container of its own holds nothing of the project's | A fork PR of an app that needs Postgres fails until the project opts in |
 | The volume that carries the mark is the database, whatever the row says; others are set aside, at most three plus one a restore replaced | `hanrel.db` can go back in time and point at any of them | Up to four unused volumes per database |
 | Settings of a database are read from the catalog and stored sealed with the backup; dump text never reaches `psql` | `psql` runs shell commands found in its input, as a system user who may become the superuser | A backup file restored by hand brings no settings |
 | `backups:target` is an action of its own, for owners | Whoever sets the bucket receives all data | Members ask an owner |
@@ -113,6 +121,5 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 
 ## Still to do, and where
 
-- **When this meets the auth PRs** (whoever merges second, expected to be this phase): `recheck` in `internal/store/databases.go` must accept a session user's membership; `freshSession()` guards `backups:target` (PUT, DELETE), `databases:delete` and the restore route; members get `databases:read` and `databases:write`, and never `databases:delete` or `backups:target`.
+- **When this meets the auth PRs** (whoever merges second, expected to be this phase): `recheck` in `internal/store/databases.go` must accept a session user's membership; `freshSession()` guards `backups:target` (PUT, DELETE), `databases:delete` and the restore route; members get `databases:read` and `databases:write`, and never `databases:delete` or `backups:target`. Done in #22, #24 and #27.
 - **Volumes set aside** (one per Redis restore, one per first start that was cut off): list them in the API with size and reason, and let an owner delete one, audited.
-- **Preview Redis**: one small container per preview, started through phase 6's `Companions` hook (#25).

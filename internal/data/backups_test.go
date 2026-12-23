@@ -88,7 +88,7 @@ func TestScheduledAndPrune(t *testing.T) {
 	f := setup(t)
 	db := f.create(t, "main", store.Postgres)
 	broken := f.create(t, "broken", store.Redis)
-	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{Backups: 2}); err != nil {
+	if _, err := f.m.Configure(f.tok, db, set(store.DatabaseConfig{Backups: 2})); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()
@@ -298,7 +298,7 @@ func TestRestoreRunsOnce(t *testing.T) {
 		t.Fatalf("%d loads after a manual restore", srv.loads)
 	}
 	f = f.restarted(t)
-	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 512}); err != nil {
+	if _, err := f.m.Configure(f.tok, db, set(store.DatabaseConfig{MemoryMB: 512})); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()
@@ -679,7 +679,7 @@ func TestUndoStartOverKilled(t *testing.T) {
 			}
 			srv.onLoad = nil
 			if !killed { // a changed limit starts the database too
-				if err := f.m.Configure(f.tok, f.get(t, db.ID), store.DatabaseConfig{MemoryMB: 512}); err != nil {
+				if _, err := f.m.Configure(f.tok, f.get(t, db.ID), set(store.DatabaseConfig{MemoryMB: 512})); err != nil {
 					t.Fatal(err)
 				}
 				f.m.Wait()
@@ -729,7 +729,7 @@ func TestPruneSparesWaitingRestore(t *testing.T) {
 	f := setup(t)
 	f.r.OnExec = (&server{}).exec
 	db := f.create(t, "main", store.Postgres)
-	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{Backups: 1}); err != nil {
+	if _, err := f.m.Configure(f.tok, db, set(store.DatabaseConfig{Backups: 1})); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()

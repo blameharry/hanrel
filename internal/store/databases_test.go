@@ -89,8 +89,8 @@ func TestDatabaseCRUD(t *testing.T) {
 	require(t, errors.Is(s.SetLink(tok, otherWeb, db, "K", "url"), ErrNotFound), "linked across projects")
 	require(t, errors.Is(s.DeleteLink(tok, web, "NOPE"), ErrNotFound), "missing link")
 
-	require(t, errors.Is(s.SetDatabaseConfig(tok, db, DatabaseConfig{MemoryMB: 1}), validate.ErrInvalid), "tiny memory")
-	require(t, s.SetDatabaseConfig(tok, db, DatabaseConfig{MemoryMB: 512}) == nil, "config")
+	require(t, errors.Is(setConfig(s, tok, db, DatabaseConfig{MemoryMB: 1}), validate.ErrInvalid), "tiny memory")
+	require(t, setConfig(s, tok, db, DatabaseConfig{MemoryMB: 512}) == nil, "config")
 
 	// Deleting is one way, and drops the links at once.
 	require(t, errors.Is(s.DeleteDatabase(second.ID), ErrNotFound), "deleted without being marked")
@@ -99,7 +99,7 @@ func TestDatabaseCRUD(t *testing.T) {
 	require(t, len(links) == 0, "links to a deleted database: %+v", links)
 	require(t, errors.Is(s.SetDatabaseStatus(second.ID, DBAvailable, ""), ErrDeleting), "brought back")
 	require(t, errors.Is(s.SetLink(tok, web, second, "K", "url"), ErrNotFound), "linked a database that is going")
-	require(t, errors.Is(s.SetDatabaseConfig(tok, second, DatabaseConfig{}), ErrNotFound), "configured a database that is going")
+	require(t, errors.Is(setConfig(s, tok, second, DatabaseConfig{}), ErrNotFound), "configured a database that is going")
 	require(t, s.DeleteDatabase(second.ID) == nil, "delete")
 
 	// A service takes its links with it.
@@ -141,7 +141,7 @@ func TestDatabaseWritesRecheckToken(t *testing.T) {
 	} {
 		_, err := s.CreateDatabase(tok, Database{ProjectID: p.ID, Name: "x", Engine: Redis, Version: "8", Password: []byte("x")}, nil)
 		for what, err := range map[string]error{
-			"create": err, "config": s.SetDatabaseConfig(tok, db, DatabaseConfig{PIDs: 200}), "delete": s.BeginDeleteDatabase(tok, db, false),
+			"create": err, "config": setConfig(s, tok, db, DatabaseConfig{PIDs: 200}), "delete": s.BeginDeleteDatabase(tok, db, false),
 			"link": s.SetLink(tok, web, db, "K", "host"), "unlink": s.DeleteLink(tok, web, "K"),
 		} {
 			require(t, errors.Is(err, ErrNotFound) || errors.Is(err, ErrActor), "%s token, %s: %v", who, what, err)
@@ -151,4 +151,9 @@ func TestDatabaseWritesRecheckToken(t *testing.T) {
 	require(t, err == nil && got.Status == DBCreating && got.Config.PIDs == 0, "changed by a refused write: %+v %v", got, err)
 	links, _ := s.ServiceLinks(web.ID)
 	require(t, len(links) == 1 && links[0].Property == "url", "links changed: %+v", links)
+}
+
+func setConfig(s *Store, by Actor, d Database, c DatabaseConfig) error {
+	_, err := s.ChangeDatabaseConfig(by, d, func(p *DatabaseConfig) error { *p = c; return nil })
+	return err
 }

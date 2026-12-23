@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -147,7 +148,7 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		writeErr(w, http.StatusBadRequest, "name: must be a DNS label: 1 to 63 of [a-z0-9-], not starting or ending with '-', and not \"localhost\"")
 		return
 	}
-	version, err := data.Version(in.Engine, in.Version)
+	version, err := store.DatabaseVersion(in.Engine, in.Version)
 	if err == nil {
 		err = in.Config.Validate()
 	}
@@ -177,11 +178,15 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 			ids = append(ids, svc.ID)
 		}
 	}
-	if err := s.audit(r, tok, "databases:create", p.Name+"/"+in.Name+" engine="+in.Engine+" version="+version); err != nil {
+	role, note, ok := configRole(w, r, tok, store.DatabaseConfig{}, in.Config)
+	if !ok {
+		return
+	}
+	if err := s.audit(r, tok, "databases:create", p.Name+"/"+in.Name+" engine="+in.Engine+" version="+version+note); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	db, err := m.Create(actor(r, tok, store.RoleMember), store.Database{ProjectID: p.ID, Name: in.Name, Engine: in.Engine, Version: version, Config: in.Config, RestoreFrom: in.RestoreFrom}, ids)
+	db, err := m.Create(actor(r, tok, role), store.Database{ProjectID: p.ID, Name: in.Name, Engine: in.Engine, Version: version, Config: in.Config, RestoreFrom: in.RestoreFrom}, ids)
 	if errors.Is(err, data.ErrVersion) {
 		writeErr(w, http.StatusBadRequest, "restoreFrom: "+err.Error())
 		return
@@ -236,6 +241,22 @@ func (s *Server) notLinked(projectID, serviceID, key, dbID string) (string, erro
 	return "", nil
 }
 
+// configRole is the role a change of a database's config from was to next
+// needs, and what the audit log says of it. If only an owner may make it, it
+// checks the caller like fresh does and answers a refusal.
+func configRole(w http.ResponseWriter, r *http.Request, tok store.Token, was, next store.DatabaseConfig) (role, note string, ok bool) {
+	if !was.NeedsOwner(next) {
+		return store.RoleMember, "", true
+	}
+	if lacks(w, tok, "databases:delete") {
+		return "", "", false
+	}
+	if x, session := sessionOf(r); session && !freshSession(w, x) {
+		return "", "", false
+	}
+	return store.RoleOwner, " previewCopy=true", true
+}
+
 // updateDatabase changes the limits the body names and keeps the rest. The
 // database restarts with them.
 func (s *Server) updateDatabase(w http.ResponseWriter, r *http.Request, tok store.Token) {
@@ -247,18 +268,31 @@ func (s *Server) updateDatabase(w http.ResponseWriter, r *http.Request, tok stor
 	if !ok {
 		return
 	}
-	if !decode(w, r, &db.Config, false) { // into the current config: absent fields stay
+	var patch json.RawMessage
+	if !decode(w, r, &patch, false) {
 		return
 	}
-	if err := db.Config.Validate(); err != nil {
+	// Into the config it has when it is written: absent fields stay.
+	change := func(c *store.DatabaseConfig) error { return unmarshal(patch, c) }
+	next := db.Config
+	if err := change(&next); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := next.Validate(); err != nil {
 		writeErr(w, http.StatusBadRequest, "config: "+err.Error())
 		return
 	}
-	if err := s.audit(r, tok, "databases:update", p.Name+"/"+db.Name); err != nil {
+	role, note, ok := configRole(w, r, tok, db.Config, next)
+	if !ok {
+		return
+	}
+	if err := s.audit(r, tok, "databases:update", p.Name+"/"+db.Name+note); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	if err := m.Configure(actor(r, tok, store.RoleMember), db, db.Config); err != nil {
+	var err error
+	if db.Config, err = m.Configure(actor(r, tok, role), db, change); err != nil {
 		writeFailed(w, "update database", err)
 		return
 	}

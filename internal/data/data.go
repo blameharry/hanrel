@@ -160,7 +160,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 // and starts it in the background, with the contents of the backup
 // db.RestoreFrom if that is set.
 func (m *Manager) Create(by store.Actor, db store.Database, services []string) (store.Database, error) {
-	v, err := Version(db.Engine, db.Version)
+	v, err := store.DatabaseVersion(db.Engine, db.Version)
 	if err != nil {
 		return store.Database{}, err
 	}
@@ -174,9 +174,7 @@ func (m *Manager) Create(by store.Actor, db store.Database, services []string) (
 			return store.Database{}, err
 		}
 	}
-	raw := make([]byte, 24)
-	rand.Read(raw)
-	if db.Password, err = secrets.Seal(m.Key, []byte(hex.EncodeToString(raw))); err != nil {
+	if db.Password, err = deploy.NewPassword(m.Key); err != nil {
 		return store.Database{}, err
 	}
 	if db, err = m.Store.CreateDatabase(by, db, services); err != nil {
@@ -193,14 +191,15 @@ func (m *Manager) Create(by store.Actor, db store.Database, services []string) (
 	return db, nil
 }
 
-// Configure changes a database's limits and restarts it with them in the
-// background.
-func (m *Manager) Configure(by store.Actor, db store.Database, c store.DatabaseConfig) error {
-	if err := m.Store.SetDatabaseConfig(by, db, c); err != nil {
-		return err
+// Configure applies change to a database's config, which it returns, and
+// restarts the database with it in the background.
+func (m *Manager) Configure(by store.Actor, db store.Database, change func(*store.DatabaseConfig) error) (store.DatabaseConfig, error) {
+	c, err := m.Store.ChangeDatabaseConfig(by, db, change)
+	if err != nil {
+		return c, err
 	}
 	m.background(func(ctx context.Context) { _ = m.bringUp(ctx, db.ID, db.ProjectID) }) // on record
-	return nil
+	return c, nil
 }
 
 // Delete deletes a database with its data, in the background once it is

@@ -208,6 +208,7 @@ func (d *Deployer) runJob(ctx context.Context, run store.Run) (exit int, ran boo
 	defer cancel()
 	spec, err := d.spec(jctx, s, dep)
 	if err == nil {
+		d.wakeCompanions(jctx, s.group())
 		spec.Name = runContainer(s.p, run)
 		spec.Labels["hanrel.run"] = run.ID
 		exit, err = d.Runner.RunJob(jctx, spec, w)

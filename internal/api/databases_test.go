@@ -413,7 +413,10 @@ func TestDatabaseSessions(t *testing.T) {
 			id = m.ID
 		}
 	}
-	write := func(a store.Actor) error { return f.st.SetDatabaseConfig(a, db, store.DatabaseConfig{MemoryMB: 1024}) }
+	write := func(a store.Actor) error {
+		_, err := f.st.ChangeDatabaseConfig(a, db, func(c *store.DatabaseConfig) error { c.MemoryMB = 1024; return nil })
+		return err
+	}
 	a := store.Actor{Session: member.cookie, UserID: id, TeamID: store.DefaultTeam, Role: store.RoleMember}
 	if err := write(a); err != nil {
 		t.Fatalf("a member's session: %v", err)
@@ -444,4 +447,54 @@ func rawExec(f fixture, query string) (sql.Result, error) {
 	}
 	defer func() { _ = raw.Close() }()
 	return raw.Exec(query)
+}
+
+// Only an owner who confirmed it is them shows production's data to previews,
+// and a request that was held undoes nothing another one changed meanwhile.
+func TestPreviewCopyIsTheOwners(t *testing.T) {
+	f := setup(t)
+	withData(t, f)
+	db := mkDatabase(t, f, f.a)
+	const base = "/api/projects/alpha/databases"
+	owner := f.setupOwner(t)
+	member := f.user(t, "member@example.test", store.DefaultTeam, store.RoleMember)
+	const create = `{"name":"copy","engine":"postgres","services":[],"config":{"previewCopy":true}}`
+	member.want(t, 403, "PATCH", base+"/main", `{"previewCopy":true}`)
+	member.want(t, 403, "POST", base, create)
+	if _, err := rawExec(f, `UPDATE sessions SET reauth_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []route{{"PATCH", base + "/main", `{"previewCopy":true}`}, {"POST", base, create}} {
+		if w := owner.want(t, 403, rt.method, rt.path, rt.body); !strings.Contains(w.Body.String(), "reauth") {
+			t.Fatalf("%s: not asked to confirm: %s", rt.method, w.Body)
+		}
+	}
+	owner.reauth(t)
+	owner.want(t, 202, "PATCH", base+"/main", `{"previewCopy":true}`)
+	owner.want(t, 202, "POST", base, create)
+	member.want(t, 202, "PATCH", base+"/main", `{"memoryMB":512,"previewCopy":true}`) // it is on already
+	member.want(t, 202, "PATCH", base+"/main", `{"previewCopy":false}`)
+
+	// Others changed it between the request's read and its write.
+	meanwhile(t, f, "databases:update", `UPDATE databases SET config = '{"backups":30}'`)
+	member.want(t, 202, "PATCH", base+"/main", `{"memoryMB":600}`)
+	if now, err := f.st.GetDatabase(f.a.ID, db.ID); err != nil || now.Config != (store.DatabaseConfig{MemoryMB: 600, Backups: 30}) {
+		t.Fatalf("%+v %v", now.Config, err)
+	}
+	owner.want(t, 202, "PATCH", base+"/main", `{"previewCopy":true}`)
+	member.want(t, 403, "PATCH", base+"/main", `{"previewCopy":true}`) // the owner turned it off since
+	if now, err := f.st.GetDatabase(f.a.ID, db.ID); err != nil || now.Config.PreviewCopy {
+		t.Fatalf("a member turned it back on: %+v %v", now.Config, err)
+	}
+	f.s.Data.Wait()
+}
+
+// meanwhile has change happen once a request that action audits has read what
+// it changes, and before it writes.
+func meanwhile(t *testing.T, f fixture, action, change string) {
+	t.Helper()
+	if _, err := rawExec(f, "CREATE TRIGGER meanwhile AFTER INSERT ON audit WHEN NEW.action = '"+action+"' BEGIN "+change+"; END"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = rawExec(f, "DROP TRIGGER meanwhile") })
 }

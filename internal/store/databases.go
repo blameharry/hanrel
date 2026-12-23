@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/validate"
@@ -83,6 +84,26 @@ func (c DatabaseConfig) Validate() error {
 		}
 	}
 	return nil
+}
+
+// databaseVersions are the major versions hanrel offers, the default last.
+// internal/data has an image for each.
+var databaseVersions = map[string][]string{Postgres: {"16", "17", "18"}, Redis: {"7", "8"}}
+
+// DatabaseVersion checks engine and v against what hanrel offers, and returns
+// v or, when it is "", the engine's default.
+func DatabaseVersion(engine, v string) (string, error) {
+	vs, ok := databaseVersions[engine]
+	if !ok {
+		return "", fmt.Errorf("%w: engine: must be postgres or redis", validate.ErrInvalid)
+	}
+	if v == "" {
+		return vs[len(vs)-1], nil
+	}
+	if !slices.Contains(vs, v) {
+		return "", fmt.Errorf("%w: version: must be one of %s", validate.ErrInvalid, strings.Join(vs, ", "))
+	}
+	return v, nil
 }
 
 // LinkProperties are the parts of a database's address a link can name.
@@ -174,6 +195,9 @@ func (s *Store) CreateDatabase(by Actor, d Database, services []string) (Databas
 	if err := d.Config.Validate(); err != nil {
 		return Database{}, err
 	}
+	if (DatabaseConfig{}).NeedsOwner(d.Config) && by.Role != RoleOwner {
+		return Database{}, ErrActor
+	}
 	cfg, err := json.Marshal(d.Config)
 	if err != nil {
 		return Database{}, err
@@ -251,18 +275,39 @@ func (s *Store) ListDatabases(projectID string) ([]Database, error) {
 	return out, rows.Err()
 }
 
-// SetDatabaseConfig replaces a database's limits.
-func (s *Store) SetDatabaseConfig(by Actor, d Database, c DatabaseConfig) error {
-	if err := c.Validate(); err != nil {
-		return err
-	}
-	cfg, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	return s.write(by, d.ProjectID, func(tx *sql.Tx) error {
-		return mustAffect(tx.Exec(`UPDATE databases SET config = ? WHERE id = ? AND project_id = ? AND status != 'deleting'`, string(cfg), d.ID, d.ProjectID))
+// NeedsOwner reports whether only an owner may change a database's config from
+// c to next: it shows production's data to every branch's code.
+func (c DatabaseConfig) NeedsOwner(next DatabaseConfig) bool {
+	return next.PreviewCopy && !c.PreviewCopy
+}
+
+// ChangeDatabaseConfig applies change to the config the database has now, in
+// the same transaction: a request that took its time cannot bring back what
+// another one changed meanwhile. It returns the new config.
+func (s *Store) ChangeDatabaseConfig(by Actor, d Database, change func(*DatabaseConfig) error) (DatabaseConfig, error) {
+	var c DatabaseConfig
+	err := s.write(by, d.ProjectID, func(tx *sql.Tx) error {
+		var raw string
+		if err := tx.QueryRow(`SELECT config FROM databases WHERE id = ? AND project_id = ? AND status != 'deleting'`, d.ID, d.ProjectID).Scan(&raw); err != nil {
+			return notFound(err)
+		}
+		if err := json.Unmarshal([]byte(raw), &c); err != nil {
+			return err
+		}
+		was := c
+		if err := errors.Join(change(&c), c.Validate()); err != nil {
+			return err
+		}
+		if was.NeedsOwner(c) && by.Role != RoleOwner {
+			return ErrActor
+		}
+		cfg, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		return mustAffect(tx.Exec(`UPDATE databases SET config = ? WHERE id = ?`, string(cfg), d.ID))
 	})
+	return c, err
 }
 
 // SetDatabaseStatus records what hanrel is doing with a database, or how that

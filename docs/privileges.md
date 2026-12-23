@@ -122,6 +122,14 @@ would lock serve out), writes only the token's hash and an audit entry, and
 prints the token to its own stdout. `hanrel serve` never prints one, because
 its output goes to journald.
 
+## Sleeping services
+
+Pausing, stopping and waking user containers uses the same Docker socket and
+adds no privilege. A stopped container starts only after the egress policy
+check that every container start passes; a paused one never lost its place
+behind the table. To leave memory for services that do not sleep, serve reads
+`/proc/meminfo`, which every local user can.
+
 ## Service disks and helper containers
 
 A service with a disk mounts one named volume, `hanrel-disk-<service ID>` (or
@@ -168,9 +176,7 @@ write. `runtime.StartDatabase` refuses a root user. Each container has:
   read-only rootfs, tmpfs on `/tmp` (and on Postgres' socket directory), and
   CPU, memory and PID limits. Postgres gets a quarter of its memory limit as
   `/dev/shm`, counted inside that limit.
-- Its project's bridge network, and for Postgres also the networks of the
-  project's running previews that have a database on it. No port is published,
-  not even on loopback.
+- Its project's bridge network. No port is published, not even on loopback.
 - Its volume mounted where the image declares its `VOLUME`, without Docker's
   copy-up. No host path is mounted. Its root holds `.hanrel-initialized` once
   the database has answered; a short lived helper container without a network
@@ -184,10 +190,22 @@ environment, never in an argument list, which every local user could read in
 its container. The password is in the container's environment, as every user
 env value is, readable by whoever holds the Docker socket: the `hanrel` user.
 
-A preview's role on a Postgres server owns one database and can connect to no
-other (`CONNECT` is revoked from `PUBLIC` on every one), is not a superuser,
-and can create no roles or databases. A `previewSeed` command runs as a user
-container like a cron run, with the preview's env, on the preview's network.
+Previews never reach a server that holds production's data. A project's
+previews share a Postgres container of their own (`hanrel-ps_<id>`), built like
+the ones above with a volume of its own. It is on a network of its own and on
+those of the active previews that have a database on it, never on production's.
+Being on several bridges does not connect them: the container forwards nothing
+and has no capability to change that. A preview's role there owns one database
+and can connect to no other (`CONNECT` is revoked from `PUBLIC` on every one),
+is not a superuser, and can create no roles or databases. It can still slow the
+other previews of its project down. A fork's preview gets a role there only with
+the project's opt-in, and no data of production's in any case.
+
+A preview's Redis is a container of its own (`hanrel-pd_<id>`), also built like
+the ones above, on that preview's network only, with 128 MB and no volume.
+
+A `previewSeed` command runs as a user container like a cron run, with the
+preview's env, on the preview's network.
 
 A restore of Redis uses a second container of the same kind,
 `hanrel-<database ID>-load`, with no network, on a new volume that becomes

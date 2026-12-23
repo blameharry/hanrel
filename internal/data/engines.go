@@ -11,7 +11,6 @@ import (
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
-	"github.com/blameharry/hanrel/internal/validate"
 )
 
 // version is one selectable major version: its image, pinned by digest, and
@@ -33,24 +32,6 @@ var images = map[string]map[string]version{
 		"7": {"redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe", "/data"},
 		"8": {"redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2", "/data"},
 	},
-}
-
-var defaultVersion = map[string]string{store.Postgres: "18", store.Redis: "8"}
-
-// Version checks engine and v against the versions hanrel offers, and returns
-// v or, when it is "", the engine's default.
-func Version(engine, v string) (string, error) {
-	vs, ok := images[engine]
-	if !ok {
-		return "", fmt.Errorf("%w: engine: must be postgres or redis", validate.ErrInvalid)
-	}
-	if v == "" {
-		v = defaultVersion[engine]
-	}
-	if _, ok := vs[v]; !ok {
-		return "", fmt.Errorf("%w: version: %s", validate.ErrInvalid, map[string]string{store.Postgres: "must be 16, 17 or 18", store.Redis: "must be 7 or 8"}[engine])
-	}
-	return v, nil
 }
 
 func limits(c store.DatabaseConfig) runtime.Limits {

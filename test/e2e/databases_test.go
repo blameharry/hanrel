@@ -84,14 +84,14 @@ func TestDatabases(t *testing.T) {
 	}
 	dep, err := d.Execute(context.Background(), deps[0])
 	bl, _ := os.ReadFile(deploy.BuildLogPath(dir, dep.ID))
-	if err != nil || !strings.Contains(string(bl), "seeding "+dep.PreviewID+" ok=true") {
+	if err != nil || !strings.Contains(string(bl), "seeding pd_") || !strings.Contains(string(bl), " ok=true") {
 		t.Fatalf("preview: %v\n%s", err, bl)
 	}
 	label, err := deploy.PreviewLabel(project, "feat")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if code, body := h.getHost(t, deploy.PreviewHost(label, "localtest")); code != 200 || body != "redis=undefined postgres=true user=pv_" {
+	if code, body := h.getHost(t, deploy.PreviewHost(label, "localtest")); code != 200 || body != "redis=1 postgres=true user=pd_" {
 		t.Fatalf("preview = %d %q", code, body)
 	}
 	if err := d.TeardownPreview(context.Background(), dep.PreviewID); err != nil {
@@ -163,5 +163,20 @@ func removeDatabases(t *testing.T, dir string) {
 	for _, db := range dbs {
 		dockerOut(t, "rm", "-f", data.Container(db.ID))
 		dockerOut(t, "volume", "rm", "-f", db.Volume)
+	}
+	previews, err := st.PreviewDatabases("")
+	if err != nil {
+		t.Errorf("cleanup: %v", err)
+	}
+	servers, err := st.PreviewServers()
+	if err != nil {
+		t.Errorf("cleanup: %v", err)
+	}
+	for _, p := range previews {
+		dockerOut(t, "rm", "-f", data.Container(p.ID))
+	}
+	for _, s := range servers {
+		dockerOut(t, "rm", "-f", data.Container(s.ID))
+		dockerOut(t, "volume", "rm", "-f", data.Container(s.ID))
 	}
 }

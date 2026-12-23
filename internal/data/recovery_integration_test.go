@@ -31,7 +31,7 @@ func TestDatabaseRecovery(t *testing.T) {
 			t.Parallel()
 			f := live(t)
 			ctx := context.Background()
-			v, err := Version(engine, "")
+			v, err := store.DatabaseVersion(engine, "")
 			if err != nil {
 				t.Fatal(err)
 			}

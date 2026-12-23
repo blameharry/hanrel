@@ -12,6 +12,7 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - Several services per project: web services with their own hosts, private services reachable only by name inside the project, background workers, cron jobs and static sites, each with its own deploys, env, command, limits and optional persistent disk (see [Services](#services)).
 - Zero downtime deploys: the new container must pass a health check before traffic moves; the old one finishes its open requests, then gets SIGTERM.
 - Rollback to any of the newest 10 images, without rebuilding.
+- Scale to zero: previews, and production services that ask for it, are paused after 5 minutes without requests, stopped after 30, and wake on the next request (see [Sleep](#sleep)).
 - GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
 - Push to deploy and previews: the production branch deploys on push, every other branch and pull request gets a preview with a branch URL and per push URLs, a check run and a PR comment (see [Previews](#previews)). Fork pull requests build only after a maintainer approves the exact commit.
 - Custom domains with a DNS ownership check and automatic certificates (see [Custom domains](#custom-domains)).
@@ -71,7 +72,7 @@ Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or 
 - **GitHub**: a signed in user links their GitHub account in settings, then can sign in with it. GitHub login never creates a user and never matches by email. hanrel uses the box's GitHub App for it and keeps no GitHub user token. An App created before this release needs its callback URL added by hand: in the App's settings on GitHub, add `https://api.<base-domain>/auth/github` under Callback URL.
 - **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account, and 10 re-auths a minute per user.
 - **Late requests**: a request is authorized after its whole body arrived (30 seconds at most), and the riskiest changes check their caller again as they are written, so nobody keeps rights by holding a request open.
-- **Roles**: an `owner` can do everything in the team; a `member` everything but the audit log, box settings and deleting databases. A token made by a user never exceeds that user's current role and stops working when the user leaves the team.
+- **Roles**: an `owner` can do everything in the team; a `member` everything but the audit log, box settings, deleting databases and giving previews production's data. A token made by a user never exceeds that user's current role and stops working when the user leaves the team.
 - Someone in several teams names one per request in the `X-Hanrel-Team` header.
 
 **Invites.** An owner invites an address with a role (`POST /api/invites`) and gets a one-time link, good for 7 days. hanrel sends no email: hand the link over yourself. A new user picks a name and password; someone who already has an account signs in first. Demoting or removing an owner cancels the invites they made. A team always keeps at least one owner.
@@ -157,6 +158,7 @@ hanrel service delete myapp api
 | `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build | the repo root |
 | `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
 | `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
+| `--sleep auto\|on\|off`, `sleep` (`""`, `"on"`, `"off"`) | when a web, static or private service [sleeps](#sleep): in previews only, in production too, or never | previews only |
 | `--disk-path`, `diskPath` | mounts the service's persistent disk there | no disk |
 | `--schedule`, `schedule` | cron only, required: minute, hour, day of month, month, day of week, in **UTC** | |
 | `--timeout-seconds`, `timeoutSeconds` | cron only: ends a run (1 to 86400) | 3600 |
@@ -166,6 +168,20 @@ hanrel service delete myapp api
 **Cron jobs.** Each run is a fresh container of the live deploy, with its env, settings and disk, on the project network. A schedule field is `*`, `n`, `a-b` or a list of these, each with an optional `/step`; names and `@daily` are not supported. A run still going when the next is due makes hanrel skip that one, and minutes missed while hanrel is down are not made up. At most 5 production runs go at a time on the box, and apart from them 2 of previews; the others wait, listed as running, and their timeout starts when they do. A run is not retried, and restarting hanrel ends it. `hanrel run NAME SERVICE` starts one now, `hanrel runs NAME SERVICE` lists them with exit codes, and `hanrel logs RUN_ID [-f]` shows the output, redacted. The newest 100 production runs of a service are kept, and apart from them the newest 100 of its previews (`hanrel runs NAME SERVICE --preview`, `?environment=preview`), with up to 10 MiB of output each. API: `POST` (`deploys:create`) and `GET` (`deploys:read`) `/api/projects/{name}/services/{service}/runs`, `GET /api/runs/{id}` and `GET /api/runs/{id}/logs?follow=1` (`logs:read`).
 
 **Static sites.** hanrel runs the `build` script of `package.json` if there is one, then serves the result as described in [Zero config builds](#zero-config-builds). Without one, set `publishPath`: hanrel serves `rootDir` itself only if it has an `index.html` and no `package.json`, `Dockerfile` or other language's files, and otherwise fails the deploy, so source code is never published by accident. Custom headers and redirects are not supported yet.
+
+### Sleep
+
+A service that sleeps is **paused** once none of its hosts has had a request for 5 minutes: it uses no CPU and keeps its memory. After 30 minutes it is **stopped**, which frees the memory. The next request wakes it and is held until it is up. Previews sleep unless a service says `--sleep off`; production sleeps only with `--sleep on`. Workers and cron jobs never sleep.
+
+- An open request keeps a service awake for as long as it lasts, WebSockets and streams included.
+- The services of one preview (or of one project's production) that sleep do so together, and wake together. Private services sleep with them only if *everything* there can sleep: a worker, a cron job or a service with `--sleep off` may call them at any time, so any of those keeps them awake.
+- **Only requests through the public host wake a service.** A worker that calls a sleeping web service at `http://web:3000` gets no answer. Set `--sleep off` on that web service, or move what the worker needs to a private one.
+- Background work in a web service (timers, queues, in-memory schedules) stops while it is paused. Put it in a worker or a cron job.
+- What a paused service holds in memory survives; what a stopped one holds does not. Its log, filesystem and disk do. Stopping sends SIGTERM and waits 5 seconds, whatever `drainSeconds` says.
+- A request waits at most 30 seconds (then `504`, while the wake goes on). If the service does not start, requests get `503` and hanrel tries again after 10 seconds. At most 100 requests wait for one wake, and 1000 on the box; more get `503` at once.
+- At most 8 stopped containers start at a time, and none while less than a tenth of the box's memory is free: hanrel first stops paused services, the longest idle first, then answers `503`. A flood of requests to sleeping previews cannot push production out of memory.
+- A preview's own Redis sleeps with the preview under the same rule as a private service, and is up before any service of the preview is. It is not persistent: paused it keeps its data, stopped after 30 minutes it **starts empty**. The Postgres the project's previews share sleeps when none of them is awake, and keeps its data. Production databases never sleep.
+- After hanrel or the box restarts, services that slept, or did not come back by themselves, wait for their next request.
 
 **Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
 
@@ -246,12 +262,12 @@ hanrel db delete myapp main                               # asks for the name; t
 
 ### Previews
 
-- A preview gets **its own Postgres database and role** on the project's server, under the same env vars its services have in production. The role can connect to that database only, not to production's or another preview's. It exists from the preview's first deploy until the preview closes; stopping a preview keeps it.
-- It starts empty. `hanrel service set myapp web --preview-seed -- npm run db:seed` (`previewSeed`) runs a command once in each new preview, in the service's image and with its env, before the service first starts: use it for migrations and sample data. Its output is in the build log. If it fails, the deploy fails, and the next push starts over with a new database. Migrations a later push adds are for the app to run when it starts.
-- `hanrel db set myapp main --preview-copy=true` fills new previews from the newest backup instead. Preview code then sees **production's data**, so it is off by default.
-- Fork pull requests get no database unless the project gives them the preview env (`--fork-preview-env`), and then always an empty one. A fork never gets production's data.
-- Previews share the production server's CPU, memory and connections (20 per preview).
-- **Redis: previews get none yet**, and no `REDIS_URL` from a link. Set one in the preview env if the app needs it.
+- A preview never touches a database server of production's. The previews of a project share **one small Postgres of their own** (one per Postgres version in use): 1 CPU, 768 MB, its own volume and passwords. Each preview has a database and a role there that can connect to nothing else, under the same env vars its services have in production. It exists from the preview's first deploy until the preview closes; stopping a preview keeps it.
+- That server starts when the first preview needs it, is paused 5 minutes after the last awake preview used it, stopped after 30, and removed with the last preview. A request that wakes a preview wakes it first. Previews share its 210 connections, 20 each.
+- A preview database starts empty. `hanrel service set myapp web --preview-seed -- npm run db:seed` (`previewSeed`) runs a command once in each new preview, in the service's image and with its env, before the service first starts: use it for migrations and sample data. Its output is in the build log. If it fails, the deploy fails, and the next push starts over with a new database. Migrations a later push adds are for the app to run when it starts.
+- `hanrel db set myapp main --preview-copy=true` fills new previews from the newest backup instead, without touching production. Preview code then sees **production's data**, so it is off by default and only an owner can turn it on (`databases:delete` for a token). It needs a backup to exist.
+- A preview's **Redis is a container of its own**: 128 MB, nothing on disk, any key may be evicted when it is full. `REDIS_PREFIX` is set beside it, for apps written to share one Redis; you need not use it.
+- Fork pull requests get a Redis like that too, but no Postgres unless the project gives them the preview env (`--fork-preview-env`), and then always an empty one. A fork never gets production's data.
 
 ### Backups
 

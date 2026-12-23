@@ -181,6 +181,7 @@ func Run(ctx context.Context, o Options) error {
 		DataDir:    o.DataDir,
 		DrainDelay: 2 * time.Second,
 		Egress:     egressCheck,
+		Memory:     deploy.MemInfo,
 	}
 	d.PreviewDomain = previewDomain
 	gh := o.GitHubAPI
@@ -232,7 +233,7 @@ func Run(ctx context.Context, o Options) error {
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir}
-	d.Data = dbs
+	d.Data, d.Companions, dbs.Awake = dbs, dbs.Companions, d.Awake
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
 	if _, err := dbs.Restore(); err != nil {
@@ -252,6 +253,7 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 
+	go d.RunSleep() // WaitDrains ends it and waits
 	cronDone := make(chan struct{})
 	go func() {
 		d.RunCron(ctx)

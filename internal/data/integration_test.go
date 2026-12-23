@@ -105,7 +105,7 @@ func TestEngines(t *testing.T) {
 				}
 
 				before, _ := docker("inspect", "-f", "{{.Id}}", Container(db.ID))
-				if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 300}); err != nil {
+				if _, err := f.m.Configure(f.tok, db, set(store.DatabaseConfig{MemoryMB: 300})); err != nil {
 					t.Fatal(err)
 				}
 				f.m.Wait()

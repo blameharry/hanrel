@@ -3,7 +3,7 @@
 const http = require("http");
 const net = require("net");
 
-const redis = process.env.REDIS_URL && new URL(process.env.REDIS_URL); // previews have none
+const redis = process.env.REDIS_URL && new URL(process.env.REDIS_URL);
 const pg = new URL(process.env.DATABASE_URL);
 
 function talk(url, message, done) {

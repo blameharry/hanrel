@@ -110,7 +110,7 @@ func TestCreateFails(t *testing.T) {
 	}
 	// A change tries again.
 	f.r.OnExec = nil
-	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 512}); err != nil {
+	if _, err := f.m.Configure(f.tok, db, set(store.DatabaseConfig{MemoryMB: 512})); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()
@@ -190,17 +190,25 @@ func TestRestore(t *testing.T) {
 
 func TestVersion(t *testing.T) {
 	for engine, vs := range images {
-		if v, err := Version(engine, ""); err != nil || v != defaultVersion[engine] {
+		if v, err := store.DatabaseVersion(engine, ""); err != nil || vs[v].image == "" {
 			t.Errorf("%s default: %q %v", engine, v, err)
 		}
 		for v, i := range vs {
+			if _, err := store.DatabaseVersion(engine, v); err != nil {
+				t.Errorf("%s %s has an image but is not offered", engine, v)
+			}
 			if _, digest, ok := strings.Cut(i.image, "@sha256:"); !ok || len(digest) != 64 {
 				t.Errorf("%s %s is not pinned: %s", engine, v, i.image)
 			}
 		}
 	}
+	for _, v := range []string{"16", "17", "18"} { // offered, so there must be an image
+		if images[store.Postgres][v].image == "" {
+			t.Errorf("postgres %s has no image", v)
+		}
+	}
 	for _, bad := range [][2]string{{"mysql", ""}, {store.Postgres, "9"}, {store.Redis, "latest"}} {
-		if _, err := Version(bad[0], bad[1]); err == nil {
+		if _, err := store.DatabaseVersion(bad[0], bad[1]); err == nil {
 			t.Errorf("%v passed", bad)
 		}
 	}
@@ -221,7 +229,7 @@ func TestMissingVolume(t *testing.T) {
 	if db.Status != store.DBFailed || !strings.Contains(db.Error, "missing") || len(volumes(f.r)) != 0 {
 		t.Fatalf("%s %q, volumes %v", db.Status, db.Error, volumes(f.r))
 	}
-	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 512}); err != nil { // a retry does not either
+	if _, err := f.m.Configure(f.tok, db, set(store.DatabaseConfig{MemoryMB: 512})); err != nil { // a retry does not either
 		t.Fatal(err)
 	}
 	f.m.Wait()
@@ -236,7 +244,7 @@ func TestMissingVolume(t *testing.T) {
 	}
 	f.r.LoseVolume(young.Volume)
 	f.r.OnExec = nil
-	if err := f.m.Configure(f.tok, young, young.Config); err != nil {
+	if _, err := f.m.Configure(f.tok, young, set(young.Config)); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()
@@ -255,7 +263,7 @@ func TestStillRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.r.Fail("StartDatabase", &runtime.ErrStillRunning{Err: errors.New("pull: 429 " + string(raw))})
-	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 512}); err != nil {
+	if _, err := f.m.Configure(f.tok, db, set(store.DatabaseConfig{MemoryMB: 512})); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()
@@ -304,7 +312,7 @@ func TestRowOlderThanVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.r.AddVolume(raw.Volume)
-	if err := f.m.Configure(f.tok, raw, raw.Config); err != nil {
+	if _, err := f.m.Configure(f.tok, raw, set(raw.Config)); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()
@@ -365,7 +373,7 @@ func TestFirstStartCap(t *testing.T) {
 	}
 	db := f.create(t, "main", store.Postgres)
 	for range 10 {
-		if err := f.m.Configure(f.tok, db, db.Config); err != nil {
+		if _, err := f.m.Configure(f.tok, db, set(db.Config)); err != nil {
 			t.Fatal(err)
 		}
 		f.m.Wait()
@@ -386,4 +394,8 @@ func TestFirstStartCap(t *testing.T) {
 	if young.Status != store.DBFailed {
 		t.Fatalf("never initialized, and %s", young.Status)
 	}
+}
+
+func set(c store.DatabaseConfig) func(*store.DatabaseConfig) error {
+	return func(p *store.DatabaseConfig) error { *p = c; return nil }
 }
