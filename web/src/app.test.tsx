@@ -746,6 +746,17 @@ test.each([
 })
 
 test.each([
+  ['https://web.acme.dev', 'https://www.shop.org'], ['http://web.acme.dev', 'http://www.shop.org'], ['http://web.acme.dev:8080', 'http://www.shop.org:8080'],
+])('on a box that serves %s a domain links to %s', async (url, link) => {
+  routes['GET /network'] = { ...publicBox, tls: url.startsWith('https') }
+  routes['GET /overview'] = [{ ...project, url }]
+  routes['GET /projects/web/domains'] = [{ ...shop, status: 'verified' }]
+  routes['GET /projects/web/domains/www.shop.org/status'] = { address: 'here', addresses: [], certificate: url.startsWith('https') ? 'waiting' : 'off' }
+  open('/projects/web/domains')
+  expect((await screen.findByRole('link', { name: /www\.shop\.org/ })).getAttribute('href')).toBe(link)
+})
+
+test.each([
   ['public without DNS', publicBox, false, false], ['public with DNS', { ...publicBox, dnsProvider: 'cloudflare' }, true, false],
   ['internal', { ...publicBox, mode: 'internal', dnsProvider: 'cloudflare' }, false, true],
 ])('adding a domain on a %s box', async (_, box, choice, note) => {
