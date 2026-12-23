@@ -183,18 +183,35 @@ class Tags {
 
 // trim deletes the files in the directories of dir that were not used for
 // longest, once they are over maxBytes together, down to 80% of it. A small
-// file counts as a block, so their number is bounded too.
+// file counts as a block, so their number is bounded too. It works in slices of
+// a few milliseconds: with one file for each turn of the event loop it would
+// stand still in a flood, when it matters most.
 // ponytail: lists every file each time; keep an index if caches get large.
 async function trim(dir, maxBytes, { dropDirs = false } = {}) {
+  let slice = performance.now();
+  const pause = async () => {
+    if (performance.now() - slice < 5) return;
+    await new Promise(setImmediate);
+    slice = performance.now();
+  };
+  // Another container may trim at the same time: what is gone is gone.
+  const quiet = (f, none) => {
+    try {
+      return f();
+    } catch {
+      return none;
+    }
+  };
   const files = [];
   let total = 0;
-  for (const d of await fs.promises.readdir(dir).catch(() => [])) {
-    for (const name of await fs.promises.readdir(path.join(dir, d)).catch(() => [])) {
+  for (const d of quiet(() => fs.readdirSync(dir), [])) {
+    for (const name of quiet(() => fs.readdirSync(path.join(dir, d)), [])) {
+      await pause();
       const file = path.join(dir, d, name);
-      const st = await fs.promises.stat(file).catch(() => null); // the other container may trim as well
+      const st = quiet(() => fs.statSync(file));
       if (!st) continue;
       if (name.endsWith(".tmp") && Date.now() - st.mtimeMs > 3_600_000) {
-        await fs.promises.rm(file, { force: true });
+        quiet(() => fs.rmSync(file, { force: true }));
         continue;
       }
       const size = Math.max(st.size, 4096);
@@ -206,9 +223,9 @@ async function trim(dir, maxBytes, { dropDirs = false } = {}) {
   files.sort((a, b) => a.at - b.at);
   for (const f of files) {
     if (total <= maxBytes * 0.8) break;
-    await fs.promises.rm(f.file, { force: true });
-    if (dropDirs) await fs.promises.rmdir(path.dirname(f.file)).catch(() => {});
-    total -= f.size;
+    await pause();
+    if (quiet(() => fs.rmSync(f.file, { force: true }) === undefined, false)) total -= f.size;
+    if (dropDirs) quiet(() => fs.rmdirSync(path.dirname(f.file)));
   }
 }
 
@@ -292,10 +309,12 @@ class Store {
   async sweep() {
     if (this.sweeping) return;
     this.sweeping = true;
-    this.written = 0;
     try {
-      await trim(path.join(this.dir, "new"), this.maxBytes / 4);
-      await trim(path.join(this.dir, "kept"), (this.maxBytes * 3) / 4);
+      do {
+        this.written = 0;
+        await trim(path.join(this.dir, "new"), this.maxBytes / 4);
+        await trim(path.join(this.dir, "kept"), (this.maxBytes * 3) / 4);
+      } while (this.written > this.maxBytes / 20); // more came meanwhile
     } catch (err) {
       warn("sweep", err);
     } finally {
@@ -488,7 +507,15 @@ module.exports = {
     const NextCache = nextIncrementalCache();
     const s = shared();
     if (s) return incrementalCache({ ...s, NextCache });
-    return NextCache ?? require("./next-none.cjs");
+    if (!NextCache) return require("./next-none.cjs");
+    if (process.env.NEXT_PHASE === "phase-production-build") return NextCache;
+    // In memory only, which Next bounds: on disk it would keep every page and
+    // fetch result for ever, in the container.
+    return class HanrelMemoryCache extends NextCache {
+      constructor(ctx) {
+        super({ ...ctx, flushToDisk: false });
+      }
+    };
   },
   use() {
     const s = shared();

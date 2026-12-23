@@ -10,7 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 const require = createRequire(import.meta.url);
 const impl = join(import.meta.dirname, "next-cache.cjs");
 const { Store, Tags, trim, incrementalCache, useCache } = require(impl);
-const { keepStatic } = require("./next-start.cjs");
+const { boundImages, keepStatic, nextBoundsImages } = require("./next-start.cjs");
 
 const SECRET = "revalidation-secret-of-the-fixture";
 
@@ -167,6 +167,27 @@ test("a flood of new entries only displaces itself", async () => {
   assert.ok(count(st.dir) <= 52, `${count(st.dir)} files`);
 });
 
+test("trimming keeps up while the server is busy", async () => {
+  const st = new Store(fresh(), { maxBytes: 800 * 4096 }); // 200 on probation
+  let busy = true;
+  const spin = () => {
+    for (const end = performance.now() + 10; performance.now() < end; );
+    if (busy) setImmediate(spin); // every turn of the event loop takes 10 ms, as when rendering
+  };
+  spin();
+  let most = 0;
+  await Promise.all(
+    Array.from({ length: 16 }, async (_, w) => {
+      for (let i = w; i < 1200; i += 16) {
+        await st.set("n", `flood${i}`, "x");
+        if (i % 50 === 0) most = Math.max(most, count(st.dir));
+      }
+    }),
+  );
+  busy = false;
+  assert.ok(most <= 400, `${most} files at once`);
+});
+
 test("pictures are trimmed with their directories", async () => {
   const dir = fresh();
   for (let i = 0; i < 20; i++) {
@@ -176,6 +197,27 @@ test("pictures are trimmed with their directories", async () => {
   }
   await trim(dir, 10 * 4096, { dropDirs: true });
   assert.deepEqual(readdirSync(dir).sort(), ["p12", "p13", "p14", "p15", "p16", "p17", "p18", "p19"]);
+});
+
+test("pictures are left to Next when it has a limit, and trimmed when not", async () => {
+  const app = fresh();
+  mkdirSync(join(app, ".next"));
+  const config = (images) => writeFileSync(join(app, ".next/required-server-files.json"), JSON.stringify({ config: { images } }));
+  assert.equal(nextBoundsImages(app), false);
+  config({ deviceSizes: [] });
+  assert.equal(nextBoundsImages(app), false);
+  config({ maximumDiskCacheSize: 0 }); // the app stores none
+  assert.equal(nextBoundsImages(app), true);
+
+  const dir = join(app, "images");
+  for (let i = 0; i < 20; i++) {
+    mkdirSync(join(dir, `p${i}`), { recursive: true });
+    writeFileSync(join(dir, `p${i}`, "x.webp"), "x");
+  }
+  boundImages(dir, 10 * 4096, 20);
+  const { setTimeout: wait } = await import("node:timers/promises");
+  for (let i = 0; i < 100 && readdirSync(dir).length > 10; i++) await wait(20);
+  assert.equal(readdirSync(dir).length, 8);
 });
 
 test("a made up x-prerender-revalidate invalidates nothing and leaves no line", async () => {
@@ -281,8 +323,9 @@ test("without a cache directory, or with one it cannot use, Next's own handler i
   }
   for (const f of ["next-cache.cjs", "next-isr.cjs", "next-use-cache.cjs", "next-none.cjs"]) writeFileSync(join(dir, ".hanrel", f), readFileSync(join(import.meta.dirname, f)));
   const run = (env) => execFileSync(process.execPath, ["-e", 'console.log(require("./.hanrel/next-isr.cjs").name || "", require("./.hanrel/next-use-cache.cjs").own)'], { cwd: dir, env: { ...process.env, ...env }, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  assert.equal(run({}), "Own 52428800");
-  assert.equal(run({ HANREL_NEXT_CACHE: join(dir, ".hanrel/file") }), "Own 52428800");
+  assert.equal(run({ NEXT_PHASE: "phase-production-build" }), "Own 52428800");
+  assert.equal(run({}), "HanrelMemoryCache 52428800");
+  assert.equal(run({ HANREL_NEXT_CACHE: join(dir, ".hanrel/file") }), "HanrelMemoryCache 52428800");
   assert.equal(run({ HANREL_NEXT_CACHE: join(dir, "cache") }), "HanrelIncrementalCache undefined");
   assert.equal(run({ NEXT_RUNTIME: "edge" }), "undefined");
 });
