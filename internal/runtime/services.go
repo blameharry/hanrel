@@ -1,17 +1,27 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"maps"
 	"net"
+	"path"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
+
+	"github.com/blameharry/hanrel/internal/validate"
 )
 
 // HelperImage is the image of hanrel's own one shot containers (health probes
@@ -21,30 +31,121 @@ const HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444
 // Volume is a named volume mounted read write at Path.
 type Volume struct{ Name, Path string }
 
-// ensureVolume creates volume name if it is missing. An existing one must
-// carry hanrel=1. A new one is made world writable, since the image's user
-// (any uid) must be able to write it and only its own service ever mounts it.
-func (r *Runtime) ensureVolume(ctx context.Context, name string) error {
+// ensureVolume creates volume name, with labels, if it is missing, and makes
+// it writable. An existing one must carry hanrel=1.
+func (r *Runtime) ensureVolume(ctx context.Context, name string, labels map[string]string) error {
 	v, err := r.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
-	if err == nil {
-		if v.Volume.Labels["hanrel"] != "1" {
-			return fmt.Errorf("refusing to use volume %s: it lacks the label hanrel=1", name)
+	switch {
+	case cerrdefs.IsNotFound(err):
+		all := map[string]string{"hanrel": "1"}
+		maps.Copy(all, labels)
+		if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: name, Labels: all}); err != nil {
+			return fmt.Errorf("create volume %s: %w", name, err)
 		}
-		return nil
-	}
-	if !cerrdefs.IsNotFound(err) {
+	case err != nil:
 		return fmt.Errorf("inspect volume %s: %w", name, err)
+	case v.Volume.Labels["hanrel"] != "1":
+		return fmt.Errorf("refusing to use volume %s: it lacks the label hanrel=1", name)
 	}
-	if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: name, Labels: map[string]string{"hanrel": "1"}}); err != nil {
-		return fmt.Errorf("create volume %s: %w", name, err)
-	}
-	// ponytail: a crash right here leaves a volume only root can write; the
-	// app then fails with a permission error until the service is recreated.
+	// Every time, not only for a new one: a crash after the create would
+	// otherwise leave a disk only root can write.
 	if err := r.openVolume(ctx, name); err != nil {
-		_, _ = r.cli.VolumeRemove(context.WithoutCancel(ctx), name, client.VolumeRemoveOptions{Force: true}) // new and empty: the next try starts over
 		return fmt.Errorf("prepare volume %s: %w", name, err)
 	}
 	return nil
+}
+
+// volumeFree fails if a container that runs, or that Docker may start again
+// by itself, mounts volume name. Two writers corrupt a disk, so this holds on
+// every path that starts one, whatever the caller believes has stopped.
+func (r *Runtime) volumeFree(ctx context.Context, name string) error {
+	res, err := r.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: client.Filters{}.Add("volume", name)})
+	if err != nil {
+		return fmt.Errorf("list users of volume %s: %w", name, err)
+	}
+	for _, c := range res.Items {
+		switch c.State {
+		case container.StateCreated, container.StateExited, container.StateDead, container.StateRemoving:
+		default:
+			return fmt.Errorf("volume %s is in use by container %s", name, strings.TrimPrefix(strings.Join(c.Names, " "), "/"))
+		}
+	}
+	return nil
+}
+
+const scratchLabel = "hanrel.scratch"
+
+// scratchVolumes gives container name a fresh volume for every VOLUME its
+// image declares, but the one its disk covers. Docker would make anonymous
+// ones and copy the image's files into them, which fails in rootless mode
+// (set xattr system.posix_acl_default: invalid argument), so the container
+// would not start. These start empty, are writable by any user, and go with
+// the container.
+func (r *Runtime) scratchVolumes(ctx context.Context, name, image string, disk *Volume) ([]mount.Mount, error) {
+	img, err := r.cli.ImageInspect(ctx, image)
+	if err != nil {
+		return nil, fmt.Errorf("inspect image: %w", err)
+	}
+	if img.Config == nil {
+		return nil, nil
+	}
+	var out []mount.Mount
+	for i, p := range slices.Sorted(maps.Keys(img.Config.Volumes)) {
+		p = path.Clean(p)
+		if disk != nil && p == disk.Path {
+			continue
+		}
+		if err := validate.MountPath(p); err != nil {
+			return nil, fmt.Errorf("the image's VOLUME %q: %w", p, err)
+		}
+		if disk != nil && strings.HasPrefix(p, disk.Path+"/") {
+			// Docker mounts it over that part of the disk, where data would
+			// silently be lost with every container.
+			return nil, fmt.Errorf("the image declares the VOLUME %s inside the disk path %s; use %s as the disk path", p, disk.Path, p)
+		}
+		vol := fmt.Sprintf("%s-v%d", name, i)
+		if err := r.RemoveVolume(ctx, vol); err != nil { // left by a crash
+			return out, err
+		}
+		out = append(out, mount.Mount{Type: mount.TypeVolume, Source: vol, Target: p, VolumeOptions: &mount.VolumeOptions{NoCopy: true}})
+		if err := r.ensureVolume(ctx, vol, map[string]string{scratchLabel: name}); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// dropScratch removes the scratch volumes among mounts, after their container.
+func (r *Runtime) dropScratch(ctx context.Context, name string, mounts []mount.Mount) {
+	for _, m := range mounts {
+		if m.Type == mount.TypeVolume && strings.HasPrefix(m.Source, name+"-v") {
+			if err := r.RemoveVolume(context.WithoutCancel(ctx), m.Source); err != nil {
+				slog.Warn("remove scratch volume", "volume", m.Source, "err", err)
+			}
+		}
+	}
+}
+
+// Volumes returns the names of every volume hanrel made, and first removes the
+// scratch ones whose container is gone.
+func (r *Runtime) Volumes(ctx context.Context) ([]string, error) {
+	res, err := r.cli.VolumeList(ctx, client.VolumeListOptions{Filters: client.Filters{}.Add("label", "hanrel=1")})
+	if err != nil {
+		return nil, fmt.Errorf("list volumes: %w", err)
+	}
+	var names []string
+	for _, v := range res.Items {
+		if c := v.Labels[scratchLabel]; c != "" {
+			if _, err := r.cli.ContainerInspect(ctx, c, client.ContainerInspectOptions{}); cerrdefs.IsNotFound(err) {
+				if err := r.RemoveVolume(ctx, v.Name); err != nil {
+					slog.Warn("remove scratch volume", "volume", v.Name, "err", err)
+				}
+				continue
+			}
+		}
+		names = append(names, v.Name)
+	}
+	return names, nil
 }
 
 // helper creates and starts a hardened helper container: no capabilities,
@@ -77,10 +178,12 @@ func (r *Runtime) helper(ctx context.Context, networkMode, user string, cmd []st
 	return res.ID, nil
 }
 
-// openVolume makes the root of a new volume world writable. The helper is
-// root in a container without capabilities, and owns the new directory.
+// openVolume makes a volume's root world writable if it is as Docker creates
+// it (root's, 0755), since the image's user can be any uid and only its own
+// service ever mounts the volume. The helper is root in a container without
+// capabilities, and owns that directory.
 func (r *Runtime) openVolume(ctx context.Context, name string) error {
-	id, err := r.helper(ctx, "none", "0:0", []string{"chmod", "0777", "/disk"},
+	id, err := r.helper(ctx, "none", "0:0", []string{"find", "/disk", "-maxdepth", "0", "-user", "0", "-perm", "0755", "-exec", "chmod", "0777", "{}", ";"},
 		[]mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/disk", VolumeOptions: &mount.VolumeOptions{NoCopy: true}}})
 	if err != nil {
 		return err
@@ -94,7 +197,7 @@ func (r *Runtime) openVolume(ctx context.Context, name string) error {
 			return errors.New(w.Error.Message)
 		}
 		if w.StatusCode != 0 {
-			return fmt.Errorf("chmod exited %d", w.StatusCode)
+			return fmt.Errorf("helper exited %d", w.StatusCode)
 		}
 		return nil
 	case err := <-wait.Error:
@@ -131,8 +234,8 @@ func (r *Runtime) RemoveVolume(ctx context.Context, name string) error {
 }
 
 // WaitPort waits until a container that publishes no port answers on port of
-// network: a TCP connection when httpPath is "", else a successful GET of
-// that path. The probe runs in a helper container on the same network, so
+// network: a TCP connection when httpPath is "", else a GET of that path
+// answered under 400 (redirects are not followed), as for WaitHealthy. The probe runs in a helper container on the same network, so
 // the port is never published on the host. It fails when the timeout passes
 // or the container exits or restarts.
 func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, httpPath string, timeout time.Duration) error {
@@ -155,12 +258,13 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 			}
 			if ns != nil && ns.Networks[network] != nil && ns.Networks[network].IPAddress.IsValid() {
 				addr := ns.Networks[network].IPAddress.String()
-				cmd := []string{"nc", "-z", "-w", "1", addr, strconv.Itoa(port)}
-				if httpPath != "" {
-					cmd = []string{"wget", "-q", "-T", "1", "-O", "/dev/null", "http://" + net.JoinHostPort(addr, strconv.Itoa(port)) + httpPath}
-				}
 				var ok bool
-				if ok, err = r.exec(ctx, probe, cmd); ok {
+				if httpPath == "" {
+					ok, err = r.exec(ctx, probe, []string{"nc", "-z", "-w", "1", addr, strconv.Itoa(port)})
+				} else {
+					ok, err = r.httpOK(ctx, probe, addr, port, httpPath)
+				}
+				if ok {
 					return nil
 				}
 			}
@@ -201,6 +305,48 @@ func (r *Runtime) exec(ctx context.Context, id string, cmd []string) (bool, erro
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+// httpOK sends one GET through nc in the probe container and reports whether
+// the answer's status is under 400.
+func (r *Runtime) httpOK(ctx context.Context, probe, addr string, port int, httpPath string) (bool, error) {
+	e, err := r.cli.ExecCreate(ctx, probe, client.ExecCreateOptions{Cmd: []string{"nc", "-w", "2", addr, strconv.Itoa(port)}, AttachStdin: true, AttachStdout: true})
+	if err != nil {
+		return false, err
+	}
+	conn, err := r.cli.ExecAttach(ctx, e.ID, client.ExecAttachOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	_ = conn.Conn.SetDeadline(time.Now().Add(3 * time.Second)) // nc gives up after 2 s; this bounds a stuck daemon
+	if _, err := fmt.Fprintf(conn.Conn, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: hanrel-health\r\nConnection: close\r\n\r\n", httpPath, net.JoinHostPort(addr, strconv.Itoa(port))); err != nil {
+		return false, err
+	}
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }() // ends the copy below
+	go func() {
+		_, err := stdcopy.StdCopy(pw, io.Discard, conn.Reader)
+		_ = pw.CloseWithError(err)
+	}()
+	return statusOK(pr), nil
+}
+
+// maxStatusLine is all of a health answer that is ever read into memory.
+const maxStatusLine = 1 << 10
+
+// statusOK reports whether r starts with an HTTP/1 status line under 400. The
+// answer comes from user code, so nothing past that line is read: headers and
+// body could be endless.
+func statusOK(r io.Reader) bool {
+	line, err := bufio.NewReaderSize(io.LimitReader(r, maxStatusLine), maxStatusLine).ReadString('\n')
+	if err != nil {
+		return false // nothing listens yet, it is not HTTP, or the line is too long
+	}
+	version, rest, _ := strings.Cut(line, " ")
+	code, _, _ := strings.Cut(strings.TrimSpace(rest), " ")
+	n, err := strconv.Atoi(code)
+	return err == nil && strings.HasPrefix(version, "HTTP/1.") && len(code) == 3 && n >= 200 && n < 400
 }
 
 // WaitUp succeeds once container id has run for d without exiting or

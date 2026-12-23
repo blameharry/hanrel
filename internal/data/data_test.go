@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/data/datatest"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -199,5 +200,63 @@ func TestVersion(t *testing.T) {
 		if _, err := Version(bad[0], bad[1]); err == nil {
 			t.Errorf("%v passed", bad)
 		}
+	}
+}
+
+// Once a database has held data, a missing volume is never replaced by an
+// empty one; before that, a failed first start begins again from nothing.
+func TestMissingVolume(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	f.r.LoseVolume(db.Volume)
+	done, err := f.m.Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	db = f.get(t, db.ID)
+	if db.Status != store.DBFailed || !strings.Contains(db.Error, "missing") || len(f.r.Volumes()) != 0 {
+		t.Fatalf("%s %q, volumes %v", db.Status, db.Error, f.r.Volumes())
+	}
+	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 512}); err != nil { // a retry does not either
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	if db = f.get(t, db.ID); db.Status != store.DBFailed || len(f.r.Volumes()) != 0 {
+		t.Fatalf("after a retry: %s, volumes %v", db.Status, f.r.Volumes())
+	}
+
+	f.r.OnExec = func(datatest.Exec, io.Writer) error { return errors.New("refused") }
+	young := f.create(t, "young", store.Postgres)
+	if young.Status != store.DBFailed || young.Initialized {
+		t.Fatalf("%+v", young)
+	}
+	f.r.LoseVolume(young.Volume)
+	f.r.OnExec = nil
+	if err := f.m.Configure(f.tok, young, young.Config); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	if young = f.get(t, young.ID); young.Status != store.DBAvailable || !young.Initialized {
+		t.Fatalf("a first start cannot be tried again: %+v", young)
+	}
+}
+
+// A change that fails before the running server was touched leaves it
+// available, and says so.
+func TestStillRunning(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Redis)
+	raw, err := secrets.Open(f.m.Key, db.Password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.r.Fail("StartDatabase", &runtime.ErrStillRunning{Err: errors.New("pull: 429 " + string(raw))})
+	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 512}); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	if db = f.get(t, db.ID); db.Status != store.DBAvailable || !strings.Contains(db.Error, "still running") || strings.Contains(db.Error, string(raw)) {
+		t.Fatalf("%s %q", db.Status, db.Error)
 	}
 }

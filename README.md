@@ -35,7 +35,7 @@ go build ./cmd/hanrel
 - The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard when there is one, otherwise its own, obtained on demand). With `--tls` the API speaks only HTTPS, on a loopback address too, so point the CLI at `HANREL_URL=https://api.<base-domain>`; the default `http://127.0.0.1:7070` then fails.
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
 - `--preview-domain D` serves previews under another domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain).
-- When no valid token exists (the first start, or after every token expired or was revoked), `serve` prints a new admin token for the default team, with every action and a 90 day expiry. It is shown once and never written to disk.
+- `serve` never prints a token (under systemd its output is kept by journald). Create the admin token yourself, once `serve` has started for the first time: `hanrel token bootstrap --data DIR`, run as the user `serve` runs as (`sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel`). It prints a token for the default team with every action and a 90 day expiry, once, stores only its hash, and is audited as `tokens:bootstrap`. While a valid token exists it refuses; if you lost yours, `--force` creates another. After every token expired or was revoked it works again, without a restart.
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
 
@@ -109,10 +109,12 @@ hanrel service delete myapp api
 
 **Disks.** A disk is a Docker volume that belongs to one service and starts empty. Two containers must never write it at once, so a service with a disk is **down for a few seconds on each deploy and rollback**: the old container stops, then the new one starts, and its host answers 503 meanwhile. If the new one does not become healthy, the old one is started again. Rolling back never rolls back the disk. Clearing `diskPath` keeps the data; `service delete` is refused until you pass `--delete-disk` (`?deleteDisk=true`), which deletes it for good. A preview gets its own empty disk, deleted when the preview closes. Disks have no size limit and are not backed up yet.
 
+**`VOLUME` in an image.** Each path an image declares as a `VOLUME` gets an empty volume that any user can write and that is deleted with the container. Files the image has at that path are not copied in. To keep the data, set `diskPath` to exactly that path; a disk path above it is refused.
+
 - Another web service is served at `<project>-<service>.<base-domain>`. Project names and service hosts are one namespace: a host that is already taken is refused with 409. The combined label is at most 48 characters and follows the project name rules.
 - Env belongs to one service. A service never sees another's.
 - A push to the production branch deploys every service of the project. Previews run the primary service only for now.
-- `service set` changes only what it names, and applies at the next deploy. `service delete` stops the service and removes its route, env and images; its deploys stay listed. The primary service cannot be deleted.
+- `service set` changes only what it names, and applies at the next deploy. `service delete` stops the service and removes its route, env and images; its deploys stay listed. The name and host stay taken until its last deploy has ended. The primary service cannot be deleted.
 - API: `GET` and `POST /api/projects/{name}/services`, `GET`, `PATCH` and `DELETE /api/projects/{name}/services/{service}`, and under the latter `deploys` (`GET`, `POST`) and `env/{key}` (`PUT`), with the same actions as the project's own routes. The body of `POST` is `{"name", "type", "config"}`, and of `PATCH` the settings to change. Changes are audited as `services:create`, `services:update` and `services:delete`.
 - Upgrading: each existing project becomes one primary service with the same port, host, env and deploys the first time the new version starts. Running containers are not restarted. The database cannot be opened by an older hanrel afterwards, so back it up first.
 
@@ -128,11 +130,13 @@ hanrel db delete myapp main                               # asks for the name; d
 
 - Postgres 16, 17 and 18 (default), Redis 7 and 8 (default), chosen with `--version` and fixed from then on. Images are pinned by digest; a hanrel release that moves a pin restarts the databases of that version once, on the new minor version.
 - A database is reachable only by containers on its project's network, under its own name, and publishes no port. Services and databases of a project share one set of names. The connection is plain TCP inside that network.
-- A service sees a database only through a link, which sets one env var to its `url` (the default), `host`, `port`, `user`, `password` or `database`. Creating a database links it to the primary service unless `--services` says otherwise. An env value you set by hand under the same key wins. Previews get no database yet.
+- A service sees a database only through a link, which sets one env var to its `url` (the default), `host`, `port`, `user`, `password` or `database`. Creating a database links it to the primary service unless `--services` says otherwise. An env value you set by hand under the same key wins, and a key that is linked already stays as it is: the answer lists such services in `notLinked`. Previews get no database yet.
 - Passwords are random, sealed like env values, never returned by the API, and redacted from logs. The Postgres role owns its database and is not a superuser; it can install the extensions Postgres marks as trusted (`pg_trgm`, `pgcrypto`, `hstore` and others).
 - Redis keeps an append only file. Its data may use half the memory limit; past that it evicts keys that have a TTL, never others.
 - Defaults are 1 CPU, 1024 MB and 512 processes (`--cpu-millis`, `--memory-mb`, `--pids`).
-- `status` is `creating`, `available`, `restoring`, `failed` (with `error`) or `deleting`. Changing a limit or restarting hanrel tries a failed one again.
+- `status` is `creating`, `available`, `restoring`, `failed` (with `error`) or `deleting`. Changing a limit or restarting hanrel tries a failed one again. An `available` one with an `error` could not be changed (its new image could not be pulled, for example) and runs on as before.
+- A database whose volume is gone becomes `failed`. hanrel never starts an empty one in its place.
+- A project has at most 10 databases. When hanrel starts, databases and apps come back side by side, so an app may have to retry its first connection.
 - **There are no backups yet.** Deleting a database cannot be undone.
 - API: `GET` and `POST /api/projects/{name}/databases`, `GET`, `PATCH` and `DELETE /api/projects/{name}/databases/{db}` (`DELETE` needs `?confirm=<name>`), `GET /api/projects/{name}/services/{service}/links`, and `PUT` (`{"database", "property"}`) and `DELETE` on `links/{key}`. Create, change and delete answer 202 and finish in the background. Audited as `databases:create`, `databases:update`, `databases:delete`, `databases:link` and `databases:unlink`.
 
@@ -157,7 +161,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 |---|---|
 | `projects:create` | create projects (team wide tokens only) |
 | `projects:read` | list projects and their services |
-| `projects:update` | change project settings (private egress, GitHub link), and create, change and delete services |
+| `projects:update` | change project settings (private egress, GitHub link), and create, change and delete services. With `deploys:create` it can run any command in a service (`command`), so the two together can read its env values |
 | `deploys:create` | deploy a project's services |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
@@ -172,7 +176,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `databases:write` | create databases, change their limits, link them to services |
 | `databases:delete` | delete databases with their data |
 
-- Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), revoke every token (`hanrel token revoke ID`) and restart `hanrel serve`: with no valid token left it prints a new admin token holding every action. A general way to extend existing admin tokens comes with the Phase 9 auth work.
+- Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), create a new admin token holding every action with `hanrel token bootstrap --data DIR --force`, then revoke the old one (`hanrel token revoke ID`). A general way to extend existing admin tokens comes with the Phase 9 auth work.
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
@@ -190,8 +194,8 @@ hanrel github assign INSTALLATION_ID TEAM   # box owner: let another team link r
 
 1. `hanrel github setup` runs on your machine. It listens on `127.0.0.1` and prints a local URL; open it in a browser on the same machine. The page sends the App manifest to GitHub (`--org` creates the App under an organization). Click "Create GitHub App". GitHub redirects back to the local listener with a one time code, which the CLI checks against a random `state` and passes to `hanrel serve`. The server exchanges it for the App's private key and secrets and stores them sealed with the master key; they never touch your machine, and the code is never printed or logged. The command waits up to 10 minutes and prints the install URL.
 2. Install the App on the repos you want (`https://github.com/apps/<slug>/installations/new`). It asks for read access to contents and metadata and write access to checks and pull requests, and listens for `push`, `pull_request` and `check_run` (the fork approval button). An App created before `check_run` was added to the manifest does not send it: enable the `Check run` event in the App's settings on GitHub (Permissions and events, Subscribe to events), or fork approval buttons do nothing.
-3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link. One repo links to one project.
-4. Installations belong to teams, and only the box owner decides which: a team can link only repos of an installation assigned to it. When the box owner (an unscoped default team token with `settings:admin`) links a repo whose installation has no team yet, it is assigned to the default team. For any other team, the box owner runs `hanrel github assign INSTALLATION_ID TEAM` first (the id is in the installation's GitHub settings URL). Reassigning an installation unlinks the previous team's projects from its repos. A team linking a repo it has no installation for gets the same 404 as a repo the App is not installed on, so it cannot probe which repos the App covers.
+3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link: the project's `repoUrl` follows at the next event from the repo, or within 10 minutes. One repo links to one project.
+4. Installations belong to teams, and only the box owner decides which: a team can link only repos of an installation assigned to it. When the box owner (an unscoped default team token with `settings:admin`) links a repo whose installation has no team yet, it is assigned to the default team. For any other team, the box owner runs `hanrel github assign INSTALLATION_ID TEAM` first (the id is in the installation's GitHub settings URL). Reassigning an installation unlinks the previous team's projects from its repos and tears down their previews; their production keeps running. A team linking a repo it has no installation for gets the same 404 as a repo the App is not installed on, so it cannot probe which repos the App covers.
 
 Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub. Start `hanrel serve --github-poll` before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead (see [Polling and reconcile](#polling-and-reconcile)). App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
 
@@ -320,9 +324,10 @@ With `hanrel serve --github-poll` (for a box GitHub cannot reach), hanrel lists 
 - The first listing of a newly linked repo only records it; like webhooks, which see only what happens after the link, the branches and PRs it finds build nothing until they move. Linking, unlinking or reassigning drops the recorded listing, so a relinked repo starts over the same way.
 - A polled push to the production branch of a commit production already deployed is skipped, so a listing never undoes a rollback or `hanrel deploy --ref`.
 - A pull request is torn down only once GitHub says it is closed, so a stale close (polled or replayed) never removes a reopened PR's preview.
+- A change GitHub's API failed on (no answer, a 5xx, a rate limit) is found again by the next cycle; the listing is recorded only once its changes were handled, so a restart loses none.
 - Fork PRs found by polling get the same approval gate. Without webhooks, the check run's "Approve and build" button never reaches hanrel: approve with `hanrel previews approve NAME PR` only.
 
-In webhook mode hanrel also reconciles at startup and every 10 minutes, so a webhook missed while the box was down is caught up. Recorded webhook delivery ids are pruned once a day after 30 days.
+In webhook mode hanrel also reconciles at startup and every 10 minutes, so a webhook missed while the box was down is caught up. A webhook event GitHub's API failed on is retried 5 times over about 15 minutes. Recorded webhook delivery ids are pruned once a day after 30 days.
 
 ## Fork pull requests
 
@@ -371,4 +376,3 @@ With a DNS provider, every name a wildcard covers (production `<project>.<base-d
 - On Linux, `DOCKER_HOST` must point at the rootless daemon's socket (for example `unix://$XDG_RUNTIME_DIR/docker.sock`).
 - Build cache mounts in a repo `Dockerfile` are shared by the projects of one team (each team has its own builder): a Dockerfile can name any cache mount id, so one project can write into a cache another project of the same team reads. hanrel's own builds (Next.js, static, Railpack) are isolated per project by an unguessable key. Put projects that do not trust each other in different teams (see `docs/privileges.md`, Build cache isolation).
 - The egress policy (public internet only for builds and containers) needs Linux with rootless Docker and the files in `install/egress/`; there serve refuses to start without it. On a rootful daemon (`--allow-rootful`, CI only) and on dev Macs it is not enforced and serve logs `INSECURE EGRESS`: do not run hanrel that way on a cloud VM whose metadata service grants real credentials.
-- The bootstrap admin token is printed to stdout, so under systemd it is captured by journald, until the Phase 8 installer hands it over another way.

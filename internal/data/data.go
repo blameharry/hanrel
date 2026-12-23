@@ -197,7 +197,10 @@ func (m *Manager) bringUp(ctx context.Context, id, projectID string) {
 		return // shutting down; Restore starts over
 	}
 	status, text := store.DBAvailable, ""
-	if err != nil {
+	if still := (*runtime.ErrStillRunning)(nil); errors.As(err, &still) {
+		text = "not changed, still running as before: " + err.Error()
+		slog.Error("change database", "database", id, "err", err)
+	} else if err != nil {
 		status, text = store.DBFailed, err.Error()
 		slog.Error("start database", "database", id, "err", err)
 	}
@@ -214,11 +217,20 @@ func (m *Manager) start(ctx context.Context, db store.Database) error {
 		return fmt.Errorf("password: %w", err)
 	}
 	password := string(raw)
-	err = m.startWith(ctx, db, password)
-	if err != nil {
-		return errors.New(redact(err.Error(), password))
+	return redacted(m.startWith(ctx, db, password), password)
+}
+
+// redacted is err with password out of its text, still an ErrStillRunning if
+// it was one.
+func redacted(err error, password string) error {
+	if err == nil {
+		return nil
 	}
-	return nil
+	clean := errors.New(redact(err.Error(), password))
+	if still := (*runtime.ErrStillRunning)(nil); errors.As(err, &still) {
+		return &runtime.ErrStillRunning{Err: clean}
+	}
+	return clean
 }
 
 func (m *Manager) startWith(ctx context.Context, db store.Database, password string) error {
@@ -238,7 +250,20 @@ func (m *Manager) startWith(ctx context.Context, db store.Database, password str
 			return fmt.Errorf("egress: %w", err)
 		}
 	}
+	if spec.NewVolume = !db.Initialized; spec.NewVolume {
+		// Start from nothing: a first start that was cut off can leave a volume
+		// that is not writable, or half of an initdb, which Postgres refuses.
+		if err := m.Runner.Stop(ctx, spec.Name); err != nil {
+			return err
+		}
+		if err := m.Runner.RemoveVolume(ctx, db.Volume); err != nil {
+			return err
+		}
+	}
 	if err := m.Runner.StartDatabase(ctx, spec); err != nil {
+		if errors.Is(err, runtime.ErrVolumeMissing) {
+			return fmt.Errorf("%w. hanrel does not start an empty database in its place: bring the volume back, or delete this database and create it again", err)
+		}
 		return err
 	}
 	if err := m.waitReady(ctx, db, password); err != nil {
@@ -248,6 +273,9 @@ func (m *Manager) startWith(ctx context.Context, db store.Database, password str
 		if err := m.setupPostgres(ctx, db, password); err != nil {
 			return fmt.Errorf("set up: %w", err)
 		}
+	}
+	if !db.Initialized {
+		return m.Store.SetDatabaseInitialized(db.ID)
 	}
 	return nil
 }

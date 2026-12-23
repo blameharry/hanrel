@@ -26,6 +26,12 @@ const (
 	DBDeleting  = "deleting" // a restart resumes it
 )
 
+// maxDatabases caps the servers of one project: each holds memory all the time.
+const maxDatabases = 10
+
+// ErrTooMany means the project has as many databases as it may.
+var ErrTooMany = fmt.Errorf("a project may have at most %d databases", maxDatabases)
+
 // ErrDeleting means the database is being deleted.
 var ErrDeleting = errors.New("the database is being deleted")
 
@@ -44,6 +50,9 @@ type Database struct {
 	Error     string         `json:"error"`
 	ManagedBy string         `json:"managedBy"` // "blueprint": read only in the API
 	CreatedAt time.Time      `json:"createdAt"`
+	// Initialized is set once it has answered for the first time. Before that
+	// its volume holds nothing; after, a missing volume is lost data.
+	Initialized bool `json:"-"`
 }
 
 // DatabaseConfig holds a database's limits. 0 is the default: 1 CPU, 1024 MB,
@@ -118,13 +127,13 @@ func (s *Store) write(by Token, projectID string, f func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
-const databaseCols = `d.id, d.project_id, d.name, d.engine, d.version, d.config, d.password, d.volume, d.status, d.error, d.managed_by, d.created_at`
+const databaseCols = `d.id, d.project_id, d.name, d.engine, d.version, d.config, d.password, d.volume, d.status, d.error, d.managed_by, d.created_at, d.initialized`
 
 func scanDatabase(row interface{ Scan(...any) error }, more ...any) (Database, error) {
 	var d Database
 	var cfg string
 	var at int64
-	err := row.Scan(append([]any{&d.ID, &d.ProjectID, &d.Name, &d.Engine, &d.Version, &cfg, &d.Password, &d.Volume, &d.Status, &d.Error, &d.ManagedBy, &at}, more...)...)
+	err := row.Scan(append([]any{&d.ID, &d.ProjectID, &d.Name, &d.Engine, &d.Version, &cfg, &d.Password, &d.Volume, &d.Status, &d.Error, &d.ManagedBy, &at, &d.Initialized}, more...)...)
 	if err != nil {
 		return d, notFound(err)
 	}
@@ -146,8 +155,9 @@ func nameTaken(q querier, projectID, name string) (bool, error) {
 
 // CreateDatabase records a database in status creating and links its URL to
 // each of services (IDs) under DefaultLinkKey, except where that key is linked
-// already. The caller has checked engine and version. A name a service or
-// database of the project has is ErrExists.
+// already: ServiceLinks tells. The caller has checked engine and version. A
+// name a service or database of the project has is ErrExists; one database
+// over the cap is ErrTooMany.
 func (s *Store) CreateDatabase(by Token, d Database, services []string) (Database, error) {
 	if err := validate.ServiceName(d.Name); err != nil {
 		return Database{}, err
@@ -166,6 +176,12 @@ func (s *Store) CreateDatabase(by Token, d Database, services []string) (Databas
 			return err
 		} else if taken {
 			return ErrExists
+		}
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM databases WHERE project_id = ?`, d.ProjectID).Scan(&n); err != nil {
+			return err
+		} else if n >= maxDatabases {
+			return ErrTooMany
 		}
 		if _, err := tx.Exec(`INSERT INTO databases (id, project_id, name, engine, version, config, password, volume, status, managed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			d.ID, d.ProjectID, d.Name, d.Engine, d.Version, string(cfg), d.Password, d.Volume, d.Status, d.ManagedBy, d.CreatedAt.UnixNano()); err != nil {
@@ -243,6 +259,11 @@ func (s *Store) SetDatabaseStatus(id, status, errText string) error {
 		return ErrDeleting // or already deleted
 	}
 	return err
+}
+
+// SetDatabaseInitialized records that a database has answered once.
+func (s *Store) SetDatabaseInitialized(id string) error {
+	return mustAffect(s.db.Exec(`UPDATE databases SET initialized = 1 WHERE id = ?`, id))
 }
 
 // BeginDeleteDatabase marks a database deleting and drops its links, so no

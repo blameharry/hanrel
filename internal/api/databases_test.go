@@ -134,6 +134,24 @@ func TestDatabaseAPI(t *testing.T) {
 	}
 	f.s.Data.Wait()
 
+	// A service that does not get the URL is named, with the reason.
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/REDIS_URL", f.tokA, `{"value":"redis://mine"}`); w.Code != 204 {
+		t.Fatal(w.Code)
+	}
+	for _, c := range [][2]string{{`{"name":"second","engine":"postgres"}`, "web: DATABASE_URL is linked to database main"}, {`{"name":"third","engine":"redis"}`, "web: its env has a REDIS_URL set by hand"}} {
+		w := f.req(t, "POST", "/api/projects/alpha/databases", f.tokA, c[0])
+		if w.Code != 202 || !strings.Contains(w.Body.String(), c[1]) || strings.Contains(w.Body.String(), "redis://mine") {
+			t.Fatalf("%s: %d %s", c[0], w.Code, w.Body)
+		}
+	}
+	f.s.Data.Wait()
+	for _, name := range []string{"second", "third"} {
+		if w := f.req(t, "DELETE", "/api/projects/alpha/databases/"+name+"?confirm="+name, f.tokA, ""); w.Code != 202 {
+			t.Fatal(w.Code)
+		}
+	}
+	f.s.Data.Wait()
+
 	// The primary service is linked to the first, and nothing to the second.
 	raw, err := f.st.GetDatabase(f.a.ID, "main")
 	if err != nil {

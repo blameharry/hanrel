@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS services (
   is_primary INTEGER NOT NULL DEFAULT 0,
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.ServiceConfig
   managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
+  deleting   INTEGER NOT NULL DEFAULT 0, -- being deleted: hidden, but still holding its name and host
   created_at INTEGER NOT NULL,
   UNIQUE (project_id, name)
 );
@@ -104,6 +105,7 @@ CREATE TABLE IF NOT EXISTS databases (
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.DatabaseConfig
   password   BLOB NOT NULL,              -- sealed
   volume     TEXT NOT NULL,              -- the Docker volume that holds the data now
+  initialized INTEGER NOT NULL DEFAULT 0, -- it has answered once: from then on a missing volume is lost data
   status     TEXT NOT NULL CHECK (status IN ('creating', 'available', 'restoring', 'failed', 'deleting')),
   error      TEXT NOT NULL DEFAULT '',
   managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API

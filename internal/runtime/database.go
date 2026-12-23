@@ -36,6 +36,7 @@ type DatabaseSpec struct {
 	Entrypoint     []string
 	Env            []string // K=V
 	Volume         Volume   // at the image's VOLUME path, so Docker makes no anonymous volume
+	NewVolume      bool     `json:"-"` // Volume may be created: the database has no data yet
 	Tmpfs          map[string]string
 	Limits         Limits
 	ShmBytes       int64
@@ -56,9 +57,23 @@ func (s DatabaseSpec) hash() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// ErrVolumeMissing means a database's volume is gone. Starting it anyway would
+// pass off an empty database for the one that was there.
+var ErrVolumeMissing = errors.New("the volume with the database's data is missing")
+
+// ErrStillRunning wraps why a database that runs could not be changed. It goes
+// on running as it was.
+type ErrStillRunning struct{ Err error }
+
+func (e *ErrStillRunning) Error() string { return e.Err.Error() }
+func (e *ErrStillRunning) Unwrap() error { return e.Err }
+
 // StartDatabase makes container s.Name run as s says. One that already does is
 // left alone; one with another spec is stopped (with its grace) and replaced,
-// so two containers never share the volume. It publishes no port.
+// so two containers never share the volume. Whatever can fail without
+// stopping it, the image pull above all, comes first: then the error is an
+// ErrStillRunning. The volume must exist unless s.NewVolume. No port is
+// published.
 func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 	if s.Limits.NanoCPUs <= 0 || s.Limits.MemoryBytes <= 0 || s.Limits.PIDs <= 0 {
 		return errors.New("limits must all be positive")
@@ -70,32 +85,35 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 	if err != nil {
 		return err
 	}
+	exists, running := false, false
 	res, err := r.cli.ContainerInspect(ctx, s.Name, client.ContainerInspectOptions{})
 	switch {
 	case cerrdefs.IsNotFound(err):
 	case err != nil:
 		return fmt.Errorf("inspect container: %w", err)
-	case res.Container.Config != nil && res.Container.Config.Labels["hanrel"] == "1" && res.Container.Config.Labels[specLabel] == hash &&
-		res.Container.State != nil && res.Container.State.Running && !res.Container.State.Restarting:
-		return nil
 	default:
+		c := res.Container
+		exists, running = true, c.State != nil && c.State.Running && !c.State.Restarting
+		if running && c.Config != nil && c.Config.Labels["hanrel"] == "1" && c.Config.Labels[specLabel] == hash {
+			return nil
+		}
+	}
+	mode, nc, err := r.prepareDatabase(ctx, s)
+	if err != nil {
+		if running {
+			return &ErrStillRunning{err}
+		}
+		return err
+	}
+	if exists {
 		if err := r.Stop(ctx, s.Name); err != nil { // refuses a container that is not hanrel's
 			return err
 		}
 	}
-	mode := container.NetworkMode("none")
-	var nc *network.NetworkingConfig
-	if s.Network != "" {
-		if err := r.checkBridge(ctx, s.Network); err != nil {
-			return fmt.Errorf("network: %w", err)
-		}
-		mode = container.NetworkMode(s.Network)
-		nc = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{s.Network: {Aliases: []string{s.Alias}}}}
-	}
-	if err := r.ensureImage(ctx, s.Image); err != nil {
+	if err := r.ensureVolume(ctx, s.Volume.Name, nil); err != nil {
 		return err
 	}
-	if err := r.ensureVolume(ctx, s.Volume.Name); err != nil {
+	if err := r.volumeFree(ctx, s.Volume.Name); err != nil { // two servers would corrupt the data
 		return err
 	}
 	pids, grace := s.Limits.PIDs, int(s.StopGrace.Seconds())
@@ -127,6 +145,28 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 		return fmt.Errorf("start container: %w", err)
 	}
 	return nil
+}
+
+// prepareDatabase does what needs no stopped container: it checks the network
+// and the volume, and pulls the image.
+func (r *Runtime) prepareDatabase(ctx context.Context, s DatabaseSpec) (container.NetworkMode, *network.NetworkingConfig, error) {
+	mode := container.NetworkMode("none")
+	var nc *network.NetworkingConfig
+	if s.Network != "" {
+		if err := r.checkBridge(ctx, s.Network); err != nil {
+			return "", nil, fmt.Errorf("network: %w", err)
+		}
+		mode = container.NetworkMode(s.Network)
+		nc = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{s.Network: {Aliases: []string{s.Alias}}}}
+	}
+	if !s.NewVolume {
+		if ok, err := r.VolumeExists(ctx, s.Volume.Name); err != nil {
+			return "", nil, fmt.Errorf("inspect volume %s: %w", s.Volume.Name, err)
+		} else if !ok {
+			return "", nil, fmt.Errorf("%w: %s", ErrVolumeMissing, s.Volume.Name)
+		}
+	}
+	return mode, nc, r.ensureImage(ctx, s.Image)
 }
 
 // ExecSpec is a command hanrel runs in one of its database containers, as the

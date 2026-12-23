@@ -57,6 +57,9 @@ func (r *Runner) StartDatabase(_ context.Context, s runtime.DatabaseSpec) error 
 	if err := r.err["StartDatabase"]; err != nil {
 		return err
 	}
+	if !s.NewVolume && !r.volumes[s.Volume.Name] {
+		return runtime.ErrVolumeMissing
+	}
 	if r.containers == nil {
 		r.containers, r.volumes = map[string]runtime.DatabaseSpec{}, map[string]bool{}
 	}
@@ -139,4 +142,12 @@ func (r *Runner) Execs(word string) []Exec {
 		}
 	}
 	return out
+}
+
+// LoseVolume makes a volume and its container vanish, as on a new box.
+func (r *Runner) LoseVolume(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.volumes, name)
+	delete(r.containers, name)
 }

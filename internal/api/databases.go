@@ -76,6 +76,8 @@ func writeFailed(w http.ResponseWriter, what string, err error) {
 		writeErr(w, http.StatusNotFound, "not found")
 	case errors.Is(err, validate.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, store.ErrTooMany):
+		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "name: the project already has a service or database with this name")
 	default:
@@ -166,7 +168,50 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		writeFailed(w, "create database", err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, db)
+	out := struct {
+		store.Database
+		// NotLinked says which of the services asked for do not get its URL,
+		// and why.
+		NotLinked []string `json:"notLinked"`
+	}{db, []string{}}
+	key := store.DefaultLinkKey(db.Engine)
+	for _, id := range ids {
+		why, err := s.notLinked(p.ID, id, key, db.ID)
+		if err != nil {
+			internal(w, "read links", err)
+			return
+		}
+		if why != "" {
+			out.NotLinked = append(out.NotLinked, why)
+		}
+	}
+	writeJSON(w, http.StatusAccepted, out)
+}
+
+// notLinked says why a service does not get database dbID's URL as key, ""
+// if it does.
+func (s *Server) notLinked(projectID, serviceID, key, dbID string) (string, error) {
+	svc, err := s.st.GetService(projectID, serviceID)
+	if err != nil {
+		return "", err
+	}
+	links, err := s.st.ServiceLinks(serviceID)
+	if err != nil {
+		return "", err
+	}
+	for _, l := range links {
+		if l.Key == key && l.Database.ID != dbID {
+			return svc.Name + ": " + key + " is linked to database " + l.Database.Name + " already; link this one under another key", nil
+		}
+	}
+	env, err := s.st.Env(serviceID, store.EnvProduction)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := env[key]; ok {
+		return svc.Name + ": its env has a " + key + " set by hand, which wins over the link", nil
+	}
+	return "", nil
 }
 
 // updateDatabase changes the limits the body names and keeps the rest. The
