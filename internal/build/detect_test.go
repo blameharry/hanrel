@@ -170,7 +170,13 @@ func TestDetectStatic(t *testing.T) {
 		}
 	}
 	df, err := renderDockerfile(Detected{Kind: KindStatic, PM: PMNpm, Build: true, HasBuildScript: true, Publish: "apps/site/dist"}, "k", nil)
-	if err != nil || !strings.Contains(string(df), `RUN ["cp", "-a", "--", "/app/apps/site/dist", "/hanrel-out"]`) || strings.Contains(string(df), "for d in") {
+	if err != nil || !strings.Contains(string(df), `RUN ["cp", "-R", "--", "/app/apps/site/dist", "/hanrel-out"]`) || strings.Contains(string(df), "for d in") {
+		t.Fatalf("%v\n%s", err, df)
+	}
+	// Without a publish path the directory is searched for. Neither form may
+	// preserve permissions: a rootless builder refuses to copy an ACL.
+	df, err = renderDockerfile(Detected{Kind: KindStatic, PM: PMNpm, Build: true, HasBuildScript: true}, "k", nil)
+	if err != nil || !strings.Contains(string(df), `cp -R "$d" /hanrel-out`) {
 		t.Fatalf("%v\n%s", err, df)
 	}
 	if _, err := renderDockerfile(Detected{Kind: KindStatic, Publish: `x" ]; RUN evil`}, "k", nil); !errors.Is(err, validate.ErrInvalid) {
