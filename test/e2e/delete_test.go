@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -45,11 +46,21 @@ func things(t *testing.T, marks []string) [][]string {
 // stops in the middle of it, and after the next start nothing of it is left in
 // Docker or in the data directory but its backups.
 func TestDeleteProject(t *testing.T) {
-	const name = "goner"
+	name := "goner" + runID
 	dir := t.TempDir()
 	var d *deploy.Deployer
 	h, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
 	t.Cleanup(func() { _ = stopServe() })
+	// A team of its own: the deletion takes the build container of the team
+	// with its last project, and the default team's has the same name in every
+	// hanrel on this machine.
+	team, err := d.Store.CreateTeam(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.token, _, err = d.Store.CreateToken(store.Token{TeamID: team, Actions: api.AllActions()}); err != nil {
+		t.Fatal(err)
+	}
 	src := repo(t, "db")
 	git(t, src, "branch", "feat")
 	head, err := exec.Command("git", "-C", src, "rev-parse", "feat").Output() //nolint:gosec // G204: fixed binary, the test's own repo
@@ -58,7 +69,7 @@ func TestDeleteProject(t *testing.T) {
 	}
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": name, "repoUrl": src}, &p)
-	marks := []string{"hanrel-" + name, "hanrel/" + name + ":", p.ID, teamBuilder}
+	marks := []string{"hanrel-" + name, "hanrel/" + name + ":", p.ID, "hanrel-bk-" + team}
 	t.Cleanup(func() { // what a failed test left
 		_ = stopServe()
 		for _, rm := range things(t, marks) {
@@ -73,7 +84,7 @@ func TestDeleteProject(t *testing.T) {
 	}
 	h.available(t, base+"/databases/main")
 	h.available(t, base+"/databases/cache")
-	h.call(t, "PATCH", base+"/services/web", map[string]any{"config": map[string]any{"diskPath": "/data"}}, nil)
+	h.call(t, "PATCH", base+"/services/web", map[string]any{"diskPath": "/data"}, nil)
 	h.deploy(t, base+"/deploys", map[string]any{})
 	deps, err := d.PreparePreview(context.Background(), p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.TrimSpace(string(head))})
 	if err != nil {
@@ -102,6 +113,9 @@ func TestDeleteProject(t *testing.T) {
 		}
 	}
 	had := things(t, marks)
+	if !slices.ContainsFunc(had, func(c []string) bool { return c[len(c)-1] == "hanrel-bk-"+team }) {
+		t.Fatalf("no build container of the team: %v", had)
+	}
 	if len(had) < 12 { // apps, databases, preview's, builders, volumes, networks, images
 		t.Fatalf("the test sees too little: %v", had)
 	}
