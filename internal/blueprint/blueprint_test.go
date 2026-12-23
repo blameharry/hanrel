@@ -64,7 +64,16 @@ func TestParseRejects(t *testing.T) {
 	for name, tc := range map[string]struct{ in, says string }{
 		"empty":             {"", "is empty"},
 		"no services":       {"services: []", "must declare"},
-		"unknown top key":   {"services: [{name: x, type: web}]\ndatabases: []", "databases"},
+		"unknown top key":   {"services: [{name: x, type: web}]\nfunctions: []", "functions"},
+		"database engine":   {"databases: [{name: d, engine: mysql}]\nservices: [{name: x, type: web}]", "database d: engine"},
+		"database version":  {"databases: [{name: d, engine: redis, version: 1}]\nservices: [{name: x, type: web}]", "database d: version"},
+		"database limits":   {"databases: [{name: d, engine: redis, memoryMB: 1}]\nservices: [{name: x, type: web}]", "database d: memoryMB"},
+		"database password": {"databases: [{name: d, engine: redis, password: x}]\nservices: [{name: x, type: web}]", "password"},
+		"database twice":    {"databases: [{name: d, engine: redis}, {name: d, engine: redis}]\nservices: [{name: x, type: web}]", "database d: declared twice"},
+		"shared name":       {"databases: [{name: x, engine: redis}]\nservices: [{name: x, type: web}]", "share their names"},
+		"no such database":  {svc("    env: [{key: A, fromDatabase: {name: d}}]"), "not under databases"},
+		"bad property":      {"databases: [{name: d, engine: redis}]\n" + svc("    env: [{key: A, fromDatabase: {name: d, property: volume}}]"), "fromDatabase.property"},
+		"env three ways":    {"databases: [{name: d, engine: redis}]\n" + svc("    env: [{key: A, value: x, fromDatabase: {name: d}}]"), "exactly one"},
 		"unknown key":       {svc("    privileged: true"), "privileged"},
 		"repeated key":      {svc("    port: 1\n    port: 2"), "already"},
 		"two documents":     {svc("") + "---\nservices: []", "one document"},
@@ -112,7 +121,7 @@ func TestExportRoundTrip(t *testing.T) {
 	for _, s := range f.Services {
 		svcs = append(svcs, store.Service{ID: "s_" + s.Name, Name: s.Name, Type: s.Type, Config: s.ServiceConfig})
 	}
-	out, err := Export(svcs, map[string]map[string][]string{"s_site": {store.EnvProduction: {"B", "A"}, store.EnvPreview: {"B", "C"}}})
+	out, err := Export(svcs, map[string]map[string][]string{"s_site": {store.EnvProduction: {"B", "A"}, store.EnvPreview: {"B", "C"}}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

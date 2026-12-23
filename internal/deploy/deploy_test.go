@@ -53,6 +53,17 @@ func setup(t *testing.T) env {
 	b, r := &deploytest.Builder{}, &deploytest.Runner{}
 	t.Cleanup(r.Close)
 	d := &Deployer{Store: st, Builder: b, Runner: r, Router: proxy.NewRouter(), Key: make([]byte, 32), BaseDomain: "example.test", DataDir: dir}
+	// As in serve: it asks which previews are awake, whatever locks are held.
+	d.StopIdle = func(context.Context) bool {
+		keys, err := d.previewGroups()
+		if err != nil {
+			t.Error(err)
+		}
+		for _, k := range keys {
+			d.Awake(k.projectID, k.previewID)
+		}
+		return false
+	}
 	return env{d: d, b: b, r: r, p: p, host: Host(p, "example.test"), dataDir: dir}
 }
 

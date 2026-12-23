@@ -154,10 +154,7 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store
 	if !ok {
 		return
 	}
-	var in struct {
-		PrivateEgress  *bool `json:"privateEgress"`
-		ForkPreviewEnv *bool `json:"forkPreviewEnv"`
-	}
+	var in store.ProjectChange
 	if !decode(w, r, &in, false) {
 		return
 	}
@@ -186,19 +183,13 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store
 		internal(w, "audit", err)
 		return
 	}
-	var err error
-	if in.ForkPreviewEnv != nil {
-		if p, err = s.st.SetForkPreviewEnv(tok.TeamID, p.ID, *in.ForkPreviewEnv); err != nil {
-			internal(w, "update project", err)
-			return
-		}
+	p, err := s.st.ChangeProject(actor(r, tok, store.RoleMember), p.ID, in)
+	if err != nil {
+		writeFailed(w, "update project", err)
+		return
 	}
 	if in.PrivateEgress == nil {
 		writeJSON(w, http.StatusOK, p)
-		return
-	}
-	if p, err = s.st.SetPrivateEgress(tok.TeamID, p.ID, *in.PrivateEgress); err != nil {
-		internal(w, "update project", err)
 		return
 	}
 	if s.d.Egress != nil {
