@@ -87,12 +87,12 @@ func (c Conn) Property(name string) (string, error) {
 
 // addLinks puts the env vars of a service's database links into env, sealed.
 // A key env has already keeps its value: setting it by hand overrides a link.
-func (d *Deployer) addLinks(serviceID string, env map[string][]byte) (public []string, err error) {
-	links, err := d.Store.ServiceLinks(serviceID)
+func (d *Deployer) addLinks(svc store.Service, env map[string][]byte) (public []string, err error) {
+	links, err := d.Store.ServiceLinks(svc.ID)
 	if err != nil {
 		return nil, fmt.Errorf("read database links: %w", err)
 	}
-	return d.link(serviceID, links, env, func(db store.Database) (Conn, bool, error) {
+	return d.link(svc, links, env, func(db store.Database) (Conn, bool, error) {
 		c, err := ProductionConn(d.Key, db)
 		return c, true, err
 	})
@@ -125,7 +125,7 @@ func (d *Deployer) addPreviewLinks(s slot, links []store.Link, only string, env 
 		return nil, nil
 	}
 	redis := false
-	public, err = d.link(s.svc.ID, links, env, func(db store.Database) (Conn, bool, error) {
+	public, err = d.link(s.svc, links, env, func(db store.Database) (Conn, bool, error) {
 		if only != "" && db.Engine != only {
 			return Conn{}, false, nil
 		}
@@ -231,7 +231,7 @@ func (d *Deployer) stopSeeds(ctx context.Context, stuck []store.Deploy) error {
 // conn returns, sealed, unless env has the key or conn says to skip it. public
 // are the keys it set that hold no secret but a host, port, user or database
 // name: redacting those would blank out words like "main" all over the logs.
-func (d *Deployer) link(serviceID string, links []store.Link, env map[string][]byte, conn func(store.Database) (Conn, bool, error)) (public []string, err error) {
+func (d *Deployer) link(svc store.Service, links []store.Link, env map[string][]byte, conn func(store.Database) (Conn, bool, error)) (public []string, err error) {
 	for _, l := range links {
 		if _, ok := env[l.Key]; ok {
 			continue
@@ -252,8 +252,8 @@ func (d *Deployer) link(serviceID string, links []store.Link, env map[string][]b
 		}
 		if l.Property != "url" && l.Property != "password" {
 			public = append(public, l.Key)
-		} else if c.Engine == store.Redis && env[nextRedisKey] == nil {
-			if env[nextRedisKey], err = secrets.Seal(d.Key, []byte(nextRedis(c, serviceID))); err != nil {
+		} else if c.Engine == store.Redis && l.Database.Name == svc.Config.NextCacheRedis && env[nextRedisKey] == nil {
+			if env[nextRedisKey], err = secrets.Seal(d.Key, []byte(nextRedis(c, svc.ID))); err != nil {
 				return nil, err
 			}
 		}

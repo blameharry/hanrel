@@ -1,8 +1,10 @@
 "use strict";
-// The project's Redis as a place for cache entries. It is the app's Redis, with
-// the app's own data in it, so the cache only names keys below its prefix, all
-// with a TTL, and takes at most a quarter of the memory. It is never needed: an
-// entry that cannot be there is a file, as without Redis.
+// A Redis of the project as a place for cache entries, for a service that asks
+// for it (nextCacheRedis). It may hold the app's own data, so the cache only
+// names keys below its prefix, all with a TTL, and takes at most a quarter of the
+// memory. When Redis is full that quarter still costs the app keys of its own,
+// which is why this is off by default. It is never needed: an entry that cannot
+// be there is a file, as without Redis.
 const crypto = require("node:crypto");
 const net = require("node:net");
 const v8 = require("node:v8");
@@ -211,10 +213,14 @@ class RedisStore extends Store {
   }
 
   // budget is a quarter of what Redis may use, and 64 MB when it has no limit.
+  // It is asked again now and then, since a Redis can be resized; the next entry
+  // stored brings the rest down to it. Eviction is not relied on: it would take
+  // the app's keys as gladly as the cache's.
   async budget() {
-    if (this.max === undefined) {
+    if (this.max === undefined || Date.now() - this.maxAt > 300_000) {
       const r = await this.redis.command("CONFIG", "GET", "maxmemory");
       this.max = Math.floor((Number(r?.[1]) || 256 << 20) / 4);
+      this.maxAt = Date.now();
     }
     return this.max;
   }

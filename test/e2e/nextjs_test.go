@@ -599,7 +599,7 @@ func TestNextWorkspace(t *testing.T) {
 	}
 }
 
-// The cache in the project's Redis: used once an entry passed probation, never
+// The cache in a Redis the service asks for: used once an entry passed probation, never
 // needed, and never shared with a preview.
 func TestNextRedis(t *testing.T) {
 	if nextVersion(t) != "16" {
@@ -609,6 +609,7 @@ func TestNextRedis(t *testing.T) {
 	base := "/api/projects/" + project + "/databases"
 	app.h.call(t, "POST", base, map[string]any{"name": "cache", "engine": store.Redis, "services": []string{"web"}, "config": map[string]any{"memoryMB": 256}}, nil)
 	db := app.h.available(t, base+"/cache")
+	app.h.call(t, "PATCH", "/api/projects/"+project+"/services/web", map[string]any{"nextCacheRedis": "cache"}, nil)
 	one := app.deploy(t)
 	s := app.live()
 	redis := func(id string, args ...string) string {

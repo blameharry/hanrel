@@ -125,6 +125,18 @@ test("the cache keeps to its quarter and leaves the app's keys alone", real, asy
   assert.ok(await st.get("n", "k299"));
 });
 
+test("a Redis made smaller gets its room back", real, async () => {
+  await reset(32);
+  const st = store(url);
+  for (let i = 0; i < 100; i++) await kept(st, `k${i}`, Buffer.alloc(100_000, i));
+  assert.ok(Number(await cmd("HGET", `${PREFIX}size`, "")) > 6 << 20);
+  await cmd("CONFIG", "SET", "maxmemory", "12mb");
+  st.maxAt -= 301_000; // five minutes later
+  await kept(st, "last", Buffer.alloc(100_000));
+  const total = Number(await cmd("HGET", `${PREFIX}size`, ""));
+  assert.ok(total <= 3 << 20 && total > 2 << 20, `${total} bytes`);
+});
+
 test("a Redis full of what it may not evict: files", real, async () => {
   await reset(8);
   await assert.rejects(async () => {

@@ -201,10 +201,11 @@ It goes with its preview or service. hanrel's handler in the image keeps it
 under about 650 MB, whatever visitors ask for, but like a disk it has no quota: the app's own code can
 write to it.
 
-If the service is linked to a managed Redis and has its password, hanrel also
-passes that connection as `HANREL_NEXT_REDIS`, and the handler keeps entries
-there, below `hanrel:next:` and under a key that names the service. A service
-without the password never gets it. Whoever can write to that Redis can change
+If the service asks for it (`nextCacheRedis`) and is linked to that managed
+Redis with its password, hanrel also passes the connection as
+`HANREL_NEXT_REDIS`, and the handler keeps entries there, below `hanrel:next:`
+and under a key that names the service. The setting alone gives no service a
+password it was not linked to. Whoever can write to that Redis can change
 what the app serves from its cache: the project's own services that are linked
 to it, and nobody else.
 
