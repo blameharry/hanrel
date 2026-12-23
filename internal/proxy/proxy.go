@@ -35,18 +35,24 @@ const RetiredBody = "This deploy was replaced. The branch URL serves the latest 
 
 // Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>"),
 // or marks them retired. A route to "" is down: its service is restarting.
+// A sleeping host's requests are held until it is awake (sleep.go).
 type Router struct {
 	mu       sync.RWMutex
 	routes   map[string]string
 	active   map[string]int // requests in flight by upstream address
 	retired  map[string]bool
-	aliases  map[string]string       // custom domain to the host whose route it serves
+	used     map[string]time.Time    // by host: its last request, or Set
+	naps     map[string]*nap         // hosts whose route is asleepRoute
+	held     int                     // requests waiting for a wake
 	handlers map[string]http.Handler // hosts hanrel answers itself (the API and the dashboard)
+	aliases  map[string]string       // custom domain to the host whose route it serves
 	rp       *httputil.ReverseProxy
+
+	holdTimeout time.Duration
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}}
+	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, used: map[string]time.Time{}, naps: map[string]*nap{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}, holdTimeout: holdTimeout}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
@@ -84,13 +90,18 @@ type upstreamKey struct{}
 func (r *Router) begin(host string) (up string, end func(), ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	up, ok = r.routes[r.target(host)]
-	if !ok || up == "" {
+	host = r.target(host)
+	up, ok = r.routes[host]
+	if !ok || up == "" || up == asleepRoute {
 		return up, func() {}, ok
 	}
 	r.active[up]++
+	r.used[host] = time.Now()
 	return up, func() {
 		r.mu.Lock()
+		if _, ok := r.routes[host]; ok {
+			r.used[host] = time.Now()
+		}
 		if r.active[up]--; r.active[up] <= 0 {
 			delete(r.active, up)
 		}
@@ -132,8 +143,11 @@ func normalize(host string) string {
 
 func (r *Router) Set(host, upstreamAddr string) {
 	r.mu.Lock()
-	r.routes[normalize(host)] = upstreamAddr
-	delete(r.retired, normalize(host))
+	host = normalize(host)
+	r.routes[host] = upstreamAddr
+	r.used[host] = time.Now()
+	r.endNap(host)
+	delete(r.retired, host)
 	r.mu.Unlock()
 }
 
@@ -183,20 +197,26 @@ func (r *Router) isAlias(host string) bool {
 }
 
 // SetRetired makes host answer 410 with RetiredBody and no upstream.
-// ponytail: per-push URLs of replaced deploys are retired, not served; Phase 6
-// wakes them from their kept image.
+// It is the end of a per-push URL whose image is gone, or that has a disk.
 func (r *Router) SetRetired(host string) {
 	r.mu.Lock()
-	delete(r.routes, normalize(host))
+	r.unroute(host)
 	r.retired[normalize(host)] = true
 	r.mu.Unlock()
 }
 
 func (r *Router) Delete(host string) {
 	r.mu.Lock()
-	delete(r.routes, normalize(host))
+	r.unroute(host)
 	delete(r.retired, normalize(host))
 	r.mu.Unlock()
+}
+
+func (r *Router) unroute(host string) {
+	host = normalize(host)
+	delete(r.routes, host)
+	delete(r.used, host)
+	r.endNap(host)
 }
 
 // Has reports whether host is routed, retired or answered by a handler: all
@@ -228,6 +248,15 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	up, end, ok := r.begin(req.Host)
+	if up == asleepRoute {
+		if !r.hold(w, req) {
+			return
+		}
+		if up, end, ok = r.begin(req.Host); up == asleepRoute {
+			wakeFailed(w)
+			return
+		}
+	}
 	defer end()
 	if ok && up == "" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

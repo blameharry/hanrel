@@ -185,6 +185,7 @@ func Run(ctx context.Context, o Options) error {
 		DataDir:    o.DataDir,
 		DrainDelay: 2 * time.Second,
 		Egress:     egressCheck,
+		Memory:     deploy.MemInfo,
 	}
 	d.PreviewDomain = previewDomain
 	gh := o.GitHubAPI
@@ -256,6 +257,7 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 
+	go d.RunSleep() // WaitDrains ends it and waits
 	cronDone := make(chan struct{})
 	go func() {
 		d.RunCron(ctx)
