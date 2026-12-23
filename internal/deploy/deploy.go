@@ -97,11 +97,11 @@ type Deployer struct {
 	locks    map[string]*sync.Mutex
 	builds   map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
 	drains   sync.WaitGroup
-	jobs     map[string]*job // running cron runs by slot.lockKey
-	jobSlots chan struct{}   // maxJobs places, made on first use
-	cronRuns sync.WaitGroup  // runs RunCron started
-	closing  chan struct{}   // closed by WaitDrains; see closingLocked
-	closed   bool            // set by WaitDrains; later releases stop old containers at once
+	jobs     map[string]*job        // running cron runs by slot.lockKey
+	jobSlots map[bool]chan struct{} // places for cron runs, previews' under true; made on first use
+	cronRuns sync.WaitGroup         // runs RunCron started
+	closing  chan struct{}          // closed by WaitDrains; see closingLocked
+	closed   bool                   // set by WaitDrains; later releases stop old containers at once
 }
 
 // closingLocked returns the channel WaitDrains closes. d.mu must be held.
