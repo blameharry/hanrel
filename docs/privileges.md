@@ -599,7 +599,8 @@ credentials.
   `X-Hub-Signature-256` (HMAC-SHA256 with the webhook secret, compared with
   `hmac.Equal`), unsigned or SHA-1 only deliveries refused, the App id in
   `X-GitHub-Hook-Installation-Target-ID` checked, bodies capped at 5 MiB and
-  read within 30 s, delivery ids deduplicated (kept 30 days). Failed
+  read within 30 s, at most 8 bodies over 64 KiB held at once (more get
+  503), delivery ids deduplicated (kept 30 days). Failed
   signatures count against the per-IP auth limiter, which only ever refuses
   further failed signatures: GitHub sends every customer's webhooks from
   shared IPs, so a validly signed delivery is never rate limited. A pushed

@@ -64,6 +64,11 @@ type Server struct {
 	// answers 503 on the fork PR route.
 	ForkPull func(ctx context.Context, p store.Project, pr int) (github.Pull, error)
 
+	// Assign binds an installation to a team and tears down the previews of
+	// the projects that unlinks (ghsync.Controller.Reassign); nil answers 503
+	// on the assign route.
+	Assign func(ctx context.Context, id int64, team, account string) (prevTeam string, unlinked int64, err error)
+
 	ctx        context.Context
 	cancel     context.CancelFunc
 	d          *deploy.Deployer
