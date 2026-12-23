@@ -33,6 +33,7 @@ const usage = `usage:
   hanrel detect-mode --base-domain D --email E   (prints public or internal; needs port 443 free)
   hanrel token bootstrap --data DIR [--force]   (run as the user hanrel serve runs as; prints a new admin token once)
   hanrel dns set cloudflare --data DIR           (the same user; API token read from stdin, before or without a running serve)
+  hanrel version
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
@@ -58,6 +59,9 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel domains release HOST               (box owner: take HOST from the project holding it, so its new owner can verify it)
   hanrel dns set cloudflare                 (box owner: API token read from stdin; restart hanrel serve to apply)
 `
+
+// version is set by scripts/build-release.sh.
+var version = "dev"
 
 // errUsage makes main exit 2.
 var errUsage = errors.New("usage")
@@ -90,6 +94,10 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	}
 	if len(args) > 1 && args[0] == "dns" && args[1] == "set" && slices.ContainsFunc(args, isDataFlag) {
 		return dnsSetLocalCmd(args[2:], in)
+	}
+	if args[0] == "version" || args[0] == "--version" {
+		_, err := fmt.Fprintln(out, version)
+		return err
 	}
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)

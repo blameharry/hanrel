@@ -22,7 +22,14 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=strict
+StateDirectory=hanrel
 ```
+
+(`install/systemd/hanrel.service` is the whole unit.) `ProtectSystem=strict`
+makes the file system read-only to hanrel except its data directory,
+`/var/lib/hanrel`. hanrel's binary and units are root's, so hanrel cannot
+replace what runs at the next start.
 
 The bounding set limits the process to this one capability. `PrivateTmp=true`
 gives hanrel its own `/tmp`, invisible to unprivileged host processes. hanrel
@@ -43,7 +50,7 @@ gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
 limits of 1 CPU, 1 GiB memory and 512 PIDs. `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
-`.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
+`install/crun.sh` does) and registers it in `daemon.json`,
 because Ubuntu 24.04's crun 1.14 rejects the OCI spec version Docker 28
 writes.
 
@@ -54,6 +61,35 @@ On Linux, `hanrel serve` refuses to start against a rootful daemon. The
 path in process (`serve.Run`, the function `hanrel serve` calls) with
 `AllowRootful` set, the option `--allow-rootful` sets. Nothing else sets it.
 Never pass `--allow-rootful` on a real host.
+
+## The installer (root, once)
+
+`install/install.sh` runs as root and is the only part of hanrel that does.
+Before it runs or unpacks anything from a release it checks:
+
+1. cosign, the verifier, against the sha256 written in the script.
+2. the signature on `checksums.txt`: made by `release.yml` in this
+   repository for exactly the version being installed (GitHub's OIDC issuer,
+   certificate identity `.../release.yml@refs/tags/<version>`), and recorded
+   in Sigstore's transparency log. With `--trust-key` it is your own key
+   instead, and only your key.
+3. the archive against the signed checksum listed under its own name, which
+   includes version and architecture.
+
+Any mismatch stops it with nothing installed. What it then does as root is
+`install/setup.sh`: the packages (Docker's apt key is checked against its
+published fingerprint, Docker's versions are pinned), crun (checked against
+a sha256), the `hanrel` user, and the files and settings described below.
+It puts each release in its own root owned directory under
+`/usr/local/lib/hanrel/` and points `/usr/local/bin/hanrel` at it. Commands
+that touch hanrel's data (`detect-mode`, `dns set`, `token bootstrap`) run
+as `hanrel`; `detect-mode` gets `CAP_NET_BIND_SERVICE` to answer on port 443
+once. It refuses a host with another Docker version already installed.
+
+`curl | sudo sh` trusts GitHub over HTTPS for the script itself. To check it
+first, download `install.sh`, `checksums.txt` and
+`checksums.txt.sigstore.json` from the release and verify them with cosign
+(README, Install).
 
 ## Rootless Docker host prerequisites
 
@@ -402,11 +438,14 @@ once):
 | `dockerd-egress` | `/usr/local/libexec/hanrel/dockerd-egress` | root:root 0755 |
 | `hanrel-egress.conf` | `~hanrel/.config/systemd/user/docker.service.d/hanrel-egress.conf` | hanrel 0644 |
 | `daemon.json` | `~hanrel/.config/docker/daemon.json` | hanrel 0644 |
-| `host-egress.nft` | `/etc/hanrel/host-egress.nft`, included from `/etc/nftables.conf` | root:root 0644 |
+| `host-egress.nft` | `/etc/hanrel/host-egress.nft`, loaded by `hanrel-egress.service` | root:root 0644 |
 
 What the installer does as root, once: installs the `nftables`,
 `slirp4netns` and `util-linux` (`nsenter`) packages; writes the files above;
-loads the host table and enables `nftables.service` so it loads at boot;
+loads the host table through its own unit, `hanrel-egress.service`, which
+`hanrel.service` requires and which runs at boot before hanrel's user
+manager (not through `/etc/nftables.conf`: Ubuntu's starts with `flush
+ruleset`, which could wipe another firewall's rules);
 loads the `br_netfilter` kernel module and persists it in
 `/etc/modules-load.d/hanrel.conf`. `"userland-proxy": false` needs it
 (dockerd checks `/proc/sys/net/bridge/bridge-nf-call-iptables`), and rootless

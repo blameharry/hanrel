@@ -1,0 +1,77 @@
+#!/bin/bash
+# Prove install.sh on a clean Ubuntu 24.04 host, as root (CI job installer):
+#
+#   installer-test.sh DIST VERSION KEY.pub
+#
+# DIST holds release files of VERSION built by scripts/build-release.sh and
+# signed with KEY. First every tampered release must be refused before
+# anything of it runs or is installed, then the real one must install, serve,
+# deploy an app under the hardened systemd unit, and keep the admin token out
+# of the journal.
+set -euo pipefail
+dist=$(realpath "$1") version=$2 key=$(realpath "$3")
+arch=$(dpkg --print-architecture)
+archive=hanrel_${version}_linux_$arch.tar.gz
+domain=apps.example.test
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "ok: $*"; }
+
+# refused NAME DIR VERSION WANT [install.sh args]: must fail with WANT.
+refused() {
+	local name=$1 dir=$2 v=$3 want=$4 out
+	shift 4
+	if out=$(sh "$dist/install.sh" --domain $domain --no-tls --from "$dir" --version "$v" "$@" 2>&1); then fail "$name: installed"; fi
+	grep -q "$want" <<<"$out" || fail "$name: refused for another reason: $out"
+	if id hanrel &>/dev/null || [ -e /etc/hanrel ] || [ -e /usr/local/bin/hanrel ] || compgen -G '/usr/local/lib/hanrel/v*' >/dev/null; then fail "$name: something was installed"; fi
+	pass "refused: $name"
+}
+copy() { local d; d=$(mktemp -d); cp "$dist"/* "$d/"; echo "$d"; }
+
+d=$(copy)
+printf x >>"$d/$archive"
+refused "archive changed after signing" "$d" "$version" "does not match the signed checksums" --trust-key "$key"
+(cd "$d" && sha256sum "$archive" install.sh >checksums.txt)
+refused "archive and checksums changed" "$d" "$version" "has no valid signature" --trust-key "$key"
+d=$(copy)
+mv "$d/$archive" "$d/hanrel_v9.9.9_linux_$arch.tar.gz"
+refused "genuine archive renamed to another version" "$d" v9.9.9 "is not in the signed checksums" --trust-key "$key"
+d=$(copy)
+echo '{}' >"$d/checksums.txt.sigstore.json"
+refused "signature missing" "$d" "$version" "has no valid signature" --trust-key "$key"
+refused "signed by someone other than hanrel's release workflow" "$dist" "$version" "has no valid signature"
+refused "shell in an argument" "$dist" "$version" "must be a lowercase domain name" --trust-key "$key" --preview-domain 'a.com;id'
+
+log=$(mktemp)
+sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" --trust-key "$key" 2>&1 | tee "$log"
+token=$(tail -n 1 "$log")
+[[ $token =~ ^[0-9a-f]{64}$ ]] || fail "the installer did not end with a token"
+[ "$(hanrel version)" = "$version" ] || fail "hanrel version"
+systemctl is-active --quiet hanrel || fail "hanrel is not running"
+systemctl is-enabled --quiet hanrel hanrel-egress || fail "units not enabled"
+journalctl --no-pager >"$log.journal"
+grep -q 'hanrel serving' "$log.journal" || fail "the journal was not read"
+if grep -q "$token" "$log.journal"; then fail "the admin token is in the journal"; fi
+pass "installed; token not in the journal"
+if sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" --trust-key "$key" &>/dev/null; then fail "a second install ran"; fi
+
+pid=$(systemctl show -p MainPID --value hanrel)
+[ "$(stat -c %U "/proc/$pid")" = hanrel ] || fail "hanrel does not run as hanrel"
+grep -qE '^CapEff:\s*0000000000000400$' "/proc/$pid/status" || fail "capabilities: $(grep ^Cap "/proc/$pid/status")"
+grep -qE '^NoNewPrivs:\s*1$' "/proc/$pid/status" || fail "no_new_privs is off"
+[ "$(stat -c '%U %a' /var/lib/hanrel)" = "hanrel 700" ] || fail "data directory: $(stat -c '%U %a' /var/lib/hanrel)"
+[ "$(stat -c '%U %a' /usr/local/lib/hanrel/current/hanrel)" = "root 755" ] || fail "hanrel can replace its own binary"
+pass "runs as hanrel with CAP_NET_BIND_SERVICE only"
+
+# A real build and container under the unit (PrivateTmp, ProtectSystem):
+# GitHub's own static demo page.
+export HANREL_TOKEN=$token
+hanrel project create demo --repo https://github.com/octocat/Spoon-Knife.git >/dev/null
+if ! hanrel deploy demo --wait; then
+	hanrel logs --build "$(hanrel deploys demo | sed -n 's/.*"id": "\(.*\)".*/\1/p' | head -1)" || true
+	journalctl --no-pager -n 50 -u hanrel
+	fail "deploy"
+fi
+page=$(curl -fsS -H "Host: demo.$domain" http://127.0.0.1/)
+grep -qi 'fork' <<<"$page" || fail "the app is not served"
+pass "deployed and served an app"
+echo "$token" >/root/hanrel-test-token

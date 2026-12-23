@@ -46,6 +46,36 @@ jobs:
       # node --test takes files or globs, not a bare directory.
       - run: node --test internal/build/templates/*.test.mjs
 
+  # install.sh from start to finish on both architectures, on a runner with
+  # its Docker removed: tampered releases are refused, the real one installs,
+  # serves and deploys. The release is built here and signed with a throwaway
+  # key; nothing is published.
+  installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Remove the runner's Docker, for a host as a fresh VM has it
+        run: |
+          sudo systemctl disable --now docker.service docker.socket containerd.service
+          sudo apt-get purge -y -q 'docker-ce*' 'docker-buildx-plugin' 'docker-compose-plugin' containerd.io
+          sudo ip link del docker0 || true
+          if command -v docker; then exit 1; fi
+      - name: Build a release and sign it with a throwaway key
+        run: |
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.1
+      - name: Refuse tampered releases, install, deploy
+        run: sudo .github/scripts/installer-test.sh /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
+
   # Certificates and reachability detection against Pebble, Let's Encrypt's
   # test CA, which connects back to ports 80 and 443: hence root.
   acme:
@@ -75,7 +105,7 @@ jobs:
           go-version-file: go.mod
       - name: Install crun and register it with Docker
         run: |
-          sudo .github/scripts/install-crun.sh
+          sudo install/crun.sh
           conf=/etc/docker/daemon.json
           if [ -s "$conf" ]; then cur=$(sudo cat "$conf"); else cur='{}'; fi
           # The containerd image store: dockerd 28 refuses Railpack's MergeOp

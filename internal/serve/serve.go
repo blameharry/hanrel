@@ -231,7 +231,7 @@ func Run(ctx context.Context, o Options) error {
 	if o.Deployer != nil {
 		o.Deployer(d)
 	}
-	errc := make(chan error, 2)
+	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	if err := d.Restore(ctx); err != nil {
@@ -263,6 +263,15 @@ func Run(ctx context.Context, o Options) error {
 	}
 	if apiLn != nil {
 		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, certs) }()
+	}
+	if apiLn != nil {
+		addrs := []net.Addr{pc.HTTPListener.Addr(), apiLn.Addr()}
+		if pc.HTTPSListener != nil {
+			addrs = append(addrs, pc.HTTPSListener.Addr())
+		}
+		if err := errors.Join(selfCheck(ctx, addrs...), notifyReady()); err != nil && ctx.Err() == nil {
+			errc <- err // stops serve: systemd sees a failed start
+		}
 	}
 	slog.Info("hanrel serving", "api", apiAddrOf(apiLn, o.APIAddr), "http", pc.HTTPListener.Addr().String(), "https", o.HTTPSAddr, "tls", o.TLS)
 	var errs []error

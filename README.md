@@ -20,6 +20,30 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - A host routing proxy on ports 80 and 443. Production hosts get Let's Encrypt certificates on demand, only for hosts with a live deploy; previews are served from a DNS-01 wildcard certificate (Cloudflare), optionally on a separate preview domain.
 - Egress policy: builds and containers reach the public internet only (see [Private network egress](#private-network-egress)).
 
+## Install
+
+On a fresh Ubuntu 24.04 VM (x86_64 or arm64), with `*.apps.example.com` pointing at it:
+
+```sh
+curl -fsSL https://github.com/blameharry/hanrel/releases/latest/download/install.sh |
+  sudo sh -s -- --domain apps.example.com --email you@example.com
+```
+
+> There is no published release yet, so this command has nothing to download until the first one.
+
+It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed for preview certificates and in internal mode), finds out whether the internet can reach the box (see [Public and internal mode](#public-and-internal-mode)), sets up rootless Docker, crun, the egress policy and the `hanrel` systemd service, and ends with the API's URL and an admin token, printed once. `install.sh --help` lists the options: a DNS token file, a separate preview domain, a fixed mode or version.
+
+Nothing from a release runs before it is verified: cosign is pinned by sha256, `checksums.txt` must be signed by this repository's release workflow for that exact version, and the archive must match it. To check the script itself before running it:
+
+```sh
+v=v1.2.3; for f in install.sh checksums.txt checksums.txt.sigstore.json; do curl -fsSLO https://github.com/blameharry/hanrel/releases/download/$v/$f; done
+cosign verify-blob --bundle checksums.txt.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/blameharry/hanrel/.github/workflows/release.yml@refs/tags/$v checksums.txt
+sha256sum -c --ignore-missing checksums.txt
+```
+
+Settings live in `/etc/hanrel/serve.env`, data in `/var/lib/hanrel`, logs in `journalctl -u hanrel`. For your own builds, `scripts/build-release.sh` makes the release files and `--from DIR --version V --trust-key KEY.pub` installs them. What the installer does as root is in [docs/privileges.md](docs/privileges.md).
+
 ## Running serve locally
 
 Needs Go, git, and Docker with buildx. On Linux, Docker must run in rootless mode with a seccomp profile; `serve` refuses to start otherwise (`--allow-rootful` exists for CI only). On macOS it warns and continues, for development.
