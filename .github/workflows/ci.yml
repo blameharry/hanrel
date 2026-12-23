@@ -55,7 +55,15 @@ jobs:
         with:
           node-version: 24
       # node --test takes files or globs, not a bare directory.
+      # Ubuntu's own Redis, for the tests of the Next.js cache in Redis.
+      - name: Redis
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q redis-server
+          redis-cli ping
       - run: node --test internal/build/templates/*.test.mjs
+        env:
+          HANREL_TEST_REDIS: redis://127.0.0.1:6379/0
       - name: npm audit of the sharp hanrel adds to Next.js images
         run: |
           d=$(mktemp -d)

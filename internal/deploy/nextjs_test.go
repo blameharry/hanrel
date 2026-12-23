@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -71,5 +72,51 @@ func TestNextCacheVolume(t *testing.T) {
 	}
 	if left, _ := e.r.Volumes(ctx); slices.Contains(left, nextCachePrefix+svc.ID) {
 		t.Fatalf("after deleting the service: %v", left)
+	}
+}
+
+// Only a service with a Redis' password gets it for its cache, and the app's own
+// value wins.
+func TestNextRedisNeedsTheLink(t *testing.T) {
+	e := setup(t)
+	d := e.d
+	_, made, err := d.Store.CreateToken(store.Token{TeamID: e.p.TeamID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := store.Actor{TokenID: made.ID, TeamID: made.TeamID}
+	sealed, err := secrets.Seal(d.Key, []byte("00112233445566778899aabbccddeeff"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := d.Store.CreateDatabase(tok, store.Database{ProjectID: e.p.ID, Name: "cache", Engine: store.Redis, Version: "8", Password: sealed}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web, _ := d.Store.PrimaryService(e.p.ID)
+	env := func() string {
+		t.Helper()
+		deployOK(t, e)
+		specs := e.r.Specs()
+		return specs[len(specs)-1].Env[nextRedisKey]
+	}
+	if got := env(); got != "" {
+		t.Errorf("not linked: %q", got)
+	}
+	if err := d.Store.SetLink(tok, web, db, "CACHE_HOST", "host"); err != nil {
+		t.Fatal(err)
+	}
+	if got := env(); got != "" {
+		t.Errorf("linked without the password: %q", got)
+	}
+	if err := d.Store.SetLink(tok, web, db, "REDIS_URL", "url"); err != nil {
+		t.Fatal(err)
+	}
+	if got := env(); got == "" {
+		t.Error("linked, but the cache has no Redis")
+	}
+	e.setEnv(t, nextRedisKey, "off")
+	if got := env(); got != "off" {
+		t.Errorf("the app's own value gave way to %q", got)
 	}
 }

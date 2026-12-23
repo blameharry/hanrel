@@ -30,3 +30,13 @@ func actionKey(key []byte, serviceID, previewID string) string {
 	_, _ = io.WriteString(m, "hanrel-next-action-key\x00"+serviceID+"\x00"+previewID) // hash writes never fail
 	return base64.StdEncoding.EncodeToString(m.Sum(nil))
 }
+
+// nextRedisKey tells hanrel's cache handler in a Next.js image to keep entries
+// in a Redis. Only a service that is linked to that Redis and has its password
+// gets it: the cache is no way to a database the service was not given. A value
+// of the app's own, such as "off", wins.
+const nextRedisKey = "HANREL_NEXT_REDIS"
+
+// nextRedis is its value: the connection, with the service as the fragment,
+// since the services of a project can share a Redis but no entries.
+func nextRedis(c Conn, serviceID string) string { return c.URL() + "#" + serviceID }

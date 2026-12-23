@@ -201,6 +201,13 @@ It goes with its preview or service. hanrel's handler in the image keeps it
 under about 650 MB, whatever visitors ask for, but like a disk it has no quota: the app's own code can
 write to it.
 
+If the service is linked to a managed Redis and has its password, hanrel also
+passes that connection as `HANREL_NEXT_REDIS`, and the handler keeps entries
+there, below `hanrel:next:` and under a key that names the service. A service
+without the password never gets it. Whoever can write to that Redis can change
+what the app serves from its cache: the project's own services that are linked
+to it, and nobody else.
+
 The key a Next.js app encrypts server action arguments with is derived from the
 master key (HKDF-SHA256, info `hanrel next action key v1`, then HMAC-SHA256 over
 the service and preview ID), so every service and preview has its own and it

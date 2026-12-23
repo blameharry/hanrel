@@ -46,6 +46,8 @@ A page missing from the store falls back to the one prerendered in the image, un
 8. **A Next.js app in a workspace is built from the workspace's directory**, not only from its `rootDir`. An app with its own lockfile keeps building alone. Cost: an edit in another package of the workspace reaches the build context, so it can cost a rebuild.
 9. **hanrel adds a pinned sharp only when the app has none that loads**, checked in the final image. Cost: about 0.3 s per build, and a download for such an app.
 
+10. **Redis holds entries, never invalidations, and only entries that passed probation.** So it is always optional: anything wrong with it is a miss, and a flood of made up paths never reaches the app's Redis. The client is about 100 lines on `node:net`, since the image must not depend on what the app installed. It keeps to a quarter of `maxmemory` with an index and a script inside Redis, because production Redis evicts keys with a TTL and would otherwise trade the app's sessions for pages. Cost: a second place for entries that the shared volume already handles on one box; measured on a laptop, a read takes 0.16 ms from the volume and 3 ms from Redis in Docker. It earns its place once a service runs on more than one machine.
+
 ## Tests
 
 - `node --test` for the handlers and the wrapper: store, bounds, two processes sharing a directory, corrupt files, unwritable directory.

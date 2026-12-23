@@ -58,6 +58,7 @@ func TestLinkedDatabaseEnv(t *testing.T) {
 	for k, want := range map[string]string{
 		"DATABASE_URL": "postgresql://app:" + pw + "@db1:5432/app", "REDIS_URL": "redis://default:" + pw + "@cache:6379/0",
 		"PGHOST": "db1", "PGPORT": "5432", "PGUSER": "app", "PGDATABASE": "app", "CACHE_PORT": "6379", "MINE": "by hand",
+		"HANREL_NEXT_REDIS": "redis://default:" + pw + "@cache:6379/0#" + web.ID,
 	} {
 		if env[k] != want {
 			t.Errorf("%s = %q, want %q", k, env[k], want)
@@ -180,6 +181,9 @@ func TestPreviewDatabaseHooks(t *testing.T) {
 	for what, env := range map[string]map[string]string{"seed": seed.Env, "service": specs[len(specs)-1].Env} {
 		if want := "postgresql://" + dep.PreviewID + ":previewpassword@main:5432/" + dep.PreviewID; env["DATABASE_URL"] != want {
 			t.Errorf("%s: DATABASE_URL = %s", what, env["DATABASE_URL"])
+		}
+		if !strings.Contains(env["HANREL_NEXT_REDIS"], "previewpassword@cache") {
+			t.Errorf("%s: the Next.js cache got %s", what, env["HANREL_NEXT_REDIS"])
 		}
 		if !strings.Contains(env["REDIS_URL"], "previewpassword@cache") || env["REDIS_PREFIX"] != dep.PreviewID+":" {
 			t.Errorf("%s: REDIS_URL = %s, REDIS_PREFIX = %s", what, env["REDIS_URL"], env["REDIS_PREFIX"])
