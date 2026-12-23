@@ -9,6 +9,7 @@ import (
 const serviceUsage = `service list NAME
   hanrel service create NAME SERVICE [--type web|private|worker|cron|static] [settings] [-- COMMAND ARG...]
   hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]
+  hanrel service set NAME SERVICE --preview-seed -- COMMAND ARG...
   hanrel service delete NAME SERVICE [--delete-disk]
 settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N
           --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
@@ -46,9 +47,18 @@ func (c *client) serviceCommand(verb string, args []string) error {
 	if verb == "delete" {
 		fs.BoolVar(&deleteDisk, "delete-disk", false, "")
 	}
+	seed := fs.Bool("preview-seed", false, "")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
+	}
+	if *seed { // what follows "--" is the seed command, not the service's
+		argv, ok := config["command"]
+		if !ok {
+			return bad()
+		}
+		delete(config, "command")
+		config["previewSeed"] = argv
 	}
 	if *sleep == "auto" {
 		*sleep = "" // the default: previews sleep, production does not

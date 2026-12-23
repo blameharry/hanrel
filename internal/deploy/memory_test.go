@@ -8,9 +8,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -261,6 +263,53 @@ func TestParkedPreviewComesBack(t *testing.T) {
 	waitUntil(t, "the preview to come back", func() bool { return len(e.r.Running()) == 1+len(deps) })
 }
 
+// A preview's Redis stops with it when production needs the memory. What
+// previews share stops once none is awake, and both are back before the
+// preview's services are, also when it comes back by itself.
+func TestParkedPreviewTakesItsDatabasesAlong(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	prod := deployOK(t, e)
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	var shared atomic.Bool
+	redis := runtime.RunSpec{Name: "hanrel-app-redis", Image: "redis"}
+	previewID := ""
+	e.d.Companions = func(context.Context, string, string) ([]Companion, error) {
+		return []Companion{
+			{Container: redis.Name, Up: func(ctx context.Context) error {
+				_ = e.r.Stop(ctx, redis.Name)
+				_, err := e.r.Run(ctx, redis)
+				return err
+			}},
+			{Up: func(context.Context) error { shared.Store(true); return nil }},
+		}, nil
+	}
+	e.d.StopIdle = func(context.Context) bool {
+		if !shared.Load() || e.d.Awake(e.p.ID, previewID) {
+			return false
+		}
+		shared.Store(false)
+		e.memory(0) // it was what filled the box
+		return true
+	}
+	deps := e.previewStack(t, "feat", "a")
+	previewID = deps[0].PreviewID
+	if _, err := e.r.Run(context.Background(), redis); err != nil {
+		t.Fatal(err)
+	}
+	shared.Store(true)
+	e.asleepProduction(t)
+	e.memory(10)
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	if n := len(e.r.Running()); n != 1 || shared.Load() {
+		t.Fatalf("%d running, want production alone; the shared one runs: %v", n, shared.Load())
+	}
+	e.idle(time.Second)
+	waitUntil(t, "the preview, its Redis and the shared one", func() bool { return shared.Load() && len(e.r.Running()) == 2+len(deps) })
+}
+
 // A preview that is waking up gives way to production, and previews never
 // stop production.
 func TestWakingPreviewGivesWay(t *testing.T) {
@@ -274,6 +323,14 @@ func TestWakingPreviewGivesWay(t *testing.T) {
 	answer := make(chan int, 1)
 	go func() { code, _ := fetch(e.d.Router, branch); answer <- code }()
 	waitUntil(t, "the preview's start", func() bool { return hanging() == 1 })
+	// Stopping what previews share may take a while: that is not the time
+	// reclaim has to wait for this one.
+	idle := e.d.StopIdle
+	e.d.StopIdle = func(ctx context.Context) bool {
+		time.Sleep(reclaimWait)
+		e.d.StopIdle = idle
+		return false
+	}
 	e.memory(9)
 	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
 		t.Fatalf("production answers %q", got)
@@ -393,6 +450,9 @@ func TestReclaimWithAFailedStop(t *testing.T) {
 		t.Fatalf("production answers %q", got)
 	}
 	e.want(t, "the worker made enough room", "halt "+id["jobs"]+", start "+prod.ID)
+	if !e.d.Awake(e.p.ID, deps[0].PreviewID) {
+		t.Error("its web service still runs, so what it shares must too")
+	}
 	e.r.SetHalt(nil)
 	e.memory(0)
 	e.idle(time.Second)

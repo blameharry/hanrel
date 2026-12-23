@@ -140,6 +140,126 @@ CREATE TABLE IF NOT EXISTS blueprint_env (
   PRIMARY KEY (service_id, environment, key)
 );
 
+-- Managed Postgres and Redis servers. name is the host name on the project
+-- network, so it is unique among the project's services too (nameTaken).
+CREATE TABLE IF NOT EXISTS databases (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  name       TEXT NOT NULL,
+  engine     TEXT NOT NULL CHECK (engine IN ('postgres', 'redis')),
+  version    TEXT NOT NULL,              -- major version, fixed at creation
+  config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.DatabaseConfig
+  password   BLOB NOT NULL,              -- sealed
+  volume     TEXT NOT NULL,              -- the Docker volume that holds the data now
+  initialized INTEGER NOT NULL DEFAULT 0, -- it has answered once: from then on a missing volume is lost data
+  status     TEXT NOT NULL CHECK (status IN ('creating', 'available', 'restoring', 'failed', 'deleting')),
+  error      TEXT NOT NULL DEFAULT '',
+  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
+  created_at INTEGER NOT NULL,
+  skip_final   INTEGER NOT NULL DEFAULT 0, -- deleting: take no final backup
+  UNIQUE (project_id, name)
+);
+
+-- Dumps, on this box (local) and in the project's bucket (remote, a URL).
+-- No foreign key to databases: a backup outlives its database.
+CREATE TABLE IF NOT EXISTS backups (
+  id            TEXT PRIMARY KEY,
+  project_id    TEXT NOT NULL REFERENCES projects(id),
+  database_id   TEXT NOT NULL,
+  database_name TEXT NOT NULL,
+  engine        TEXT NOT NULL,
+  version       TEXT NOT NULL,
+  kind          TEXT NOT NULL CHECK (kind IN ('scheduled', 'manual', 'final', 'restore')),
+  status        TEXT NOT NULL CHECK (status IN ('running', 'done', 'failed')),
+  error         TEXT NOT NULL DEFAULT '',
+  size          INTEGER NOT NULL DEFAULT 0,
+  sha256        TEXT NOT NULL DEFAULT '',
+  local         INTEGER NOT NULL DEFAULT 0,
+  remote        TEXT NOT NULL DEFAULT '',
+  settings      BLOB,                      -- sealed ALTER DATABASE settings; NULL is none
+  started_at    INTEGER NOT NULL,
+  finished_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS backups_project ON backups(project_id, database_id, started_at);
+
+-- The Postgres a project's previews share, one per major version in use. Never
+-- production's; removed with the last database on it.
+CREATE TABLE IF NOT EXISTS preview_servers (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  version    TEXT NOT NULL,
+  password   BLOB NOT NULL, -- sealed
+  ready      INTEGER NOT NULL DEFAULT 0,
+  error      TEXT NOT NULL DEFAULT '', -- why hanrel stopped it: the disk
+  created_at INTEGER NOT NULL,
+  UNIQUE (project_id, version)
+);
+
+-- What a preview has for each database name: a database and role on the preview
+-- server, or a Redis of its own (server_id ''). Kept until it is removed, so a
+-- teardown that failed can be finished.
+CREATE TABLE IF NOT EXISTS preview_databases (
+  id         TEXT PRIMARY KEY,
+  preview_id TEXT NOT NULL REFERENCES previews(id),
+  name       TEXT NOT NULL,
+  engine     TEXT NOT NULL CHECK (engine IN ('postgres', 'redis')),
+  version    TEXT NOT NULL,
+  server_id  TEXT NOT NULL,
+  password   BLOB NOT NULL, -- sealed
+  network    TEXT NOT NULL, -- the preview's
+  copy_from  TEXT NOT NULL, -- the production database it stands for, or ''; its previewCopy decides at each fill
+  ready      INTEGER NOT NULL DEFAULT 0,
+  replaced   INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS preview_databases_name ON preview_databases(preview_id, name) WHERE replaced = 0;
+CREATE INDEX IF NOT EXISTS preview_databases_server ON preview_databases(server_id);
+
+-- The services whose previewSeed ran in a preview since its databases were made.
+CREATE TABLE IF NOT EXISTS preview_seeds (
+  preview_id TEXT NOT NULL REFERENCES previews(id),
+  service_id TEXT NOT NULL,
+  PRIMARY KEY (preview_id, service_id)
+);
+
+-- Requests to put a backup into a database, each consumed once.
+CREATE TABLE IF NOT EXISTS restores (
+  id          TEXT PRIMARY KEY,
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  database_id TEXT NOT NULL,
+  backup_id   TEXT NOT NULL,
+  status      TEXT NOT NULL CHECK (status IN ('pending', 'running', 'switched', 'done', 'failed')),
+  error       TEXT NOT NULL DEFAULT '',
+  fresh       INTEGER NOT NULL DEFAULT 0,  -- into the database created for it
+  tries       INTEGER NOT NULL DEFAULT 0,
+  old_volume  TEXT NOT NULL DEFAULT '',    -- where the data was before the switch
+  created_at  INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS restores_database ON restores(database_id, created_at);
+
+-- The bucket a project's backups are copied to. secret is sealed.
+CREATE TABLE IF NOT EXISTS backup_targets (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id),
+  endpoint   TEXT NOT NULL,
+  region     TEXT NOT NULL,
+  bucket     TEXT NOT NULL,
+  prefix     TEXT NOT NULL,
+  access_key TEXT NOT NULL,
+  secret     BLOB NOT NULL
+);
+
+-- Env var key of a service is property of a database, resolved at each deploy.
+CREATE TABLE IF NOT EXISTS database_links (
+  service_id  TEXT NOT NULL REFERENCES services(id),
+  key         TEXT NOT NULL,
+  database_id TEXT NOT NULL REFERENCES databases(id),
+  property    TEXT NOT NULL,
+  managed     INTEGER NOT NULL DEFAULT 0, -- 0: the API's, 1: hanrel.yaml's, 2: the API's, and hanrel.yaml declares it too
+  PRIMARY KEY (service_id, key)
+);
+CREATE INDEX IF NOT EXISTS database_links_database ON database_links(database_id);
+
 -- One preview per branch, or per pull request (fork = 1 for fork PRs).
 CREATE TABLE IF NOT EXISTS previews (
   id           TEXT PRIMARY KEY,
