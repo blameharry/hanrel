@@ -36,6 +36,7 @@ type DatabaseSpec struct {
 	Entrypoint     []string
 	Env            []string // K=V
 	Volume         Volume   // at the image's VOLUME path, so Docker makes no anonymous volume
+	Scratch        string   // with no Volume: the image's VOLUME path, a small tmpfs instead
 	NewVolume      bool     `json:"-"` // Volume may be created: the database has no data yet
 	Tmpfs          map[string]string
 	Limits         Limits
@@ -123,7 +124,12 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 		c := res.Container
 		exists, running = true, c.State != nil && c.State.Running && !c.State.Restarting
 		if running && c.Config != nil && c.Config.Labels["hanrel"] == "1" && c.Config.Labels[specLabel] == hash {
-			return nil
+			if !c.State.Paused {
+				return nil
+			}
+			if ok, err := r.Unpause(ctx, s.Name); err != nil || ok {
+				return err
+			}
 		}
 	}
 	mode, nc, err := r.prepareDatabase(ctx, s)
@@ -138,11 +144,16 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 			return err
 		}
 	}
-	if err := r.ensureVolume(ctx, s.Volume.Name, nil); err != nil {
-		return err
-	}
-	if err := r.volumeFree(ctx, s.Volume.Name); err != nil { // two servers would corrupt the data
-		return err
+	// A tmpfs on the image's VOLUME path keeps Docker from adding a volume there.
+	data := mount.Mount{Type: mount.TypeTmpfs, Target: s.Scratch, TmpfsOptions: &mount.TmpfsOptions{SizeBytes: 1 << 20, Mode: 0o1777}}
+	if s.Volume.Name != "" {
+		if err := r.ensureVolume(ctx, s.Volume.Name, nil); err != nil {
+			return err
+		}
+		if err := r.volumeFree(ctx, s.Volume.Name); err != nil { // two servers would corrupt the data
+			return err
+		}
+		data = mount.Mount{Type: mount.TypeVolume, Source: s.Volume.Name, Target: s.Volume.Path, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}
 	}
 	pids, grace := s.Limits.PIDs, int(s.StopGrace.Seconds())
 	created, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
@@ -160,7 +171,7 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 			Tmpfs:          s.Tmpfs,
 			ShmSize:        s.ShmBytes,
 			Runtime:        r.OCIRuntime(),
-			Mounts:         []mount.Mount{{Type: mount.TypeVolume, Source: s.Volume.Name, Target: s.Volume.Path, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}},
+			Mounts:         []mount.Mount{data},
 			Resources:      container.Resources{NanoCPUs: s.Limits.NanoCPUs, Memory: s.Limits.MemoryBytes, MemorySwap: s.Limits.MemoryBytes, PidsLimit: &pids},
 		},
 		NetworkingConfig: nc,
@@ -187,7 +198,7 @@ func (r *Runtime) prepareDatabase(ctx context.Context, s DatabaseSpec) (containe
 		mode = container.NetworkMode(s.Network)
 		nc = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{s.Network: {Aliases: []string{s.Alias}}}}
 	}
-	if !s.NewVolume {
+	if s.Volume.Name != "" && !s.NewVolume {
 		if ok, err := r.VolumeExists(ctx, s.Volume.Name); err != nil {
 			return "", nil, fmt.Errorf("inspect volume %s: %w", s.Volume.Name, err)
 		} else if !ok {

@@ -103,11 +103,12 @@ func (d *Deployer) addLinks(serviceID string, env map[string][]byte) (public []s
 type Data interface {
 	// BringUp starts a project's databases that are in status creating.
 	BringUp(projectID string) error
-	// PreviewConn records what a preview gets on db's server, without
-	// touching the server.
+	// PreviewConn records what a preview gets for db, without touching any
+	// server. A db without an ID is one only the preview's branch declares.
 	PreviewConn(db store.Database, pv store.Preview, network string) (Conn, error)
-	// ReadyPreview makes what was recorded and connects it.
-	ReadyPreview(ctx context.Context, pv store.Preview) error
+	// ReadyPreview makes what was recorded and connects it; has is whether
+	// there is anything.
+	ReadyPreview(ctx context.Context, pv store.Preview) (has bool, err error)
 	// ResetPreview has the next ReadyPreview start over.
 	ResetPreview(previewID string) error
 	// DetachPreview frees a stopped preview's network, keeping its data.
@@ -116,21 +117,27 @@ type Data interface {
 	DropPreview(ctx context.Context, previewID string) error
 }
 
-// addPreviewLinks is addLinks for a preview and links: each leads to the preview's
-// own database, never to production's. Redis links are left out.
-// ponytail: previews get no Redis yet.
+// addPreviewLinks is addLinks for a preview and links: each leads to what is
+// the preview's own, never to production's. REDIS_PREFIX goes with a Redis,
+// for apps written to share one; the preview has it to itself.
 func (d *Deployer) addPreviewLinks(s slot, links []store.Link, env map[string][]byte) (public []string, err error) {
 	if d.Data == nil {
 		return nil, nil
 	}
-	return d.link(links, env, func(db store.Database) (Conn, bool, error) {
-		if db.Engine != store.Postgres {
-			return Conn{}, false, nil
-		}
+	redis := false
+	public, err = d.link(links, env, func(db store.Database) (Conn, bool, error) {
 		c, err := d.Data.PreviewConn(db, s.pv, s.network())
+		redis = redis || db.Engine == store.Redis
 		return c, true, err
 	})
+	if err != nil || !redis || env[redisPrefix] != nil {
+		return public, err
+	}
+	env[redisPrefix], err = secrets.Seal(d.Key, []byte(s.pv.ID+":"))
+	return append(public, redisPrefix), err
 }
+
+const redisPrefix = "REDIS_PREFIX"
 
 // retireData detaches a stopped preview's databases, or drops a closed one's,
 // and removes the network they kept in use. Its services have stopped, so no
@@ -164,14 +171,12 @@ func (d *Deployer) previewData(ctx context.Context, s slot, dep store.Deploy, va
 	if d.Data == nil || s.pv.ID == "" {
 		return nil
 	}
-	pds, err := d.Store.PreviewDatabases(s.pv.ID, "")
-	if err != nil || len(pds) == 0 { // none, or a fork that gets no env
+	has, err := d.Data.ReadyPreview(ctx, s.pv)
+	if err != nil {
 		return err
 	}
-	if err := d.Data.ReadyPreview(ctx, s.pv); err != nil {
-		return err
-	}
-	if len(dep.Config.PreviewSeed) == 0 {
+	// A fork without the preview env has no Postgres to seed.
+	if !has || len(dep.Config.PreviewSeed) == 0 || (s.pv.Fork && !s.p.ForkPreviewEnv) {
 		return nil
 	}
 	if done, err := d.Store.Seeded(s.pv.ID, s.svc.ID); err != nil || done {

@@ -224,7 +224,7 @@ func Run(ctx context.Context, o Options) error {
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir}
-	d.Data = dbs
+	d.Data, d.Companions = dbs, dbs.Companions
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
 	if _, err := dbs.Restore(); err != nil {

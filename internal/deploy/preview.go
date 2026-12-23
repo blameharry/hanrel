@@ -257,6 +257,17 @@ func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv 
 		if _, err := d.open(snap); err != nil {
 			return store.Deploy{}, err
 		}
+	} else if !pd.NoEnv {
+		// A fork without the preview env still gets a Redis: it is a container of
+		// the preview's own that holds nothing and reaches nothing of the project.
+		links, err := d.Store.ServiceLinks(svc.ID)
+		if err != nil {
+			return store.Deploy{}, fmt.Errorf("read database links: %w", err)
+		}
+		links = slices.DeleteFunc(links, func(l store.Link) bool { return l.Database.Engine != store.Redis })
+		if plain, err = d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, links, snap); err != nil {
+			return store.Deploy{}, err
+		}
 	}
 	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, ServiceID: svc.ID, Config: svc.Config, PreviewID: pv.ID, Ref: ref, Commit: pd.SHA, Status: "building", Env: snap, PlainEnv: plain})
 	if err != nil {

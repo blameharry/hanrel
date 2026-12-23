@@ -191,6 +191,21 @@ CREATE TABLE IF NOT EXISTS preview_databases (
   PRIMARY KEY (preview_id, database_id)
 );
 
+-- Servers of a preview's own: every Redis, and a Postgres only its branch
+-- declares. Kept until they are removed, like preview_databases.
+CREATE TABLE IF NOT EXISTS preview_servers (
+  id         TEXT PRIMARY KEY,
+  preview_id TEXT NOT NULL REFERENCES previews(id),
+  name       TEXT NOT NULL,
+  engine     TEXT NOT NULL CHECK (engine IN ('postgres', 'redis')),
+  version    TEXT NOT NULL,
+  password   BLOB NOT NULL, -- sealed
+  network    TEXT NOT NULL,
+  ready      INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  UNIQUE (preview_id, name)
+);
+
 -- The services whose previewSeed ran in a preview since its databases were made.
 CREATE TABLE IF NOT EXISTS preview_seeds (
   preview_id TEXT NOT NULL REFERENCES previews(id),

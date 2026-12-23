@@ -16,16 +16,26 @@ import (
 // database in SQL, so anything else is refused rather than quoted.
 var previewIDRe = regexp.MustCompile(`^pv_[0-9a-f]{24}$`)
 
-// PreviewConn is the address of a preview's own database and role on db's
-// Postgres server, on network, recording them if they are new. ReadyPreview
-// makes them. Nothing on the server is touched, so a deploy can be prepared
-// while the server is busy.
+// PreviewConn is the address of what a preview gets for db, on network,
+// recording it if it is new; ReadyPreview makes it. For a Postgres production
+// runs that is a database and role of the preview's own on its server. For
+// every Redis, and for a Postgres that only the preview's branch declares
+// (db.ID ""), it is a small server of its own. Nothing is started or changed
+// yet, so a deploy can be prepared while a server is busy.
 func (m *Manager) PreviewConn(db store.Database, pv store.Preview, network string) (deploy.Conn, error) {
 	if !previewIDRe.MatchString(pv.ID) || pv.ProjectID != db.ProjectID {
 		return deploy.Conn{}, errors.New("not a preview of the database's project")
 	}
-	if db.Engine != store.Postgres {
-		return deploy.Conn{}, fmt.Errorf("previews get no %s database", db.Engine)
+	own := db.Engine == store.Redis || db.ID == ""
+	if !own { // one that had its own before production got the database keeps it
+		servers, err := m.Store.PreviewServers(pv.ID)
+		if err != nil {
+			return deploy.Conn{}, err
+		}
+		own = slices.ContainsFunc(servers, func(x store.PreviewServer) bool { return x.Name == db.Name })
+	}
+	if own {
+		return m.serverConn(db, pv, network)
 	}
 	sealed, err := deploy.NewPassword(m.Key)
 	if err != nil {
@@ -43,22 +53,33 @@ func (m *Manager) PreviewConn(db store.Database, pv store.Preview, network strin
 }
 
 // ReadyPreview makes every database PreviewConn recorded for a preview that is
-// not made yet, and puts their servers on its network. The role can connect to
+// not made yet, puts their servers on its network, and starts its own servers.
+// has is whether there is any. The role can connect to
 // its own database only: not production's, not another preview's. A new one is
 // filled from production's newest backup if the database's config says so and
 // the preview is not a fork's. It may be called again at any time: a database
 // that is there keeps its data.
-func (m *Manager) ReadyPreview(ctx context.Context, pv store.Preview) error {
+func (m *Manager) ReadyPreview(ctx context.Context, pv store.Preview) (has bool, err error) {
 	pds, err := m.Store.PreviewDatabases(pv.ID, "")
 	if err != nil {
-		return err
+		return false, err
 	}
+	servers, err := m.Store.PreviewServers(pv.ID)
+	if err != nil {
+		return false, err
+	}
+	has = len(pds)+len(servers) > 0
 	for _, pd := range pds {
 		if err := m.readyPreview(ctx, pv, pd); err != nil {
-			return err
+			return has, err
 		}
 	}
-	return nil
+	for _, ps := range servers {
+		if err := m.readyServer(ctx, ps.ID); err != nil {
+			return has, err
+		}
+	}
+	return has, nil
 }
 
 func (m *Manager) readyPreview(ctx context.Context, pv store.Preview, pd store.PreviewDatabase) error {
@@ -96,11 +117,16 @@ func (m *Manager) ResetPreview(previewID string) error {
 	for _, pd := range pds {
 		errs = append(errs, m.Store.SetPreviewDatabaseReady(pd, false))
 	}
-	return errors.Join(append(errs, err)...)
+	servers, serr := m.Store.PreviewServers(previewID)
+	for _, ps := range servers {
+		errs = append(errs, m.Store.SetPreviewServerReady(ps, false))
+	}
+	return errors.Join(append(errs, err, serr)...)
 }
 
-// DetachPreview takes the database servers off a stopped preview's network, so
-// that can be removed. The data stays; ReadyPreview connects them again.
+// DetachPreview takes the database servers off a stopped preview's network, and
+// stops its own, so that can be removed. A Postgres keeps its data and a Redis
+// loses it; ReadyPreview brings them back.
 func (m *Manager) DetachPreview(ctx context.Context, previewID string) error {
 	pds, err := m.Store.PreviewDatabases(previewID, "")
 	if err != nil {
@@ -112,6 +138,13 @@ func (m *Manager) DetachPreview(ctx context.Context, previewID string) error {
 		errs = append(errs, m.Runner.DisconnectNetwork(ctx, Container(pd.DatabaseID), pd.Network))
 		unlock()
 	}
+	servers, err := m.Store.PreviewServers(previewID)
+	for _, ps := range servers {
+		unlock := m.lock(ps.ID)
+		errs = append(errs, m.Runner.Stop(ctx, Container(ps.ID)))
+		unlock()
+	}
+	errs = append(errs, err)
 	return errors.Join(errs...)
 }
 
@@ -183,6 +216,13 @@ func (m *Manager) DropPreview(ctx context.Context, previewID string) error {
 			errs = append(errs, fmt.Errorf("drop the preview's database: %w", err))
 		}
 	}
+	servers, err := m.Store.PreviewServers(previewID)
+	for _, ps := range servers {
+		if err := m.dropServer(ctx, ps); err != nil {
+			errs = append(errs, fmt.Errorf("remove the preview's own database: %w", err))
+		}
+	}
+	errs = append(errs, err)
 	return errors.Join(errs...)
 }
 
@@ -200,6 +240,15 @@ func (m *Manager) sweepPreviews(ctx context.Context) error {
 		}
 		errs = append(errs, err)
 	}
+	servers, err := m.Store.PreviewServers("")
+	for _, ps := range servers {
+		pv, err := m.Store.PreviewByID(ps.PreviewID)
+		if err == nil && pv.State == "closed" {
+			err = m.dropServer(ctx, ps)
+		}
+		errs = append(errs, err)
+	}
+	errs = append(errs, err)
 	return errors.Join(errs...)
 }
 
