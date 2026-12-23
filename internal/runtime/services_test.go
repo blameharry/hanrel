@@ -255,6 +255,11 @@ func TestImageVolumes(t *testing.T) {
 	if err := r.ensureVolume(ctx, scratch, map[string]string{scratchLabel: s.Name}); err != nil {
 		t.Fatal(err)
 	}
+	if names, err := r.Volumes(ctx); err != nil || !slices.Contains(names, scratch) {
+		t.Fatalf("swept a volume whose container may still be coming: %v %v", names, err)
+	}
+	defer func(d time.Duration) { scratchAge = d }(scratchAge)
+	scratchAge = 0
 	names, err := r.Volumes(ctx)
 	if err != nil || slices.Contains(names, scratch) || !slices.Contains(names, disk) {
 		t.Fatalf("volumes = %v %v", names, err)
