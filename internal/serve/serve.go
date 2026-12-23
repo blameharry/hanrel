@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"log/slog"
 	"net"
@@ -73,7 +72,7 @@ type Options struct {
 // Run serves until ctx ends or a server fails. The proxy listens before
 // Restore, so restored apps are routed one by one as they come back; the API
 // starts after Restore, so no deploy can race it.
-func Run(ctx context.Context, o Options, out io.Writer) error {
+func Run(ctx context.Context, o Options) error {
 	poll, err := pollInterval(o.GitHubPoll, o.GitHubPollInterval)
 	if err != nil {
 		return err
@@ -156,8 +155,11 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
 	go builders.Run(ctx)
-	if err := bootstrapToken(st, out); err != nil {
+	if has, err := st.HasValidToken(); err != nil {
 		return err
+	} else if !has {
+		// Never the token itself: this output lands in journald.
+		slog.Warn("no valid API token: create one as the user that runs hanrel serve", "command", "hanrel token bootstrap --data "+o.DataDir)
 	}
 
 	router := proxy.NewRouter()
@@ -489,22 +491,6 @@ func egressMode(goos string, rootless, allowRootful bool) (required bool, warnin
 		return false, "--allow-rootful: the egress policy is not enforced: builds and containers can reach cloud metadata and private networks. Use this in CI only."
 	}
 	return false, "the egress policy is not enforced: the Docker daemon is not rootless"
-}
-
-// bootstrapToken creates a default team token with every action when no valid
-// (unexpired, unrevoked) token exists, such as on the first start or after
-// every token expired, and prints it once. It is never written to disk.
-func bootstrapToken(st *store.Store, out io.Writer) error {
-	has, err := st.HasValidToken()
-	if err != nil || has {
-		return err
-	}
-	plain, saved, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: api.AllActions()})
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(out, "Admin token (shown once, expires %s):\n%s\nexport HANREL_TOKEN=<token> to use the CLI.\n", saved.ExpiresAt.Format(time.DateOnly), plain)
-	return err
 }
 
 // serveAPI serves h until ctx ends. With TLS (needed for a non loopback
