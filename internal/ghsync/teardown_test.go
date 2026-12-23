@@ -338,3 +338,28 @@ func TestInstallationSuspended(t *testing.T) {
 		t.Fatal("suspension not audited")
 	}
 }
+
+// A branch delete GitHub does not confirm tears nothing down: the branch
+// still exists (a shifted listing, or deleted and pushed again), or GitHub
+// failed to answer (the event fails and is retried by the next reconcile).
+func TestBranchDeleteConfirmed(t *testing.T) {
+	f := setup(t)
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	pv := f.preview(t, "feat")
+	f.handle(t, github.Event{Kind: github.EventBranchDeleted, Branch: "feat"})
+	f.gh.FailNext("GET", "/repos/acme/web/branches/feat", 500)
+	err := f.c.Handle(context.Background(), github.Event{Kind: github.EventBranchDeleted, Branch: "feat", InstallationID: 7, RepoID: 42, Repo: "acme/web"})
+	if err == nil {
+		t.Fatal("a GitHub failure was not returned")
+	}
+	if got := f.preview(t, "feat"); got.State != "active" || got.HeadSHA != sha("a") {
+		t.Fatalf("preview = %+v", got)
+	}
+	if _, err := f.c.Store.LivePreviewDeploy(pv.ID); err != nil {
+		t.Fatalf("not live: %v", err)
+	}
+	if f.audited(t, "github", "previews:teardown", "web-git-feat") {
+		t.Fatal("teardown audited")
+	}
+}

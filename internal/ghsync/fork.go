@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"time"
 
@@ -83,10 +84,16 @@ func (c *Controller) forkOpen(ctx context.Context, p store.Project, ev github.Ev
 	}
 	c.forkMu.Lock()
 	defer c.forkMu.Unlock()
-	// A replayed older delivery must not reset the approval of a newer head.
+	// GitHub's head, not ev's, is gated: a replayed older delivery must not
+	// reset the approval of a newer head, and a synchronize GitHub has moved
+	// past (or a pulls API lagging the webhook) must not leave the head
+	// GitHub reports without an approval run.
+	// ponytail: a lagging pulls API can still gate an older head than the
+	// stored one; that head's build fails the fetched commit check, and the
+	// next event or reconcile gates the real head.
 	pull, err := forkHead(ctx, gh, p, ev.PR)
-	if errors.Is(err, ErrNotFork) || (err == nil && pull.HeadSHA != ev.SHA) {
-		slog.Info("github fork PR skipped: not the PR's current head", "project", p.Name, "pr", ev.PR, "sha", ev.SHA)
+	if errors.Is(err, ErrNotFork) || (err == nil && !shaRe.MatchString(pull.HeadSHA)) {
+		slog.Info("github fork PR skipped: not a fork PR or no head commit", "project", p.Name, "pr", ev.PR, "sha", ev.SHA)
 		return nil
 	}
 	if err != nil {
@@ -99,8 +106,8 @@ func (c *Controller) forkOpen(ctx context.Context, p store.Project, ev github.Ev
 	if _, err := c.Store.OpenPreviewPR(pv.ID, ev.PR); err != nil {
 		return err
 	}
-	if pv.HeadSHA != ev.SHA {
-		if err := c.gate(ctx, gh, p, &pv, ev.SHA, pull.User); err != nil {
+	if pv.HeadSHA != pull.HeadSHA {
+		if err := c.gate(ctx, gh, p, &pv, pull.HeadSHA, pull.User); err != nil {
 			return err
 		}
 	}
@@ -200,7 +207,10 @@ func (c *Controller) approveEvent(ctx context.Context, p store.Project, ev githu
 // and must find sha there, in a throwaway fork builder, with no env unless
 // the project opted in.
 func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, by string) (string, error) {
-	c.init() // the API may approve before Run or any event
+	c.init() // the API may approve before any event
+	if c.lifetime(ctx).Err() != nil {
+		return "", errStopped
+	}
 	if pr <= 0 {
 		return "", fmt.Errorf("%w: pr: must be a positive number", validate.ErrInvalid)
 	}
@@ -233,12 +243,14 @@ func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, 
 	if err != nil {
 		return "", err
 	}
-	if pv.ApprovedSHA == sha {
+	if pv.ApprovedSHA == sha && pv.State == "active" {
 		deps, err := c.Store.ListSlotDeploys(p.ID, pv.ID)
 		if err != nil {
 			return "", err
 		}
-		if len(deps) > 0 && deps[0].Commit == sha && deps[0].Status != "failed" {
+		// A stopped or closed preview's last deploy is no longer running,
+		// whatever its status says: approving again rebuilds it.
+		if len(deps) > 0 && deps[0].Commit == sha && slices.Contains([]string{"building", "starting", "live"}, deps[0].Status) {
 			return sha, nil // approved and building or live already
 		}
 	}
@@ -262,7 +274,9 @@ func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, 
 	if _, err := c.Store.OpenPreviewPR(pv.ID, pr); err != nil {
 		slog.Warn("github fork PR", "project", p.Name, "pr", pr, "err", err)
 	}
-	c.start(c.lifetime(ctx), j)
+	if err := c.start(c.lifetime(ctx), j); err != nil {
+		return "", err
+	}
 	if err := c.comment(ctx, gh, p, pv.ID, pr); err != nil {
 		slog.Warn("github comment", "project", p.Name, "pr", pr, "err", err)
 	}
@@ -306,8 +320,8 @@ func (c *Controller) audit(ctx context.Context, p store.Project, pr int, sha, by
 	return c.Store.Audit(store.AuditEntry{TeamID: p.TeamID, Actor: by, Action: "previews:approve", Target: target, IP: ip})
 }
 
-// lifetime is Run's context, so a build an API approval starts outlives the
-// request; before Run, ctx without its cancellation.
+// lifetime is Start's context, so a build an API approval starts outlives
+// the request; before Start (tests only), ctx without its cancellation.
 func (c *Controller) lifetime(ctx context.Context) context.Context {
 	c.mu.Lock()
 	defer c.mu.Unlock()

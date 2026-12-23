@@ -235,9 +235,9 @@ func startPoll(t *testing.T, f fixture, interval time.Duration) *fakeClock {
 	f.c.after = k.after
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{}, 2)
-	go func() { f.c.Run(ctx); done <- struct{}{} }()
+	started := f.c.Start(ctx)
 	go func() { f.c.Poll(ctx, interval); done <- struct{}{} }()
-	t.Cleanup(func() { cancel(); <-done; <-done })
+	t.Cleanup(func() { cancel(); <-started; <-done })
 	return k
 }
 

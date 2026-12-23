@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/github"
@@ -443,5 +444,69 @@ func TestForkApproveClosedPR(t *testing.T) {
 	}
 	if a := f.audits(t); len(a) != 2 || !strings.HasSuffix(a[0], "refused: pull request is closed") {
 		t.Fatalf("audit = %q", a)
+	}
+}
+
+// A fork preview stopped at its approved head (idle, or closed and reopened)
+// builds again when that head is approved again; a live one does not.
+func TestForkReapproveStoppedPreview(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	f.forkPR(t, 6, "feat", sha("a"))
+	if _, err := f.c.Approve(ctx, f.p, 6, sha("a"), "token:t1"); err != nil {
+		t.Fatal(err)
+	}
+	f.c.wg.Wait()
+	pv, _ := f.c.Store.PreviewByPR(f.p.ID, 6, true)
+	pv.LastPushAt = time.Now().Add(-2 * time.Hour)
+	if err := f.c.Store.UpdatePreview(pv); err != nil {
+		t.Fatal(err)
+	}
+	f.c.IdleStop = time.Hour
+	f.c.stopIdle(ctx)
+	if pv, _ = f.c.Store.PreviewByPR(f.p.ID, 6, true); pv.State != "stopped" {
+		t.Fatalf("state = %q", pv.State)
+	}
+	if _, err := f.c.Approve(ctx, f.p, 6, sha("a"), "token:t1"); err != nil {
+		t.Fatal(err)
+	}
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 2 {
+		t.Fatalf("stopped preview re-approved: %d builds, want 2", n)
+	}
+	if _, err := f.c.Store.LivePreviewDeploy(pv.ID); err != nil {
+		t.Fatalf("not live again: %v", err)
+	}
+	if _, err := f.c.Approve(ctx, f.p, 6, sha("a"), "token:t1"); err != nil {
+		t.Fatal(err)
+	}
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 2 {
+		t.Fatalf("live preview rebuilt: %d builds", n)
+	}
+}
+
+// A synchronize handled after GitHub's head moved on (or a pulls API that
+// lags the webhook) gates the head GitHub reports, so the newest head always
+// has an approval run; a replayed older delivery changes nothing.
+func TestForkSynchronizeGatesGitHubHead(t *testing.T) {
+	f := setup(t)
+	f.forkPR(t, 6, "feat", sha("a"))
+	f.gh.OpenPR(f.repo, github.Pull{Number: 6, HeadSHA: sha("c"), HeadRef: "feat", HeadRepoID: 99, BaseRepoID: 42, Fork: true, User: "outsider"})
+	ev := github.Event{Kind: github.EventPROpen, PR: 6, Branch: "main", HeadRef: "feat", SHA: sha("b"), Fork: true, Sender: "outsider"}
+	f.handle(t, ev)
+	pv, _ := f.c.Store.PreviewByPR(f.p.ID, 6, true)
+	cr := f.lastRun(t, sha("c"))
+	if pv.HeadSHA != sha("c") || pv.ApprovedSHA != "" || pv.CheckRunID != cr.ID || cr.Conclusion != "action_required" {
+		t.Fatalf("preview %+v, run %+v", pv, cr)
+	}
+	runs := len(f.gh.CheckRuns(f.repo))
+	ev.SHA = sha("a")
+	f.handle(t, ev)
+	if got, _ := f.c.Store.PreviewByPR(f.p.ID, 6, true); got.HeadSHA != sha("c") || got.CheckRunID != cr.ID || len(f.gh.CheckRuns(f.repo)) != runs {
+		t.Fatalf("replay changed the gate: %+v", got)
+	}
+	if n := len(f.b.Requests()); n != 0 {
+		t.Fatalf("%d builds", n)
 	}
 }

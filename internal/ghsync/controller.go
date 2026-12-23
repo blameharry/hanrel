@@ -27,9 +27,9 @@ const (
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// Controller acts on GitHub events. Set the exported fields, then call Run
-// once; Enqueue and Handle may be called before or during Run, Poll (which
-// feeds Run's queue) only during Run.
+// Controller acts on GitHub events. Set the exported fields, then call Start
+// once, before anything can call Approve; Enqueue and Handle may be called
+// before or after Start, Poll (which feeds Start's queue) only once started.
 type Controller struct {
 	Store    *store.Store
 	Deployer *deploy.Deployer
@@ -53,10 +53,11 @@ type Controller struct {
 	pending map[string]*job          // the queued, not yet started job of a slot key
 
 	commentMu sync.Mutex
-	limitMu   sync.Mutex      // MaxLive enforcement
-	forkMu    sync.Mutex      // fork preview approval state, see Approve
-	runCtx    context.Context // Run's context, under mu
-	wg        sync.WaitGroup
+	limitMu   sync.Mutex                           // MaxLive enforcement
+	forkMu    sync.Mutex                           // fork preview approval state, see Approve
+	runCtx    context.Context                      // Start's context, under mu
+	stopped   bool                                 // Start's loop ended: no build starts, under mu
+	wg        sync.WaitGroup                       // builds; Add only under mu while !stopped
 	after     func(time.Duration) <-chan time.Time // Poll's waits; time.After when nil (tests set a fake clock)
 }
 
@@ -86,7 +87,7 @@ func (c *Controller) init() {
 	})
 }
 
-// Enqueue queues ev for Run; false when the queue (256) is full.
+// Enqueue queues ev for Start's loop; false when the queue (256) is full.
 func (c *Controller) Enqueue(ev github.Event) bool {
 	c.init()
 	select {
@@ -97,17 +98,31 @@ func (c *Controller) Enqueue(ev github.Event) bool {
 	}
 }
 
-// Run handles queued events until ctx ends, then waits for the builds it
-// started. Events are handled one at a time, in order, so two pushes to one
-// branch are never reordered; each build runs in its own goroutine.
+// Start binds builds to ctx (Approve's included) and handles queued events
+// until ctx ends; then no build starts, and the returned channel closes once
+// every build has finished. Events are handled one at a time, in order, so
+// two pushes to one branch are never reordered; each build runs in its own
+// goroutine.
 // ponytail: one event loop, so a slow GitHub answer delays later events; a
 // worker per repo if that ever matters.
-func (c *Controller) Run(ctx context.Context) {
+func (c *Controller) Start(ctx context.Context) <-chan struct{} {
 	c.init()
 	c.mu.Lock()
 	c.runCtx = ctx
 	c.mu.Unlock()
-	defer c.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.loop(ctx)
+		c.mu.Lock()
+		c.stopped = true
+		c.mu.Unlock()
+		c.wg.Wait()
+	}()
+	return done
+}
+
+func (c *Controller) loop(ctx context.Context) {
 	idle := time.NewTicker(idleEvery)
 	defer idle.Stop()
 	for {
@@ -266,14 +281,20 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 		if err != nil {
 			return err
 		}
-		c.start(ctx, &job{key: p.ID, sha: ev.SHA, dep: dep, p: p})
-		return nil
+		return c.start(ctx, &job{key: p.ID, sha: ev.SHA, dep: dep, p: p})
 	}
 
 	pv, err := c.Store.PreviewByBranch(p.ID, ev.Branch)
 	switch {
 	case err == nil && pv.HeadSHA == ev.SHA:
-		return nil
+		// As for production: only a failed build of this commit is retried.
+		deps, err := c.Store.ListSlotDeploys(p.ID, pv.ID)
+		if err != nil {
+			return err
+		}
+		if len(deps) == 0 || deps[0].Commit != ev.SHA || deps[0].Status != "failed" {
+			return nil
+		}
 	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return err
 	}
@@ -298,8 +319,7 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 		c.abandon(j, err)
 		return err
 	}
-	c.start(ctx, j)
-	return nil
+	return c.start(ctx, j)
 }
 
 // prOpen records a same repo PR on its branch preview: the PR comment, and
@@ -357,11 +377,20 @@ func (c *Controller) ensureCheck(ctx context.Context, gh *github.Client, p store
 	return c.Store.UpdatePreview(pv)
 }
 
+// errStopped refuses a build once Start's context has ended.
+var errStopped = errors.New("hanrel is shutting down")
+
 // start queues j. A queued (not yet started) job of the same slot is
-// superseded by it; a running one is not.
-func (c *Controller) start(ctx context.Context, j *job) {
+// superseded by it; a running one is not. Once ctx or Start's context has
+// ended it drops j and returns errStopped.
+func (c *Controller) start(ctx context.Context, j *job) error {
 	j.cancel = make(chan struct{})
 	c.mu.Lock()
+	if c.stopped || ctx.Err() != nil {
+		c.mu.Unlock()
+		c.drop(ctx, j)
+		return errStopped
+	}
 	c.supersede(j.key, j.sha)
 	c.pending[j.key] = j
 	lock := c.locks[j.key]
@@ -369,8 +398,9 @@ func (c *Controller) start(ctx context.Context, j *job) {
 		lock = make(chan struct{}, 1)
 		c.locks[j.key] = lock
 	}
+	c.wg.Go(func() { c.run(ctx, j, lock) }) // under mu: never after Start's wg.Wait began
 	c.mu.Unlock()
-	c.wg.Go(func() { c.run(ctx, j, lock) })
+	return nil
 }
 
 // supersede cancels the queued job of key, if any, in favour of commit by.

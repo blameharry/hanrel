@@ -338,3 +338,50 @@ func TestFailureSummaryKeepsTail(t *testing.T) {
 		t.Fatalf("summary: %d bytes, ends %q", len(s), s[max(0, len(s)-40):])
 	}
 }
+
+// A failed branch preview build is retried when the same commit comes again
+// (as production's is); a live one is not rebuilt.
+func TestPreviewRetryAfterFailure(t *testing.T) {
+	f := setup(t)
+	f.b.Err = errors.New("boom")
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	f.b.Err = nil
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	pv, _ := f.c.Store.PreviewByBranch(f.p.ID, "feat")
+	if live, err := f.c.Store.LivePreviewDeploy(pv.ID); err != nil || live.Commit != sha("a") || len(f.b.Requests()) != 2 {
+		t.Fatalf("retry: live %+v %v, %d builds", live, err, len(f.b.Requests()))
+	}
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 2 {
+		t.Fatalf("live preview rebuilt: %d builds", n)
+	}
+}
+
+// Start binds builds to its context before it returns, so an approval that
+// comes in as soon as the API serves is cancelled with it; once that context
+// ends no build starts.
+func TestStartLifecycle(t *testing.T) {
+	f := setup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := f.c.Start(ctx)
+	if f.c.lifetime(context.Background()) != ctx {
+		t.Fatal("Start returned before binding its context")
+	}
+	f.forkPR(t, 6, "feat", sha("a"))
+	cancel()
+	<-done
+	if _, err := f.c.Approve(context.Background(), f.p, 6, sha("a"), "token:t1"); err == nil {
+		t.Fatal("approved after shutdown")
+	}
+	f.gh.SetBranch(f.repo, "feat", sha("b"))
+	if err := f.c.Handle(context.Background(), github.Event{Kind: github.EventPush, Branch: "feat", SHA: sha("b"), InstallationID: 7, RepoID: 42, Repo: "acme/web"}); err == nil {
+		t.Fatal("push queued a build after shutdown")
+	}
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 0 {
+		t.Fatalf("%d builds after shutdown", n)
+	}
+}

@@ -19,14 +19,27 @@ const (
 	removedComment  = "Preview removed (PR closed)."
 )
 
-// branchDeleted tears down the branch's preview. Its head is forgotten, so
-// the branch pushed again (even at the same commit) builds again.
+// branchDeleted tears down the branch's preview once GitHub confirms the
+// branch is gone (a shifted listing page, or a branch deleted and pushed
+// again, must not tear down a live preview; a failed check tears nothing
+// down). Its head is forgotten, so the branch pushed again (even at the
+// same commit) builds again.
 func (c *Controller) branchDeleted(ctx context.Context, p store.Project, ev github.Event) error {
 	pv, err := c.Store.PreviewByBranch(p.ID, ev.Branch)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
+		return err
+	}
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	if head, err := gh.BranchHead(ctx, repoOf(p), ev.Branch); err != nil || head != "" {
+		if err == nil {
+			slog.Info("github branch delete skipped: the branch exists", "project", p.Name, "branch", ev.Branch)
+		}
 		return err
 	}
 	if err := c.teardown(ctx, p, pv, "branch deleted"); err != nil {

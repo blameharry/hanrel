@@ -35,7 +35,7 @@ type pullState struct {
 // Poll reconciles every linked repo with GitHub until ctx ends: at
 // startup, then every interval, or every X-Poll-Interval when GitHub asks for
 // longer. interval 0 is webhook mode: every 10 minutes. Events go through
-// Run's queue, the webhook path, so Run must be running. A rate limited
+// Start's queue, the webhook path, so Start must have been called. A rate limited
 // cycle backs off: doubling, at least GitHub's Retry-After or rate limit
 // reset, at most 15 minutes. Delivery ids older than 30 days are pruned
 // once a day.
@@ -149,7 +149,7 @@ func (c *Controller) mayPoll(p store.Project) (bool, error) {
 	return err == nil && !off, err
 }
 
-// enqueueAll queues evs for Run in order, waiting for room.
+// enqueueAll queues evs for Start's loop in order, waiting for room.
 // ponytail: while it holds the queue full (hundreds of events at once), the
 // webhook receiver's non blocking Enqueue answers 503 and GitHub does not
 // redeliver on its own; the next reconcile catches the change. A separate

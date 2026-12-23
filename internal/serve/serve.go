@@ -218,13 +218,9 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		slog.Warn("restore", "err", err)
 	}
 
-	ctrlDone := make(chan struct{})
-	go func() {
-		ctrl.Run(ctx)
-		close(ctrlDone)
-	}()
+	ctrlDone := ctrl.Start(ctx) // before the API serves Approve
 	// Poll mode lists linked repos every poll; webhook mode (poll 0)
-	// reconciles at startup and every 10 minutes. Both feed ctrl.Run.
+	// reconciles at startup and every 10 minutes. Both feed ctrl's queue.
 	pollDone := make(chan struct{})
 	go func() {
 		ctrl.Poll(ctx, poll)
