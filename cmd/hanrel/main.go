@@ -40,18 +40,31 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project list
   hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]
   hanrel service list NAME
-  hanrel service create NAME SERVICE [settings] [-- COMMAND ARG...]
+  hanrel service create NAME SERVICE [--type web|private|worker|cron|static] [settings] [-- COMMAND ARG...]
   hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]   (applies at the next deploy)
       settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N (0 is the default)
-  hanrel service delete NAME SERVICE
+                --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
+                --schedule "M H DOM MON DOW" (cron, UTC) --timeout-seconds N --previews (cron) --publish-path DIR (static)
+  hanrel service delete NAME SERVICE [--delete-disk]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
+  hanrel deploy NAME --all [--ref R] [--wait]    (apply hanrel.yaml at that ref and deploy every service)
+  hanrel blueprint export NAME                   (print the project's services as a hanrel.yaml)
+  hanrel blueprint check [FILE]                  (check ./hanrel.yaml, or FILE; needs no server)
   hanrel deploys NAME [--service S]
   hanrel rollback DEPLOY_ID
+  hanrel run NAME SERVICE                   (start a cron service now)
+  hanrel runs NAME SERVICE [--preview]
   hanrel logs DEPLOY_ID [--build] [-f]
+  hanrel logs RUN_ID [-f]
   hanrel env set NAME KEY [--service S] [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
-  hanrel token create [--project NAME] --actions a,b [--ttl-days N]
+  hanrel env list NAME [--service S]        (keys only)
+  hanrel env rm NAME KEY [--service S] [--preview]
+  hanrel token create [--project NAME] [--name LABEL] --actions a,b [--ttl-days N]
+  hanrel token list
   hanrel token revoke ID
   hanrel audit
+  hanrel owner create EMAIL [--name NAME]   (admin token: the box's first user; password read from stdin)
+  hanrel user reset EMAIL                   (admin token: print a one-time link to set a new password)
   hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
   hanrel github link NAME OWNER/REPO
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
@@ -107,6 +120,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)
 		return err
+	}
+	if len(args) > 1 && args[0] == "blueprint" && args[1] == "check" {
+		return checkBlueprint(args[2:], out)
 	}
 	c, err := newClient(in, out, errOut)
 	if err != nil {
@@ -372,15 +388,34 @@ func (c *client) command(args []string) error {
 			_, _ = fmt.Fprintf(c.errOut, "warning: code from fork pull requests to %s (anyone on GitHub, once approved) will now see %s's preview env vars.\n", pos[0], pos[0])
 		}
 		return nil
+	case name == "blueprint export":
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "blueprint export NAME"); err != nil {
+			return err
+		}
+		resp, err := c.request("GET", projectPath(pos[0], "")+"/blueprint", nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, err = io.Copy(c.out, resp.Body)
+		return err
 	case args[0] == "service" && len(args) > 1:
 		return c.serviceCommand(args[1], args[2:])
 	case args[0] == "deploy":
 		service := fs.String("service", "", "")
 		ref := fs.String("ref", "", "")
 		wait := fs.Bool("wait", false, "")
+		all := fs.Bool("all", false, "")
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
 			return err
+		}
+		if *all && *service != "" {
+			return fmt.Errorf("%w: --all and --service exclude each other", errUsage)
 		}
 		if err := need(1, pos, "deploy NAME [--service S] [--ref R] [--wait]"); err != nil {
 			return err
@@ -388,6 +423,9 @@ func (c *client) command(args []string) error {
 		in := map[string]string{}
 		if *ref != "" {
 			in["ref"] = *ref
+		}
+		if *all {
+			return c.release(pos[0], in, *wait)
 		}
 		var dep store.Deploy
 		if err := c.call("POST", projectPath(pos[0], *service)+"/deploys", in, &dep); err != nil {
@@ -416,6 +454,23 @@ func (c *client) command(args []string) error {
 			return err
 		}
 		return c.show("POST", "/api/deploys/"+esc(pos[0])+"/rollback", nil)
+	case args[0] == "run" || args[0] == "runs":
+		preview := fs.Bool("preview", false, "")
+		pos, err := parseArgs(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if err := need(2, pos, args[0]+" NAME SERVICE"); err != nil {
+			return err
+		}
+		if *preview {
+			if args[0] == "run" {
+				return fmt.Errorf("%w: hanrel run starts production's service; a preview's runs start on schedule", errUsage)
+			}
+			return c.show("GET", projectPath(pos[0], pos[1])+"/runs?environment="+store.EnvPreview, nil)
+		}
+		method := map[string]string{"run": "POST", "runs": "GET"}[args[0]]
+		return c.show(method, projectPath(pos[0], pos[1])+"/runs", nil)
 	case args[0] == "logs":
 		buildLog := fs.Bool("build", false, "")
 		follow := fs.Bool("f", false, "")
@@ -425,6 +480,16 @@ func (c *client) command(args []string) error {
 		}
 		if err := need(1, pos, "logs DEPLOY_ID [--build] [-f]"); err != nil {
 			return err
+		}
+		if strings.HasPrefix(pos[0], "r_") { // a cron run
+			if *buildLog {
+				return fmt.Errorf("%w: a run has no build log; use its deploy's", errUsage)
+			}
+			path := "/api/runs/" + esc(pos[0]) + "/logs"
+			if *follow {
+				path += "?follow=1"
+			}
+			return c.logs(path)
 		}
 		q := url.Values{"type": {"runtime"}}
 		if *buildLog {
@@ -461,14 +526,47 @@ func (c *client) command(args []string) error {
 		project := fs.String("project", "", "")
 		actions := fs.String("actions", "", "")
 		ttl := fs.Int("ttl-days", 0, "")
+		label := fs.String("name", "", "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
 		}
 		if len(pos) != 0 || *actions == "" {
-			return fmt.Errorf("%w: hanrel token create [--project NAME] --actions a,b [--ttl-days N]", errUsage)
+			return fmt.Errorf("%w: hanrel token create [--project NAME] [--name LABEL] --actions a,b [--ttl-days N]", errUsage)
 		}
-		return c.show("POST", "/api/tokens", map[string]any{"projectId": *project, "actions": strings.Split(*actions, ","), "ttlDays": *ttl})
+		return c.show("POST", "/api/tokens", map[string]any{"projectId": *project, "actions": strings.Split(*actions, ","), "ttlDays": *ttl, "name": *label})
+	case name == "token list":
+		return c.show("GET", "/api/tokens", nil)
+	case name == "env list":
+		service := fs.String("service", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "env list NAME [--service S]"); err != nil {
+			return err
+		}
+		return c.show("GET", projectPath(pos[0], *service)+"/env", nil)
+	case name == "env rm":
+		service := fs.String("service", "", "")
+		preview := fs.Bool("preview", false, "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(2, pos, "env rm NAME KEY [--service S] [--preview]"); err != nil {
+			return err
+		}
+		path := projectPath(pos[0], *service) + "/env/" + esc(pos[1])
+		if *preview {
+			path += "?environment=" + store.EnvPreview
+		}
+		return c.call("DELETE", path, nil, nil)
+	case name == "user reset":
+		if len(args) != 3 {
+			return fmt.Errorf("%w: hanrel user reset EMAIL", errUsage)
+		}
+		return c.show("POST", "/api/resets", map[string]string{"email": args[2]})
 	case name == "token revoke":
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
@@ -478,6 +576,24 @@ func (c *client) command(args []string) error {
 			return err
 		}
 		return c.call("DELETE", "/api/tokens/"+esc(pos[0]), nil, nil)
+	case name == "owner create":
+		fullName := fs.String("name", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "owner create EMAIL [--name NAME] (password on stdin)"); err != nil {
+			return err
+		}
+		if *fullName == "" {
+			*fullName = pos[0]
+		}
+		b, err := io.ReadAll(io.LimitReader(c.in, 1<<16))
+		if err != nil {
+			return err
+		}
+		pw := strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
+		return c.show("POST", "/api/setup", map[string]string{"email": pos[0], "name": *fullName, "password": pw})
 	case args[0] == "audit":
 		return c.show("GET", "/api/audit", nil)
 	case args[0] == "github" && len(args) > 1:

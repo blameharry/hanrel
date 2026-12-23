@@ -67,6 +67,15 @@ func (e env) setEnv(t *testing.T, k, v string) {
 	}
 }
 
+func sealFor(t *testing.T, e env, v string) []byte {
+	t.Helper()
+	sealed, err := secrets.Seal(e.d.Key, []byte(v))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sealed
+}
+
 // served returns the container name answering for host, or "" on 404/502.
 func served(t *testing.T, r *proxy.Router, host string) string {
 	t.Helper()

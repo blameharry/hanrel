@@ -177,7 +177,10 @@ func cleanup(t *testing.T, dir, projectID string) {
 		_ = exec.Command("docker", "rmi", "-f", "hanrel/"+project+":"+d.ID).Run()
 	}
 	_ = exec.Command("docker", "network", "rm", "hanrel-"+project).Run()
-	_ = exec.Command("docker", "network", "rm", "hanrel-"+project+"_pv").Run()
+	pvs, _ := exec.Command("docker", "network", "ls", "-q", "--filter", "label=hanrel=1", "--filter", "name=hanrel-"+project+"_pv_").Output()
+	for id := range strings.FieldsSeq(string(pvs)) {
+		_ = exec.Command("docker", "network", "rm", id).Run()
+	}
 	_ = exec.Command("docker", "rm", "-f", "hanrel-bkp-"+projectID).Run()
 	_ = exec.Command("docker", "volume", "rm", "-f", "hanrel-bkp-"+projectID+"-state").Run()
 	_ = exec.Command("docker", "rm", "-f", teamBuilder).Run()

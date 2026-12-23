@@ -49,7 +49,9 @@ user. All Docker calls live in `internal/runtime`, and every user container
 gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
 limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others
 (a container always has all three limits). A service's command is an argument
-list passed to the Docker API as the entrypoint, never a shell string. `crun` is used when the daemon has
+list passed to the Docker API as the entrypoint, never a shell string. The
+only mounts a user container can have are its own service's disk and empty
+volumes for its image's `VOLUME`s (see Service disks and helper containers). `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
 `install/crun.sh` does) and registers it in `daemon.json`,
@@ -138,13 +140,14 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
 
 - `builds/` (0700): one temp directory per running build, removed when it ends
 - the SQLite database (mode 0600): projects, services, deploys, sealed env values,
-  token hashes, and the append-only audit log
+  token hashes, argon2id password hashes, session id hashes, sealed
+  TOTP secrets, passkey public keys, and the append-only audit log
 - the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if
   it is group or world accessible. It never goes in the database or the repo.
   It is created only while the database holds no sealed values; if it goes
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
-- `logs/` (0700): build logs (0600), with known secret values redacted
+- `logs/` (0700): build and cron run logs (0600), with known secret values redacted
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
   (0644, no secrets) and buildx's builder list
 
@@ -155,6 +158,39 @@ owning the database (it refuses any other user, root included, whose WAL files
 would lock serve out), writes only the token's hash and an audit entry, and
 prints the token to its own stdout. `hanrel serve` never prints one, because
 its output goes to journald.
+
+## Service disks and helper containers
+
+A service with a disk mounts one named volume, `hanrel-disk-<service ID>` (or
+`hanrel-disk-<service ID>-<preview ID>` in a preview, so preview code never
+sees production data). hanrel names it, labels it `hanrel=1`, and refuses to
+mount or remove a volume without that label. The mount path must be absolute
+and clean, and may not be `/` or under `/proc`, `/sys` or `/dev`. No host path
+is ever mounted into a user container. The volume's root is world writable
+inside it, so an image can run as any user; only its own service mounts it.
+Before a container starts with a disk, hanrel asks Docker whether any other
+container that runs or may restart mounts it, and refuses to start if so.
+
+For each `VOLUME` an image declares, hanrel mounts an empty named volume
+(`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
+anonymous one: Docker's copy of the image's files into it fails in rootless
+mode. It is removed with its container, or by a sweep
+when `serve` starts once it is an hour old and its container is gone. The
+sweep also takes ones that lost their label, which it knows by the random ID
+of the container in their name; no other unlabelled volume is ever removed.
+
+hanrel runs two short lived helper containers of its own, from an alpine image
+pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
+network), and one checks the health of a private service from inside the
+project network, so its port is never published on the host. Both have
+`CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a read-only
+rootfs and limits of half a CPU, 64 MiB and 32 PIDs, get no env, and are
+removed as soon as they are done. The probe runs as uid 65534. Commands are
+argument lists, never a shell string.
+
+A cron run is a user container like any other (same hardening, limits,
+network and egress policy), except that Docker never restarts it. Its output
+is redacted before it is written to `logs/<run ID>.run.log` (0600).
 
 ## Build checkouts
 
@@ -186,6 +222,19 @@ and from a failed deploy's error. Deploys from GitHub fetch the commit by SHA,
 and the build fails before anything is built if the fetched HEAD is not that
 commit.
 
+Before a push or a release is built, hanrel reads `hanrel.yaml` from its
+commit the same way: the same URL checks, address pin, token handling and
+refused redirects, in a fresh 0700 directory under `builds/` that is removed
+right after. It asks for the commit's tree and that one file only
+(`--filter=blob:none`), refuses anything but a regular file of at most 256 KiB,
+and parses it strictly. A fork's file is never read. The file can only set what
+the API can set: it cannot add a privilege, a capability, a host path or a
+network. Its limits are bounded: on the production branch by the box (every
+CPU, three quarters of the memory, 8192 processes per service), on any other
+branch by what the same service has in production, or the defaults. A
+branch's file is applied to that branch's preview only and writes nothing
+production reads.
+
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 
@@ -199,7 +248,7 @@ Every build runs in a rootless BuildKit container
 |---|---|---|---|
 | team | `hanrel-bk-<team ID>` | production deploys of the team's projects | stopped after 15 minutes idle, kept |
 | preview | `hanrel-bkp-<project ID>` | previews of one project | stopped after 15 minutes idle, kept |
-| fork | `hanrel-bkf-<deploy ID>` | one fork pull request deploy | removed after its build |
+| fork | `hanrel-bkf-<preview ID>_<commit>` | the services of one push of a fork pull request | removed after the last of their builds |
 
 hanrel creates each through the Docker API on its first build, registers it
 with buildx (`docker buildx create --driver remote
@@ -207,7 +256,8 @@ docker-container://<name>`, kept in `<data dir>/buildkit/buildx` via
 `BUILDX_CONFIG`, never in the hanrel user's `~/.docker`), stops team and
 preview builders after 15 minutes with no build, and starts them again on
 the next one. A fork builder's buildx entry, container and state volume are
-removed as soon as its build ends (success, failure or cancellation), and
+removed as soon as the last build using it ends (success, failure or
+cancellation), and
 serve removes every `hanrel.builder=fork` container, `hanrel-bkf-*-state`
 volume and buildx entry left by a crash at startup, before the API listens.
 All three scopes use the same flags and the same `buildkitd.toml`. The Railpack planner image (hanrel's own Dockerfile)
@@ -289,15 +339,15 @@ cache (production layers built with secret mounts would otherwise be reused
 under the preview's different secrets, and preview code would see
 production values), and production never reads a preview's cache mounts or
 layers. A project's first preview build is therefore cold. A fork pull
-request (code from outside the team) gets a fresh `hanrel-bkf-<deploy>`
-builder that reads nothing and is removed after the build, so it can neither
-read nor poison any cache.
+request (code from outside the team) gets a fresh `hanrel-bkf-<preview>_<commit>`
+builder that reads nothing and is removed after the push's builds, so it can
+neither read nor poison any other cache.
 
 | Scope | Can read |
 |---|---|
 | team | cache of the team's earlier production builds |
 | preview | cache of the project's earlier preview builds |
-| fork | nothing |
+| fork | builds of the same push, all of one approved commit |
 
 Projects in one team still share their team's builder. Inside it, hanrel
 keeps the builds it generates (the Next.js and static templates and Railpack
@@ -479,8 +529,8 @@ is the Layer 1 limit above.
   BuildKit garbage collection (`defaultKeepStorage` 20GB), the containerd
   image store and the crun runtime. It sets `"default-address-pools":
   [{"base": "172.18.0.0/15", "size": 24}]`: every project has a bridge and
-  every project with previews a second one, and Docker's default pools run
-  out at about 30 networks. That is 512 `/24`s inside `172.16.0.0/12`,
+  every running preview one of its own, and Docker's default pools run out
+  at about 30 networks. That is 512 `/24`s inside `172.16.0.0/12`,
   which `@private4` already covers, so the table needs no change.
 
 - **`hanrel-egress.conf`** also sets
@@ -535,9 +585,10 @@ to a private database): the next packet a container sends on one is
 refused, TCP with a reset. If that sync fails the API says the setting is saved but not applied,
 and it applies at the next successful sync.
 
-**Previews never get private egress.** A project's preview containers run
-on its own preview bridge, `hanrel-<name>_pv`, never on the production
-network `hanrel-<name>`. The sync only ever adds production networks to
+**Previews never get private egress.** The containers of
+each preview run on a bridge of their own, `hanrel-<name>_pv_<preview id>`,
+never on the production network `hanrel-<name>` or another preview's. It is
+removed with the preview's last container. The sync only ever adds production networks to
 `@optin`, and the `_` keeps a preview network name from equalling any
 project's production network (project names have no `_`), so preview
 containers always get the default deny for private ranges, whatever the
@@ -566,10 +617,15 @@ one per deploy.
   to clone project repos. Hosts must resolve to public IPs: private,
   loopback, link-local and metadata addresses (such as `169.254.169.254`)
   are blocked, and git is pinned to the checked address.
+- **GitHub sign in** (`github.com/login/oauth/access_token` and
+  `api.github.com/user`) when a user signs in with GitHub or links an
+  account. The user token is read once and dropped.
 - **The GitHub API** (`api.github.com`) once a GitHub App is set up: App
   JWT calls (installation tokens, installations), and installation token
   calls for branches, pull requests, check runs, PR comments and
-  collaborator permissions. See The GitHub App below.
+  collaborator permissions. The repo picker mints one token per listing that
+  covers a whole installation but can read metadata only; every other token
+  names a single repo. See The GitHub App below.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
   On-demand issuance is default deny: only hosts with a live deployment get
   one (or the API host), and never a preview host. Production and API hosts

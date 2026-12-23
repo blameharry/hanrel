@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -203,16 +204,22 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store
 // client disconnect never cancels a build or a swap, but Shutdown does. It
 // returns false, starting nothing, once Shutdown has begun.
 func (s *Server) background(dep store.Deploy) bool {
+	return s.spawn(func() {
+		if _, err := s.d.Execute(s.ctx, dep); err != nil { // errors from Execute are redacted
+			slog.Warn("deploy failed", "deploy", dep.ID, "err", err)
+		}
+	})
+}
+
+// spawn runs f (which must end when s.ctx does) so that Shutdown waits for
+// it, or returns false once Shutdown has begun.
+func (s *Server) spawn(f func()) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return false
 	}
-	s.wg.Go(func() {
-		if _, err := s.d.Execute(s.ctx, dep); err != nil { // errors from Execute are redacted
-			slog.Warn("deploy failed", "deploy", dep.ID, "err", err)
-		}
-	})
+	s.wg.Go(f)
 	return true
 }
 
@@ -279,16 +286,45 @@ func (s *Server) listDeploys(w http.ResponseWriter, r *http.Request, tok store.T
 		internal(w, "list deploys", err)
 		return
 	}
-	if ds == nil {
-		ds = []store.Deploy{}
+	svcs, err := s.st.ListServices(p.ID)
+	if err != nil {
+		internal(w, "list services", err)
+		return
 	}
-	writeJSON(w, http.StatusOK, ds)
+	byID := map[string]*store.Service{}
+	for i := range svcs {
+		byID[svcs[i].ID] = &svcs[i]
+	}
+	out := []deployView{}
+	for _, d := range ds {
+		if byID[d.ServiceID] == nil && d.PreviewID != "" { // one only its branch declares, or deleted
+			svc, err := s.st.DeployService(d)
+			if err == nil {
+				byID[d.ServiceID] = &svc
+			} else if !errors.Is(err, store.ErrNotFound) {
+				internal(w, "deploy service", err)
+				return
+			}
+		}
+		out = append(out, s.viewDeploy(p, byID[d.ServiceID], d))
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) getDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	if dep, _, ok := s.deploy(w, r, tok); ok {
-		writeJSON(w, http.StatusOK, dep)
+	dep, p, ok := s.deploy(w, r, tok)
+	if !ok {
+		return
 	}
+	view := s.viewDeploy(p, nil, dep)
+	svc, err := s.st.DeployService(dep)
+	if err == nil {
+		view = s.viewDeploy(p, &svc, dep)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		internal(w, "get service", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Token) {
@@ -312,6 +348,23 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Toke
 	s.start(w, r, tok, "deploys:rollback", p.Name+"/"+dep.ID+" from "+target.ID, dep)
 }
 
+// environmentOf reads ?environment=, production (the default) or preview;
+// previews read only preview, production reads only production.
+func environmentOf(w http.ResponseWriter, r *http.Request) (string, bool) {
+	switch e := r.URL.Query().Get("environment"); e {
+	case "":
+		return store.EnvProduction, true
+	case store.EnvProduction, store.EnvPreview:
+		return e, true
+	}
+	writeErr(w, http.StatusBadRequest, "environment: must be production or preview")
+	return "", false
+}
+
+func managedEnv(w http.ResponseWriter) {
+	writeErr(w, http.StatusConflict, "key: hanrel.yaml sets this value; change it there, or mark it sync: false")
+}
+
 func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, svc, ok := s.service(w, r, tok)
 	if !ok {
@@ -322,14 +375,8 @@ func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token)
 		writeErr(w, http.StatusBadRequest, "key: "+err.Error())
 		return
 	}
-	// ?environment= is production (the default) or preview; previews read
-	// only preview, production reads only production.
-	environment := r.URL.Query().Get("environment")
-	if environment == "" {
-		environment = store.EnvProduction
-	}
-	if environment != store.EnvProduction && environment != store.EnvPreview {
-		writeErr(w, http.StatusBadRequest, "environment: must be production or preview")
+	environment, ok := environmentOf(w, r)
+	if !ok {
 		return
 	}
 	var in struct {
@@ -352,7 +399,12 @@ func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token)
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetEnv(svc.ID, environment, key, sealed); err != nil {
+	err = s.st.SetEnv(svc.ID, environment, key, sealed)
+	if errors.Is(err, store.ErrManaged) {
+		managedEnv(w)
+		return
+	}
+	if err != nil {
 		internal(w, "set env", err)
 		return
 	}
@@ -387,13 +439,15 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 	}
 	follow := r.URL.Query().Get("follow") == "1"
 	var src func(io.Writer) error
+	ctx, stop := s.whileAuthorized(r, tok, "logs:read")
+	defer stop()
 	switch kind {
 	case "runtime":
 		if dep.ContainerID == "" {
 			writeErr(w, http.StatusNotFound, "deploy has no container")
 			return
 		}
-		src = func(out io.Writer) error { return s.logs.Logs(r.Context(), dep.ContainerID, follow, out) }
+		src = func(out io.Writer) error { return s.logs.Logs(ctx, dep.ContainerID, follow, out) }
 	case "build":
 		f, err := os.Open(deploy.BuildLogPath(s.d.DataDir, dep.ID))
 		if errors.Is(err, os.ErrNotExist) {
@@ -405,7 +459,12 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 			return
 		}
 		defer func() { _ = f.Close() }() // read only
-		src = func(out io.Writer) error { return s.tailBuild(r.Context(), f, dep.ID, follow, out) }
+		src = func(out io.Writer) error {
+			return tail(ctx, f, follow, out, func() (bool, error) {
+				x, err := s.st.GetDeploy(dep.ID)
+				return x.Status != "building", err
+			})
+		}
 	default:
 		writeErr(w, http.StatusBadRequest, "type: must be build or runtime")
 		return
@@ -415,19 +474,25 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 		internal(w, "secret values", err)
 		return
 	}
+	stream(ctx, w, src, vals, dep.ID)
+}
+
+// stream sends src's lines, redacted, as server-sent events. id names it in
+// hanrel's own log. An error once ctx has ended is the caller leaving.
+func stream(ctx context.Context, w http.ResponseWriter, src func(io.Writer) error, vals [][]byte, id string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	red := secrets.Redactor(sse{w: w, rc: http.NewResponseController(w)}, vals)
-	err = errors.Join(src(red), red.Close())
-	if err != nil && r.Context().Err() == nil {
-		slog.Warn("log stream", "deploy", dep.ID, "err", err)
+	err := errors.Join(src(red), red.Close())
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("log stream", "id", id, "err", err)
 		_, _ = io.WriteString(w, "event: error\ndata: log stream ended with an error\n\n") // client may be gone
 	}
 }
 
-// tailBuild copies the build log; with follow it keeps reading while the
-// deploy is still building.
-func (s *Server) tailBuild(ctx context.Context, f *os.File, deployID string, follow bool, out io.Writer) error {
+// tail copies a log file; with follow it keeps reading until ended reports
+// that nothing more will be written.
+func tail(ctx context.Context, f *os.File, follow bool, out io.Writer, ended func() (bool, error)) error {
 	for {
 		if _, err := io.Copy(out, f); err != nil {
 			return err
@@ -435,12 +500,12 @@ func (s *Server) tailBuild(ctx context.Context, f *os.File, deployID string, fol
 		if !follow {
 			return nil
 		}
-		d, err := s.st.GetDeploy(deployID)
+		done, err := ended()
 		if err != nil {
 			return err
 		}
-		if d.Status != "building" {
-			_, err := io.Copy(out, f) // the tail written just before the status changed
+		if done {
+			_, err := io.Copy(out, f) // the tail written just before the end was recorded
 			return err
 		}
 		select {
@@ -456,8 +521,16 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 		ProjectID string   `json:"projectId"`
 		Actions   []string `json:"actions"`
 		TTLDays   int      `json:"ttlDays"`
+		Name      string   `json:"name"`
+	}
+	if x, ok := sessionOf(r); ok && !freshSession(w, x) {
+		return
 	}
 	if !decode(w, r, &in, false) {
+		return
+	}
+	if in.Name = strings.TrimSpace(in.Name); in.Name != "" && !validName(in.Name) {
+		writeErr(w, http.StatusBadRequest, "name: at most 100 characters")
 		return
 	}
 	if len(in.Actions) == 0 {
@@ -501,10 +574,14 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 	if tok.ExpiresAt.Before(exp) {
 		exp = tok.ExpiresAt
 	}
-	plain, saved, err := s.st.CreateToken(store.Token{
-		TeamID: tok.TeamID, ProjectID: projectID, Actions: slices.Compact(slices.Sorted(slices.Values(in.Actions))),
+	plain, saved, err := s.st.CreateTokenAs(actor(r, tok, store.RoleMember), store.Token{
+		Name: in.Name, UserID: tok.UserID, TeamID: tok.TeamID, ProjectID: projectID, Actions: slices.Compact(slices.Sorted(slices.Values(in.Actions))),
 		ExpiresAt: exp,
 	})
+	if errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return
+	}
 	if err != nil {
 		internal(w, "create token", err)
 		return
@@ -520,7 +597,12 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 
 func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	id := r.PathValue("id")
-	err := s.st.RevokeToken(tok.TeamID, tok.ProjectID, id)
+	var err error
+	if tok.Role == store.RoleMember { // only their own; anyone else's is not found
+		err = s.st.RevokeUserToken(tok.TeamID, tok.ProjectID, tok.UserID, id)
+	} else {
+		err = s.st.RevokeToken(tok.TeamID, tok.ProjectID, id)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "token not found")
 		return
@@ -536,12 +618,20 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request, tok store.T
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) listAudit(w http.ResponseWriter, _ *http.Request, tok store.Token) {
+func (s *Server) listAudit(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	if tok.ProjectID != "" {
 		writeErr(w, http.StatusForbidden, "the audit log is team wide; a project scoped token cannot read it")
 		return
 	}
-	es, err := s.st.ListAudit(tok.TeamID, 100)
+	var before int64
+	if q := r.URL.Query().Get("before"); q != "" {
+		var err error
+		if before, err = strconv.ParseInt(q, 10, 64); err != nil || before < 1 {
+			writeErr(w, http.StatusBadRequest, "before: must be an entry id")
+			return
+		}
+	}
+	es, err := s.st.ListAuditBefore(tok.TeamID, before, 100)
 	if err != nil {
 		internal(w, "list audit", err)
 		return
