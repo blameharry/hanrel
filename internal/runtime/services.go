@@ -25,8 +25,11 @@ import (
 )
 
 // HelperImage is the image of hanrel's own one shot containers (health probes
-// of unpublished services, new disks), pinned like every image hanrel names. Only tests change it.
-var HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+// of unpublished services, new disks), pinned like every image hanrel names.
+const HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+
+// helperImage is what helper runs; only a test changes it.
+var helperImage = HelperImage
 
 // Volume is a named volume mounted read write at Path.
 type Volume struct{ Name, Path string }
@@ -152,12 +155,12 @@ func (r *Runtime) Volumes(ctx context.Context) ([]string, error) {
 // no-new-privileges, the default seccomp profile, a read-only rootfs, small
 // limits. The caller discards it.
 func (r *Runtime) helper(ctx context.Context, networkMode, user string, cmd []string, mounts []mount.Mount) (string, error) {
-	if err := r.ensureImage(ctx, HelperImage); err != nil {
+	if err := r.ensureImage(ctx, helperImage); err != nil {
 		return "", err
 	}
 	pids := int64(32)
 	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config: &container.Config{Image: HelperImage, User: user, Entrypoint: cmd, Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"}},
+		Config: &container.Config{Image: helperImage, User: user, Entrypoint: cmd, Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"}},
 		HostConfig: &container.HostConfig{
 			NetworkMode:    container.NetworkMode(networkMode),
 			CapDrop:        []string{"ALL"},

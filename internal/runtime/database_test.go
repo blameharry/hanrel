@@ -31,9 +31,8 @@ func TestStartDatabasePullsFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := HelperImage
-	HelperImage = "127.0.0.1:1/none@sha256:" + strings.Repeat("0", 64)
-	defer func() { HelperImage = old }()
+	helperImage = "127.0.0.1:1/none@sha256:" + strings.Repeat("0", 64)
+	defer func() { helperImage = HelperImage }()
 	s.Limits.PIDs = 100
 	if still := (*ErrStillRunning)(nil); !errors.As(r.StartDatabase(ctx, s), &still) {
 		t.Fatal("a helper image that cannot be pulled did not stop the change in time")

@@ -205,7 +205,7 @@ func (r *Runtime) prepareDatabase(ctx context.Context, s DatabaseSpec) (containe
 			return "", nil, fmt.Errorf("%w: %s", ErrVolumeMissing, s.Volume.Name)
 		}
 	}
-	if err := r.ensureImage(ctx, HelperImage); err != nil { // ensureVolume runs it, after the old server stopped
+	if err := r.ensureImage(ctx, helperImage); err != nil { // ensureVolume runs it, after the old server stopped
 		return "", nil, err
 	}
 	return mode, nc, r.ensureImage(ctx, s.Image)
