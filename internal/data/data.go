@@ -79,6 +79,7 @@ type Manager struct {
 	locks  map[string]chan struct{}
 	busy   map[string]bool               // see once
 	dumps  chan struct{}                 // see slots
+	drops  map[string]bool               // closed previews, and servers, whose drop is not done; see dropping
 	used   map[string]time.Time          // see touchServer
 	idle   map[string]bool               // preview servers known to be stopped, see StopIdleServers
 	sizes  map[string]int64              // of preview servers, as last measured

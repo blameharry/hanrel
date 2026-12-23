@@ -964,7 +964,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 		if p, err := d.Store.ProjectByID(x.ProjectID); err == nil && x.ContainerID == "" {
 			x.ContainerID = containerFor(p, x)
 		}
-		x.Status, x.Error = "failed", "interrupted by restart"
+		x.Status, x.Error = "failed", store.Interrupted
 		errs = append(errs, d.Store.UpdateDeploy(x))
 	}
 	runs, err := d.failInterruptedRuns()
@@ -1027,7 +1027,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 	errs = append(errs, part(ctx, false)...)
 	return func(ctx context.Context) error {
 		errs := append(part(ctx, true), d.stopSeeds(ctx, stuck))
-		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepDisks(ctx))...)
+		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepVolumes(ctx))...)
 	}, errors.Join(errs...)
 }
 
@@ -1072,6 +1072,15 @@ func (d *Deployer) dropMissingImages(ctx context.Context) error {
 		errs = append(errs, d.Store.UpdateDeploy(x))
 	}
 	return errors.Join(errs...)
+}
+
+// sweepVolumes removes the scratch volumes whose container is gone (see
+// runtime.Volumes). Disks stay, a closed preview's too: at a start only
+// hanrel.db says that it is closed, and one that was put back can be older than
+// its next push. The box owner sees them (serve's leftovers).
+func (d *Deployer) sweepVolumes(ctx context.Context) error {
+	_, err := d.Runner.Volumes(ctx)
+	return err
 }
 
 func (d *Deployer) restoreAll(ctx context.Context, live []store.Deploy) []error {
@@ -1131,7 +1140,7 @@ func (d *Deployer) restore(ctx context.Context, id string) error {
 	if s.pv.ID != "" && s.pv.State != "active" {
 		// A crash between a stop or teardown and its cleanup: finish it,
 		// never route the preview again.
-		return d.shutdown(ctx, s)
+		return d.shutdown(ctx, s, false)
 	}
 	if s.svc.Type == store.TypeCron {
 		return nil // the scheduler starts its runs

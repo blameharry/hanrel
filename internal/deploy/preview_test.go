@@ -539,7 +539,7 @@ func TestShutdownNeverStopsARevivedPreview(t *testing.T) {
 		t.Fatalf("slot = %+v %v", stale, err)
 	}
 	d2 := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})
-	if err := e.d.shutdown(context.Background(), stale); err != nil {
+	if err := e.d.shutdown(context.Background(), stale, true); err != nil {
 		t.Fatal(err)
 	}
 	pv, _ := e.d.Store.PreviewByID(d1.PreviewID)

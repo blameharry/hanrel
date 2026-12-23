@@ -147,10 +147,10 @@ func Run(ctx context.Context, o Options) error {
 	if warn != "" {
 		slog.Warn("INSECURE RUNTIME: " + warn)
 	}
-	if rt.Install, err = installID(key); err != nil {
+	if rt.Install, err = InstallID(key); err != nil {
 		return err
 	}
-	rt.Known = st.Owned
+	rt.Spent = st.Spent
 	// Before anything starts, is routed or gets on a network.
 	if err := evictOrphans(ctx, st, rt, orphanOptions{install: rt.Install, dataDir: o.DataDir, dedicated: goruntime.GOOS == "linux" && !o.AllowRootful, all: o.RemoveUnknown}); err != nil {
 		return err
