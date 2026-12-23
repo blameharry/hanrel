@@ -39,6 +39,7 @@ const (
 
 	poolSize    = 5   // connections each preview's API holds open (testdata/capacity)
 	sharedConns = 210 // of the preview Postgres (internal/data)
+	sharedMem   = 768 << 20
 )
 
 // usage is what something used over a window.
@@ -576,7 +577,8 @@ func capacityReport(n int, why string, before, total int64, cpus int, window tim
 	p("\n### Extrapolated to the reference box (%d CPUs, 32 GB)\n", refCPUs)
 	p("Straight lines from the numbers above, not a measurement. Its memory is taken as %d GiB, of which hanrel keeps a tenth free. Its CPUs are taken to be as fast as these.\n", refMemory>>30)
 	p("- %d awake previews and production: %.1f GiB of %.1f GiB, and %.1f of %d cores at this light traffic.", refTarget, float64(at.mem)/(1<<30), float64(refMemory)*.9/(1<<30), at.cpu, refCPUs)
-	p("- Awake previews of one project that fit by memory: **%d**. The Postgres they share has %d connections, which is %d previews at %d each. Target: %d.", m.fit(refMemory), sharedConns, sharedConns/poolSize, poolSize, refTarget)
+	p("- Awake previews of one project that fit by memory: **%d**. Target: %d, which leaves %.1f GiB for each.", m.fit(refMemory), refTarget, float64(int64(refMemory)*9/10-m.base.mem-m.shared.mem)/refTarget/(1<<30))
+	p("- The Postgres they share ends first: its %d connections are %d previews at %d each, and its %d MiB about %d at the growth above.", sharedConns, sharedConns/poolSize, poolSize, sharedMem>>20, (sharedMem-m.shared.mem)/max(1, grows.mem))
 	p("- Not covered: builds (up to 2 GiB each while they run), heavier traffic, bigger apps, and previews of many projects (each project adds the shared Postgres once).")
 	return b.String()
 }
