@@ -37,7 +37,7 @@ export function Runs({ project, service: s }: { project: Overview; service: Serv
   return (
     <Section title="Runs" side={<RunNow project={project} service={s} busy={busy} />}>
       <p className="muted" style={{ marginBottom: 14 }}>
-        {s.nextRun ? <>Next run <Ago at={s.nextRun} />: {when(s.nextRun)} your time.</> : 'It runs on its schedule once it is deployed.'}
+        {s.nextRun ? <>Next run <Ago at={s.nextRun} />: {when(s.nextRun)}.</> : 'It runs on its schedule once it is deployed.'}
         {busy && ' One is running now, and two never run at once.'}
       </p>
       {s.config.previews && (

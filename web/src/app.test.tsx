@@ -671,3 +671,20 @@ test('a cron service that runs now, or never deployed, cannot be started', async
   expect(await screen.findByText('Deploy it first.')).toBeTruthy()
   expect((screen.getByRole('button', { name: 'Run Now' }) as HTMLButtonElement).disabled).toBe(true)
 })
+
+test('a double click sends an action once, and it can be sent again after it failed', async () => {
+  let answer = (_: Response) => {}
+  routes['GET /overview'] = [{ ...project, services: [service, api] }]
+  const base = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => (init.method === 'POST' ? (sent.push(url), new Promise<Response>((r) => { answer = r })) : base(url, init)))
+  open('/projects/web')
+  await userEvent.click(await screen.findByRole('button', { name: 'Deploy main' }))
+  const go = screen.getByRole('button', { name: 'Deploy 2 Services' })
+  act(() => { go.click(); go.click() }) // no render in between
+  await waitFor(() => expect(sent.length).toBeGreaterThan(0))
+  expect(sent).toHaveLength(1)
+  answer(Response.json({ error: 'the disk is full' }, { status: 500 }))
+  await screen.findByText('The disk is full.')
+  await userEvent.click(go)
+  await waitFor(() => expect(sent).toHaveLength(2))
+})

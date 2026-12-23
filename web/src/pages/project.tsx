@@ -101,7 +101,7 @@ function OverviewTab({ project }: { project: Overview }) {
 /** What fires is the schedule of the live deploy, not one saved since. */
 function CronLine({ service: s }: { service: Service }) {
   const schedule = s.live?.config.schedule || s.config.schedule
-  return <p className="muted">{scheduleWords(schedule) ?? 'On its schedule, in UTC'} <code>{schedule}</code>{s.nextRun ? <>. Next run {when(s.nextRun)} your time</> : ', once it is deployed'}</p>
+  return <p className="muted">{scheduleWords(schedule) ?? 'On its schedule, in UTC'} <code>{schedule}</code>{s.nextRun ? <>. Next run {when(s.nextRun)}</> : ', once it is deployed'}</p>
 }
 
 function ServiceRow({ project, service: s, many, extra }: { project: Overview; service: Service; many?: boolean; extra?: ReactNode }) {
