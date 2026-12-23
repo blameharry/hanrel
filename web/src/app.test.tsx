@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import axe from 'axe-core'
 import { beforeEach, expect, test, vi } from 'vitest'
@@ -223,3 +223,164 @@ test('when a deploy goes live, the project overview refreshes with it', async ()
   await screen.findByText('Live: traffic goes here', {}, { timeout: 3000 })
   await waitFor(() => expect(overviews).toBe(before + 1), { timeout: 500 })
 })
+
+// ---- review of #20 ----
+
+const fork = { id: 'pv9', branch: 'fix-cart', url: 'https://web-git-pr-7.acme.dev', state: 'active', pr: 7, openPrs: [], fork: true, headSha: 'a'.repeat(40), lastPushAt: '2026-12-23T10:00:00Z' }
+
+test('approving a fork builds the commit that was shown, whatever is pushed meanwhile', async () => {
+  let head = 'a'.repeat(40)
+  const approved: unknown[] = []
+  routes['GET /projects/web/previews'] = [fork]
+  routes['GET /projects/web/previews/7'] = () => ({ pr: 7, sha: head, headRepo: 'sam/web', branch: 'fix-cart', user: 'sam', title: 'Fix cart', state: 'open' })
+  routes['POST /projects/web/previews/7/approve'] = (b: unknown) => {
+    approved.push((b as { sha: string }).sha)
+    return (b as { sha: string }).sha === head ? {} : Response.json({ error: "sha: not the pull request's current head commit; a newer push needs its own review and approval" }, { status: 409 })
+  }
+  open('/projects/web/previews')
+  await userEvent.click(await screen.findByRole('button', { name: 'Review and Approve' }))
+  await screen.findByRole('button', { name: 'Build aaaaaaa' })
+  expect(screen.getByRole('link', { name: /the changes up to this commit/ }).getAttribute('href')).toContain(`/pull/7/files/${'a'.repeat(40)}`)
+  head = 'b'.repeat(40)
+  await act(async () => { window.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('online')); await new Promise((r) => setTimeout(r, 50)) })
+  expect(screen.queryByText('bbbbbbb')).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: 'Build aaaaaaa' }))
+  await screen.findByText(/a newer push needs its own review/)
+  await userEvent.click(screen.getByRole('button', { name: 'Show the Newest Commit' }))
+  await userEvent.click(await screen.findByRole('button', { name: 'Build bbbbbbb' }))
+  await waitFor(() => expect(approved).toEqual(['a'.repeat(40), 'b'.repeat(40)]))
+})
+
+async function pasteEnv(text: string) {
+  open('/projects/web/variables')
+  await userEvent.click(await screen.findByRole('button', { name: 'Add Variable' }))
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: text } })
+}
+
+test('a pasted .env keeps a key that spans lines, and refuses one without quotes', async () => {
+  const put: unknown[] = []
+  routes['PUT /projects/web/services/web/env/KEY'] = (b: unknown) => { put.push(b); return new Response(null, { status: 204 }) }
+  const secret = [['-----BEGIN', 'KEY-----'].join(' '), 'bm90IGEga2V5=', ['-----END', 'KEY-----'].join(' ')].join('\n')
+  await pasteEnv(`KEY=${secret}`)
+  await screen.findByText(/Lines 1, 3 cannot be read as NAME=value, so nothing will be saved/)
+  expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', true)
+  expect(screen.queryByText(/found/)).toBeNull() // and no line of the key is shown as a name
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: `KEY="${secret}"` } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await screen.findByText('Saved 1 variable.')
+  expect(put).toEqual([{ value: secret }])
+})
+
+test('a paste that fails halfway says how far it got', async () => {
+  routes['PUT /projects/web/services/web/env/A'] = () => new Response(null, { status: 204 })
+  routes['PUT /projects/web/services/web/env/B'] = () => Response.json({ error: 'internal error' }, { status: 500 })
+  await pasteEnv('A=1\nB=2')
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await screen.findByText(/Saved 1 of 2, then B for Production failed/)
+  expect(screen.queryByText('Saved 2 variables.')).toBeNull()
+})
+
+test('only a click that starts and ends on the backdrop closes a dialog, and never one with a secret', async () => {
+  routes['POST /tokens'] = { token: 'one-time-token' }
+  open('/settings/tokens')
+  await userEvent.click(await screen.findByRole('button', { name: 'Create Token' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Create an API token' })
+  const name = within(dialog).getByRole('textbox', { name: 'Name' })
+  fireEvent.pointerDown(name) // a selection dragged out of the dialog
+  fireEvent.click(dialog)
+  expect(dialog).toHaveProperty('open', true)
+  fireEvent.pointerDown(dialog)
+  fireEvent.click(dialog)
+  await waitFor(() => expect(dialog).toHaveProperty('open', false))
+
+  await userEvent.click(screen.getByRole('button', { name: 'Create Token' }))
+  await userEvent.type(within(dialog).getByRole('textbox', { name: 'Name' }), 'CI 2')
+  await userEvent.click(within(dialog).getByRole('button', { name: 'Create Token' }))
+  await screen.findByText('one-time-token')
+  fireEvent.pointerDown(dialog)
+  fireEvent.click(dialog)
+  expect(fireEvent(dialog, new Event('cancel', { cancelable: true }))).toBe(false) // Escape
+  expect(screen.getByText('one-time-token')).toBeTruthy()
+  await userEvent.click(screen.getByRole('button', { name: 'Done' }))
+  await waitFor(() => expect(screen.queryByText('one-time-token')).toBeNull())
+})
+
+test('with hanrel down nothing claims to be live, and it recovers by itself', async () => {
+  const answer = globalThis.fetch
+  open('/')
+  await screen.findByText('Live')
+  vi.stubGlobal('fetch', async () => { throw new TypeError('Failed to fetch') })
+  await act(async () => { window.dispatchEvent(new Event('visibilitychange')); await new Promise((r) => setTimeout(r, 0)) })
+  await userEvent.click(screen.getByRole('link', { name: 'web' })) // any request finds out
+  await screen.findByText(/hanrel is not answering/)
+  expect(screen.queryByText('Live')).toBeNull()
+  expect(screen.getAllByText('Was live').length).toBeGreaterThan(0)
+  await accessible()
+  vi.stubGlobal('fetch', answer)
+  await waitFor(() => expect(screen.queryByText(/hanrel is not answering/)).toBeNull(), { timeout: 7000 })
+  expect(screen.getAllByText('Live').length).toBeGreaterThan(0)
+}, 12_000)
+
+test('a session that ends during a re-auth does not break the next one', async () => {
+  const gone = () => Response.json({ error: 'not signed in', code: 'session' }, { status: 401 })
+  let signedIn = true
+  let fresh = false
+  routes['GET /me'] = () => (signedIn ? me : gone())
+  routes['POST /auth/login'] = () => { signedIn = true; return me }
+  routes['POST /auth/reauth'] = () => { if (!signedIn) return gone(); fresh = true; return new Response(null, { status: 204 }) }
+  routes['POST /projects/web/services/web/env/API_KEY/reveal'] = () => (fresh ? { value: 's3cret' } : Response.json({ error: 'confirm it is you first', code: 'reauth' }, { status: 403 }))
+  open('/projects/web/variables')
+  const reveal = () => screen.findByRole('button', { name: 'Reveal API_KEY for Production' })
+  const confirm = async () => {
+    const dialog = await screen.findByRole('dialog', { name: 'Confirm it is you' })
+    await userEvent.type(within(dialog).getByLabelText('Password'), 'right password!')
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }))
+  }
+  await userEvent.click(await reveal())
+  signedIn = false
+  await confirm()
+  await screen.findByRole('heading', { name: 'Sign in to hanrel' })
+  expect(new URLSearchParams(location.search).get('next')).toBe('/projects/web/variables')
+  await userEvent.type(screen.getByLabelText('Email'), 'olive@acme.dev')
+  await userEvent.type(screen.getByLabelText('Password'), 'right password!')
+  await userEvent.click(screen.getByRole('button', { name: 'Sign In' }))
+  await userEvent.click(await reveal())
+  await confirm()
+  await screen.findByText('s3cret')
+})
+
+test('a dropped log stream reconnects and does not repeat itself', async () => {
+  const running = deploy('d8', { status: 'live' })
+  routes['GET /deploys/d8'] = running
+  const base = globalThis.fetch
+  let streams = 0
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (!url.includes('/logs')) return base(url, init)
+    streams++
+    const text = streams === 1 ? 'data: started\n\n' : 'data: started\n\ndata: second line\n\n'
+    if (streams === 2) throw new TypeError('network down') // the first retry fails too
+    return new Response(new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode(text)); if (streams === 1) setTimeout(() => c.error(new TypeError('dropped')), 100) },
+    }))
+  })
+  open('/projects/web/deploys/d8')
+  await screen.findByText('started')
+  await screen.findByText('Reconnecting…')
+  expect(screen.getByText('started')).toBeTruthy() // what was there stays readable
+  await screen.findByText('second line', {}, { timeout: 5000 })
+  expect(screen.getAllByText('started')).toHaveLength(1)
+  expect(screen.getByText('Streaming')).toBeTruthy()
+}, 10_000)
+
+test('a deploy page does not claim to be live either while hanrel is down', async () => {
+  routes['GET /deploys/d1'] = live
+  const answer = globalThis.fetch
+  open('/projects/web/deploys/d1')
+  await screen.findByText('Live: traffic goes here')
+  vi.stubGlobal('fetch', async () => { throw new TypeError('Failed to fetch') })
+  await userEvent.click(screen.getByRole('button', { name: 'Build' })) // a request that fails
+  await screen.findByText('Was live when hanrel last answered')
+  expect(document.querySelector('main')!.textContent).not.toMatch(/\bLive\b/)
+  vi.stubGlobal('fetch', answer)
+  await screen.findByText('Live: traffic goes here', {}, { timeout: 7000 })
+}, 12_000)

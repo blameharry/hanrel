@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from 'react'
 import { Link, useLocation } from 'wouter'
 import { ago, duration, running, spans, when } from './format.ts'
+import { useReachable } from './reach.ts'
 import type { Deploy, DeployStatus } from './types.ts'
 
 /** The h with eyes. look moves the pupils: it watches builds and looks away from errors. */
@@ -38,17 +39,29 @@ export function Problem({ children }: { children?: ReactNode }) {
   return <div role="alert">{children && <p className="problem">{children}</p>}</div>
 }
 
-/** A modal on the native dialog element: focus trap, Escape and backdrop come with it. */
+/**
+ * A modal on the native dialog element, with its focus trap and Escape. A
+ * click on the backdrop closes it, if it also started there: a text selection
+ * that ends outside does not. While it shows a one-time secret (Once), only
+ * its own button closes it.
+ */
 export function Dialog({ title, open, onClose, children }: { title: string; open: boolean; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null)
   const id = useId()
+  const pressed = useRef(false)
+  const holdsSecret = () => !!ref.current?.querySelector('.once')
   useEffect(() => {
     const d = ref.current
     if (open && d && !d.open) d.showModal()
     if (!open && d?.open) d.close()
   }, [open])
   return (
-    <dialog ref={ref} aria-labelledby={id} onClose={onClose} onClick={(e) => { if (e.target === ref.current) ref.current?.close() }}>
+    <dialog
+      ref={ref} aria-labelledby={id} onClose={onClose}
+      onCancel={(e) => { if (holdsSecret()) e.preventDefault() }}
+      onPointerDown={(e) => { pressed.current = e.target === ref.current }}
+      onClick={(e) => { if (pressed.current && e.target === ref.current && !holdsSecret()) ref.current?.close() }}
+    >
       {open && <div className="dialog"><h2 id={id}>{title}</h2>{children}</div>}
     </dialog>
   )
@@ -77,8 +90,13 @@ export function Menu({ label, name, children }: { label: ReactNode; name: string
 }
 
 const words: Record<DeployStatus, string> = { building: 'Building', starting: 'Starting', live: 'Live', failed: 'Failed', superseded: 'Replaced' }
-/** Shape and word as well as color, so status never depends on color alone. */
+/**
+ * Shape and word as well as color, so status never depends on color alone.
+ * Without a connection it says what the status was, not what it is.
+ */
 export function Status({ status }: { status: DeployStatus }) {
+  const { down } = useReachable()
+  if (down && status !== 'failed' && status !== 'superseded') return <span className="status stale"><i aria-hidden="true" />Was {words[status].toLowerCase()}</span>
   return <span className={`status ${status}`}><i aria-hidden="true" />{words[status]}</span>
 }
 
@@ -114,7 +132,8 @@ export function marks(max: number) {
  * in seconds. Rows that share max can be compared at a glance.
  */
 export function Tape({ deploy, max }: { deploy: Deploy; max: number }) {
-  const t = useNow(running(deploy))
+  const { down } = useReachable()
+  const t = useNow(running(deploy) && !down)
   const s = spans(deploy, t || undefined)
   if (!s) return <span className="tape none" />
   const pct = (ms: number) => `${Math.min((ms / max) * 100, 100)}%`

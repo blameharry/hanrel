@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'wouter'
-import { call, currentTeam, enc, get } from '../api.ts'
+import { ApiError, call, currentTeam, enc, get } from '../api.ts'
 import { shortSha } from '../format.ts'
 import { problem, useAction, useDeploys, usePreviews } from '../queries.ts'
 import type { ForkPull, Overview, Preview } from '../types.ts'
@@ -48,19 +48,35 @@ export function PreviewsTab({ project }: { project: Overview }) {
 
 const prs = (v: Preview) => (v.fork ? [v.pr] : v.openPrs)
 
-/** Shows the exact commit as GitHub has it now, and approves only that one. */
+/**
+ * Shows one commit as GitHub had it when the dialog opened, and approves only
+ * that one. It never changes under the reader: a newer push is fetched when
+ * they ask for it, after hanrel refused the old commit.
+ */
 function Approve({ project, pr, close }: { project: Overview; pr: number; close: () => void }) {
   const url = `/projects/${enc(project.name)}/previews/${pr}`
-  const q = useQuery({ queryKey: [currentTeam(), 'fork', project.name, pr], queryFn: get<ForkPull>(url), staleTime: 0, gcTime: 0 })
+  const q = useQuery({
+    queryKey: [currentTeam(), 'fork', project.name, pr], queryFn: get<ForkPull>(url),
+    staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false,
+  })
+  // What the reader sees, whatever else refetches the query.
+  const [shown, show] = useState<ForkPull | null>(null)
+  if (!shown && q.data) show(q.data)
   const approve = useAction((sha: string) => call('POST', `${url}/approve`, { sha }), { inline: true, refresh: ['previews', 'deploys'], done: `Building #${pr}.`, onDone: close })
+  const moved = approve.error instanceof ApiError && /newer push/.test(approve.error.message)
   return (
-    <Loaded q={q} rows={2}>{(p) => (
+    <Loaded q={{ ...q, data: shown ?? undefined }} rows={2}>{(p) => (
       <div className="stack">
         <Problem>{problem(approve.error)}</Problem>
         <p><strong>{p.title}</strong>, by {p.user} from <span translate="no">{p.headRepo}</span>.</p>
-        <p>This runs someone else’s code on your box. Read <External href={`https://github.com/${project.githubRepo}/pull/${pr}/files`}>the changes</External> first. {project.forkPreviewEnv ? <strong>It will get this project’s preview variables.</strong> : 'It gets none of your variables.'}</p>
+        <p>This runs someone else’s code on your box. Read <External href={`https://github.com/${project.githubRepo}/pull/${pr}/files/${p.sha}`}>the changes up to this commit</External> first. {project.forkPreviewEnv ? <strong>It will get this project’s preview variables.</strong> : 'It gets none of your variables.'}</p>
         <p>You approve commit <code>{shortSha(p.sha)}</code> only. A new push needs a new approval.</p>
-        <div className="actions"><Button onClick={close}>Cancel</Button><Button kind="main" busy={approve.isPending} onClick={() => approve.mutate(p.sha)}>Build {shortSha(p.sha)}</Button></div>
+        <div className="actions">
+          <Button onClick={close}>Cancel</Button>
+          {moved
+            ? <Button kind="main" busy={q.isFetching} onClick={() => void q.refetch().then((r) => { if (r.data) show(r.data); approve.reset() })}>Show the Newest Commit</Button>
+            : <Button kind="main" busy={approve.isPending} onClick={() => approve.mutate(p.sha)}>Build {shortSha(p.sha)}</Button>}
+        </div>
       </div>
     )}</Loaded>
   )

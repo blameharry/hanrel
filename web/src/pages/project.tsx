@@ -72,7 +72,7 @@ function ServiceRow({ project, service: s, many }: { project: Overview; service:
           {s.managedBy && <span className="pill">From hanrel.yaml</span>}
         </div>
         {!host ? <p className="muted">No public address</p> : d ? <p className="address"><External href={s.url}>{host}</External></p> : <p className="address muted">{host}</p>}
-        {d && <p className="muted">{d.ref}{d.commit && <> at {commit ? <External href={commit}><code>{shortSha(d.commit)}</code></External> : <code>{shortSha(d.commit)}</code>}</>}, live since <Ago at={d.finishedAt ?? d.createdAt} /></p>}
+        {d && <p className="muted">{d.ref}{d.commit && <> at {commit ? <External href={commit}><code>{shortSha(d.commit)}</code></External> : <code>{shortSha(d.commit)}</code>}</>}, went live <Ago at={d.finishedAt ?? d.createdAt} /></p>}
         {s.latest && s.latest.id !== d?.id && s.latest.status === 'failed' && <p className="note bad">The newest deploy failed. {d ? 'This one keeps serving.' : ''}</p>}
       </div>
       <div className="end">

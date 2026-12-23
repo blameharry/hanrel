@@ -27,9 +27,33 @@ test('marks never crowd the ruler', () => {
   expect(marks(20_000)).toEqual([5, 10, 15, 20])
 })
 
-test('parseEnv', () => {
-  expect(parseEnv('# c\nA=1\nexport B="two words"\n\nC=x=y\nbad line\nD=')).toEqual([{ key: 'A', value: '1' }, { key: 'B', value: 'two words' }, { key: 'C', value: 'x=y' }, { key: 'D', value: '' }])
-  expect(parseEnv('DATABASE_URL')).toEqual([])
+const parsed = (text: string) => { const { pairs, bad } = parseEnv(text); return bad.length ? { bad } : Object.fromEntries(pairs.map((p) => [p.key, p.value])) }
+
+test('parseEnv reads .env files', () => {
+  expect(parsed('# c\nA=1\nexport B="two words"\n\nC=x=y\nD=\nE = spaced \r\nF=\'#no $EXPANSION\\n\'')).toEqual({ A: '1', B: 'two words', C: 'x=y', D: '', E: 'spaced', F: '#no $EXPANSION\\n' })
+  expect(parsed('A=1 # note\nB=#fff\nC=a#b\nD="x" # note\nE= # empty')).toEqual({ A: '1', B: '#fff', C: 'a#b', D: 'x', E: '' })
+  expect(parsed('A="say \\"hi\\"\\n\\tbye \\\\ \\d"')).toEqual({ A: 'say "hi"\n\tbye \\ \\d' })
+  expect(parsed('A=1\nA=2')).toEqual({ A: '2' })
+  expect(parsed('')).toEqual({})
+})
+
+// Put together here so that no commit holds anything that looks like a key.
+const pemLine = (word: string) => ['-----', word, ' PRIVATE', ' KEY', '-----'].join('')
+const pem = [pemLine('BEGIN'), 'bm90IGEga2V5LCBqdXN0IGE=', 'bG9uZyB2YWx1ZSBmb3I==', 'abcd=', pemLine('END')].join('\n')
+
+test('parseEnv keeps values that span lines whole', () => {
+  for (const q of ['"', "'", '`']) expect(parsed(`BEFORE=1\nKEY=${q}${pem}${q}\nAFTER=2`)).toEqual({ BEFORE: '1', KEY: pem, AFTER: '2' })
+  expect(parsed(`KEY="${pem.replaceAll('\n', '\r\n')}"\r\nAFTER=2`)).toEqual({ KEY: pem, AFTER: '2' })
+})
+
+test('parseEnv refuses what it cannot read, by line number', () => {
+  expect(parsed(`A=1\nKEY=${pem}\nB=2`)).toMatchObject({ bad: expect.arrayContaining([2, 6]) }) // no quotes
+  expect(parsed(pem)).toMatchObject({ bad: expect.arrayContaining([1, 5]) }) // no name
+  expect(parsed('A="never closed\nB=2')).toEqual({ bad: [1] })
+  expect(parsed('A="x"y\nB=2')).toEqual({ bad: [1] })
+  expect(parsed('A=1\n\nnot a variable\n1BAD=x')).toEqual({ bad: [3, 4] })
+  expect(parsed('Zm9vYmFyCg==')).toEqual({ bad: [1] }) // base64 padding is no assignment
+  expect(parsed('A="x\ny"\noops')).toEqual({ bad: [3] }) // lines still count after a long value
 })
 
 test('projectName makes a name hanrel accepts', () => {
