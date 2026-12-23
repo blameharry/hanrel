@@ -738,7 +738,7 @@ func TestRestoreProductionFirst(t *testing.T) {
 	if served(t, e.d.Router, host("ba")) != containerName(pushed) || e.d.Router.Has(host("bb")) || served(t, e.d.Router, host("bc")) != containerName(stale[2]) {
 		t.Fatalf("ba serves %q, bb routed %v, bc serves %q", served(t, e.d.Router, host("ba")), e.d.Router.Has(host("bb")), served(t, e.d.Router, host("bc")))
 	}
-	if n := len(e.r.Running()); n != restoreParallel+1 { // production, and the previews but the one torn down
-		t.Fatalf("%d containers run, want %d", n, restoreParallel+1)
+	if n := len(e.r.Running()); n != 3 { // production, the push, and bc, which was just requested; the rest sleep
+		t.Fatalf("%d containers run, want 3", n)
 	}
 }
