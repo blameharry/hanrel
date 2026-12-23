@@ -33,6 +33,8 @@ export interface ServiceConfig {
   port: number; healthPath: string; command: string[]; cpuMillis: number; memoryMB: number; pids: number
   rootDir: string; dockerfile: string; drainSeconds: number; diskPath: string
   schedule: string; timeoutSeconds: number; publishPath: string; previews: boolean
+  /** Run once in a new preview that has a database, before the service starts there. */
+  previewSeed: string[]
   /** '' sleeps in previews only, 'on' in production too, 'off' never. */
   sleep: '' | 'on' | 'off'
 }
@@ -89,3 +91,16 @@ export interface Database {
 export type LinkProperty = 'url' | 'host' | 'port' | 'user' | 'password' | 'database'
 /** An env var of a service that holds one property of a database. managed: hanrel.yaml set it. */
 export interface DatabaseLink { key: string; property: LinkProperty; database: Database; managed: boolean }
+/** error is also set on a done one whose copy to the bucket failed. remote is the address of that copy, or ''. */
+export interface Backup {
+  id: string; projectId: string; databaseId: string; databaseName: string; engine: Engine; version: string
+  kind: 'scheduled' | 'manual' | 'final' | 'restore'; status: 'running' | 'done' | 'failed'; error: string
+  size: number; sha256: string; local: boolean; remote: string; startedAt: string; finishedAt: string | null
+}
+export interface Restore {
+  id: string; projectId: string; databaseId: string; backupId: string; status: 'pending' | 'running' | 'switched' | 'done' | 'failed'
+  error: string; fresh: boolean; createdAt: string; finishedAt: string | null
+}
+export interface BackupTarget { endpoint: string; region: string; bucket: string; prefix: string; accessKey: string }
+export interface AsideVolume { name: string; reason: 'replaced' | 'unfinished' | 'data'; sizeBytes: number | null; createdAt: string }
+export interface PreviewServer { version: string; sizeBytes: number | null; limitBytes: number; error: string }

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { ago, commitUrl, duration, joinArgv, parseArgv, parseEnv, plain, projectName, scheduleWords, seconds, spans, when } from './format.ts'
+import { ago, bytes, commitUrl, duration, joinArgv, parseArgv, parseEnv, plain, projectName, scheduleWords, seconds, spans, when } from './format.ts'
 import { nextPage } from './pages/auth.tsx'
 import type { Deploy, Project } from './types.ts'
 import { marks } from './ui.tsx'
@@ -101,4 +101,8 @@ test('seconds', () => {
 
 test('when names the time zone', () => {
   expect(when('2026-12-23T06:00:00Z')).toMatch(/(UTC|GMT|[A-Z]{3,4})([+-][\d:]+)?$/)
+})
+
+test('bytes', () => {
+  expect([0, 999, 2048, 1_500_000, 5 * 1024 ** 3, 12 * 1024 ** 3].map(bytes)).toEqual(['0 B', '999 B', '2.0 KB', '1.4 MB', '5.0 GB', '12 GB'])
 })

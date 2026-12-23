@@ -26,6 +26,13 @@ export function duration(ms: number) {
 const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`
 /** A setting in seconds, as people say it: 3600 is "1 hour". */
 export const seconds = (s: number) => (s % 3600 === 0 ? plural(s / 3600, 'hour') : s % 60 === 0 ? plural(s / 60, 'minute') : plural(s, 'second'))
+/** A size of a file or a disk. */
+export function bytes(n: number) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  while (n >= 1000 && i < units.length - 1) { n /= 1024; i++ }
+  return `${i && n < 10 ? n.toFixed(1) : Math.round(n)} ${units[i]}`
+}
 export const megabytes = (mb: number) => (mb % 1024 === 0 ? `${mb / 1024} GB` : `${mb} MB`)
 
 const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']

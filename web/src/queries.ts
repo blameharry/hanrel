@@ -2,7 +2,7 @@ import { QueryClient, useMutation, useQueries, useQuery, useQueryClient, type Qu
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AuditEntry, Box, Database, DatabaseLink, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, Repo, Run, Service, Token } from './types.ts'
+import type { AsideVolume, AuditEntry, Backup, BackupTarget, Box, Database, DatabaseLink, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, PreviewServer, Repo, Restore, Run, Service, Token } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -68,6 +68,21 @@ export function usePutDatabase(project: string) {
   const qc = useQueryClient()
   return (d: Database) => qc.setQueryData<Database[]>(key('databases', project), (all) => all && [...all.filter((x) => x.id !== d.id), d].sort((a, b) => a.name.localeCompare(b.name)))
 }
+/** The backups of a project, those of deleted databases included; newest first. */
+export const useBackups = (name: string) => useQuery({
+  queryKey: key('backups', name), queryFn: get<Backup[]>(`/projects/${enc(name)}/backups`), refetchInterval: (q) => (q.state.data?.some((b) => b.status === 'running') ? 1_500 : 30_000),
+})
+export const unfinished = (r: Restore) => ['pending', 'running', 'switched'].includes(r.status)
+export const useRestores = (name: string, db: string) => useQuery({
+  queryKey: key('restores', name, db), queryFn: get<Restore[]>(`/projects/${enc(name)}/databases/${enc(db)}/restores`), refetchInterval: (q) => (q.state.data?.some(unfinished) ? 1_500 : false),
+})
+export const useVolumes = (name: string, db: string) => useQuery({ queryKey: key('volumes', name, db), queryFn: get<AsideVolume[]>(`/projects/${enc(name)}/databases/${enc(db)}/volumes`) })
+export const usePreviewServers = (name: string) => useQuery({ queryKey: key('preview-servers', name), queryFn: get<PreviewServer[]>(`/projects/${enc(name)}/preview-servers`), refetchInterval: 30_000 })
+/** null when the project has no bucket. */
+export const useBackupTarget = (name: string) => useQuery({
+  queryKey: key('backup-target', name),
+  queryFn: (c) => get<BackupTarget>(`/projects/${enc(name)}/backup-target`)(c).catch((e: Error) => { if (e instanceof ApiError && e.status === 404) return null; throw e }),
+})
 const links = (project: string, service: string) => ({ queryKey: key('links', project, service), queryFn: get<DatabaseLink[]>(`/projects/${enc(project)}/services/${enc(service)}/links`) })
 export const useLinks = (project: string, service: string) => useQuery(links(project, service))
 /** Every link of a project, with the service it belongs to. undefined until all are loaded. */
