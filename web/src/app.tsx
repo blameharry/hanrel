@@ -6,6 +6,7 @@ import { ago } from './format.ts'
 import { passkeysWork, withPasskey } from './passkey.ts'
 import { AccountPage } from './pages/account.tsx'
 import { GitHubReturn, InvitePage, LoginPage, ResetPage, SetupPage } from './pages/auth.tsx'
+import { ProjectDatabase } from './pages/databases.tsx'
 import { DeployPage } from './pages/deploy.tsx'
 import { NewPage } from './pages/new.tsx'
 import { ProjectPage, ProjectService } from './pages/project.tsx'
@@ -95,6 +96,7 @@ function Frame({ me }: { me: Me }) {
           <Route path="/new" component={NewPage} />
           <Route path="/projects/:name/deploys/:id">{(p) => <DeployPage name={p.name} id={p.id} />}</Route>
           <Route path="/projects/:name/runs/:id">{(p) => <RunPage name={p.name} id={p.id} />}</Route>
+          <Route path="/projects/:name/databases/:db">{(p) => <ProjectDatabase name={p.name} db={p.db} />}</Route>
           <Route path="/projects/:name/services/:service">{(p) => <ProjectService name={p.name} service={p.service} />}</Route>
           <Route path="/projects/:name/:tab?">{(p) => <ProjectPage name={p.name} tab={p.tab ?? ''} />}</Route>
           <Route path="/settings/:tab?">{(p) => <SettingsPage tab={p.tab ?? ''} team={team} me={me} />}</Route>
@@ -264,7 +266,7 @@ function PaletteList({ close, owner }: { close: () => void; owner: boolean }) {
   const [at, setAt] = useState(0)
   const projects = useOverview().data ?? []
   const all: [string, string, string][] = [
-    ...projects.flatMap((p): [string, string, string][] => [[p.name, 'Project', `/projects/${p.name}`], [`${p.name} variables`, 'Project', `/projects/${p.name}/variables`], [`${p.name} previews`, 'Project', `/projects/${p.name}/previews`], ...(p.services.length > 1 ? p.services.map((s): [string, string, string] => [`${p.name} ${s.name}`, 'Service', `/projects/${p.name}/services/${s.name}`]) : [])]),
+    ...projects.flatMap((p): [string, string, string][] => [[p.name, 'Project', `/projects/${p.name}`], [`${p.name} variables`, 'Project', `/projects/${p.name}/variables`], [`${p.name} previews`, 'Project', `/projects/${p.name}/previews`], [`${p.name} databases`, 'Project', `/projects/${p.name}/databases`], [`${p.name} domains`, 'Project', `/projects/${p.name}/domains`], ...(p.services.length > 1 ? p.services.map((s): [string, string, string] => [`${p.name} ${s.name}`, 'Service', `/projects/${p.name}/services/${s.name}`]) : [])]),
     ['Projects', 'Page', '/'], ['New project', 'Page', '/new'], ['Members', 'Settings', '/settings'], ['API tokens', 'Settings', '/settings/tokens'],
     ...(owner ? [['Audit log', 'Settings', '/settings/audit'] as [string, string, string]] : []),
     ['GitHub', 'Settings', '/settings/github'], ['Account and security', 'Account', '/account'],
