@@ -19,6 +19,7 @@ const (
 	keepRuns          = 100 // per service, with their logs
 	defaultRunTimeout = time.Hour
 	maxRunLog         = 10 << 20 // bytes of one run's output that are kept
+	maxJobs           = 5        // cron runs at a time on the box; the rest wait their turn
 )
 
 // Refusals of PrepareRun.
@@ -27,6 +28,25 @@ var (
 	ErrNotDeployed    = errors.New("the service has no live deploy to run")
 	ErrAlreadyRunning = errors.New("the previous run is still going")
 )
+
+var errCancelled = errors.New("cancelled: the service or its preview was removed, or hanrel is shutting down")
+
+// takeJobSlot waits for one of the maxJobs places, so everything due on the
+// hour does not start at once; false if ctx ends first. Free it by receiving
+// from d.jobSlots.
+func (d *Deployer) takeJobSlot(ctx context.Context) bool {
+	d.mu.Lock()
+	if d.jobSlots == nil {
+		d.jobSlots = make(chan struct{}, maxJobs)
+	}
+	d.mu.Unlock()
+	select {
+	case d.jobSlots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
 
 // job is a cron run in progress, keyed by its slot (slot.lockKey): a service
 // never has two in production, or in one preview.
@@ -124,6 +144,7 @@ func (d *Deployer) finishRun(run store.Run) store.Run {
 // ExecuteRun runs a prepared run to its end in a fresh container of the
 // deploy it names, with its output redacted into the run's log. A non zero
 // exit, a timeout, ctx ending and the service's deletion all record it failed.
+// It first waits for one of the box's maxJobs places; its timeout starts after.
 func (d *Deployer) ExecuteRun(ctx context.Context, run store.Run) store.Run {
 	defer d.endRun(runKey(run.ServiceID, run.PreviewID))
 	d.mu.Lock()
@@ -133,7 +154,11 @@ func (d *Deployer) ExecuteRun(ctx context.Context, run store.Run) store.Run {
 	defer cancel()
 	defer context.AfterFunc(j.ctx, cancel)()
 
-	exit, ran, err := d.runJob(ctx, run)
+	exit, ran, err := 0, false, errCancelled
+	if d.takeJobSlot(ctx) {
+		exit, ran, err = d.runJob(ctx, run)
+		<-d.jobSlots
+	}
 	run.Status = store.RunSucceeded
 	if ran {
 		run.ExitCode = &exit
@@ -183,7 +208,7 @@ func (d *Deployer) runJob(ctx context.Context, run store.Run) (exit int, ran boo
 	cerr := errors.Join(w.Close(), f.Close())
 	switch {
 	case ctx.Err() != nil:
-		return 0, false, errors.New("cancelled: the service or its preview was removed, or hanrel is shutting down")
+		return 0, false, errCancelled
 	case jctx.Err() != nil:
 		return 0, false, fmt.Errorf("timed out after %v", timeout)
 	case err != nil:

@@ -157,8 +157,8 @@ func detect(dir, dockerfile string) (Detected, error) {
 }
 
 // detectStatic plans a static site: the package.json build script if there is
-// one, else the files as they are. publish (checked by validate.RepoPath) is
-// the directory to serve; without a build it must already exist.
+// one, else the files of publish (checked by validate.RepoPath), else the root,
+// but only if Detect takes the repo for a plain static site.
 func detectStatic(dir, publish string) (Detected, error) {
 	d, err := Detect(dir) // refuses symlinked docker files, parses package.json
 	if err != nil {
@@ -191,8 +191,14 @@ func detectStatic(dir, publish string) (Detected, error) {
 		if _, err := inRepo(dir, publish, true); err != nil {
 			return Detected{}, err
 		}
+		return Detected{Kind: KindStatic, Publish: publish}, nil
 	}
-	return Detected{Kind: KindStatic, Publish: publish}, nil
+	if d.Kind != KindStatic {
+		// The root of anything else is source code: a site whose build script
+		// was renamed must not start publishing it.
+		return Detected{}, fmt.Errorf("%w: static site: package.json has no build script and the root is not a plain site (an index.html, no package.json, Dockerfile or other language's files); add a build script, or set publishPath to the directory to serve", validate.ErrInvalid)
+	}
+	return d, nil
 }
 
 // inRepo joins rel (checked by validate.RepoPath) to the checkout at dir and

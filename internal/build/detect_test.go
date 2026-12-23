@@ -153,12 +153,14 @@ func TestDetectStatic(t *testing.T) {
 		want    Detected
 		err     bool
 	}{
-		"plain files":              {map[string]string{"a.html": ""}, "", Detected{Kind: KindStatic}, false},
-		"a Dockerfile is not used": {map[string]string{"Dockerfile": "FROM x\n", "index.html": ""}, "", Detected{Kind: KindStatic}, false},
-		"any build script":         {map[string]string{"package.json": `{"devDependencies":{"astro":"5"},"scripts":{"build":"astro build"}}`, "pnpm-lock.yaml": ""}, "site", Detected{Kind: KindStatic, PM: PMPnpm, Lockfile: true, Build: true, HasBuildScript: true, Publish: "site"}, false},
-		"no build script":          {map[string]string{"package.json": `{}`}, "", Detected{Kind: KindStatic}, false},
-		"missing publish path":     {map[string]string{"index.html": ""}, "public", Detected{}, true},
-		"publish path is a file":   {map[string]string{"index.html": ""}, "index.html", Detected{}, true},
+		"plain site":              {map[string]string{"index.html": ""}, "", Detected{Kind: KindStatic}, false},
+		"source without a script": {map[string]string{"index.html": "", "package.json": `{"scripts":{"biuld":"x"}}`}, "", Detected{}, true},
+		"another language":        {map[string]string{"main.go": "", "go.mod": "module x\n", "index.html": ""}, "", Detected{}, true},
+		"no index":                {map[string]string{"notes.txt": ""}, "", Detected{}, true},
+		"root with a Dockerfile":  {map[string]string{"Dockerfile": "FROM x\n", "index.html": ""}, "", Detected{}, true},
+		"any build script":        {map[string]string{"package.json": `{"devDependencies":{"astro":"5"},"scripts":{"build":"astro build"}}`, "pnpm-lock.yaml": ""}, "site", Detected{Kind: KindStatic, PM: PMPnpm, Lockfile: true, Build: true, HasBuildScript: true, Publish: "site"}, false},
+		"missing publish path":    {map[string]string{"index.html": ""}, "public", Detected{}, true},
+		"publish path is a file":  {map[string]string{"index.html": ""}, "index.html", Detected{}, true},
 	} {
 		if got, err := detectStatic(writeFiles(t, tc.files), tc.publish); (err != nil) != tc.err || got != tc.want {
 			t.Errorf("%s: %+v %v", name, got, err)

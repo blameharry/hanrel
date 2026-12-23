@@ -75,7 +75,7 @@ func (s *Store) ApplyBlueprint(projectID string, decl []Declared) ([]Service, er
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
-	rows, err := listServices(tx, projectID)
+	rows, err := queryServices(tx, whereProject, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +166,7 @@ func (s *Store) PreviewServices(projectID string, decl []Declared) ([]Service, e
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
-	rows, err := listServices(tx, projectID)
+	rows, err := queryServices(tx, whereProject, projectID)
 	if err != nil {
 		return nil, err
 	}

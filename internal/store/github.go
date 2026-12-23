@@ -224,7 +224,8 @@ func (s *Store) PruneDeliveries(before time.Time) error {
 // RefreshRepoInstallation checks a repo event's installation against the
 // project linked to repoID and, when it may act, applies the installation id
 // and owner/name to the link (a repo can move between installations or be
-// renamed). ok is true only when a project is linked to repoID, installation
+// renamed). A github.com clone URL that no longer names the repo follows, since
+// clones refuse GitHub's redirect from the old name. ok is true only when a project is linked to repoID, installation
 // is bound to that project's team, and installation is not suspended. Any
 // other installation leaves the link alone, so its tokens never reach
 // another team's project.
@@ -241,9 +242,12 @@ func (s *Store) RefreshRepoInstallation(repoID, installation int64, repo string)
 	if err != nil {
 		return false, err
 	}
-	if _, err := s.db.Exec(`UPDATE projects SET installation_id = ?, github_repo = ?
-		WHERE github_repo_id = ? AND team_id = (SELECT team_id FROM github_installations WHERE id = ?)`,
-		installation, repo, repoID, installation); err != nil {
+	// GitHub names are case insensitive.
+	if _, err := s.db.Exec(`UPDATE projects SET installation_id = ?1, github_repo = ?2,
+		repo_url = CASE WHEN lower(repo_url) LIKE 'https://github.com/%' AND lower(repo_url) NOT IN (lower('https://github.com/' || ?2), lower('https://github.com/' || ?2 || '.git'))
+			THEN 'https://github.com/' || ?2 ELSE repo_url END
+		WHERE github_repo_id = ?3 AND team_id = (SELECT team_id FROM github_installations WHERE id = ?1)`,
+		installation, repo, repoID); err != nil {
 		return false, err
 	}
 	return !suspended, nil

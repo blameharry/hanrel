@@ -13,7 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/blameharry/hanrel/internal/ghsync"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/store"
@@ -283,6 +285,9 @@ func TestInstallationAssign(t *testing.T) {
 	f := setup(t)
 	gh := githubtest.New(t)
 	f.s.GitHub = gh.Client()
+	f.s.Assign = func(_ context.Context, id int64, team, account string) (string, int64, error) {
+		return f.st.AssignInstallation(id, team, account)
+	}
 	gh.AddRepo("a", "b", 42, 7) // bound to team A below
 	gh.AddRepo("u", "v", 50, 8) // installed, never bound
 	if w := f.req(t, "POST", "/api/github/app", f.tokA, `{"code":"c"}`); w.Code != 201 {
@@ -640,5 +645,37 @@ func TestWebhookInstallationState(t *testing.T) {
 		if ev.RepoScoped() && ev.InstallationID != 42 && ev.InstallationID != 43 {
 			t.Fatalf("queued a foreign installation: %+v", ev)
 		}
+	}
+}
+
+// Large webhook bodies need one of a fixed number of slots; small ones, like
+// almost every real delivery, get through while all of those are held.
+func TestWebhookLargeBodySlots(t *testing.T) {
+	f := newHookFixture(t)
+	defer func(d time.Duration) { hookSlotFor = d }(hookSlotFor)
+	hookSlotFor = 10 * time.Millisecond
+	large := append(pushBody(42, strings.Repeat("c", 40)), bytes.Repeat([]byte(" "), smallHook)...)
+	for range cap(largeHooks) {
+		largeHooks <- struct{}{}
+	}
+	big, small := f.send(t, hook{body: large}), f.send(t, hook{})
+	for range cap(largeHooks) {
+		<-largeHooks
+	}
+	if big.Code != 503 || small.Code != 202 {
+		t.Fatalf("all slots held: large %d %s, small %d", big.Code, big.Body, small.Code)
+	}
+	if w := f.send(t, hook{body: large}); w.Code != 202 || len(largeHooks) != 0 {
+		t.Fatalf("slots free: %d, %d still held", w.Code, len(largeHooks))
+	}
+}
+
+func TestApproveUnlinked(t *testing.T) {
+	f := newHookFixture(t)
+	f.s.Approve = func(context.Context, store.Project, int, string, string) (string, error) {
+		return "", ghsync.ErrUnlinked
+	}
+	if w := f.req(t, "POST", "/api/projects/alpha/previews/6/approve", f.tokA, `{"sha":"`+strings.Repeat("a", 40)+`"}`); w.Code != 409 {
+		t.Fatalf("approve on a project unlinked meanwhile: %d %s", w.Code, w.Body)
 	}
 }

@@ -258,9 +258,10 @@ func serviceHost(project, name, typ string) (string, error) {
 	return h, nil
 }
 
-// GetService finds a service by ID or name inside projectID only.
+// GetService finds a service by ID or name inside projectID only. One that is
+// being deleted is not found, here and in ListServices.
 func (s *Store) GetService(projectID, idOrName string) (Service, error) {
-	return scanService(s.db.QueryRow(`SELECT `+serviceCols+` FROM services WHERE project_id = ? AND (id = ? OR name = ?)`, projectID, idOrName, idOrName))
+	return scanService(s.db.QueryRow(`SELECT `+serviceCols+` FROM services WHERE project_id = ? AND (id = ? OR name = ?) AND deleting = 0`, projectID, idOrName, idOrName))
 }
 
 // PrimaryService returns projectID's primary service.
@@ -268,15 +269,17 @@ func (s *Store) PrimaryService(projectID string) (Service, error) {
 	return scanService(s.db.QueryRow(`SELECT `+serviceCols+` FROM services WHERE project_id = ? AND is_primary = 1`, projectID))
 }
 
+const whereProject = `WHERE project_id = ? AND deleting = 0 ORDER BY is_primary DESC, name`
+
 // ListServices returns a project's services, the primary first, then by name.
 func (s *Store) ListServices(projectID string) ([]Service, error) {
-	return listServices(s.db, projectID)
+	return queryServices(s.db, whereProject, projectID)
 }
 
-func listServices(q interface {
+func queryServices(q interface {
 	Query(query string, args ...any) (*sql.Rows, error)
-}, projectID string) ([]Service, error) {
-	rows, err := q.Query(`SELECT `+serviceCols+` FROM services WHERE project_id = ? ORDER BY is_primary DESC, name`, projectID)
+}, where string, args ...any) ([]Service, error) {
+	rows, err := q.Query(`SELECT `+serviceCols+` FROM services `+where, args...) //nolint:gosec // serviceCols and every where passed here are constants; values are bound as args
 	if err != nil {
 		return nil, err
 	}
@@ -304,30 +307,59 @@ func (s *Store) SetServiceConfig(svc Service, c ServiceConfig) error {
 	return mustAffect(s.db.Exec(`UPDATE services SET config = ? WHERE id = ?`, string(b), svc.ID))
 }
 
-// DeleteService removes a service, its env and its run history in one transaction. Its deploys
-// stay as history, with a live one superseded, so nothing restores it.
-func (s *Store) DeleteService(id string) error {
+// MarkServiceDeleting starts the deletion of a service: it is not found any
+// more and none of its deploys is live, but its name and host stay taken until
+// DeleteService, so nobody can claim them while it still serves.
+func (s *Store) MarkServiceDeleting(id string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
 	var primary bool
-	if err := tx.QueryRow(`SELECT is_primary FROM services WHERE id = ?`, id).Scan(&primary); err != nil {
+	if err := tx.QueryRow(`SELECT is_primary FROM services WHERE id = ? AND deleting = 0`, id).Scan(&primary); err != nil {
 		return notFound(err)
 	}
 	if primary {
 		return ErrPrimary
 	}
 	for _, q := range []string{
+		`UPDATE services SET deleting = 1 WHERE id = ?`,
 		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
-		`DELETE FROM env WHERE service_id = ?`,
-		`DELETE FROM cron_runs WHERE service_id = ?`,
-		`DELETE FROM services WHERE id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}
+	}
+	return tx.Commit()
+}
+
+// DeletingServices returns the services whose deletion has not finished,
+// across all teams, for Restore.
+func (s *Store) DeletingServices() ([]Service, error) {
+	return queryServices(s.db, `WHERE deleting = 1`)
+}
+
+// DeleteService ends the deletion MarkServiceDeleting started: the service,
+// its env and its run history go, in one transaction, and its name and host are free. Its deploys
+// stay as history.
+func (s *Store) DeleteService(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	for _, q := range []string{
+		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
+		`DELETE FROM env WHERE service_id = ? AND service_id IN (SELECT id FROM services WHERE deleting = 1)`,
+		`DELETE FROM cron_runs WHERE service_id = ?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	if err := mustAffect(tx.Exec(`DELETE FROM services WHERE id = ? AND deleting = 1`, id)); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
