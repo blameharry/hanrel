@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -145,5 +146,76 @@ func TestParseEventUnknownAndMalformed(t *testing.T) {
 	}
 	if _, _, err := ParseEvent("push", []byte(`{"ref":"refs/heads/main","after":"x","installation":{"id":1}}`)); err == nil {
 		t.Fatal("push without a repository parsed")
+	}
+}
+
+// TestParseRealPayloads pins ParseEvent to deliveries recorded from real
+// GitHub in the Task 17 smoke test (testdata/real, emails and signatures
+// scrubbed). Notably a fork PR's check_run requested_action carries no
+// pull_requests and no head_branch: hanrel finds the PR by check run id.
+func TestParseRealPayloads(t *testing.T) {
+	const (
+		inst   = 196436694
+		repoID = 1508305746
+		repo   = "blameharry/hanrel-smoke"
+	)
+	ev := func(kind EventKind, sender string, f func(*Event)) *Event {
+		e := &Event{Kind: kind, InstallationID: inst, RepoID: repoID, Repo: repo, Sender: sender}
+		f(e)
+		return e
+	}
+	pr := func(kind EventKind, sender string, n int, head, sha string, fork bool) *Event {
+		return ev(kind, sender, func(e *Event) { e.PR, e.Branch, e.HeadRef, e.SHA, e.Fork = n, "main", head, sha, fork })
+	}
+	cases := map[string]struct {
+		event string
+		want  *Event // nil: ignored
+	}{
+		"push_main.json":                     {"push", ev(EventPush, "blameharry", func(e *Event) { e.Branch, e.SHA = "main", "da4390d6c3109763120d97ee99b4baf33f8ed407" })},
+		"push_branch.json":                   {"push", ev(EventPush, "blameharry", func(e *Event) { e.Branch, e.SHA = "feat-one", "19d6d18d440607ff891989b87b6d9a4918259675" })},
+		"push_deleted.json":                  {"push", ev(EventBranchDeleted, "blameharry", func(e *Event) { e.Branch = "feat-one" })},
+		"pull_request_opened.json":           {"pull_request", pr(EventPROpen, "blameharry", 1, "feat-one", "19d6d18d440607ff891989b87b6d9a4918259675", false)},
+		"pull_request_synchronize.json":      {"pull_request", pr(EventPROpen, "blameharry", 1, "feat-one", "b72a65bda25ed3b7697824a4f2c25b0215cf338d", false)},
+		"pull_request_closed.json":           {"pull_request", pr(EventPRClosed, "blameharry", 1, "feat-one", "b72a65bda25ed3b7697824a4f2c25b0215cf338d", false)},
+		"pull_request_opened_fork.json":      {"pull_request", pr(EventPROpen, "harshitsinghbhandari", 2, "fork-change", "87df1a6498971416e20bbf7763b626ca357c995a", true)},
+		"pull_request_synchronize_fork.json": {"pull_request", pr(EventPROpen, "harshitsinghbhandari", 2, "fork-change", "79f33417a05d6d432718ccb17ec72ac81345802e", true)},
+		"pull_request_closed_fork.json":      {"pull_request", pr(EventPRClosed, "blameharry", 2, "fork-change", "79f33417a05d6d432718ccb17ec72ac81345802e", true)},
+		"check_run_requested_action.json": {"check_run", ev(EventApprove, "blameharry", func(e *Event) {
+			e.CheckRunID, e.SHA = 158410442724, "87df1a6498971416e20bbf7763b626ca357c995a"
+		})},
+		"check_run_created.json":     {"check_run", nil},
+		"check_suite_requested.json": {"check_suite", nil},
+		"installation_created.json":  {"installation", nil},
+		"ping.json":                  {"ping", nil},
+	}
+	files, _ := filepath.Glob("testdata/real/*.json")
+	files = slices.DeleteFunc(files, func(f string) bool { return strings.HasPrefix(filepath.Base(f), "headers_") })
+	if len(files) != len(cases) {
+		t.Fatalf("%d real payloads, %d cases", len(files), len(cases))
+	}
+	for _, f := range files {
+		tc, found := cases[filepath.Base(f)]
+		if !found {
+			t.Errorf("%s: no case", f)
+			continue
+		}
+		body, err := os.ReadFile(f) // #nosec G304 -- testdata glob
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := ParseEvent(tc.event, body)
+		if err != nil {
+			t.Errorf("%s: %v", f, err)
+			continue
+		}
+		if tc.want == nil {
+			if ok {
+				t.Errorf("%s: ok, want ignored: %+v", f, got)
+			}
+			continue
+		}
+		if !ok || !reflect.DeepEqual(got, *tc.want) {
+			t.Errorf("%s: ok=%v\n got %+v\nwant %+v", f, ok, got, *tc.want)
+		}
 	}
 }

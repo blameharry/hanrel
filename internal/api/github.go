@@ -40,9 +40,7 @@ func owner(h handler) handler {
 }
 
 // loopbackRedirect accepts only http://127.0.0.1:<port>/callback, the CLI's
-// one shot listener.
-// ponytail: loopback only. If GitHub refuses http://127.0.0.1 (Task 17),
-// try http://localhost (Probot's precedent) before anything public.
+// one shot listener. Real GitHub accepts it (Task 17 smoke test).
 func loopbackRedirect(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "/callback" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
@@ -395,8 +393,8 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "webhook signature missing or invalid")
 		return
 	}
-	// ponytail: GitHub documents these headers for App webhooks, but their
-	// exact values are unverified against real GitHub (Task 17 checks them).
+	// Real GitHub sends Target-Type "integration" and Target-ID the App id
+	// (Task 17 smoke test, internal/github/testdata/real/headers_push.json).
 	if r.Header.Get("X-GitHub-Hook-Installation-Target-Type") != "integration" ||
 		r.Header.Get("X-GitHub-Hook-Installation-Target-ID") != strconv.FormatInt(appID, 10) {
 		writeErr(w, http.StatusUnauthorized, "webhook is not for this App")
