@@ -58,7 +58,7 @@ func TestMissingKeyWithSealedData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetEnv(p.ID, store.EnvProduction, "K", []byte("sealed under the lost key")); err != nil {
+	if err := st.SetEnv(primary(t, st, p.ID), store.EnvProduction, "K", []byte("sealed under the lost key")); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -285,4 +285,14 @@ func (canceledDNS) AppendRecords(context.Context, string, []libdns.Record) ([]li
 
 func (canceledDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
 	return nil, context.Canceled
+}
+
+// primary is the ID of a project's primary service.
+func primary(t *testing.T, st *store.Store, projectID string) string {
+	t.Helper()
+	svc, err := st.PrimaryService(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc.ID
 }
