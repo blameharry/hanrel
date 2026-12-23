@@ -21,7 +21,7 @@ const key = (...k: unknown[]): QueryKey => [currentTeam(), ...k]
 
 export const useMe = () => useQuery({ queryKey: ['me'], queryFn: get<Me>('/me'), retry: false, staleTime: 60_000 })
 export const useBox = () => useQuery({ queryKey: key('box'), queryFn: get<Box>('/box'), staleTime: 60_000 })
-export const useNetwork = () => useQuery({ queryKey: key('network'), queryFn: get<Network>('/network'), staleTime: 60_000 })
+export const useNetwork = () => useQuery({ queryKey: key('network'), queryFn: get<Network>('/network'), staleTime: 60_000, refetchInterval: (q) => (q.state.data?.egress === 'failing' ? 10_000 : 30_000) })
 
 const overview = () => ({ queryKey: key('overview'), queryFn: get<Overview[]>('/overview') })
 export const useOverview = () => useQuery({

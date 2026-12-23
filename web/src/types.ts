@@ -8,6 +8,8 @@ export interface Box {
 }
 export interface Network {
   mode: 'public' | 'internal'; tls: boolean; dnsProvider: string; github: 'webhook' | 'poll'; version?: string
+  /** 'failing' while hanrel refuses builds and deploys; egressError says what to do on the server. */
+  egress?: 'enforced' | 'failing' | 'off'; egressError?: string
 }
 export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'superseded'
 export interface Deploy {

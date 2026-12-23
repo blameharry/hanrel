@@ -459,3 +459,30 @@ test('box settings show the version, the update command and the network mode, an
   expect(screen.getByText('Polling')).toBeTruthy()
   expect(screen.queryByRole('button', { name: /update/i })).toBeNull()
 })
+
+const floor = "the host egress floor is not in place, so containers could reach services on this server's own addresses; on the server, run: sudo systemctl reload-or-restart hanrel-egress"
+test.each([
+  ['the box owner, with the repair', true, floor, 'sudo systemctl reload-or-restart hanrel-egress'],
+  ['the box owner, with the log', true, 'the egress policy of builds and containers is not in place; see journalctl -u hanrel on the server', 'journalctl -u hanrel'],
+  ['everyone else, without a command', false, floor, null],
+])('a server that starts nothing says so to %s', async (_, boxOwner, egressError, command) => {
+  routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress: 'failing', egressError }
+  routes['GET /box'] = { ...(routes['GET /box'] as object), boxOwner }
+  open('/projects/web')
+  await screen.findByText('Deploys are paused.')
+  if (command) {
+    expect(await screen.findByText(command)).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Copy command' })).toBeTruthy()
+  } else {
+    expect(await screen.findByText(/ask an owner of this box/)).toBeTruthy()
+    expect(document.body.textContent).not.toContain('systemctl')
+  }
+  await accessible()
+})
+
+test.each(['enforced', 'off', undefined])('no banner while the network protection is %s', async (egress) => {
+  routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress, egressError: '' }
+  open('/settings/box')
+  await screen.findByText('Webhooks')
+  expect(screen.queryByText('Deploys are paused.')).toBeNull()
+})

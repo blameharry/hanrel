@@ -66,6 +66,8 @@ main > [role='alert']:empty { display: none; }
 .tabs a[aria-current] { color: var(--ink); font-weight: 600; border-color: var(--harry); }
 .pupils { transition: transform 0.4s cubic-bezier(0.3, 1.4, 0.5, 1); }
 
+.paused { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 11px max(20px, env(safe-area-inset-left)); background: var(--raised); border-bottom: 2px solid var(--bad); }
+.paused strong { color: var(--bad); } .paused code { overflow-wrap: anywhere; }
 .down { background: #a5123b; color: #fff; padding: 9px max(20px, env(safe-area-inset-left)); }
 
 /* controls */
