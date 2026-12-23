@@ -9,95 +9,14 @@ export DEBIAN_FRONTEND=noninteractive
 # A stalled mirror once hung apt-get update for 14 min; fail fast and retry.
 printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' >/etc/apt/apt.conf.d/80hanrel-ci-timeouts
 
-ver=$(dpkg-query -W -f '${Version}' docker-ce)
-echo "docker-ce $ver"
-if ! command -v dockerd-rootless-setuptool.sh >/dev/null && ! [ -e /etc/apt/sources.list.d/docker.list ]; then
-	# The runner has docker-ce but not Docker's apt repo. apt checks the
-	# repo signature; the key is checked against Docker's fingerprint.
-	install -d -m 0755 /etc/apt/keyrings
-	curl -fsSL -o /etc/apt/keyrings/docker.asc https://download.docker.com/linux/ubuntu/gpg
-	gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | grep -q '^fpr:::::::::9DC858229FC7DD38854AE2D88D81803C0EBFCD88:$'
-	. /etc/os-release
-	echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" >/etc/apt/sources.list.d/docker.list
-fi
 apt-get update -q
 # git and python3 are on the runner already; the local box needs them for
 # the e2e tests (git) and the egress fixtures (python3).
-apt-get install -y -q uidmap slirp4netns nftables git python3
-if ! command -v dockerd-rootless-setuptool.sh >/dev/null; then
-	apt-get install -y -q "docker-ce-rootless-extras=$ver"
-fi
-"$repo/.github/scripts/install-crun.sh"
-
+apt-get install -y -q git python3
+# The installer's own setup, so every test runs on the host the installer
+# makes. The runner ships its own docker-ce: replace it, rootful daemon off.
+HANREL_REPLACE_DOCKER=1 "$repo/install/setup.sh"
 systemctl disable --now docker.service docker.socket
-
-install -m 0644 "$repo/install/rootless/apparmor-rootlesskit" /etc/apparmor.d/usr.bin.rootlesskit
-apparmor_parser -r /etc/apparmor.d/usr.bin.rootlesskit
-
-if ! id hanrel >/dev/null 2>&1; then
-	useradd --system --create-home --home-dir /home/hanrel --shell /usr/sbin/nologin hanrel
-fi
-grep -q '^hanrel:' /etc/subuid || usermod --add-subuids 231072-296607 hanrel
-grep -q '^hanrel:' /etc/subgid || usermod --add-subgids 231072-296607 hanrel
-uid=$(id -u hanrel)
-
-# Egress policy, exactly as the installer ships it (docs/privileges.md):
-# Layer 1 wrapper and ruleset root owned, Layer 2 host floor loaded now.
-install -D -o root -g root -m 0644 "$repo/install/egress/egress.nft" /etc/hanrel/egress.nft
-install -D -o root -g root -m 0755 "$repo/install/egress/dockerd-egress" /usr/local/libexec/hanrel/dockerd-egress
-install -D -o root -g root -m 0644 "$repo/install/egress/host-egress.nft" /etc/hanrel/host-egress.nft
-nft -f /etc/hanrel/host-egress.nft
-# daemon.json sets userland-proxy false, which needs br_netfilter: dockerd
-# refuses to start without /proc/sys/net/bridge. Rootless dockerd cannot
-# load a module, so root loads it now and at every boot. (Built into
-# Docker Desktop's kernel, so the local box already has the sysctls.)
-[ -e /proc/sys/net/bridge/bridge-nf-call-iptables ] || modprobe br_netfilter
-echo br_netfilter >/etc/modules-load.d/hanrel.conf
-
-loginctl enable-linger hanrel
-i=0
-until [ -S "/run/user/$uid/bus" ]; do
-	i=$((i + 1))
-	[ "$i" -le 30 ] || { echo "user session for hanrel did not start" >&2; exit 1; }
-	sleep 1
-done
-
-as_hanrel() {
-	(cd /home/hanrel && sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" \
-		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@")
-}
-# The runner's /etc/environment names the runner's XDG dirs, and PAM hands
-# them to every user manager. hanrel's docker.service gets its own.
-grep '^XDG' /etc/environment || true
-dropin=/home/hanrel/.config/systemd/user/docker.service.d
-as_hanrel mkdir -p "$dropin"
-printf '[Service]\nEnvironment=XDG_RUNTIME_DIR=/run/user/%s XDG_CONFIG_HOME=/home/hanrel/.config XDG_DATA_HOME=/home/hanrel/.local/share\n' "$uid" |
-	as_hanrel tee "$dropin/10-xdg.conf"
-
-# Before the first start: the egress drop-in and daemon.json (dns 10.0.2.3,
-# no network.host entitlement, containerd image store, crun).
-as_hanrel tee "$dropin/hanrel-egress.conf" <"$repo/install/egress/hanrel-egress.conf" >/dev/null
-as_hanrel mkdir -p /home/hanrel/.config/docker
-as_hanrel tee /home/hanrel/.config/docker/daemon.json <"$repo/install/egress/daemon.json" >/dev/null
-as_hanrel systemctl --user daemon-reload
-
-# On failure, show why: the user journal is readable by root only.
-trap '[ $? -eq 0 ] || journalctl --no-pager -n 80 _UID="$uid"' EXIT
-as_hanrel dockerd-rootless-setuptool.sh install
-# Rerun on a box that was already set up: pick up the files above.
-as_hanrel systemctl --user restart docker
-
-export_host="DOCKER_HOST=unix:///run/user/$uid/docker.sock"
-as_hanrel env "$export_host" docker info --format '{{json .SecurityOptions}}' | tee /dev/stderr | grep -q 'name=rootless'
-as_hanrel env "$export_host" docker info --format '{{json .Runtimes}}' | grep -q '"crun"'
-as_hanrel env "$export_host" docker info --format '{{json .DriverStatus}}' | tee /dev/stderr | grep -q 'io.containerd.snapshotter'
-# The wrapper loaded Layer 1 into the rootlesskit netns (netns file when
-# rootlesskit detaches it, else the child's own).
-state=/run/user/$uid/dockerd-rootless
-ns=$state/netns
-[ -e "$ns" ] || ns=/proc/$(cat "$state/child_pid")/ns/net
-as_hanrel nsenter --user=/proc/"$(cat "$state/child_pid")"/ns/user --net="$ns" --preserve-credentials nft list table inet hanrel_egress | grep -q 'comment "hanrel-egress v1"'
-echo "rootless docker up as hanrel (uid $uid), egress policy loaded"
 
 # Egress test fixtures, run by nobody (the host floor applies to uid hanrel
 # only): HTTP on the host's private address and on loopback, HTTP and UDP
