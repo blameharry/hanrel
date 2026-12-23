@@ -99,6 +99,9 @@ type Runner struct {
 	healthErr  error
 	runErr     error
 	volumes    map[string]bool
+	stopErr    error
+	stopSkip   int // with stopOnce: stops that still work before the failing one
+	stopOnce   bool
 	shared     bool // two running containers had the same volume
 
 	healthDelay           time.Duration
@@ -237,6 +240,21 @@ func (r *Runner) SharedDisk() bool {
 	return r.shared
 }
 
+// SetStopErr makes every Stop fail with err (nil restores it).
+func (r *Runner) SetStopErr(err error) {
+	r.mu.Lock()
+	r.stopErr, r.stopOnce, r.stopSkip = err, false, 0
+	r.mu.Unlock()
+}
+
+// SetStopErrOnce makes one Stop of a running container fail with err, after
+// skip that work.
+func (r *Runner) SetStopErrOnce(err error, skip int) {
+	r.mu.Lock()
+	r.stopErr, r.stopOnce, r.stopSkip = err, true, skip
+	r.mu.Unlock()
+}
+
 // Stop removes the container, found by ID or, like Docker, by name. A
 // missing container is not an error.
 func (r *Runner) Stop(_ context.Context, id string) error {
@@ -247,6 +265,17 @@ func (r *Runner) Stop(_ context.Context, id string) error {
 		}
 	}
 	c, ok := r.containers[id]
+	if err := r.stopErr; ok && err != nil {
+		if r.stopOnce && r.stopSkip > 0 {
+			r.stopSkip--
+		} else {
+			if r.stopOnce {
+				r.stopErr = nil
+			}
+			r.mu.Unlock()
+			return err
+		}
+	}
 	delete(r.containers, id)
 	r.mu.Unlock()
 	if ok && c.running {
