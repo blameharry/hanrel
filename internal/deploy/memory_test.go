@@ -429,3 +429,27 @@ func TestReclaimGrace(t *testing.T) {
 		}
 	}
 }
+
+// A paused preview whose stop keeps failing does not shield the awake ones.
+func TestReclaimGoesPastAFailingPreview(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	prod := deployOK(t, e)
+	stuck, _ := e.preview(t, "a")
+	e.asleepForLongPreviews(t)
+	served(t, e.d.Router, PreviewHost(must(PreviewLabel("app", "feat")), "example.test"))
+	e.idle(6 * time.Minute) // stuck is paused
+	awake := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "awake"}, SHA: sha("b")})
+	e.asleepProduction(t)
+	e.r.SetHalt(func(name string, _ time.Duration) error {
+		if name == containerName(stuck) {
+			return errors.New("daemon busy")
+		}
+		return nil
+	})
+	e.memory(8) // and the two previews
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	e.want(t, "the awake one gives way", "halt "+awake.ID+", start "+prod.ID)
+}
