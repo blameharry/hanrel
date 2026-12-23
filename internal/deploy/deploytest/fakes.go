@@ -536,6 +536,23 @@ func (r *Runner) SetImageLabel(ref, value string) {
 	r.labels[ref] = value
 }
 
+// Containers returns every container, killed and halted ones as exited.
+func (r *Runner) Containers(context.Context) ([]runtime.Found, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []runtime.Found
+	for id, c := range r.containers {
+		f := runtime.Found{ID: id, Name: c.spec.Name, Labels: c.spec.Labels, State: "exited"}
+		if c.paused.Load() {
+			f.State = "paused"
+		} else if c.running {
+			f.State = "running"
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
 // ContainerSizes returns what SetSizes set, by container name, 0 for others.
 func (r *Runner) ContainerSizes(context.Context) (map[string]int64, error) {
 	r.mu.Lock()

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/runtime"
@@ -160,4 +161,21 @@ func (f fixture) all(t *testing.T, db store.Database) string {
 		t.Fatalf("read: %s", out)
 	}
 	return strings.Join(strings.Fields(out), " ")
+}
+
+// Somebody removes a database's container behind hanrel: it comes back by
+// itself with its data.
+func TestReconcileRemovedDatabase(t *testing.T) {
+	f := live(t)
+	db := f.mk(t, "main", store.Postgres, "17", "")
+	f.put(t, db, "kept")
+	before := f.all(t, db)
+	if out, err := docker("rm", "-f", Container(db.ID)); err != nil {
+		t.Fatal(out)
+	}
+	f.m.Reconcile(context.Background(), time.Now())
+	f.m.Wait()
+	if got := f.all(t, db); got != before || f.get(t, db.ID).Status != store.DBAvailable {
+		t.Fatalf("%q, want %q; %+v", got, before, f.get(t, db.ID))
+	}
 }

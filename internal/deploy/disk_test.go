@@ -254,7 +254,7 @@ func TestFullDisk(t *testing.T) {
 		go func() {
 			layer := filepath.Join(dir, "layer")
 			defer func() { _ = os.Remove(layer) }() //nolint:gosec // G703: the test's own directory
-			f, err := os.Create(layer) //nolint:gosec // G304: the test's own directory
+			f, err := os.Create(layer)              //nolint:gosec // G304: the test's own directory
 			if err != nil {
 				t.Error(err)
 				return

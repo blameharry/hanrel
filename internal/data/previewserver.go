@@ -183,6 +183,7 @@ func (m *Manager) runServers(ctx context.Context) {
 		case now := <-t.C:
 			m.CheckServers()
 			if i%6 == 0 {
+				m.once("reconcile", func(ctx context.Context) { m.Reconcile(ctx, now) })
 				m.once("sleep preview servers", func(ctx context.Context) { m.SleepServers(ctx, now) })
 			}
 			if i%60 == 0 { // what a teardown could not remove

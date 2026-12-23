@@ -256,7 +256,7 @@ func Run(ctx context.Context, o Options) error {
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: d.CheckEgress, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
-	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
+	d.Data, d.Companions, d.StopIdle, dbs.Awake, dbs.Turn = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake, d.InTurn
 	d.DiskFree = dbs.FreeDisk
 	go d.RunDisk() // like RunSleep; from before anything is restored
 	// In the background: one broken database must not hold up anyone's apps or
@@ -285,6 +285,7 @@ func Run(ctx context.Context, o Options) error {
 	}()
 
 	go d.RunSleep() // WaitDrains ends it and waits
+	go d.RunReconcile(previewsDone)
 	cronDone := make(chan struct{})
 	go func() {
 		d.RunCron(ctx)

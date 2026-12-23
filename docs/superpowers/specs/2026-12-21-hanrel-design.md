@@ -75,7 +75,7 @@ Picked: 1. Reason: gets both capability sets smooth soonest; speed comes from bu
 - HTTP API (dashboard, CLI, webhooks all use it).
 - Git integration: GitHub App first (webhooks, PR comments with preview URLs, commit status checks). GitLab and generic git later.
 - Build queue and builder driver.
-- Reconciler: desired state in SQLite, actual state in Docker; loops until they match.
+- Reconciler: desired state in SQLite, actual state in Docker; loops until they match. Once a minute, what is live and down is started again; containers SQLite does not know are removed at startup only, before anything runs.
 - Edge proxy: listens on 80/443, terminates TLS (certmagic; Let's Encrypt; on-demand certs for custom domains, wildcard cert for `*.<base-domain>` previews via DNS-01 when a DNS provider token is given), routes by host to containers, and holds requests while waking a sleeping service. Built into the binary so wake-on-request is native. (Decision: own proxy over Caddy/Traefik, because scale-to-zero needs request holding.)
 - Log collection and live streaming (SSE).
 - Embedded dashboard (React, Vite, TypeScript SPA compiled into the binary).

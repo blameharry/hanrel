@@ -85,6 +85,17 @@ func (r *Runner) StartDatabase(_ context.Context, s runtime.DatabaseSpec) error 
 	return nil
 }
 
+// Containers returns every container.
+func (r *Runner) Containers(context.Context) ([]runtime.Found, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []runtime.Found
+	for name := range r.containers {
+		out = append(out, runtime.Found{ID: name, Name: name, State: map[string]string{"": "running", "paused": "paused", "stopped": "exited"}[r.state[name]]})
+	}
+	return out, nil
+}
+
 func (r *Runner) Exec(_ context.Context, name string, s runtime.ExecSpec) error {
 	e := Exec{Container: name, Cmd: s.Cmd, Env: s.Env}
 	if s.Stdin != nil {

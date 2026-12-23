@@ -40,6 +40,7 @@ type Runner interface {
 	InspectVolumes(ctx context.Context, names []string) (map[string]runtime.VolumeState, error)
 	RetireVolume(ctx context.Context, name string) error
 	VolumeInfos(ctx context.Context) (map[string]runtime.VolumeInfo, error)
+	Containers(ctx context.Context) ([]runtime.Found, error)
 }
 
 const (
@@ -68,9 +69,15 @@ type Manager struct {
 	// Awake reports whether a preview is awake (deploy.Deployer.Awake); nil is
 	// always, so no preview server ever sleeps.
 	Awake func(projectID, previewID string) bool
+	// Turn runs start, which starts a container of a project (or of its preview
+	// previewID), under the box's rules for that (deploy.Deployer.InTurn); nil
+	// runs it at once.
+	Turn func(ctx context.Context, projectID, previewID string, start func(context.Context) error) error
 	// PreviewDisk is how many bytes a preview server may use; 0 is
 	// DefaultPreviewDisk.
 	PreviewDisk int64
+
+	repairs deploy.Repairs // of databases and preview servers, see reconcile.go
 
 	mu     sync.Mutex
 	locks  map[string]chan struct{}

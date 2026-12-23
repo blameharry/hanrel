@@ -80,6 +80,7 @@ type Runner interface {
 	RemoveImage(ctx context.Context, ref string) error
 	ImageExists(ctx context.Context, ref string) (bool, error)
 	ImageLabel(ctx context.Context, ref, key string) (string, error)
+	Containers(ctx context.Context) ([]runtime.Found, error)
 	ContainerSizes(ctx context.Context) (map[string]int64, error)
 }
 
@@ -130,6 +131,8 @@ type Deployer struct {
 	StopIdle func(ctx context.Context) bool
 
 	disk      diskState
+	repairs   Repairs         // of live deploys, see reconcile.go
+	repairing map[string]bool // projects a service is being started again in
 	mu        sync.Mutex
 	locks     map[string]*sync.Mutex
 	builds    map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
@@ -198,6 +201,21 @@ func (d *Deployer) lock(key string) func() {
 	d.mu.Unlock()
 	l.Lock()
 	return l.Unlock
+}
+
+// tryLock is lock, unless somebody holds it.
+func (d *Deployer) tryLock(key string) (unlock func(), ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.locks == nil {
+		d.locks = map[string]*sync.Mutex{}
+	}
+	l := d.locks[key]
+	if l == nil {
+		l = &sync.Mutex{}
+		d.locks[key] = l
+	}
+	return l.Unlock, l.TryLock()
 }
 
 // open decrypts a sealed env. Errors never include values.
@@ -1103,12 +1121,19 @@ func (d *Deployer) dropMissingImages(ctx context.Context) error {
 				}
 			}
 			slog.Error("a live deploy cannot run", "deploy", x.ID, "image", x.Image, "err", imageMissing)
-			x.Status, x.Error, x.ContainerID, x.Addr = "failed", imageMissing, "", ""
 		}
-		x.Image = ""
-		errs = append(errs, d.Store.UpdateDeploy(x))
+		errs = append(errs, d.loseImage(x))
 	}
 	return errors.Join(errs...)
+}
+
+// loseImage records that the image of x is gone, and that x is not live then.
+func (d *Deployer) loseImage(x store.Deploy) error {
+	if x.Status == "live" {
+		x.Status, x.Error, x.ContainerID, x.Addr = "failed", imageMissing, "", ""
+	}
+	x.Image = ""
+	return d.Store.UpdateDeploy(x)
 }
 
 func (d *Deployer) restoreAll(ctx context.Context, live []store.Deploy) []error {
