@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS cron_runs (
   project_id   TEXT NOT NULL REFERENCES projects(id),
   service_id   TEXT NOT NULL,
   deploy_id    TEXT NOT NULL,
+  preview_id   TEXT NOT NULL DEFAULT '', -- '' is production
   trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('schedule', 'manual')),
   status       TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
   exit_code    INTEGER,

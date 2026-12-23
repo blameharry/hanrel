@@ -21,6 +21,7 @@ type Run struct {
 	ProjectID  string     `json:"projectId"`
 	ServiceID  string     `json:"serviceId"`
 	DeployID   string     `json:"deployId"`
+	PreviewID  string     `json:"previewId"` // "" is production
 	Trigger    string     `json:"trigger"` // "schedule" or "manual"
 	Status     string     `json:"status"`
 	ExitCode   *int       `json:"exitCode"`
@@ -29,13 +30,13 @@ type Run struct {
 	FinishedAt *time.Time `json:"finishedAt"`
 }
 
-const runCols = `id, project_id, service_id, deploy_id, trigger_kind, status, exit_code, error, started_at, finished_at`
+const runCols = `id, project_id, service_id, deploy_id, preview_id, trigger_kind, status, exit_code, error, started_at, finished_at`
 
 func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 	var r Run
 	var exit, finished sql.NullInt64
 	var at int64
-	if err := row.Scan(&r.ID, &r.ProjectID, &r.ServiceID, &r.DeployID, &r.Trigger, &r.Status, &exit, &r.Error, &at, &finished); err != nil {
+	if err := row.Scan(&r.ID, &r.ProjectID, &r.ServiceID, &r.DeployID, &r.PreviewID, &r.Trigger, &r.Status, &exit, &r.Error, &at, &finished); err != nil {
 		return r, notFound(err)
 	}
 	r.StartedAt = time.Unix(0, at)
@@ -52,9 +53,9 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 
 // CreateRun records a running run of dep.
 func (s *Store) CreateRun(dep Deploy, trigger string) (Run, error) {
-	r := Run{ID: newID("r_"), ProjectID: dep.ProjectID, ServiceID: dep.ServiceID, DeployID: dep.ID, Trigger: trigger, Status: RunRunning, StartedAt: time.Now()}
-	_, err := s.db.Exec(`INSERT INTO cron_runs (id, project_id, service_id, deploy_id, trigger_kind, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.ProjectID, r.ServiceID, r.DeployID, r.Trigger, r.Status, r.StartedAt.UnixNano())
+	r := Run{ID: newID("r_"), ProjectID: dep.ProjectID, ServiceID: dep.ServiceID, DeployID: dep.ID, PreviewID: dep.PreviewID, Trigger: trigger, Status: RunRunning, StartedAt: time.Now()}
+	_, err := s.db.Exec(`INSERT INTO cron_runs (id, project_id, service_id, deploy_id, preview_id, trigger_kind, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.ProjectID, r.ServiceID, r.DeployID, r.PreviewID, r.Trigger, r.Status, r.StartedAt.UnixNano())
 	return r, err
 }
 
