@@ -42,7 +42,7 @@ const (
 var memberActions = []string{
 	"projects:create", "projects:read", "projects:update",
 	"deploys:create", "deploys:read", "deploys:rollback",
-	"env:write", "logs:read", "tokens:create",
+	"env:read", "env:write", "logs:read", "tokens:create",
 	"previews:read", "previews:approve",
 }
 

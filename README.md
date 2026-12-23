@@ -52,12 +52,22 @@ Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or 
 - **Passwords** are at least 12 characters, hashed with argon2id (64 MiB, 3 passes).
 - **Sessions** live in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Only a hash is stored. A session ends after 24 hours without use, or 14 days after login, and gets a new id at every login and re-auth. Changing the password ends every other session.
 - **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them.
-- **Re-auth**: creating a token or changing the password needs the password again within the last 5 minutes. A login does not count.
+- **Re-auth**: revealing a secret, creating a token, changing the password, and anything about members, invites or teams needs the password again within the last 5 minutes. A login does not count.
 - **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account.
 - **Roles**: an `owner` can do everything in the team; a `member` everything but the audit log and box settings. A token made by a user never exceeds that user's current role and stops working when the user leaves the team.
 - Someone in several teams names one per request in the `X-Hanrel-Team` header.
 
-Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in.
+**Invites.** An owner invites an address with a role (`POST /api/invites`) and gets a one-time link, good for 7 days. hanrel sends no email: hand the link over yourself. A new user picks a name and password; someone who already has an account signs in first. Demoting or removing an owner cancels the invites they made. A team always keeps at least one owner.
+
+**Locked out.** The box owner makes a one-time link, good for 24 hours, that sets a new password and ends every session of that user. The admin token can do it too, which is the owner's own way back in:
+
+```sh
+hanrel user reset you@example.com
+```
+
+**Secrets.** Env values are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
+
+Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in. `GET /api/audit?before=ID` pages back through it.
 
 ## CLI
 
@@ -70,11 +80,14 @@ hanrel project list
 hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false]
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
 printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # the preview environment
+hanrel env list myapp                          # keys only
+hanrel env rm myapp DATABASE_URL [--preview]
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
 hanrel logs DEPLOY_ID [--build] [-f]
 hanrel rollback DEPLOY_ID
-hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30]
+hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30] [--name ci]
+hanrel token list
 hanrel token revoke TOKEN_ID
 hanrel audit
 hanrel previews list myapp

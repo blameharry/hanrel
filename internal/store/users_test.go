@@ -67,6 +67,8 @@ INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES ('default', 't
 			require(t, err == nil && tok.UserID == "", "%s: %+v %v", id, tok, err)
 			require(t, slices.Equal(tok.Actions, []string{AdminAction}) == (id == "t_boot"), "%s actions: %v", id, tok.Actions)
 		}
+		list, err := s.ListTokens(DefaultTeam, "", "")
+		require(t, err == nil && len(list) == 4 && list[0].Name == "" && list[0].CreatedAt == nil, "list: %+v %v", list, err)
 		has, err := s.HasUsers()
 		require(t, err == nil && !has, "users: %v %v", has, err)
 		require(t, s.Close() == nil, "close")

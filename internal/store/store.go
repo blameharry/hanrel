@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"time"
@@ -82,14 +83,18 @@ type Token struct {
 	// token), Role that user's current role in the team, set by AuthToken.
 	UserID string `json:"userId"`
 	Role   string `json:"-"`
+	Name   string `json:"name"`
 	// Admin is an admin token (AdminAction) of no user, set by the API.
 	Admin bool `json:"-"`
 }
 
+// AuditEntry.ActorName is the name of the user or token Actor is, if known.
 type AuditEntry struct {
-	ID     int64     `json:"id"`
-	TeamID string    `json:"teamId"`
-	Actor  string    `json:"actor"`
+	ID        int64  `json:"id"`
+	TeamID    string `json:"teamId"`
+	Actor     string `json:"actor"`
+	ActorName string `json:"actorName"`
+
 	Action string    `json:"action"`
 	Target string    `json:"target"`
 	IP     string    `json:"ip"`
@@ -142,6 +147,8 @@ func migrate(db *sql.DB) error {
 		{"projects", "installation_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "fork_preview_env", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
+		{"tokens", "name", "TEXT NOT NULL DEFAULT ''"},
+		{"tokens", "created_at", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		n, err := hasColumn(db, c.table, c.name)
 		if err != nil {
@@ -562,8 +569,8 @@ func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) 
 		return "", Token{}, err
 	}
 	t.ID = newID("t_")
-	_, err = s.db.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.TeamID, t.ProjectID, string(actions), hashToken(plaintext), t.ExpiresAt.UnixNano(), t.UserID)
+	_, err = s.db.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at, user_id, name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.TeamID, t.ProjectID, string(actions), hashToken(plaintext), t.ExpiresAt.UnixNano(), t.UserID, t.Name, now())
 	if err != nil {
 		return "", Token{}, fmt.Errorf("create token: %w", err)
 	}
@@ -617,7 +624,18 @@ func (s *Store) Audit(e AuditEntry) error {
 
 // ListAudit returns up to limit entries of a team, newest first.
 func (s *Store) ListAudit(teamID string, limit int) ([]AuditEntry, error) {
-	rows, err := s.db.Query(`SELECT id, team_id, actor, action, target, ip, at FROM audit WHERE team_id = ? ORDER BY id DESC LIMIT ?`, teamID, limit)
+	return s.ListAuditBefore(teamID, 0, limit)
+}
+
+// ListAuditBefore is ListAudit from the entry before entry before (0: from
+// the newest).
+func (s *Store) ListAuditBefore(teamID string, before int64, limit int) ([]AuditEntry, error) {
+	if before <= 0 {
+		before = math.MaxInt64
+	}
+	rows, err := s.db.Query(`SELECT a.id, a.team_id, a.actor, COALESCE(u.name, t.name, ''), a.action, a.target, a.ip, a.at
+FROM audit a LEFT JOIN users u ON u.id = a.actor LEFT JOIN tokens t ON t.id = a.actor
+WHERE a.team_id = ? AND a.id < ? ORDER BY a.id DESC LIMIT ?`, teamID, before, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -626,7 +644,7 @@ func (s *Store) ListAudit(teamID string, limit int) ([]AuditEntry, error) {
 	for rows.Next() {
 		var e AuditEntry
 		var at int64
-		if err := rows.Scan(&e.ID, &e.TeamID, &e.Actor, &e.Action, &e.Target, &e.IP, &at); err != nil {
+		if err := rows.Scan(&e.ID, &e.TeamID, &e.Actor, &e.ActorName, &e.Action, &e.Target, &e.IP, &at); err != nil {
 			return nil, err
 		}
 		e.At = time.Unix(0, at)

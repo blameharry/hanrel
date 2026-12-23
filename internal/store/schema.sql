@@ -126,7 +126,9 @@ CREATE TABLE IF NOT EXISTS tokens (
   hash       TEXT NOT NULL UNIQUE,
   expires_at INTEGER NOT NULL,
   revoked_at INTEGER,
-  user_id    TEXT NOT NULL DEFAULT '' -- '' is no user (bootstrap); migrate adds it to older databases
+  user_id    TEXT NOT NULL DEFAULT '', -- '' is no user (bootstrap); migrate adds it to older databases
+  name       TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0 -- 0 is unknown (made by an older release)
 );
 
 -- password_hash is argon2id with its parameters.
@@ -146,6 +148,27 @@ CREATE TABLE IF NOT EXISTS memberships (
   PRIMARY KEY (user_id, team_id)
 );
 CREATE INDEX IF NOT EXISTS memberships_team ON memberships(team_id);
+
+-- Pending invites, by the hash of the token in the link. A row is deleted
+-- when it is accepted or revoked; the audit log keeps the history.
+CREATE TABLE IF NOT EXISTS invites (
+  id         TEXT PRIMARY KEY,
+  hash       TEXT NOT NULL UNIQUE,
+  team_id    TEXT NOT NULL REFERENCES teams(id),
+  email      TEXT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  UNIQUE (team_id, email)
+);
+
+-- Pending account resets, one per user, by the hash of the token in the link.
+CREATE TABLE IF NOT EXISTS resets (
+  user_id    TEXT PRIMARY KEY REFERENCES users(id),
+  hash       TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL
+);
 
 -- Browser sessions, by the SHA-256 of the cookie value. reauth_at is the last
 -- explicit re-auth (0: none; a login does not count).
