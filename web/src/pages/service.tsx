@@ -5,6 +5,7 @@ import { joinArgv, megabytes, parseArgv, scheduleWords, seconds, shortSha } from
 import { fieldProblem, problem, useAction, usePutService } from '../queries.ts'
 import type { Overview, Service, ServiceConfig, ServiceType } from '../types.ts'
 import { Button, Dialog, Empty, External, Field, Problem, Section, Status, useTitle } from '../ui.tsx'
+import { useUnsaved } from '../unsaved.ts'
 import { DeployButton } from './project.tsx'
 import { FunctionList, Napping } from './sleep.tsx'
 import { Runs } from './run.tsx'
@@ -20,7 +21,7 @@ export const kinds: Record<ServiceType, { name: string; what: string }> = {
 export function ServicePage({ project, name }: { project: Overview; name: string }) {
   const s = project.services.find((x) => x.name === name)
   useTitle(`${name} · ${project.name}`)
-  if (!s) return <Empty title="No such service"><p>{project.name} has no service called {name}.</p><Link className="button" href={`/projects/${project.name}`}>Back to {project.name}</Link></Empty>
+  if (!s) return <Empty page title="No such service"><p>{project.name} has no service called {name}.</p><Link className="button" href={`/projects/${project.name}`}>Back to {project.name}</Link></Empty>
   const live = s.live ?? s.latest
   return (
     <>
@@ -68,15 +69,15 @@ function ReadOnly({ service: s }: { service: Service }) {
 type FieldName = Exclude<keyof ServiceConfig, 'pids'>
 const labels: Record<FieldName, string> = {
   schedule: 'Schedule', port: 'Port', healthPath: 'Health check path', command: 'Command', rootDir: 'Directory', dockerfile: 'Dockerfile', publishPath: 'Publish',
-  cpuMillis: 'CPU', memoryMB: 'Memory', diskPath: 'Disk', drainSeconds: 'Time to finish', timeoutSeconds: 'Time limit', previews: 'Runs in previews', sleep: 'Sleep',
+  cpuMillis: 'CPU', memoryMB: 'Memory', diskPath: 'Disk', drainSeconds: 'Time to finish', timeoutSeconds: 'Time limit', previews: 'Runs in previews', sleep: 'Sleep', previewSeed: 'Preview setup',
 }
 const running: FieldName[] = ['cpuMillis', 'memoryMB', 'diskPath', 'drainSeconds']
 const building: FieldName[] = ['command', 'rootDir', 'dockerfile']
 /** The settings each type takes, in the order they are shown. */
 export function fieldsOf(type: ServiceType): FieldName[] {
   switch (type) {
-    case 'web': case 'private': return ['port', 'healthPath', ...building, ...running, 'sleep']
-    case 'worker': return [...building, ...running]
+    case 'web': case 'private': return ['port', 'healthPath', ...building, ...running, 'sleep', 'previewSeed']
+    case 'worker': return [...building, ...running, 'previewSeed']
     case 'cron': return ['schedule', ...building, 'cpuMillis', 'memoryMB', 'diskPath', 'timeoutSeconds', 'previews']
     case 'static': return ['rootDir', 'publishPath', 'cpuMillis', 'memoryMB', 'drainSeconds', 'sleep']
   }
@@ -90,6 +91,7 @@ function shown(c: ServiceConfig, f: FieldName): ReactNode {
     case 'drainSeconds': return c.drainSeconds && c.drainSeconds !== 30 ? seconds(c.drainSeconds) : null
     case 'timeoutSeconds': return c.timeoutSeconds && c.timeoutSeconds !== 3600 ? seconds(c.timeoutSeconds) : null
     case 'command': return c.command.length ? <code translate="no">{joinArgv(c.command)}</code> : null
+    case 'previewSeed': return c.previewSeed.length ? <code translate="no">{joinArgv(c.previewSeed)}</code> : null
     case 'previews': return c.previews ? 'Yes' : null
     case 'sleep': return c.sleep ? naps[c.sleep] : null
     case 'port': return c.port && c.port !== 3000 ? <code>{c.port}</code> : null
@@ -105,7 +107,7 @@ export type Draft = Record<Exclude<FieldName, 'previews' | 'sleep'>, string> & P
 const num = (n: number) => (n ? String(n) : '')
 export function draftOf(c?: ServiceConfig): Draft {
   return {
-    port: num(c?.port ?? 0), healthPath: c?.healthPath ?? '', command: joinArgv(c?.command ?? []), rootDir: c?.rootDir ?? '', dockerfile: c?.dockerfile ?? '', publishPath: c?.publishPath ?? '',
+    port: num(c?.port ?? 0), healthPath: c?.healthPath ?? '', command: joinArgv(c?.command ?? []), previewSeed: joinArgv(c?.previewSeed ?? []), rootDir: c?.rootDir ?? '', dockerfile: c?.dockerfile ?? '', publishPath: c?.publishPath ?? '',
     cpuMillis: c?.cpuMillis ? String(c.cpuMillis / 1000) : '', memoryMB: num(c?.memoryMB ?? 0), diskPath: c?.diskPath ?? '', drainSeconds: num(c?.drainSeconds ?? 0),
     schedule: c?.schedule ?? '', timeoutSeconds: num(c?.timeoutSeconds ?? 0), previews: c?.previews ?? false, sleep: c?.sleep ?? '',
   }
@@ -114,9 +116,10 @@ export function draftOf(c?: ServiceConfig): Draft {
 /** The settings of a draft that a service of this type takes; null if its command cannot be read. */
 export function configOf(type: ServiceType, d: Draft): Partial<ServiceConfig> | null {
   const command = parseArgv(d.command)
-  if (!command) return null
+  const previewSeed = parseArgv(d.previewSeed)
+  if (!command || !previewSeed) return null
   const all: Omit<ServiceConfig, 'pids'> = {
-    port: Number(d.port), healthPath: d.healthPath.trim(), command, rootDir: d.rootDir.trim(), dockerfile: d.dockerfile.trim(), publishPath: d.publishPath.trim(),
+    port: Number(d.port), healthPath: d.healthPath.trim(), command, previewSeed, rootDir: d.rootDir.trim(), dockerfile: d.dockerfile.trim(), publishPath: d.publishPath.trim(),
     cpuMillis: Math.round(Number(d.cpuMillis) * 1000), memoryMB: Number(d.memoryMB), diskPath: d.diskPath.trim(), drainSeconds: Number(d.drainSeconds),
     schedule: d.schedule.trim().replace(/\s+/g, ' '), timeoutSeconds: Number(d.timeoutSeconds), previews: d.previews, sleep: d.sleep,
   }
@@ -173,8 +176,9 @@ function Fields({ type, draft: d, set, hadDisk, refusal }: { type: ServiceType; 
           {!d.diskPath && hadDisk && <p className="note">The files stay on the box, out of the app’s reach. Set the path again to get them back.</p>}
         </Fold>
       )}
-      <Fold title="Advanced" start={!!(d.drainSeconds || d.timeoutSeconds)}>
+      <Fold title="Advanced" start={!!(d.drainSeconds || d.timeoutSeconds || d.previewSeed)}>
         {text('drainSeconds', `A replaced copy gets ${seconds(Number(d.drainSeconds) || 30)} to finish ${type === 'web' || type === 'private' ? 'open requests' : type === 'static' ? 'open downloads' : 'its work'} before it is stopped.`, whole(1, 300, '30'))}
+        {text('previewSeed', parseArgv(d.previewSeed) ? 'A command that runs once in each new preview with a database, before this service first starts there. For migrations and sample data. Written like the command above.' : <span className="bad">A quote is not closed.</span>, { className: 'mono', placeholder: 'npm run db:seed' })}
         {text('timeoutSeconds', `A run that takes longer than ${seconds(Number(d.timeoutSeconds) || 3600)} is ended.`, whole(1, 86400, '3600'))}
       </Fold>
       {has.has('previews') && <label className="check"><input type="checkbox" checked={d.previews} onChange={(e) => set({ ...d, previews: e.target.checked })} /><span>Run it in previews too<br /><span className="muted">Every open preview then runs it on the same schedule.</span></span></label>}
@@ -260,6 +264,7 @@ function Settings({ project, service: s }: { project: Overview; service: Service
   const config = configOf(s.type, draft)
   const changed = config && Object.fromEntries(Object.entries(config).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(s.config[k as FieldName])))
   const dirty = !config || Object.keys(changed!).length > 0
+  useUnsaved(dirty)
   const save = useAction(() => call<Service>('PATCH', `/projects/${enc(project.name)}/services/${enc(s.name)}`, changed), {
     inline: true, refresh: ['overview'], done: 'Saved. It applies at the next deploy.', onDone: (saved) => { put(saved); setEdits({}) },
   })

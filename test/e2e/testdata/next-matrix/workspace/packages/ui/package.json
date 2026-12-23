@@ -1,0 +1,8 @@
+{
+  "name": "@acme/ui",
+  "private": true,
+  "exports": "./index.jsx",
+  "peerDependencies": {
+    "react": "19.3.1"
+  }
+}

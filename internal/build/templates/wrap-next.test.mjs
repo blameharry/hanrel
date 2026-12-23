@@ -19,17 +19,17 @@ async function load(files, next = "16.5.3") {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
     writeFileSync(join(dir, name), body);
   }
-  execFileSync(process.execPath, [wrap], { cwd: dir });
+  execFileSync(process.execPath, [wrap, dir], { cwd: dir });
   const name = existsSync(join(dir, "next.config.ts")) ? "next.config.ts" : "next.config.mjs";
   const mod = await import(pathToFileURL(join(dir, name)).href);
   const cfg = await (typeof mod.default === "function" ? mod.default("phase-production-build", { defaultConfig: {} }) : mod.default);
   // Paths inside the app dir, so results compare.
-  return JSON.parse(JSON.stringify(cfg).replaceAll(dir + "/", ""));
+  return JSON.parse(JSON.stringify(cfg).replaceAll(dir + "/", "").replaceAll(dir, "/repo"));
 }
 
 const isr = ".hanrel/next-isr.cjs";
 const uc = ".hanrel/next-use-cache.cjs";
-const base = { output: "standalone", distDir: ".next", cacheHandler: isr, cacheHandlers: { default: uc, remote: uc } };
+const base = { output: "standalone", distDir: ".next", outputFileTracingRoot: "/repo", cacheHandler: isr, cacheHandlers: { default: uc, remote: uc } };
 const want = { poweredByHeader: false, ...base };
 
 test("no config", async () => {
@@ -85,7 +85,16 @@ test("a limit for stored pictures, where Next has one and the app has not", asyn
   assert.equal((await load({}, "15.0.0")).images, undefined);
 });
 
+test("no redirects for pictures once private addresses are allowed", async () => {
+  const next = { "node_modules/next/dist/shared/lib/image-config.js": "exports.imageConfigDefault = { maximumRedirects: 3 };" };
+  const images = async (cfg, files = next) => (await load({ ...files, "next.config.mjs": `export default { images: ${JSON.stringify(cfg)} };` })).images;
+  assert.deepEqual(await images({ dangerouslyAllowLocalIP: true }), { dangerouslyAllowLocalIP: true, maximumRedirects: 0 });
+  assert.deepEqual(await images({ dangerouslyAllowLocalIP: true, maximumRedirects: 2 }), { dangerouslyAllowLocalIP: true, maximumRedirects: 2 });
+  assert.equal((await images({ formats: ["image/webp"] })).maximumRedirects, undefined); // Next checks every hop
+  assert.equal((await images({ dangerouslyAllowLocalIP: true }, {})).maximumRedirects, undefined); // unknown to this Next
+});
+
 test("Next 14 has no cacheHandlers", async () => {
-  const { cacheHandlers, ...rest } = base;
-  assert.deepEqual(await load({}, "14.2.35"), rest);
+  const { cacheHandlers, outputFileTracingRoot, ...rest } = base;
+  assert.deepEqual(await load({}, "14.2.35"), { ...rest, experimental: { outputFileTracingRoot } });
 });

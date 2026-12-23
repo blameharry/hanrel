@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { ago, commitUrl, duration, joinArgv, parseArgv, parseEnv, plain, projectName, scheduleWords, seconds, spans, when } from './format.ts'
+import { ago, bytes, commitUrl, duration, joinArgv, parseArgv, parseEnv, plain, projectName, scheduleWords, seconds, spans, when } from './format.ts'
 import { nextPage } from './pages/auth.tsx'
 import type { Deploy, Project } from './types.ts'
 import { marks } from './ui.tsx'
@@ -101,4 +101,18 @@ test('seconds', () => {
 
 test('when names the time zone', () => {
   expect(when('2026-12-23T06:00:00Z')).toMatch(/(UTC|GMT|[A-Z]{3,4})([+-][\d:]+)?$/)
+})
+
+test('bytes', () => {
+  expect([0, 999, 2048, 1_500_000, 5 * 1024 ** 3, 12 * 1024 ** 3].map(bytes)).toEqual(['0 B', '999 B', '2.0 KB', '1.4 MB', '5.0 GB', '12 GB'])
+})
+
+test('logs lose every escape and direction code, and keep their text', () => {
+  for (const [raw, shown] of [
+    ['\x1b[1;38;5;196mred\x1b[0m', 'red'], ['\x1b[?25l\x1b[2K done', ' done'],
+    ['\x1b]0;a title\x07build', 'build'], ['\x1b]8;;https://evil.test\x1b\\link\x1b]8;;\x1b\\ after', 'link after'], ['\x1bPq#0\x1b\\x', 'x'],
+    ['ok \x1b]0;never closed', 'ok '], ['\x1b(Bplain\x1b7', 'plain'], ['\x9b31mred', 'red'],
+    ['invoice\u202efdp.exe', 'invoicefdp.exe'], ['a\u2066b\u2069\u200fc', 'abc'], ['bell\x07\x00', 'bell'],
+    ['tab\tand é 日本 👍 [0m ]0;', 'tab\tand é 日本 👍 [0m ]0;'],
+  ] as const) expect(plain(raw), JSON.stringify(raw)).toBe(shown)
 })

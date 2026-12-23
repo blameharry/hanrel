@@ -1,11 +1,13 @@
 import { useState, type ReactNode } from 'react'
-import { Link, useLocation } from 'wouter'
+import { Link, useLocation, useSearchParams } from 'wouter'
 import { call, enc } from '../api.ts'
-import { megabytes } from '../format.ts'
-import { fieldProblem, problem, useAction, useAllLinks, useDatabases, useEnv, useOverview, useOwner, useProject, usePutDatabase } from '../queries.ts'
+import { megabytes, when } from '../format.ts'
+import { fieldProblem, problem, useAction, useAllLinks, useBackups, useDatabases, useEnv, useOverview, useOwner, useProject, usePutDatabase } from '../queries.ts'
 import { useReachable } from '../reach.ts'
 import type { Database, DatabaseConfig, DatabaseStatus, Engine, LinkProperty, Overview } from '../types.ts'
 import { Ago, Button, Copy, Dialog, Empty, Field, Loaded, Problem, Section, toast, useTitle } from '../ui.tsx'
+import { useUnsaved } from '../unsaved.ts'
+import { Backups, Bucket, Leftovers, OldVolumes, PreviewData, PreviewServers, Retention } from './backups.tsx'
 import { SizeField, useShowRefusal, type Size } from './service.tsx'
 
 export const engines: Record<Engine, { name: string; what: string; versions: string[]; key: string; port: number; user: string; database: string }> = {
@@ -31,6 +33,7 @@ export function DatabasesTab({ project }: { project: Overview }) {
   const links = useAllLinks(project.name, project.services)
   const add = <Link className="button" href={`/projects/${project.name}/new-database`}>New Database</Link>
   return (
+    <>
     <Section title="Databases" side={!!q.data?.length && add}>
       <Loaded q={q} rows={2}>{(list) => (list.length
         ? <ul className="ledger plain-rows">{list.map((d) => {
@@ -49,6 +52,10 @@ export function DatabasesTab({ project }: { project: Overview }) {
         : <Empty title="No databases yet"><p>Create a Postgres or Redis next to your app. hanrel hands its address to the services you choose, and backs it up every night.</p>{add}</Empty>)}
       </Loaded>
     </Section>
+    <Bucket project={project} />
+    <PreviewServers project={project} />
+    <Leftovers project={project} />
+    </>
   )
 }
 
@@ -56,7 +63,7 @@ export function DatabasesTab({ project }: { project: Overview }) {
 export function ProjectDatabase({ name, db }: { name: string; db: string }) {
   const q = useOverview()
   const { data: p } = useProject(name)
-  if (q.data && !p) return <Empty title="No such project"><Link className="button" href="/">Go to projects</Link></Empty>
+  if (q.data && !p) return <Empty page title="No such project"><Link className="button" href="/">Go to projects</Link></Empty>
   return <Loaded q={{ ...q, data: p }}>{(project) => <DatabasePage project={project} name={db} />}</Loaded>
 }
 
@@ -66,7 +73,7 @@ function DatabasePage({ project, name }: { project: Overview; name: string }) {
   return (
     <Loaded q={q}>{(all) => {
       const db = all.find((d) => d.name === name)
-      if (!db) return <Empty title="No such database"><p>{project.name} has no database called {name}.</p><Link className="button" href={`/projects/${project.name}/databases`}>All databases of {project.name}</Link></Empty>
+      if (!db) return <Empty page title="No such database"><p>{project.name} has no database called {name}.</p><Link className="button" href={`/projects/${project.name}/databases`}>All databases of {project.name}</Link></Empty>
       const going = db.status === 'deleting'
       return (
         <>
@@ -77,7 +84,11 @@ function DatabasePage({ project, name }: { project: Overview; name: string }) {
           </div>
           <Trouble project={project} db={db} />
           {!going && <Connection project={project} db={db} />}
+          {!going && <Backups key={`${db.id} backups`} project={project} db={db} />}
+          {!going && <Retention key={`${db.id} kept`} project={project} db={db} />}
           {!going && <DatabaseSettings key={db.id} project={project} db={db} />}
+          {!going && <PreviewData project={project} db={db} />}
+          {!going && <OldVolumes project={project} db={db} />}
           <DeleteDatabase project={project} db={db} />
         </>
       )
@@ -181,6 +192,7 @@ function DatabaseSettings({ project, db }: { project: Overview; db: Database }) 
   const size = { ...base, ...edits }
   const changed = Object.fromEntries(Object.entries(limitsOf(size)).filter(([k, v]) => k in edits && v !== db.config[k as keyof Size]))
   const dirty = Object.keys(changed).length > 0
+  useUnsaved(dirty)
   const save = useAction(() => call<Database>('PATCH', at(project.name, db.name), changed), {
     inline: true, refresh: ['databases'], done: 'Saved. The database restarts with its new size.', onDone: (d) => { put(d); setEdits({}) },
   })
@@ -205,38 +217,55 @@ export function NewDatabase({ project }: { project: Overview }) {
   useTitle(`New database · ${project.name}`)
   const [, go] = useLocation()
   const put = usePutDatabase(project.name)
-  const [engine, setEngine] = useState<Engine>('postgres')
+  const [params, setParams] = useSearchParams()
+  const stored = useBackups(project.name)
+  const backups = stored.data?.filter((b) => b.status === 'done')
+  const wanted = params.get('from')
+  const from = backups?.find((b) => b.id === wanted)
+  // Asked for, but not here. Going on would make an empty database for someone
+  // who believes that their data is in it.
+  const missing = !!wanted && !from
+  const [picked, setEngine] = useState<Engine>('postgres')
+  const engine = from?.engine ?? picked
   const [version, setVersion] = useState('')
   const [name, setName] = useState('')
   const [size, setSize] = useState(sizeOf())
   const [services, setServices] = useState(() => project.services.filter((s) => s.primary).map((s) => s.name))
-  const create = useAction(() => call<Database & { notLinked: string[] }>('POST', at(project.name), { name, engine, version, config: limitsOf(size), services }), {
+  const create = useAction(() => call<Database & { notLinked: string[] }>('POST', at(project.name), { name, engine, version, config: limitsOf(size), services, ...(from ? { restoreFrom: from.id } : {}) }), {
     inline: true, refresh: ['databases', 'links'],
-    done: `Creating ${name}.`,
+    done: from ? `Creating ${name} from the backup.` : `Creating ${name}.`,
     onDone: ({ notLinked, ...db }) => { put(db); for (const why of notLinked) toast(`Not linked to ${why}.`, true); go(`/projects/${project.name}/databases/${db.name}`) },
   })
   const refusal = fieldProblem(create.error, ['name', 'cpuMillis', 'memoryMB'])
   const form = useShowRefusal(refusal && refusal.field === 'name' ? { ...refusal, field: 'database-name' } : refusal)
   const e = engines[engine]
+  const versions = e.versions.filter((v) => !from || Number(v) >= Number(from.version)) // never into an older one
   return (
     <>
       <div className="head"><p><Link href={`/projects/${project.name}/databases`}>All databases of {project.name}</Link></p><h2>New database</h2></div>
       <form ref={form} className="narrow" onSubmit={(x) => { x.preventDefault(); create.mutate() }}>
         <fieldset className="types"><legend>What is it?</legend>
           {(Object.keys(engines) as Engine[]).map((k) => (
-            <label key={k} className="check"><input type="radio" name="engine" value={k} checked={engine === k} onChange={() => { setEngine(k); setVersion('') }} /><span><strong>{engines[k].name}</strong><br /><span className="muted">{engines[k].what}</span></span></label>
+            <label key={k} className="check"><input type="radio" name="engine" value={k} checked={engine === k} disabled={!!wanted} onChange={() => { setEngine(k); setVersion('') }} /><span><strong>{engines[k].name}</strong><br /><span className="muted">{engines[k].what}</span></span></label>
           ))}
         </fieldset>
         <Field label="Name" name="database-name" autoComplete="off" spellCheck={false} required maxLength={63} pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="Lowercase letters, digits and hyphens" value={name} onChange={(x) => { create.reset(); setName(x.target.value) }} error={refusal?.field === 'name' ? refusal.text : undefined}
           hint={name ? <>Your services reach it at <strong translate="no">{name}:{e.port}</strong>. The name cannot change later.</> : 'Lowercase letters, digits and hyphens. It cannot change later.'} />
-        <div className="field"><label htmlFor="db-version">Version</label><select id="db-version" value={version || e.versions[0]} onChange={(x) => setVersion(x.target.value)} aria-describedby="db-version-note">{e.versions.map((v, i) => <option key={v} value={v}>{e.name} {v}{i ? '' : ', the newest'}</option>)}</select><p id="db-version-note" className="note">It stays on this major version. To move to a newer one, make a new database from a backup.</p></div>
+        <div className="field"><label htmlFor="db-version">Version</label><select id="db-version" value={version || versions[0]} onChange={(x) => setVersion(x.target.value)} aria-describedby="db-version-note">{versions.map((v, i) => <option key={v} value={v}>{e.name} {v}{i ? '' : ', the newest'}</option>)}</select><p id="db-version-note" className="note">It stays on this major version. To move to a newer one, make a new database from a backup.</p></div>
+        {(!!wanted || !!backups?.some((b) => b.engine === engine)) && <div className="field"><label htmlFor="db-from">Start with</label>
+          <select id="db-from" value={wanted ?? ''} aria-invalid={missing || undefined} aria-describedby="db-from-note" onChange={(x) => { setVersion(''); setEngine(engine); setParams(x.target.value ? { from: x.target.value } : {}, { replace: true }) }}>
+            <option value="">Nothing in it</option>
+            {missing && <option value={wanted}>The backup you chose</option>}
+            {backups?.filter((b) => b.engine === engine).map((b) => <option key={b.id} value={b.id}>The backup of {b.databaseName} from {when(b.startedAt)}</option>)}
+          </select>
+          <p id="db-from-note" className={missing ? 'note bad' : 'note'} role="status">{!missing ? from && 'A backup loads only into the engine it came from.' : stored.data ? 'That backup is not there any more. Choose another, or nothing.' : stored.error ? 'The list of backups did not load, so hanrel cannot use the one you chose. Try again in a moment.' : 'Looking for the backup you chose…'}</p></div>}
         <DatabaseSize size={size} set={(s) => { create.reset(); setSize(s) }} refusal={refusal} />
         <fieldset><legend>Hand its address to</legend>
           {project.services.map((s) => <label key={s.id} className="check"><input type="checkbox" checked={services.includes(s.name)} onChange={(x) => setServices(x.target.checked ? [...services, s.name] : services.filter((y) => y !== s.name))} /><span translate="no">{s.name}</span></label>)}
           <p className="note">They get it as <code translate="no">{e.key}</code> at their next deploy.</p>
         </fieldset>
         <Problem>{!refusal && problem(create.error)}</Problem>
-        <div className="row"><Button kind="main" type="submit" busy={create.isPending}>Create Database</Button><Link className="button" href={`/projects/${project.name}/databases`}>Cancel</Link></div>
+        <div className="row"><Button kind="main" type="submit" busy={create.isPending} disabled={missing}>Create Database</Button><Link className="button" href={`/projects/${project.name}/databases`}>Cancel</Link></div>
       </form>
     </>
   )

@@ -275,7 +275,7 @@ func (d *Deployer) victim(k groupKey, g *group) (victim, bool) {
 	if err != nil || g.busy > 0 {
 		return victim{}, false
 	}
-	if g.halted && (g.parked || len(sleepers(ms)) == len(ms)) {
+	if g.halted && (g.parked.Load() || len(sleepers(ms)) == len(ms)) {
 		return victim{}, false // all of it is stopped
 	}
 	hosts := d.publicHosts(ms)
@@ -326,7 +326,7 @@ func (d *Deployer) park(ctx context.Context, k groupKey, g *group) bool {
 	}
 	g.asleep, g.since = true, v.used
 	// Before the stops: if one fails, those that worked come back all the same.
-	g.parked = len(sleepers(ms)) != len(ms)
+	g.parked.Store(len(sleepers(ms)) != len(ms))
 	if err := d.halt(ctx, g, ms, ids, reclaimGrace); err != nil {
 		slog.Warn("stop a preview for memory", "project", k.projectID, "preview", k.previewID, "err", err)
 		return false

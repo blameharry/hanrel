@@ -62,7 +62,8 @@ type Request struct {
 	// WantCommit (40 hex), when set, must equal the fetched HEAD, or Build
 	// fails before anything is detected or built.
 	WantCommit string
-	// RootDir is the build context, a directory of the repo ("" is its root),
+	// RootDir is the build context, a directory of the repo ("" is its root;
+	// a Next.js app in a workspace is built from the workspace's directory),
 	// and Dockerfile a path below it ("" detects how to build).
 	RootDir, Dockerfile string
 	// Static builds a static site whatever the repo looks like, served from
@@ -168,6 +169,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		return Result{}, fmt.Errorf("fetched commit %s is not the expected %s", commit, r.WantCommit)
 	}
 
+	repo := src
 	if r.RootDir != "" {
 		if src, err = inRepo(src, r.RootDir, true); err != nil {
 			return Result{}, err
@@ -181,6 +183,11 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	}
 	if err != nil {
 		return Result{}, err
+	}
+	if d.Kind == KindNext && r.RootDir != "" {
+		if src, d, err = inWorkspace(repo, src, r.RootDir, d); err != nil {
+			return Result{}, err
+		}
 	}
 	if d.PM != "" {
 		_, _ = fmt.Fprintf(log, "hanrel: detected %s (%s)\n", d.Kind, d.PM)

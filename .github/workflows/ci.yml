@@ -56,6 +56,12 @@ jobs:
           node-version: 24
       # node --test takes files or globs, not a bare directory.
       - run: node --test internal/build/templates/*.test.mjs
+      - name: npm audit of the sharp hanrel adds to Next.js images
+        run: |
+          d=$(mktemp -d)
+          cp internal/build/templates/sharp-package.json "$d/package.json"
+          cp internal/build/templates/sharp-package-lock.json "$d/package-lock.json"
+          cd "$d" && npm audit
 
   # install.sh from start to finish on both architectures, on a runner with
   # its Docker removed: tampered releases are refused, the real one installs,
@@ -257,7 +263,12 @@ jobs:
       fail-fast: false
       matrix:
         next: ["14", "15", "16"]
-    runs-on: ubuntu-24.04
+        os: [ubuntu-24.04]
+        # sharp and the image are native code: the newest release on arm64 too.
+        include:
+          - next: "16"
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -279,7 +290,8 @@ jobs:
           chmod -R a+rX /tmp/next /tmp/next.test
           cd /tmp/next
           uid=$(id -u hanrel)
-          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" HANREL_NEXT="$HANREL_NEXT" \
+          mapfile -t ci_env </etc/hanrel-ci.env
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" GITHUB_ACTIONS=true HANREL_NEXT="$HANREL_NEXT" "${ci_env[@]}" \
             /tmp/next.test -test.v -test.timeout 20m -test.run '^TestNext'
 
   # Warm Next.js deploy benchmarks (test/e2e/bench_test.go) on the same

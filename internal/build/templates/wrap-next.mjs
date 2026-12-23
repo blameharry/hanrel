@@ -1,9 +1,11 @@
 // hanrel runs this in the app dir before next build. It makes the build emit
 // a standalone server that uses hanrel's cache, while keeping the app's own
 // next.config: the user's file is renamed and a wrapper that imports it takes
-// its place. What the wrapper and the server need goes to .hanrel/.
+// its place. What the wrapper and the server need goes to .hanrel/. The argument
+// is the directory the server's files are laid out from: the workspace's, or the
+// app's own.
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 rmSync(".hanrel", { recursive: true, force: true }); // the repo cannot bring its own
@@ -12,7 +14,7 @@ for (const f of readdirSync(import.meta.dirname)) {
   if (/^next-[a-z-]+\.cjs$/.test(f)) copyFileSync(join(import.meta.dirname, f), join(".hanrel", f));
 }
 // Not Next's build id, which an app can fix to a constant.
-writeFileSync(".hanrel/build.cjs", `module.exports = { id: "${randomBytes(12).toString("hex")}" };\n`);
+writeFileSync(".hanrel/build.cjs", `module.exports = ${JSON.stringify({ id: randomBytes(12).toString("hex"), root: realpathSync(process.argv[2]) })};\n`);
 
 // Next's own lookup order, so the file Next would have used is the one wrapped.
 const ext = ["js", "mjs", "ts", "mts", "cjs"].find((e) => existsSync(`next.config.${e}`));
