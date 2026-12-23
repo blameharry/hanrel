@@ -142,6 +142,8 @@ form { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 
 .now { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px 24px; }
 .now .stack { gap: 8px; }
+.now.many { padding: 4px 0; }
+.now.many .address { font-size: 19px; }
 .now .address { font-family: var(--display); font-size: clamp(24px, 4vw, 38px); line-height: 1.2; font-weight: 600; letter-spacing: -0.02em; overflow-wrap: anywhere; }
 .now .end { display: flex; gap: 8px; align-items: start; flex-wrap: wrap; justify-content: end; }
 

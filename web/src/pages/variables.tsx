@@ -5,17 +5,25 @@ import { problem, useAction, useEnv } from '../queries.ts'
 import type { Environment, Overview } from '../types.ts'
 import { Button, Confirm, Dialog, Loaded, Problem, Section, useTitle } from '../ui.tsx'
 
+/** The service variables belong to. */
+interface Of { project: string; service: string }
 const environments: Environment[] = ['production', 'preview']
 const label = { production: 'Production', preview: 'Preview' }
-const path = (project: string, key: string, e: Environment, more = '') => `/projects/${enc(project)}/env/${enc(key)}${more}?environment=${e}`
+const path = (of: Of, key: string, e: Environment, more = '') => `/projects/${enc(of.project)}/services/${enc(of.service)}/env/${enc(key)}${more}?environment=${e}`
 
 export function VariablesTab({ project }: { project: Overview }) {
   useTitle(`Variables · ${project.name}`)
-  const q = useEnv(project.name)
+  const [service, setService] = useState(project.services[0]!.name)
+  const of = { project: project.name, service }
+  const q = useEnv(project.name, service)
   const [adding, setAdding] = useState<{ key: string; env: Environment } | null>(null)
-  const redeploy = useAction(() => call('POST', `/projects/${enc(project.name)}/deploys`, {}), { refresh: ['overview', 'deploys'], done: 'Deploying with the new variables.' })
+  const redeploy = useAction(() => call('POST', `/projects/${enc(project.name)}/services/${enc(service)}/deploys`, {}), { refresh: ['overview', 'deploys'], done: 'Deploying with the new variables.' })
   return (
     <Section title="Variables" side={<div className="row"><Button busy={redeploy.isPending} onClick={() => redeploy.mutate()}>Redeploy</Button><Button kind="main" onClick={() => setAdding({ key: '', env: 'production' })}>Add Variable</Button></div>}>
+      {project.services.length > 1 && <div className="field narrow" style={{ marginBottom: 14 }}>
+        <label htmlFor="env-service">Service</label>
+        <select id="env-service" value={service} onChange={(e) => setService(e.target.value)}>{project.services.map((s) => <option key={s.id}>{s.name}</option>)}</select>
+      </div>}
       <p className="muted" style={{ marginBottom: 14 }}>Encrypted on this box. A change reaches your app on its next deploy.</p>
       <Loaded q={q}>{(list) => {
         const keys = [...new Set(list.map((v) => v.key))]
@@ -27,7 +35,7 @@ export function VariablesTab({ project }: { project: Overview }) {
               <tr key={k}>
                 <th scope="row" className="mono" translate="no" style={{ color: 'var(--ink)' }}>{k}</th>
                 {environments.map((e) => <td key={e}>{list.some((v) => v.key === k && v.environment === e)
-                  ? <Value project={project.name} name={k} env={e} edit={() => setAdding({ key: k, env: e })} />
+                  ? <Value key={service} of={of} name={k} env={e} edit={() => setAdding({ key: k, env: e })} />
                   : <Button kind="quiet" onClick={() => setAdding({ key: k, env: e })} aria-label={`Set ${k} for ${label[e]}`}>Not set</Button>}</td>)}
               </tr>
             ))}</tbody>
@@ -35,19 +43,19 @@ export function VariablesTab({ project }: { project: Overview }) {
         )
       }}</Loaded>
       <Dialog title={adding?.key ? `Set ${adding.key}` : 'Add variables'} open={!!adding} onClose={() => setAdding(null)}>
-        {adding && <Editor project={project.name} start={adding} close={() => setAdding(null)} />}
+        {adding && <Editor of={of} start={adding} close={() => setAdding(null)} />}
       </Dialog>
     </Section>
   )
 }
 
-function Value({ project, name, env, edit }: { project: string; name: string; env: Environment; edit: () => void }) {
+function Value({ of: where, name, env, edit }: { of: Of; name: string; env: Environment; edit: () => void }) {
   const [shown, setShown] = useState<string | null>(null)
   const [removing, setRemoving] = useState(false)
-  const reveal = useAction(() => call<{ value: string }>('POST', path(project, name, env, '/reveal')), {
+  const reveal = useAction(() => call<{ value: string }>('POST', path(where, name, env, '/reveal')), {
     onDone: (r) => { setShown(r.value); setTimeout(() => setShown(null), 30_000) },
   })
-  const remove = useAction(() => call('DELETE', path(project, name, env)), { refresh: ['env'], done: `Removed ${name} from ${label[env]}.`, onDone: () => setRemoving(false) })
+  const remove = useAction(() => call('DELETE', path(where, name, env)), { refresh: ['env'], done: `Removed ${name} from ${label[env]}.`, onDone: () => setRemoving(false) })
   const of = `${name} for ${label[env]}`
   return (
     <div className="value">
@@ -60,7 +68,7 @@ function Value({ project, name, env, edit }: { project: string; name: string; en
   )
 }
 
-function Editor({ project, start, close }: { project: string; start: { key: string; env: Environment }; close: () => void }) {
+function Editor({ of, start, close }: { of: Of; start: { key: string; env: Environment }; close: () => void }) {
   const [key, setKey] = useState(start.key)
   const [value, setValue] = useState('')
   const [envs, setEnvs] = useState<Environment[]>([start.env])
@@ -68,7 +76,7 @@ function Editor({ project, start, close }: { project: string; start: { key: stri
   const many = pasted.length > 0
   const save = useAction(async () => {
     const pairs = many ? pasted : [{ key: key.trim(), value }]
-    for (const e of envs) for (const p of pairs) await call('PUT', path(project, p.key, e), { value: p.value })
+    for (const e of envs) for (const p of pairs) await call('PUT', path(of, p.key, e), { value: p.value })
     return pairs.length
   }, { inline: true, refresh: ['env'], done: (n) => (n === 1 ? 'Variable saved.' : `${n} variables saved.`), onDone: close })
   return (

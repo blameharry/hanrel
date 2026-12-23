@@ -81,7 +81,7 @@ Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or 
 hanrel user reset you@example.com
 ```
 
-**Secrets.** Env values are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
+**Secrets.** Env values belong to one service and are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
 
 Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in, or of the default team for a user in none. Failed logins to addresses without an account are recorded there too, without the address. `GET /api/audit?before=ID` pages back through it.
 

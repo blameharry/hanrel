@@ -1,4 +1,5 @@
 import { QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
 import type { AuditEntry, Box, Deploy, EnvKey, Invite, Me, Member, Overview, Passkey, Preview, Repo, Token } from './types.ts'
@@ -23,7 +24,7 @@ export const useBox = () => useQuery({ queryKey: key('box'), queryFn: get<Box>('
 const overview = () => ({ queryKey: key('overview'), queryFn: get<Overview[]>('/overview') })
 export const useOverview = () => useQuery({
   ...overview(),
-  refetchInterval: (q) => (q.state.data?.some((p) => p.latest && running(p.latest)) ? 2_000 : 20_000),
+  refetchInterval: (q) => (q.state.data?.some((p) => p.services.some((s) => s.latest && running(s.latest))) ? 2_000 : 20_000),
 })
 export function useProject(name: string) {
   const q = useOverview()
@@ -43,13 +44,29 @@ export const useDeploy = (id: string, name: string) => {
   })
 }
 export const usePreviews = (name: string) => useQuery({ queryKey: key('previews', name), queryFn: get<Preview[]>(`/projects/${enc(name)}/previews`), refetchInterval: 15_000 })
-export const useEnv = (name: string) => useQuery({ queryKey: key('env', name), queryFn: get<EnvKey[]>(`/projects/${enc(name)}/env`) })
+export const useEnv = (name: string, service: string) => useQuery({ queryKey: key('env', name, service), queryFn: get<EnvKey[]>(`/projects/${enc(name)}/services/${enc(service)}/env`) })
 export const useRepos = (enabled: boolean) => useQuery({ queryKey: key('repos'), queryFn: get<Repo[]>('/github/repos'), enabled, refetchOnWindowFocus: 'always' })
 export const useMembers = () => useQuery({ queryKey: key('members'), queryFn: get<Member[]>('/members') })
 export const useInvites = (enabled: boolean) => useQuery({ queryKey: key('invites'), queryFn: get<Invite[]>('/invites'), enabled })
 export const useTokens = () => useQuery({ queryKey: key('tokens'), queryFn: get<Token[]>('/tokens') })
 export const useAudit = (before: number) => useQuery({ queryKey: key('audit', before), queryFn: get<AuditEntry[]>(`/audit${before ? `?before=${before}` : ''}`), placeholderData: (d) => d })
 export const usePasskeys = () => useQuery({ queryKey: ['passkeys'], queryFn: get<Passkey[]>('/me/passkeys') })
+
+/**
+ * When one view sees a deploy change state, the others refresh at once
+ * instead of at their next poll, so two views never disagree for long.
+ */
+export function useOnChange(state: string | undefined, ...refresh: string[]) {
+  const qc = useQueryClient()
+  const last = useRef(state)
+  const names = refresh.join()
+  useEffect(() => {
+    if (last.current !== undefined && state !== last.current) {
+      for (const name of names.split(',')) void qc.invalidateQueries({ queryKey: key(name) })
+    }
+    last.current = state
+  }, [qc, state, names])
+}
 
 /** Loads a project's deploys on hover or focus, before the click. */
 export function usePrefetchProject() {

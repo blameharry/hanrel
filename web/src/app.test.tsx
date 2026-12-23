@@ -9,9 +9,11 @@ import type { Deploy } from './types.ts'
 
 const user = { id: 'u_1', email: 'olive@acme.dev', name: 'Olive', totp: false, githubLogin: '' }
 const me = { user, teams: [{ id: 'default', name: 'Acme', role: 'owner' }] }
-const deploy = (id: string, o: Partial<Deploy>): Deploy => ({ id, projectId: 'p', ref: 'main', commit: `${id}aaaaaaaaaa`, status: 'superseded', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: '2026-12-23T10:00:12Z', finishedAt: '2026-12-23T10:00:14Z', previewId: '', url: 'https://web.acme.dev', canRollback: true, ...o })
+const deploy = (id: string, o: Partial<Deploy>): Deploy => ({ id, projectId: 'p', serviceId: 's', ref: 'main', commit: `${id}aaaaaaaaaa`, status: 'superseded', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: '2026-12-23T10:00:12Z', finishedAt: '2026-12-23T10:00:14Z', previewId: '', url: 'https://web.acme.dev', canRollback: true, ...o })
 const live = deploy('d1', { status: 'live', canRollback: false })
-const project = { id: 'p', name: 'web', repoUrl: 'https://github.com/acme/web', branch: 'main', port: 3000, privateEgress: false, githubRepoId: 1, githubRepo: 'acme/web', forkPreviewEnv: false, createdAt: '2026-12-23T10:00:00Z', url: 'https://web.acme.dev', live, latest: live }
+const service = { id: 's', name: 'web', type: 'web', host: 'web', primary: true, managedBy: '', url: 'https://web.acme.dev', live, latest: live }
+const api = { id: 's2', name: 'api', type: 'worker', host: '', primary: false, managedBy: 'blueprint', url: '', live: null, latest: null }
+const project = { services: [service], id: 'p', name: 'web', repoUrl: 'https://github.com/acme/web', branch: 'main', port: 3000, privateEgress: false, githubRepoId: 1, githubRepo: 'acme/web', forkPreviewEnv: false, createdAt: '2026-12-23T10:00:00Z', url: 'https://web.acme.dev', live, latest: live }
 
 type Route = unknown | ((body: unknown) => unknown)
 let routes: Record<string, Route>
@@ -23,7 +25,7 @@ beforeEach(() => {
     'GET /auth/state': { setup: false, github: true }, 'GET /me': me, 'GET /overview': [project], 'GET /me/passkeys': [],
     'GET /box': { baseDomain: 'acme.dev', previewDomain: 'acme.dev', boxOwner: true, githubPoll: false, dns: false, github: { slug: 'h', installUrl: 'https://github.com/apps/h/installations/new' } },
     'GET /projects/web/deploys': [live, deploy('d2', {}), deploy('d3', { status: 'failed', error: 'build failed', builtAt: null, canRollback: false }), deploy('d4', { status: 'live', previewId: 'pv', ref: 'redesign', canRollback: false })],
-    'GET /projects/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
+    'GET /projects/web/services/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
     'GET /projects/web/previews': [{ id: 'pv', branch: 'redesign', url: 'https://web-git-redesign.acme.dev', state: 'active', pr: 0, openPrs: [12], fork: false, headSha: 'abc', lastPushAt: '2026-12-23T10:00:00Z' }],
     'GET /tokens': [{ id: 't_1', name: 'CI', projectId: '', actions: ['deploys:create'], userName: 'Olive', createdAt: null, expiresAt: '2027-03-01T00:00:00Z' }],
     'GET /audit': [{ id: 1, actor: 'u_1', actorName: 'Olive', action: 'auth:login', target: 'password', ip: '127.0.0.1', at: '2026-12-23T10:00:00Z' }],
@@ -105,7 +107,7 @@ test('a first run leads to setup', async () => {
 test('revealing a variable asks for the password first, then shows it', async () => {
   let fresh = false
   routes['POST /auth/reauth'] = (b: unknown) => { fresh = (b as { password: string }).password === 'right password!'; return new Response(null, { status: 204 }) }
-  routes['POST /projects/web/env/API_KEY/reveal'] = () => (fresh ? { value: 's3cret' } : Response.json({ error: 'confirm it is you first', code: 'reauth' }, { status: 403 }))
+  routes['POST /projects/web/services/web/env/API_KEY/reveal'] = () => (fresh ? { value: 's3cret' } : Response.json({ error: 'confirm it is you first', code: 'reauth' }, { status: 403 }))
   open('/projects/web/variables')
   await userEvent.click(await screen.findByRole('button', { name: 'Reveal API_KEY for Production' }))
   const dialog = await screen.findByRole('dialog', { name: 'Confirm it is you' })
@@ -187,4 +189,37 @@ test('an invite works for a new person, and for one who signs in first', async (
   await screen.findByRole('heading', { name: 'Projects' })
   expect(bodies).toEqual([{ token: 'tok', name: '', password: '' }])
   expect(sessionStorage.getItem('invite')).toBeNull()
+})
+
+test('a project with several services shows each, and keeps their variables apart', async () => {
+  routes['GET /overview'] = [{ ...project, services: [service, api] }]
+  routes['GET /projects/web/services/api/env'] = [{ key: 'ONLY_API', environment: 'production' }]
+  routes['POST /projects/web/services/api/deploys'] = deploy('d9', { status: 'building', serviceId: 's2' })
+  routes['GET /deploys/d9'] = deploy('d9', { status: 'building', serviceId: 's2' })
+  open('/projects/web')
+  await screen.findByRole('heading', { name: 'Services' })
+  expect(screen.getByText('No public address')).toBeTruthy()
+  await accessible()
+  await userEvent.click(screen.getByRole('link', { name: 'Variables' }))
+  await screen.findByText('API_KEY')
+  await userEvent.selectOptions(screen.getByLabelText('Service'), 'api')
+  await screen.findByText('ONLY_API')
+  expect(screen.queryByText('API_KEY')).toBeNull()
+  await accessible()
+  await userEvent.click(screen.getByRole('link', { name: 'Overview' }))
+  await userEvent.click(await screen.findByRole('button', { name: 'Deploy api' }))
+  await waitFor(() => expect(sent).toContain('POST /projects/web/services/api/deploys'))
+})
+
+test('when a deploy goes live, the project overview refreshes with it', async () => {
+  let status = 'building'
+  let overviews = 0
+  routes['GET /overview'] = () => { overviews++; return [project] }
+  routes['GET /deploys/d7'] = () => deploy('d7', { status: status as Deploy['status'], builtAt: null, finishedAt: null })
+  open('/projects/web/deploys/d7')
+  await screen.findByText('Building the image')
+  const before = overviews
+  status = 'live'
+  await screen.findByText('Live: traffic goes here', {}, { timeout: 3000 })
+  await waitFor(() => expect(overviews).toBe(before + 1), { timeout: 500 })
 })

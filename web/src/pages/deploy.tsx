@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link } from 'wouter'
 import { commitUrl, duration, running, shortSha, spans } from '../format.ts'
 import { Logs } from '../logs.tsx'
-import { useDeploy, useProject } from '../queries.ts'
+import { useDeploy, useOnChange, useProject } from '../queries.ts'
 import type { Deploy } from '../types.ts'
 import { Ago, External, Loaded, Problem, Ruler, Section, Status, Tape, useNow, useTitle } from '../ui.tsx'
 import { RollbackButton, scaleOf } from './project.tsx'
@@ -10,6 +10,7 @@ import { RollbackButton, scaleOf } from './project.tsx'
 export function DeployPage({ name, id }: { name: string; id: string }) {
   const q = useDeploy(id, name)
   const { data: project } = useProject(name)
+  useOnChange(q.data?.status, 'overview', 'deploys')
   useTitle(`${q.data?.ref ?? 'Deploy'} · ${name}`)
   return (
     <Loaded q={q}>{(d) => {

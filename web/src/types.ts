@@ -8,7 +8,7 @@ export interface Box {
 }
 export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'superseded'
 export interface Deploy {
-  id: string; projectId: string; ref: string; commit: string; status: DeployStatus; error: string
+  id: string; projectId: string; serviceId: string; ref: string; commit: string; status: DeployStatus; error: string
   createdAt: string; builtAt: string | null; finishedAt: string | null
   previewId: string; url: string; canRollback: boolean
 }
@@ -16,7 +16,12 @@ export interface Project {
   id: string; name: string; repoUrl: string; branch: string; port: number; privateEgress: boolean
   githubRepoId: number; githubRepo: string; forkPreviewEnv: boolean; createdAt: string
 }
-export interface Overview extends Project { url: string; live: Deploy | null; latest: Deploy | null }
+export interface Service {
+  id: string; name: string; type: string; host: string; primary: boolean; managedBy: string
+  url: string; live: Deploy | null; latest: Deploy | null
+}
+/** url, live and latest are the primary service's. */
+export interface Overview extends Project { url: string; live: Deploy | null; latest: Deploy | null; services: Service[] }
 export interface Preview {
   id: string; branch: string; url: string; state: 'active' | 'stopped' | 'closed'; pr: number; openPrs: number[]
   fork: boolean; headSha: string; lastPushAt: string
