@@ -27,29 +27,41 @@ type PreviewDeploy struct {
 	NoEnv         bool
 }
 
-// slot is where a deploy goes live: its project's production (pv zero) or
-// one preview of the project.
+// slot is where a deploy goes live: its service in production (pv zero) or
+// in one preview of the project.
 type slot struct {
-	p  store.Project
-	pv store.Preview
+	p   store.Project
+	svc store.Service
+	pv  store.Preview
 }
 
 func (d *Deployer) slotOf(dep store.Deploy) (slot, error) {
 	p, err := d.Store.ProjectByID(dep.ProjectID)
+	if err != nil {
+		return slot{}, err
+	}
+	svc, err := d.Store.GetService(p.ID, dep.ServiceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return slot{}, ErrServiceDeleted
+	}
 	if err != nil || dep.PreviewID == "" {
-		return slot{p: p}, err
+		return slot{p: p, svc: svc}, err
 	}
 	pv, err := d.Store.GetPreview(p.TeamID, p.ID, dep.PreviewID)
-	return slot{p: p, pv: pv}, err
+	return slot{p: p, svc: svc, pv: pv}, err
 }
 
-// lockKey serializes deploys of one slot only, so production and each
-// preview of a project build in parallel.
-func (s slot) lockKey() string {
+// lockKey serializes deploys of one slot only, so the services of a project,
+// in production and in each preview, build in parallel.
+func (s slot) lockKey() string { return s.svc.ID + "/" + s.pv.ID }
+
+// trackKey names the running deploy a preview's teardown (its ID) or a
+// service's deletion (its ID) cancels.
+func (s slot) trackKey() string {
 	if s.pv.ID == "" {
-		return s.p.ID
+		return s.svc.ID
 	}
-	return s.p.ID + "/" + s.pv.ID
+	return s.pv.ID
 }
 
 func (s slot) network() string {
@@ -83,11 +95,15 @@ func (d *Deployer) PreviewDomainName() string {
 	return d.BaseDomain
 }
 
-// hosts are the hosts dep serves in its slot: the production host, or the
+// hosts are the hosts dep serves in its slot: the production host (none for a
+// service without one), or the
 // preview's branch (or PR) host then dep's per-push host.
 func (d *Deployer) hosts(s slot, dep store.Deploy) []string {
 	if s.pv.ID == "" {
-		return []string{Host(s.p, d.BaseDomain)}
+		if s.svc.Host == "" {
+			return nil
+		}
+		return []string{s.svc.Host + "." + d.BaseDomain}
 	}
 	// DeployLabel only fails for a project name too long for previews, and
 	// such a project never got a preview (PreparePreview derives its label).
@@ -100,10 +116,7 @@ func (d *Deployer) hosts(s slot, dep store.Deploy) []string {
 
 // live is the slot's live deploy.
 func (d *Deployer) live(s slot) (store.Deploy, error) {
-	if s.pv.ID == "" {
-		return d.Store.LiveDeploy(s.p.ID)
-	}
-	return d.Store.LivePreviewDeploy(s.pv.ID)
+	return d.Store.LiveSlotDeploy(s.svc.ID, s.pv.ID)
 }
 
 // PreparePreview records a building deploy for pd (env snapshot from the
@@ -111,6 +124,8 @@ func (d *Deployer) live(s slot) (store.Deploy, error) {
 // not opted in), routing nothing yet. It creates the preview, claiming its
 // branch or PR host, if it does not exist; a host held by anything else
 // fails with store.ErrHostTaken.
+// ponytail: the primary service only; the other services of a project have no
+// previews until full stack previews.
 func (d *Deployer) PreparePreview(projectID string, pd PreviewDeploy) (store.Deploy, error) {
 	p, err := d.Store.ProjectByID(projectID)
 	if err != nil {
@@ -150,16 +165,20 @@ func (d *Deployer) PreparePreview(projectID string, pd PreviewDeploy) (store.Dep
 			return store.Deploy{}, err
 		}
 	}
+	svc, err := d.Store.PrimaryService(p.ID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
 	snap := map[string][]byte{}
 	if !pd.NoEnv && (!pv.Fork || p.ForkPreviewEnv) {
-		if snap, err = d.Store.Env(p.ID, store.EnvPreview); err != nil {
+		if snap, err = d.Store.Env(svc.ID, store.EnvPreview); err != nil {
 			return store.Deploy{}, fmt.Errorf("read env: %w", err)
 		}
 		if _, err := d.open(snap); err != nil {
 			return store.Deploy{}, err
 		}
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, PreviewID: pv.ID, Ref: ref, Commit: pd.SHA, Status: "building", Env: snap})
+	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, ServiceID: svc.ID, Config: svc.Config, PreviewID: pv.ID, Ref: ref, Commit: pd.SHA, Status: "building", Env: snap})
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -169,27 +188,33 @@ func (d *Deployer) PreparePreview(projectID string, pd PreviewDeploy) (store.Dep
 	return dep, nil
 }
 
-// track registers the cancel of a deploy of previewID, which holds the
-// preview's slot lock, and returns its context and its release.
-func (d *Deployer) track(ctx context.Context, previewID string) (context.Context, func()) {
+// track registers the cancel of the deploy holding the slot lock of key (a
+// slot.trackKey), and returns its context and its release.
+func (d *Deployer) track(ctx context.Context, key string) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	d.mu.Lock()
 	if d.builds == nil {
 		d.builds = map[string]context.CancelFunc{}
 	}
-	d.builds[previewID] = cancel
+	d.builds[key] = cancel
 	d.mu.Unlock()
 	return ctx, func() {
 		d.mu.Lock()
-		delete(d.builds, previewID)
+		delete(d.builds, key)
 		d.mu.Unlock()
 		cancel()
 	}
 }
 
-// active fails unless s's preview is active now: a deploy never makes a
-// stopped or closed preview live (a push activates it first, PreparePreview).
+// active fails if s's service is gone or its preview is not active now: a
+// deploy never makes a stopped or closed preview live (a push activates it
+// first, PreparePreview).
 func (d *Deployer) active(s slot) error {
+	if _, err := d.Store.GetService(s.p.ID, s.svc.ID); errors.Is(err, store.ErrNotFound) {
+		return ErrServiceDeleted
+	} else if err != nil {
+		return err
+	}
 	if s.pv.ID == "" {
 		return nil
 	}
@@ -230,17 +255,21 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 	if err != nil {
 		return err
 	}
+	svc, err := d.Store.PrimaryService(p.ID)
+	if err != nil {
+		return err
+	}
 	if err := d.Store.RetirePreview(pv.ID, state); err != nil {
 		return err
 	}
 	if err := d.cancelRetired(pv.ID); err != nil {
 		return err
 	}
-	defer d.lock(slot{p: p, pv: pv}.lockKey())()
+	defer d.lock(slot{p: p, svc: svc, pv: pv}.lockKey())()
 	if pv, err = d.Store.PreviewByID(pv.ID); err != nil {
 		return err
 	}
-	return d.shutdown(ctx, slot{p: p, pv: pv})
+	return d.shutdown(ctx, slot{p: p, svc: svc, pv: pv})
 }
 
 // cancelRetired cancels the deploy running in previewID's slot unless a push

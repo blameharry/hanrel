@@ -316,7 +316,7 @@ func TestForkNeverClaimsBranchHost(t *testing.T) {
 	if _, err := f.c.Store.Route("web-git-main"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("branch host claimed: %v", err)
 	}
-	if _, err := f.c.Store.LiveDeploy(f.p.ID); !errors.Is(err, store.ErrNotFound) {
+	if _, err := f.c.Store.LiveDeploy(primary(t, f.c.Store, f.p.ID)); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("production deployed: %v", err)
 	}
 	if !f.c.Deployer.Router.Has("web-git-pr-7.preview.test") || f.c.Deployer.Router.Has("web-git-main.preview.test") {
