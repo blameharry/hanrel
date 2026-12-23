@@ -28,7 +28,7 @@ type Runner interface {
 	Exec(ctx context.Context, name string, s runtime.ExecSpec) error
 	Stop(ctx context.Context, name string) error
 	RemoveVolume(ctx context.Context, name string) error
-	Volumes(ctx context.Context) ([]string, error)
+	VolumeNames(ctx context.Context) ([]string, error)
 	InspectVolume(ctx context.Context, name string) (runtime.VolumeState, error)
 }
 
@@ -274,7 +274,7 @@ func (m *Manager) settleVolume(ctx context.Context, db store.Database) (_ store.
 
 // volumes returns the names of every volume of a database.
 func (m *Manager) volumes(ctx context.Context, id string) ([]string, error) {
-	all, err := m.Runner.Volumes(ctx)
+	all, err := m.Runner.VolumeNames(ctx)
 	return slices.DeleteFunc(slices.Clone(all), func(name string) bool {
 		return name != Container(id) && !strings.HasPrefix(name, Container(id)+"-")
 	}), err

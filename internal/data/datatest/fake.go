@@ -125,8 +125,8 @@ func (r *Runner) Running(name string) (runtime.DatabaseSpec, bool) {
 	return s, ok
 }
 
-// Volumes returns the volumes that exist, sorted.
-func (r *Runner) Volumes(context.Context) ([]string, error) {
+// VolumeNames returns the volumes that exist, sorted.
+func (r *Runner) VolumeNames(context.Context) ([]string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Sorted(maps.Keys(r.volumes)), nil

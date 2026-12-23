@@ -5,6 +5,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,5 +41,27 @@ func TestStartDatabasePullsFirst(t *testing.T) {
 	after, err := r.cli.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
 	if err != nil || after.Container.ID != before.Container.ID || !after.Container.State.Running {
 		t.Fatalf("the running server was touched: %v", err)
+	}
+}
+
+// Listing volumes for a database removes none, not even a scratch volume whose
+// container is not there yet: its service is just starting.
+func TestVolumeNamesRemovesNothing(t *testing.T) {
+	r, id := setup(t)
+	ctx := context.Background()
+	name := "hanrel-test-scratch-" + id
+	if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: name, Labels: map[string]string{"hanrel": "1", scratchLabel: "hanrel-test-not-yet-" + id}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := r.RemoveVolume(ctx, name); err != nil {
+			t.Error(err)
+		}
+	})
+	for range 2 {
+		names, err := r.VolumeNames(ctx)
+		if err != nil || !slices.Contains(names, name) {
+			t.Fatalf("the scratch volume is gone or not listed: %v %v", names, err)
+		}
 	}
 }

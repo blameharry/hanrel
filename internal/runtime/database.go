@@ -61,6 +61,21 @@ func (s DatabaseSpec) hash() (string, error) {
 // once the database has answered: proof that the volume holds real data.
 const InitializedMark = ".hanrel-initialized"
 
+// VolumeNames returns the names of every volume hanrel made. Unlike Volumes it
+// removes nothing: a service's scratch volume has no container yet while that
+// service starts, and databases look at their volumes at any time.
+func (r *Runtime) VolumeNames(ctx context.Context) ([]string, error) {
+	res, err := r.cli.VolumeList(ctx, client.VolumeListOptions{Filters: client.Filters{}.Add("label", "hanrel=1")})
+	if err != nil {
+		return nil, fmt.Errorf("list volumes: %w", err)
+	}
+	names := make([]string, len(res.Items))
+	for i, v := range res.Items {
+		names[i] = v.Name
+	}
+	return names, nil
+}
+
 // VolumeState is what a database's volume is known to be.
 type VolumeState int
 

@@ -251,6 +251,6 @@ func (f fixture) reqBody(t *testing.T, method, path, token string, body io.Reade
 }
 
 func volumes(r *datatest.Runner) []string {
-	names, _ := r.Volumes(context.Background()) // the fake never fails
+	names, _ := r.VolumeNames(context.Background()) // the fake never fails
 	return names
 }
