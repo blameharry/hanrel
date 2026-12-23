@@ -14,6 +14,7 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - Rollback to any of the newest 10 images, without rebuilding.
 - GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
 - Push to deploy and previews: the production branch deploys on push, every other branch and pull request gets a preview with a branch URL and per push URLs, a check run and a PR comment (see [Previews](#previews)). Fork pull requests build only after a maintainer approves the exact commit.
+- Custom domains with a DNS ownership check and automatic certificates (see [Custom domains](#custom-domains)).
 - Webhooks, or polling for a box GitHub cannot reach, with a reconcile pass that catches up missed deliveries.
 - Env values per environment (production and preview), sealed with AES-256-GCM under a 0600 key file, never returned by the API, and redacted from build and runtime logs.
 - Scoped, expiring API tokens (only SHA-256 hashes stored) and an append-only audit log.
@@ -25,6 +26,7 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 Needs Go, git, and Docker with buildx. On Linux, Docker must run in rootless mode with a seccomp profile; `serve` refuses to start otherwise (`--allow-rootful` exists for CI only). On macOS it warns and continues, for development.
 
 ```sh
+(cd web && npm ci --ignore-scripts && npm run build)   # the dashboard, embedded by the next line; needs Node 24
 go build ./cmd/hanrel
 ./hanrel serve --data "$PWD/data" --base-domain localtest \
   --http 127.0.0.1:8080 --https 127.0.0.1:8443 --api 127.0.0.1:7070
@@ -35,9 +37,54 @@ go build ./cmd/hanrel
 - The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard when there is one, otherwise its own, obtained on demand). With `--tls` the API speaks only HTTPS, on a loopback address too, so point the CLI at `HANREL_URL=https://api.<base-domain>`; the default `http://127.0.0.1:7070` then fails.
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
 - `--preview-domain D` serves previews under another domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain).
-- `serve` never prints a token (under systemd its output is kept by journald). Create the admin token yourself, once `serve` has started for the first time: `hanrel token bootstrap --data DIR`, run as the user `serve` runs as (`sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel`). It prints a token for the default team with every action and a 90 day expiry, once, stores only its hash, and is audited as `tokens:bootstrap`. While a valid token exists it refuses; if you lost yours, `--force` creates another. After every token expired or was revoked it works again, without a restart.
+- An admin token holds every action, including ones later releases add. Tokens you create list their actions and never gain any; the API refuses to grant "every action". Bootstrap tokens from older releases are upgraded the first time this release opens the database.
+- `serve` never prints a token (under systemd its output is kept by journald). Create the admin token yourself, once `serve` has started for the first time: `hanrel token bootstrap --data DIR`, run as the user `serve` runs as (`sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel`). It prints a token for the default team with every action and a 90 day expiry, once, stores only its hash, and is audited as `tokens:bootstrap`. While a valid token exists it refuses; if you lost yours, `--force` creates another. After every token expired or was revoked it works again, without a restart. After replacing the binary, restart `serve` before running it: the command migrates the database, and the old `serve` still running may not cope with the new schema.
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
+
+## Dashboard
+
+The API address also serves the dashboard: `https://api.<base-domain>`, or `http://localhost:7070` without TLS (use Chrome or Firefox there: Safari can refuse `Secure` cookies on plain http). The first visit asks for the admin token and creates the owner.
+
+It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, previews, variables, team, tokens, audit log and account security. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
+
+The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
+
+A GitHub App created before this release needs one change to return you to the dashboard after you install it: set its Setup URL to `https://api.<base-domain>/new`.
+
+## Users and sign in
+
+The first user is the box's owner. The dashboard creates it on the first visit, or do it here with a valid admin token, once:
+
+```sh
+printf %s "$PASSWORD" | hanrel owner create you@example.com --name "Your Name"
+```
+
+Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or on loopback without TLS) and get a session cookie.
+
+- **Passwords** are at least 12 characters, hashed with argon2id (64 MiB, 3 passes).
+- **Sessions** live in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Only a hash is stored. A session ends after 24 hours without use, or 14 days after login, and gets a new id at every login and re-auth. Changing the password ends every other session.
+- **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them.
+- **Re-auth**: revealing a secret, creating a token, changing the password, and anything about members, invites or teams needs the password again within the last 5 minutes. A login does not count.
+- **TOTP**: an authenticator app can be added as a second step after a password or GitHub login. Each code works once. The secret is sealed with the master key and shown once, at setup. 10 codes per 15 minutes per user.
+- **Passkeys** sign in on their own, with no password or code: they must verify the user (fingerprint, face or PIN). A passkey belongs to the host it was made on, and needs a host name: use `http://localhost:7070`, not `127.0.0.1`, without TLS.
+- **GitHub**: a signed in user links their GitHub account in settings, then can sign in with it. GitHub login never creates a user and never matches by email. hanrel uses the box's GitHub App for it and keeps no GitHub user token. An App created before this release needs its callback URL added by hand: in the App's settings on GitHub, add `https://api.<base-domain>/auth/github` under Callback URL.
+- **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account, and 10 re-auths a minute per user.
+- **Late requests**: a request is authorized after its whole body arrived (30 seconds at most), and the riskiest changes check their caller again as they are written, so nobody keeps rights by holding a request open.
+- **Roles**: an `owner` can do everything in the team; a `member` everything but the audit log and box settings. A token made by a user never exceeds that user's current role and stops working when the user leaves the team.
+- Someone in several teams names one per request in the `X-Hanrel-Team` header.
+
+**Invites.** An owner invites an address with a role (`POST /api/invites`) and gets a one-time link, good for 7 days. hanrel sends no email: hand the link over yourself. A new user picks a name and password; someone who already has an account signs in first. Demoting or removing an owner cancels the invites they made. A team always keeps at least one owner.
+
+**Locked out.** The box owner makes a one-time link, good for 24 hours, that sets a new password, ends every session of that user, and removes their TOTP, passkeys and GitHub link. The admin token can do it too, which is the owner's own way back in: Changing the password some other way cancels the link.
+
+```sh
+hanrel user reset you@example.com
+```
+
+**Secrets.** Env values belong to one service and are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
+
+Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in, or of the default team for a user in none. Failed logins to addresses without an account are recorded there too, without the address. `GET /api/audit?before=ID` pages back through it.
 
 ## CLI
 
@@ -50,12 +97,15 @@ hanrel project list
 hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false]
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
 printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # the preview environment
+hanrel env list myapp                          # keys only
+hanrel env rm myapp DATABASE_URL [--preview]
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
 hanrel service create myapp api --port 4000 -- node api.js   # a second web service, at myapp-api.<base-domain>
 hanrel logs DEPLOY_ID [--build] [-f]
 hanrel rollback DEPLOY_ID
-hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30]
+hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30] [--name ci]
+hanrel token list
 hanrel token revoke TOKEN_ID
 hanrel audit
 hanrel previews list myapp
@@ -154,7 +204,8 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `deploys:create` | deploy a project's services |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
-| `env:write` | set env values (values are write only) |
+| `env:read` | list env keys (never values) |
+| `env:write` | set and remove env values (values are write only) |
 | `logs:read` | stream build and runtime logs, redacted |
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |
@@ -162,7 +213,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `previews:read` | list a project's previews |
 | `previews:approve` | approve a fork pull request's preview build |
 
-- Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), create a new admin token holding every action with `hanrel token bootstrap --data DIR --force`, then revoke the old one (`hanrel token revoke ID`). A general way to extend existing admin tokens comes with the Phase 9 auth work.
+- A token made with `hanrel token create` holds the actions it was given and never grants itself more: after an upgrade that adds an action (such as `projects:update`), create a new token for it. Admin tokens hold new actions at once (see [Running serve locally](#running-serve-locally)).
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
@@ -351,9 +402,26 @@ Previews are served from DNS-01 wildcard certificates, `*.<base-domain>` and, wi
 3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
 4. Restart `hanrel serve --tls`. The token is read at startup; changing it needs a restart.
 
-With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard once it is issued. Preview hosts are never issued a certificate of their own. Production hosts and `api.<base-domain>` fall back to their own on demand HTTP-01 certificate while no wildcard is available (the first issuance after `dns set`, which can take minutes, a wrong token, or a Cloudflare outage), so turning DNS on never takes production HTTPS or the remote API down; a host that fell back keeps renewing its own certificate. Hosts outside the wildcards (custom domains, later) get one on demand by HTTP-01, only when routed. The token must be 20 to 256 printable characters; a wrong one shows up as wildcard issuance errors in serve's log. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
+With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard once it is issued. Preview hosts are never issued a certificate of their own. Production hosts and `api.<base-domain>` fall back to their own on demand HTTP-01 certificate while no wildcard is available (the first issuance after `dns set`, which can take minutes, a wrong token, or a Cloudflare outage), so turning DNS on never takes production HTTPS or the remote API down; a host that fell back keeps renewing its own certificate. Hosts outside the wildcards are custom domains (see [Custom domains](#custom-domains)). The token must be 20 to 256 printable characters; a wrong one shows up as wildcard issuance errors in serve's log. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
 
 `--preview-domain` puts previews on another domain. By default previews share the base domain, so preview code (any branch, or an approved fork) can set a cookie for `<base-domain>` that every production app receives, and could plant a session or CSRF cookie there. A separate preview domain stops that, as long as it is its own registrable domain (`example-preview.com`, not `preview.example.com` or a sibling under `example.com`, which can still set cookies for `example.com`; serve warns when one domain is inside the other). It must be a lowercase domain name and may not be `api.<base-domain>`. Previews never get a host or certificate on the base domain then, and production never gets one on the preview domain.
+
+## Custom domains
+
+```sh
+hanrel domains add shop www.example.com      # prints a TXT record: _hanrel.www.example.com = hanrel-verify=...
+hanrel domains verify shop www.example.com   # once the record is in place
+hanrel domains list shop
+hanrel domains remove shop www.example.com
+```
+
+A custom domain serves the project's production deploy, through every later deploy and rollback. The API is `POST` and `GET /api/projects/{name}/domains`, `POST .../domains/{host}/verify` and `DELETE .../domains/{host}` (`projects:update`, and `projects:read` to list), audited as `domains:add`, `domains:verify` and `domains:remove`.
+
+- **Ownership comes first.** Until the TXT record holds the project's own random value, the host is not routed and no certificate is requested. An A or CNAME record pointing at the box proves nothing, because every project's domains point at the same box. The record is checked when you run `verify`, not again later.
+- **One holder.** A pending claim blocks nobody. Once a project has verified a host, no other project or team can add or verify it (`409`) until the holder removes it. If a domain changes hands, its old project keeps receiving the traffic until it removes the domain, or until the box owner runs `hanrel domains release HOST` (`DELETE /api/domains/{host}`, `settings:admin` in the default team, audited as `domains:release` in both teams). The new owner can then verify it.
+- **Names at or under the base domain and the preview domain are refused**: hanrel serves those itself. That includes the bare base domain.
+- **Certificates.** `--challenge http-01` (the default) obtains one on the first HTTPS request, so point the domain at the box first and keep port 80 reachable. `--challenge dns-01` obtains one right after verification and needs no inbound port, but the box's DNS provider token must cover the domain's zone. It never falls back to HTTP-01.
+- A project can have 50 domains, because all teams share the box's Let's Encrypt account limits. Wildcard custom domains are not supported.
 
 ## Known limitations
 

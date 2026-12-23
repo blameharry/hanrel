@@ -101,8 +101,10 @@ func (s *Server) runLogs(w http.ResponseWriter, r *http.Request, tok store.Token
 		internal(w, "secret values", err)
 		return
 	}
-	stream(w, r, func(out io.Writer) error {
-		return tail(r.Context(), f, r.URL.Query().Get("follow") == "1", out, func() (bool, error) {
+	ctx, stop := s.whileAuthorized(r, tok, "logs:read")
+	defer stop()
+	stream(ctx, w, func(out io.Writer) error {
+		return tail(ctx, f, r.URL.Query().Get("follow") == "1", out, func() (bool, error) {
 			x, err := s.st.GetRun(run.ID)
 			return x.Status != store.RunRunning, err
 		})
