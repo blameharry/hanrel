@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -204,8 +205,15 @@ func (e env) export(t *testing.T) string {
 
 // Committing a project's own export changes nothing it runs with, the first
 // time and every time after, and a branch with it previews the same project.
+//
+// CI (which sets CI) tries all 60 projects, a run by hand the first 15: with
+// the race detector each takes about half a second. CI=1 go test runs them all.
 func TestExportRoundTripProperty(t *testing.T) {
-	for seed := range uint64(60) {
+	seeds := uint64(15)
+	if os.Getenv("CI") != "" {
+		seeds = 60
+	}
+	for seed := range seeds {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			e := setup(t)
 			randomProject(t, e, rand.New(rand.NewPCG(seed, 1))) //nolint:gosec // G404: a fixed seed makes a failing project repeatable

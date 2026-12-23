@@ -20,11 +20,11 @@ import (
 // memory is production's when that runs short.
 
 const (
-	wakeStarts   = 8               // stopped containers starting at once: production's, and as many of previews
-	projectTurns = 4               // of those, one project's at most
-	reclaimBatch = 4               // previews stopped at once when production needs memory
-	reclaimGrace = time.Second     // for them after SIGTERM: a visitor is waiting
-	reclaimWait  = 3 * time.Second // for previews that are busy changing, in all, before going on without them
+	wakeStarts         = 8               // stopped containers starting at once: production's, and as many of previews
+	projectTurns       = 4               // of those, one project's at most
+	reclaimBatch       = 4               // previews stopped at once when production needs memory
+	reclaimGrace       = time.Second     // for them after SIGTERM: a visitor is waiting
+	defaultReclaimWait = 3 * time.Second // see Deployer.ReclaimWait
 )
 
 // inTurn runs start, which starts a container of k, once k has a turn, the
@@ -101,7 +101,7 @@ func (d *Deployer) room(ctx context.Context, k groupKey) error {
 			return ctx.Err()
 		}
 	}
-	until := time.Now().Add(reclaimWait)
+	until := time.Now().Add(cmp.Or(d.ReclaimWait, defaultReclaimWait))
 	for !d.free(10) {
 		if err := ctx.Err(); err != nil {
 			return err
