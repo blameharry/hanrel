@@ -57,4 +57,8 @@ func TestServerChangesAreAudited(t *testing.T) {
 	if got := entries(o); got != `server:settings allow-rootful="true"` {
 		t.Fatalf("a flag: %s", got)
 	}
+	o.RemoveUnknown = true
+	if got := entries(o); got != `server:settings remove-unknown-containers="true"` {
+		t.Fatalf("leave to remove containers: %s", got)
+	}
 }

@@ -18,8 +18,13 @@ const settingServer = "server"
 // running is what of o a change of belongs in the audit log: the release, and
 // what an admin decides on the box's own command line. None of it is a secret.
 func (o Options) running() map[string]string {
+	unknown := "" // not an entry when it is off, as nearly always
+	if o.RemoveUnknown {
+		unknown = "true"
+	}
 	return map[string]string{
-		"version": o.Version, "base-domain": o.BaseDomain, "preview-domain": o.PreviewDomain,
+		"remove-unknown-containers": unknown,
+		"version":                   o.Version, "base-domain": o.BaseDomain, "preview-domain": o.PreviewDomain,
 		"http": o.HTTPAddr, "https": o.HTTPSAddr, "api": o.APIAddr, "tls": strconv.FormatBool(o.TLS),
 		"internal": strconv.FormatBool(o.Internal), "github-poll": strconv.FormatBool(o.GitHubPoll),
 		"email": o.Email, "github-poll-interval": o.GitHubPollInterval.String(), "allow-rootful": strconv.FormatBool(o.AllowRootful), "preview-postgres-gb": strconv.FormatInt(o.PreviewPostgresGB, 10),
