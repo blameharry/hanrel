@@ -16,7 +16,8 @@ import (
 )
 
 // deleteProject starts the deletion of a project, or tries one again that
-// stopped. It goes on in the background, and after a restart.
+// stopped. It goes on in the background, and once its backups are done also
+// after a restart.
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, ok := s.projectByRef(w, tok, r.PathValue("name"))
 	if !ok {
@@ -59,8 +60,10 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request, tok store
 	writeJSON(w, http.StatusAccepted, p)
 }
 
-// ResumeDeletes goes on with the deletions a restart cut off. Call it once,
-// after production was restored.
+// ResumeDeletes goes on with the removals a restart cut off. A deletion that
+// was still taking its backups ends instead: nothing was deleted yet, and the
+// database may be an old copy put back, from before that deletion was called
+// off. Past that step none ever is. Call it once, after production was restored.
 func (s *Server) ResumeDeletes() error {
 	ps, err := s.st.DeletingProjects()
 	if err != nil {
@@ -68,10 +71,15 @@ func (s *Server) ResumeDeletes() error {
 	}
 	s.delMu.Lock()
 	defer s.delMu.Unlock()
+	var errs []error
 	for _, p := range ps {
-		s.startDelete(p.ID)
+		if p.DeleteStage == store.DeleteRemoving {
+			s.startDelete(p.ID)
+			continue
+		}
+		errs = append(errs, s.st.StopDelete(p.ID, "hanrel restarted before anything was deleted; delete the project again"))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // startDelete runs the deletion of a project unless it is running. delMu is
@@ -94,7 +102,7 @@ func (s *Server) runDelete(id string) {
 	s.delMu.Lock()
 	defer s.delMu.Unlock()
 	delete(s.deletes, id)
-	if err == nil || s.ctx.Err() != nil { // shutting down: the next start goes on
+	if err == nil || s.ctx.Err() != nil { // shutting down: ResumeDeletes decides
 		return
 	}
 	slog.Error("delete project", "project", id, "step", what, "err", err)
@@ -279,7 +287,7 @@ func (s *Server) checkBranch(w http.ResponseWriter, r *http.Request, tok store.T
 		writeErr(w, http.StatusBadGateway, "branch: could not look it up on GitHub; try again")
 		return false
 	}
-	if head == "" {
+	if head.SHA == "" {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("branch: %s has no branch %s", p.GitHubRepo, branch))
 		return false
 	}
