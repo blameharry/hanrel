@@ -41,7 +41,9 @@ type group struct {
 	busy   int             // deploys being released into it: it does not fall asleep
 	swaps  map[string]bool // services whose disk is moving to a new container: a wake leaves them alone
 	asleep bool
-	parked bool      // stopped for memory with members that never sleep: they come back by themselves
+	// parked: stopped for memory with members that never sleep. They come back
+	// by themselves. Written under mu; Nap reads it without.
+	parked atomic.Bool
 	halted bool      // its containers are stopped, not only paused
 	since  time.Time // its last use before it fell asleep
 }
@@ -293,7 +295,7 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 	if g.busy > 0 {
 		return nil
 	}
-	if g.parked && d.free(5) {
+	if g.parked.Load() && d.free(5) {
 		go d.waker(k)(context.Background()) //nolint:gosec // G118: it outlives this tick on purpose (WaitDrains ends it); takes g.mu once this returns
 		return nil
 	}
@@ -370,7 +372,7 @@ func (d *Deployer) Awake(projectID, previewID string) bool {
 	// While its public services sleep, a worker or cron job does not, unless
 	// all of it was stopped for memory. If one of those stops failed, it may
 	// still run.
-	asleep := g.asleep && ((g.parked && g.halted) || len(sleepers(all)) == len(all))
+	asleep := g.asleep && ((g.parked.Load() && g.halted) || len(sleepers(all)) == len(all))
 	return len(all) > 0 && !asleep
 }
 
@@ -425,7 +427,7 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 			up.Store(true) // its release routes it, whichever container wins
 		case m.s.svc.Type == store.TypePrivate:
 			private = append(private, m)
-		case m.s.svc.Type == store.TypeWorker && g.parked:
+		case m.s.svc.Type == store.TypeWorker && g.parked.Load():
 			workers = append(workers, m)
 		case !m.public():
 		case slices.ContainsFunc(d.publicHosts([]member{m}), d.Router.Asleep):
@@ -474,7 +476,7 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 	}
 	wg.Wait()
 	<-privateUp
-	g.parked = g.parked && refused.Load()
+	g.parked.Store(g.parked.Load() && refused.Load())
 	g.asleep = !up.Load()
 	g.halted = g.asleep && k.deployID != "" // in a preview, private services may run
 	if g.asleep {

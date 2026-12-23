@@ -89,7 +89,7 @@ export function Menu({ label, name, children }: { label: ReactNode; name: string
   )
 }
 
-const naps: Record<Sleep, [look: string, word: string]> = { asleep: ['asleep', 'Asleep'], waking: ['starting', 'Waking up'], failed: ['failed', 'Could not wake up'] }
+const naps: Record<Sleep, [look: string, word: string]> = { asleep: ['asleep', 'Asleep'], waking: ['starting', 'Waking up'], failed: ['failed', 'Could not wake up'], parked: ['asleep', 'Stopped for now'] }
 const words: Record<DeployStatus | RunStatus, string> = { running: 'Running', succeeded: 'Succeeded', building: 'Building', starting: 'Starting', live: 'Live', failed: 'Failed', superseded: 'Replaced' }
 /**
  * Shape and word as well as color, so status never depends on color alone.
@@ -173,8 +173,10 @@ export function Section({ title, side, children }: { title: string; side?: React
   )
 }
 
-export function Empty({ title, children }: { title: string; children?: ReactNode }) {
-  return <div className="empty"><Mark size={56} look="down" /><h2>{title}</h2>{children}</div>
+/** page: it is all there is on the page, so its title is the page's heading. */
+export function Empty({ title, page, children }: { title: string; page?: boolean; children?: ReactNode }) {
+  const Heading = page ? 'h1' : 'h2'
+  return <div className="empty"><Mark size={56} look="down" /><Heading>{title}</Heading>{children}</div>
 }
 
 /** Placeholder rows, for a first load only. They appear after a moment, so a fast one shows nothing. */

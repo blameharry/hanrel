@@ -46,6 +46,7 @@ type Detected struct {
 	Lockfile       bool   // the chosen PM's lockfile exists; false means npm install, not npm ci
 	Build          bool   // static and functions: run the build script
 	HasBuildScript bool   // next, static and functions: scripts.build exists
+	AppDir         string // next only: the app's directory below the workspace that is built, "" for an app of its own
 	Publish        string // static only: the directory to serve; "" is found
 }
 
