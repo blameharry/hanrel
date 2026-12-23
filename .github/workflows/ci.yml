@@ -1,15 +1,18 @@
 name: ci
 
+# Branches are tested by their pull request, whatever its base; a branch
+# without one runs nothing until it is opened (or started by hand).
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer commit cancels the run in progress for the same branch (or pull
-# request) and event; push and pull_request runs never cancel each other.
+# A newer commit cancels the run in progress for the same pull request, a newer
+# manual run the one on the same branch; the two never cancel each other.
 # Every run on main gets a group of its own: in a shared one GitHub would drop
 # a waiting run even with cancel-in-progress off.
 concurrency:
