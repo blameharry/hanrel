@@ -30,8 +30,10 @@ RUN node /hanrel/wrap-next.mjs
 RUN mkdir -p public
 # fetch-cache goes first: it never hears of revalidateTag in the running app,
 # so an earlier build's data could bring back what was invalidated since.
+# .rscinfo holds the action key, which the next branch to use this cache must
+# not read.
 RUN {{range .Secrets}}--mount=type=secret,id={{.}},env={{.}} {{end}}--mount=type=cache,id={{.CacheKey}}-next,target=/app/.next/cache,sharing=locked{{if .Corepack}} --mount=type=cache,id={{.CacheKey}}-corepack,target=/root/.cache/node/corepack,sharing=shared{{end}} \
-    rm -rf .next/cache/fetch-cache && {{.BuildCmd}}
+    rm -rf .next/cache/fetch-cache .next/cache/.rscinfo && {{.BuildCmd}} && rm -f .next/cache/.rscinfo
 
 FROM {{.Image}} AS run
 WORKDIR /app

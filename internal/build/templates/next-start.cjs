@@ -63,7 +63,21 @@ function keepStatic(own, kept, id, { keep = KEEP, maxBytes = MAX_BYTES } = {}) {
   }
 }
 
-module.exports = { keepStatic };
+// boundImages keeps the pictures next/image stores in the container under
+// maxBytes: a visitor picks the width, the quality and, for a local picture, any
+// query, and Next 14 never deletes one.
+function boundImages(dir, maxBytes = 256 << 20, every = 60_000) {
+  const { trim } = require("./next-cache.cjs");
+  let busy = false;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    await trim(dir, maxBytes, { dropDirs: true }).catch((err) => console.warn(`hanrel: image cache: ${err.message}`));
+    busy = false;
+  }, every).unref();
+}
+
+module.exports = { keepStatic, boundImages };
 
 if (require.main === module) {
   const app = path.dirname(__dirname);
@@ -75,6 +89,7 @@ if (require.main === module) {
       console.warn(`hanrel: files of earlier builds are not served: ${err.message}`);
     }
   }
+  boundImages(path.join(app, ".next", "cache", "images"));
   try {
     process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY ||= fs.readFileSync(path.join(__dirname, "action-key"), "utf8");
   } catch {} // Next 15 and later have it in the build

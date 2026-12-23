@@ -9,16 +9,20 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 const require = createRequire(import.meta.url);
 const impl = join(import.meta.dirname, "next-cache.cjs");
-const { Store, Tags, incrementalCache, useCache } = require(impl);
+const { Store, Tags, trim, incrementalCache, useCache } = require(impl);
 const { keepStatic } = require("./next-start.cjs");
+
+const SECRET = "revalidation-secret-of-the-fixture";
 
 const fresh = () => mkdtempSync(join(tmpdir(), "next-cache-"));
 
 // slot is one container of build on the volume root.
 function slot(root, build = "b1", NextCache) {
   const s = { store: new Store(root), tags: new Tags(join(root, "tags")), build, NextCache };
+  // A build's server dir, with the secret its server revalidates with.
+  const serverDistDir = join(import.meta.dirname, "..", "testdata", "next-server", "server");
   const ISR = incrementalCache(s);
-  return { ...s, isr: (headers) => new ISR({ _requestHeaders: headers }), use: useCache(s) };
+  return { ...s, isr: (headers) => new ISR({ _requestHeaders: headers, serverDistDir }), use: useCache(s) };
 }
 
 const page = (html, tags) => ({ kind: "APP_PAGE", html, rscData: Buffer.from(html), segmentData: new Map([["/a", Buffer.from("s")]]), headers: { "x-next-cache-tags": tags } });
@@ -83,7 +87,7 @@ test("res.revalidate on one container outdates the other build's copy", async ()
   const [a, b] = [slot(root, "b1"), slot(root, "b2")];
   await b.isr().set("/p", { kind: "PAGES", html: "old", pageData: {} });
   await sleep(2);
-  await a.isr({ "x-prerender-revalidate": "id" }).set("/p", { kind: "PAGES", html: "new", pageData: {} });
+  await a.isr({ "x-prerender-revalidate": SECRET }).set("/p", { kind: "PAGES", html: "new", pageData: {} });
   assert.equal(await b.isr().get("/p", { kind: "PAGES" }), null);
   assert.equal((await a.isr().get("/p", { kind: "PAGES" })).value.html, "new");
 });
@@ -128,52 +132,114 @@ test("a use cache render that fails half way is not kept, and get waits for a se
   await set;
 });
 
+const count = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).length;
+
 test("the store stays under its bound and drops what was not read for longest", async () => {
-  const root = fresh();
-  const st = new Store(root, { maxBytes: 200 * 4096 });
+  const st = new Store(fresh(), { maxBytes: 400 * 4096, probation: 0 });
   for (let i = 0; i < 400; i++) {
     await st.set("n", `k${i}`, "x");
+    await st.get("n", `k${i}`); // asked for again: kept
     const at = new Date(Date.now() - 3_000_000 + i * 1000);
-    if (existsSync(st.file("n", `k${i}`))) utimesSync(st.file("n", `k${i}`), at, at);
+    const f = st.file("kept", "n", `k${i}`);
+    if (existsSync(f)) utimesSync(f, at, at);
   }
   await st.sweep();
-  const n = readdirSync(st.dir, { recursive: true }).filter((f) => f.includes("/")).length;
-  assert.ok(n <= 200 && n > 100, `${n} files`);
+  const n = count(st.dir);
+  assert.ok(n <= 300 && n > 200, `${n} files`);
   assert.equal(await st.get("n", "k0"), null);
   assert.equal(await st.get("n", "k399"), "x");
-  await st.set("n", "k399", "y".repeat(200 * 4096)); // too large: the old value goes too
+  await st.set("n", "k399", "y".repeat(100 * 4096)); // too large: the old value goes too
   assert.equal(await st.get("n", "k399"), null);
+});
+
+test("a flood of new entries only displaces itself", async () => {
+  const st = new Store(fresh(), { maxBytes: 200 * 4096, probation: 50 });
+  await st.set("n", "useful", "u");
+  await st.set("n", "renewed", "r1");
+  await sleep(60);
+  await st.set("n", "renewed", "r2"); // ISR made it again
+  assert.equal(await st.get("n", "useful"), "u");
+  await st.get("n", "renewed");
+  for (let i = 0; i < 1000; i++) await st.set("n", `flood${i}`, "x");
+  await st.sweep();
+  assert.equal(await st.get("n", "useful"), "u");
+  assert.equal(await st.get("n", "renewed"), "r2");
+  assert.ok(count(st.dir) <= 52, `${count(st.dir)} files`);
+});
+
+test("pictures are trimmed with their directories", async () => {
+  const dir = fresh();
+  for (let i = 0; i < 20; i++) {
+    mkdirSync(join(dir, `p${i}`));
+    writeFileSync(join(dir, `p${i}`, "x.webp"), "x");
+    utimesSync(join(dir, `p${i}`, "x.webp"), i, i);
+  }
+  await trim(dir, 10 * 4096, { dropDirs: true });
+  assert.deepEqual(readdirSync(dir).sort(), ["p12", "p13", "p14", "p15", "p16", "p17", "p18", "p19"]);
+});
+
+test("a made up x-prerender-revalidate invalidates nothing and leaves no line", async () => {
+  const root = fresh();
+  const [a, b] = [slot(root, "b1"), slot(root, "b2")];
+  await b.isr().set("/p", { kind: "PAGES", html: "old", pageData: {} });
+  await sleep(2);
+  const log = () => readdirSync(join(root, "tags")).map((f) => readFileSync(join(root, "tags", f), "utf8")).join("");
+  for (const v of ["x", "", SECRET.slice(1), SECRET + "x", SECRET.toUpperCase(), [SECRET], undefined]) {
+    await a.isr({ "x-prerender-revalidate": v }).set("/p", { kind: "PAGES", html: "new", pageData: {} });
+  }
+  assert.equal(log(), "");
+  assert.equal((await b.isr().get("/p", { kind: "PAGES" })).value.html, "old");
+  await a.isr({ "x-prerender-revalidate": SECRET }).set("/" + "long".repeat(2000), { kind: "PAGES", html: "new", pageData: {} });
+  assert.ok(log().length < 200, "a line's length must not depend on the path");
 });
 
 test("a corrupt entry, a wrong key and a read only store are misses, not errors", async () => {
   const s = slot(fresh());
   await s.store.set("n", "k", "v");
-  writeFileSync(s.store.file("n", "k"), "garbage");
+  writeFileSync(s.store.file("new", "n", "k"), "garbage");
   assert.equal(await s.store.get("n", "k"), null);
   await s.store.set("n", "k", "v");
-  mkdirSync(join(s.store.file("n", "other"), ".."), { recursive: true });
-  writeFileSync(s.store.file("n", "other"), readFileSync(s.store.file("n", "k")));
+  mkdirSync(join(s.store.file("new", "n", "other"), ".."), { recursive: true });
+  writeFileSync(s.store.file("new", "n", "other"), readFileSync(s.store.file("new", "n", "k")));
   assert.equal(await s.store.get("n", "other"), null);
-  for (const d of readdirSync(s.store.dir)) chmodSync(join(s.store.dir, d), 0o500);
-  chmodSync(s.store.dir, 0o500);
+  const seg = join(s.store.dir, "new");
+  for (const d of readdirSync(seg)) chmodSync(join(seg, d), 0o500);
+  chmodSync(seg, 0o500);
   await s.store.set("n", "new", "v");
   assert.equal(await s.store.get("n", "new"), null);
-  chmodSync(s.store.dir, 0o700);
+  chmodSync(seg, 0o700);
 });
 
-test("tag logs rotate, stay bounded, and what they forgot counts as invalidated", () => {
+test("invalidating a few tags for ever forgets nothing", () => {
   const dir = join(fresh(), "tags");
-  const opts = { maxFile: 2000, keep: 3 };
+  const opts = { maxFile: 2000 };
+  const [a, b] = [new Tags(dir, opts), new Tags(dir, opts)];
+  a.update(["once"]);
+  a.update(["soft"], { expire: 1000 });
+  const once = a.expiredAt(["once"]);
+  for (let i = 0; i < 1000; i++) (i % 2 ? a : b).update([`busy-${i % 5}`]);
+  for (const t of [a, b, new Tags(dir, opts)]) {
+    t.sync();
+    assert.equal(t.expiredAt([]), 0, "entries without an invalidated tag stay valid");
+    assert.equal(t.expiredAt(["once"]), once);
+    assert.ok(t.stale(["soft"], 1) && t.expiredAt(["soft"]) === 0);
+    assert.ok(t.expiredAt(["busy-4"]) > once);
+  }
+  assert.ok(readdirSync(dir).length <= 3, readdirSync(dir).join());
+});
+
+test("too many different tags: bounded, and what was given up counts as invalidated", () => {
+  const dir = join(fresh(), "tags");
+  const opts = { maxFile: 2000 };
   const [a, b] = [new Tags(dir, opts), new Tags(dir, opts)];
   a.update(["first"]);
-  const before = performance.timeOrigin + performance.now();
+  const first = a.expiredAt(["first"]);
   for (let i = 0; i < 300; i++) (i % 2 ? a : b).update([`tag-${i}`]);
   a.sync();
   b.sync();
-  assert.ok(readdirSync(dir).length <= 3, readdirSync(dir).join());
-  assert.ok(a.map.size < 300);
+  assert.ok(readdirSync(dir).length <= 3 && a.map.size < 300);
   for (const t of [a, b, new Tags(dir, opts)]) {
-    assert.ok(t.expiredAt([]) >= before, "older entries must count as invalidated");
+    assert.ok(t.expiredAt([]) >= first);
     assert.ok(t.expiredAt(["tag-299"]) > t.expiredAt([]));
   }
 });
@@ -194,11 +260,11 @@ test("a line still being written waits, a damaged one invalidates everything", (
 
 test("two processes that invalidate at once lose nothing", async () => {
   const dir = join(fresh(), "tags");
-  const run = (p) => `const {Tags}=require(${JSON.stringify(impl)});const t=new Tags(${JSON.stringify(dir)},{maxFile:20000,keep:50});for(let i=0;i<500;i++)t.update(["${p}"+i])`;
+  const run = (p) => `const {Tags}=require(${JSON.stringify(impl)});const t=new Tags(${JSON.stringify(dir)},{maxFile:20000});for(let i=0;i<500;i++)t.update(["${p}"+i])`;
   const { spawn } = await import("node:child_process");
   const codes = await Promise.all(["a", "b"].map((p) => new Promise((r) => spawn(process.execPath, ["-e", run(p)]).on("exit", r))));
   assert.deepEqual(codes, [0, 0]);
-  const t = new Tags(dir, { maxFile: 20000, keep: 50 });
+  const t = new Tags(dir, { maxFile: 200000 });
   for (const p of ["a", "b"]) for (let i = 0; i < 500; i++) assert.ok(t.map.has(p + i), p + i);
 });
 

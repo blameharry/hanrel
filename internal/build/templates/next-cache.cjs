@@ -5,6 +5,10 @@
 // share: rendered pages and fetch data (the cacheHandler option) and "use
 // cache" entries (cacheHandlers). Every failure is a cache miss: a broken or
 // full disk slows the app down but never fails a request.
+//
+// Visitors choose paths, queries and headers, so none of that may decide what
+// others get from the cache: a flood of new entries cannot displace the ones in
+// use (Store), and only the app can invalidate (Tags, isRevalidation).
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -25,9 +29,12 @@ function warn(what, err) {
 // Tags is the record of which tags were invalidated and when, shared through
 // numbered append only files: a writer never touches what another one wrote.
 // A line is [tag, at, stale, expireAt]: at once expired when stale is 0, else
-// stale from at on and expired from expireAt on (0 is never).
+// stale from at on and expired from expireAt on (0 is never). A new file starts
+// with everything still known, so dropping the oldest forgets nothing. Only
+// when that is too much are the oldest invalidations given up: then what was
+// stored before them counts as invalidated (floor).
 class Tags {
-  constructor(dir, { maxFile = MB, keep = 8, onChange = () => {} } = {}) {
+  constructor(dir, { maxFile = 2 * MB, keep = 3, onChange = () => {} } = {}) {
     Object.assign(this, { dir, maxFile, keep, onChange });
     fs.mkdirSync(dir, { recursive: true });
     this.load();
@@ -40,7 +47,7 @@ class Tags {
   load() {
     const ns = fs.readdirSync(this.dir).flatMap((f) => /^tags-(\d+)\.log$/.exec(f)?.[1] ?? []).map(Number).sort((a, b) => a - b);
     this.map = new Map();
-    this.floor = 0; // what was invalidated before this is no longer known
+    this.floor = 0;
     this.first = Math.max(ns[0] ?? 0, (ns.at(-1) ?? 0) - this.keep + 1);
     this.n = this.first;
     this.pos = new Map();
@@ -55,7 +62,7 @@ class Tags {
       this.read(this.n);
       if (!fs.existsSync(this.file(this.n + 1))) return;
       this.n++;
-      if (this.n - this.first >= this.keep) return this.load(); // forgets the oldest file, in memory too
+      if (this.n - this.first >= this.keep) return this.load(); // from the newer files, so memory stays bounded too
     }
   }
 
@@ -73,9 +80,7 @@ class Tags {
       for (const line of buf.toString("utf8", 0, end).split("\n")) {
         if (line === "") continue;
         try {
-          const l = JSON.parse(line);
-          if (pos === 0 && n === this.first && n > 0 && this.floor === 0) this.floor = l[1];
-          this.apply(l);
+          this.apply(JSON.parse(line));
         } catch {
           this.floor = now(); // a damaged line may have named any tag
         }
@@ -89,7 +94,10 @@ class Tags {
   }
 
   apply([tag, at, stale, expireAt]) {
-    if (tag === "") return; // the first line of a file, which only carries its time
+    if (tag === "") {
+      this.floor = Math.max(this.floor, at);
+      return;
+    }
     const t = this.map.get(tag) ?? { stale: 0, expired: 0, expireAt: 0 };
     if (stale) {
       if (t.expireAt && t.expireAt <= at) t.expired = Math.max(t.expired, t.expireAt);
@@ -115,10 +123,14 @@ class Tags {
         ({ size } = fs.statSync(this.file(this.n)));
       } catch {}
       if (size >= this.maxFile) {
+        const tmp = path.join(this.dir, `${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`);
         try {
-          fs.writeFileSync(this.file(this.n + 1), JSON.stringify(["", at, 0, 0]) + "\n", { flag: "wx" });
+          fs.writeFileSync(tmp, this.snapshot());
+          fs.linkSync(tmp, this.file(this.n + 1)); // whole or not at all, and the first of two wins
         } catch (err) {
           if (err.code !== "EEXIST") throw err;
+        } finally {
+          fs.rmSync(tmp, { force: true });
         }
         fs.rmSync(this.file(this.n + 1 - this.keep), { force: true });
         this.sync();
@@ -129,6 +141,28 @@ class Tags {
       warn("an invalidation is known to this container only", err);
       for (const l of lines) this.apply(l);
     }
+  }
+
+  // snapshot is what is known as lines, the newest invalidations first to fit
+  // into half a file. A line another container appends meanwhile is not lost:
+  // it is in a file that is kept, and in the next snapshot.
+  snapshot() {
+    const last = (t) => Math.max(t.expired, t.stale);
+    let floor = this.floor;
+    let size = 0;
+    const lines = [];
+    for (const [tag, t] of [...this.map].sort((a, b) => last(b[1]) - last(a[1]))) {
+      let l = "";
+      if (t.expired) l += JSON.stringify([tag, t.expired, 0, 0]) + "\n";
+      if (t.stale) l += JSON.stringify([tag, t.stale, 1, t.expireAt]) + "\n";
+      size += Buffer.byteLength(l);
+      if (size > this.maxFile / 2) {
+        floor = Math.max(floor, last(t));
+        break;
+      }
+      lines.push(l);
+    }
+    return JSON.stringify(["", floor, 0, 0]) + "\n" + lines.join("");
   }
 
   // expiredAt is when the latest expiry of any of tags was, 0 for never.
@@ -147,35 +181,69 @@ class Tags {
   }
 }
 
-// Store keeps entries as files, at most maxBytes of them, dropping the ones
-// not read for longest. An entry is written aside and renamed, so a reader
-// sees a whole one or none.
+// trim deletes the files in the directories of dir that were not used for
+// longest, once they are over maxBytes together, down to 80% of it. A small
+// file counts as a block, so their number is bounded too.
+// ponytail: lists every file each time; keep an index if caches get large.
+async function trim(dir, maxBytes, { dropDirs = false } = {}) {
+  const files = [];
+  let total = 0;
+  for (const d of await fs.promises.readdir(dir).catch(() => [])) {
+    for (const name of await fs.promises.readdir(path.join(dir, d)).catch(() => [])) {
+      const file = path.join(dir, d, name);
+      const st = await fs.promises.stat(file).catch(() => null); // the other container may trim as well
+      if (!st) continue;
+      if (name.endsWith(".tmp") && Date.now() - st.mtimeMs > 3_600_000) {
+        await fs.promises.rm(file, { force: true });
+        continue;
+      }
+      const size = Math.max(st.size, 4096);
+      total += size;
+      files.push({ file, size, at: st.mtimeMs });
+    }
+  }
+  if (total <= maxBytes) return;
+  files.sort((a, b) => a.at - b.at);
+  for (const f of files) {
+    if (total <= maxBytes * 0.8) break;
+    await fs.promises.rm(f.file, { force: true });
+    if (dropDirs) await fs.promises.rmdir(path.dirname(f.file)).catch(() => {});
+    total -= f.size;
+  }
+}
+
+// Store keeps entries as files, at most maxBytes of them. An entry is written
+// aside and renamed, so a reader sees a whole one or none.
+//
+// Visitors can make entries: one for each path of an open dynamic route, or
+// each query an app caches by. So a new entry is on probation in "new", which
+// has a quarter of the room, and moves to "kept" once it is still asked for a
+// while after it was made. A flood of paths asked for once only replaces itself.
 class Store {
-  constructor(root, { maxBytes = 512 * MB } = {}) {
-    this.dir = path.join(root, "entries");
-    this.maxBytes = maxBytes;
-    this.written = 0;
-    this.seq = 0;
-    fs.mkdirSync(this.dir, { recursive: true });
-    fs.accessSync(this.dir, fs.constants.W_OK);
+  constructor(root, { maxBytes = 512 * MB, probation = 60_000 } = {}) {
+    Object.assign(this, { dir: path.join(root, "entries"), maxBytes, probation, written: 0 });
+    for (const seg of ["new", "kept"]) {
+      fs.mkdirSync(path.join(this.dir, seg), { recursive: true });
+      fs.accessSync(path.join(this.dir, seg), fs.constants.W_OK);
+    }
     setTimeout(() => this.sweep(), 30_000).unref();
   }
 
-  file(ns, key) {
+  file(seg, ns, key) {
     const h = crypto.createHash("sha256").update(`${ns}\0${key}`).digest("hex");
-    return path.join(this.dir, h.slice(0, 2), h);
+    return path.join(this.dir, seg, h.slice(0, 2), h);
   }
 
-  async get(ns, key) {
-    const file = this.file(ns, key);
+  async read(seg, ns, key) {
+    const file = this.file(seg, ns, key);
     let f;
     try {
       f = await fs.promises.open(file);
       const { mtimeMs } = await f.stat();
       const e = v8.deserialize(await f.readFile());
       if (e.ns !== ns || e.key !== key) return null;
-      if (Date.now() - mtimeMs > 3_600_000) await fs.promises.utimes(file, new Date(), new Date()).catch(() => {}); // in use: swept last
-      return e.data;
+      if (Date.now() - mtimeMs > 60_000) await fs.promises.utimes(file, new Date(), new Date()).catch(() => {}); // in use: trimmed last
+      return e;
     } catch (err) {
       if (err.code !== "ENOENT") warn("read", err);
       return null;
@@ -184,12 +252,32 @@ class Store {
     }
   }
 
+  async get(ns, key) {
+    const kept = await this.read("kept", ns, key);
+    if (kept) return kept.data;
+    const e = await this.read("new", ns, key);
+    if (!e) return null;
+    if (Date.now() - e.born >= this.probation) {
+      const to = this.file("kept", ns, key);
+      await fs.promises
+        .mkdir(path.dirname(to), { recursive: true })
+        .then(() => fs.promises.rename(this.file("new", ns, key), to))
+        .catch((err) => err.code === "ENOENT" || warn("keep", err)); // another reader was first
+    }
+    return e.data;
+  }
+
   async set(ns, key, data) {
-    const file = this.file(ns, key);
+    let seg = "new";
+    let born = Date.now();
+    if (fs.existsSync(this.file("kept", ns, key))) seg = "kept";
+    // Made again because someone asked for it again.
+    else born = (await this.read("new", ns, key))?.born ?? born;
+    const file = this.file(seg, ns, key);
     const tmp = `${file}.${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`;
     try {
-      const buf = v8.serialize({ ns, key, data });
-      if (buf.length > this.maxBytes / 16) return await fs.promises.rm(file, { force: true });
+      const buf = v8.serialize({ ns, key, born, data });
+      if (buf.length > this.maxBytes / 32) return await fs.promises.rm(file, { force: true });
       await fs.promises.mkdir(path.dirname(file), { recursive: true });
       await fs.promises.writeFile(tmp, buf);
       await fs.promises.rename(tmp, file);
@@ -201,43 +289,43 @@ class Store {
     }
   }
 
-  // sweep brings the store back under maxBytes. A small file counts as a
-  // block, so the number of files is bounded too.
-  // ponytail: lists every entry each time; keep an index if stores get large.
   async sweep() {
     if (this.sweeping) return;
     this.sweeping = true;
     this.written = 0;
     try {
-      const files = [];
-      let total = 0;
-      for (const d of await fs.promises.readdir(this.dir)) {
-        for (const name of await fs.promises.readdir(path.join(this.dir, d))) {
-          const file = path.join(this.dir, d, name);
-          const st = await fs.promises.stat(file).catch(() => null); // the other container may sweep as well
-          if (!st) continue;
-          if (name.endsWith(".tmp") && Date.now() - st.mtimeMs > 3_600_000) {
-            await fs.promises.rm(file, { force: true });
-            continue;
-          }
-          const size = Math.max(st.size, 4096);
-          total += size;
-          files.push({ file, size, at: st.mtimeMs });
-        }
-      }
-      if (total <= this.maxBytes) return;
-      files.sort((a, b) => a.at - b.at);
-      for (const f of files) {
-        if (total <= this.maxBytes * 0.8) break;
-        await fs.promises.rm(f.file, { force: true });
-        total -= f.size;
-      }
+      await trim(path.join(this.dir, "new"), this.maxBytes / 4);
+      await trim(path.join(this.dir, "kept"), (this.maxBytes * 3) / 4);
     } catch (err) {
       warn("sweep", err);
     } finally {
       this.sweeping = false;
     }
   }
+}
+
+// revalidateSecret reads what this build's server puts into the
+// x-prerender-revalidate header of its own res.revalidate() requests.
+let secret;
+function revalidateSecret(serverDistDir) {
+  if (secret === undefined) {
+    try {
+      secret = JSON.parse(fs.readFileSync(path.join(serverDistDir, "..", "prerender-manifest.json"), "utf8")).preview.previewModeId;
+    } catch (err) {
+      warn("no revalidation secret", err);
+      secret = null;
+    }
+  }
+  return secret;
+}
+
+// isRevalidation reports whether a request is the app's own res.revalidate().
+// Next leaves the header on a visitor's request, whatever its value.
+function isRevalidation(headers, want) {
+  const got = headers?.["x-prerender-revalidate"];
+  if (typeof got !== "string" || typeof want !== "string" || want === "") return false;
+  const sha = (v) => crypto.createHash("sha256").update(v).digest();
+  return crypto.timingSafeEqual(sha(got), sha(want));
 }
 
 // incrementalCache makes the class for Next's cacheHandler option. Fetch data
@@ -248,7 +336,7 @@ function incrementalCache({ store, tags, build, NextCache }) {
   return class HanrelIncrementalCache {
     constructor(ctx) {
       this.next = NextCache && new NextCache({ ...ctx, flushToDisk: false });
-      this.onDemand = ctx._requestHeaders?.["x-prerender-revalidate"] !== undefined;
+      this.onDemand = isRevalidation(ctx._requestHeaders, ctx._requestHeaders && revalidateSecret(ctx.serverDistDir));
     }
 
     async get(key, ctx = {}) {
@@ -285,7 +373,8 @@ function incrementalCache({ store, tags, build, NextCache }) {
   };
 }
 
-const pageTag = (key) => `_HANREL_${key}`;
+// pageTag is hashed: a key holds a path, whose length a visitor chooses.
+const pageTag = (key) => `_HANREL_${crypto.createHash("sha256").update(key).digest("base64url")}`;
 
 // useCache makes the handler for Next's cacheHandlers option.
 function useCache({ store, tags, build }) {
@@ -391,6 +480,7 @@ function nextUseCache() {
 module.exports = {
   Tags,
   Store,
+  trim,
   incrementalCache,
   useCache,
   isr() {
