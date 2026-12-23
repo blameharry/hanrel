@@ -135,7 +135,7 @@ hanrel db delete myapp main                               # asks for the name; d
 - Redis keeps an append only file. Its data may use half the memory limit; past that it evicts keys that have a TTL, never others.
 - Defaults are 1 CPU, 1024 MB and 512 processes (`--cpu-millis`, `--memory-mb`, `--pids`).
 - `status` is `creating`, `available`, `restoring`, `failed` (with `error`) or `deleting`. Changing a limit or restarting hanrel tries a failed one again. An `available` one with an `error` could not be changed (its new image could not be pulled, for example) and runs on as before.
-- A database whose volume is gone becomes `failed`. hanrel never starts an empty one in its place.
+- A database whose volume is gone becomes `failed`. hanrel never starts an empty one in its place, and never removes a database's volume except when you delete the database. If the very first start was cut off, it begins again in a new volume and `error` names the old one.
 - A project has at most 10 databases. When hanrel starts, databases and apps come back side by side, so an app may have to retry its first connection.
 - **There are no backups yet.** Deleting a database cannot be undone.
 - API: `GET` and `POST /api/projects/{name}/databases`, `GET`, `PATCH` and `DELETE /api/projects/{name}/databases/{db}` (`DELETE` needs `?confirm=<name>`), `GET /api/projects/{name}/services/{service}/links`, and `PUT` (`{"database", "property"}`) and `DELETE` on `links/{key}`. Create, change and delete answer 202 and finish in the background. Audited as `databases:create`, `databases:update`, `databases:delete`, `databases:link` and `databases:unlink`.

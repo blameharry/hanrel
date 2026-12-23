@@ -27,6 +27,8 @@ type Runner interface {
 	Exec(ctx context.Context, name string, s runtime.ExecSpec) error
 	Stop(ctx context.Context, name string) error
 	RemoveVolume(ctx context.Context, name string) error
+	Volumes(ctx context.Context) ([]string, error)
+	InspectVolume(ctx context.Context, name string) (exists, marked bool, err error)
 }
 
 const (
@@ -190,13 +192,17 @@ func (m *Manager) bringUp(ctx context.Context, id, projectID string) {
 	if errors.Is(err, store.ErrNotFound) || (err == nil && db.Status == store.DBDeleting) {
 		return
 	}
+	notice := ""
+	if err == nil {
+		db, notice, err = m.settleVolume(ctx, db)
+	}
 	if err == nil {
 		err = m.start(ctx, db)
 	}
 	if ctx.Err() != nil {
 		return // shutting down; Restore starts over
 	}
-	status, text := store.DBAvailable, ""
+	status, text := store.DBAvailable, notice
 	if still := (*runtime.ErrStillRunning)(nil); errors.As(err, &still) {
 		text = "not changed, still running as before: " + err.Error()
 		slog.Error("change database", "database", id, "err", err)
@@ -207,6 +213,35 @@ func (m *Manager) bringUp(ctx context.Context, id, projectID string) {
 	if err := m.Store.SetDatabaseStatus(id, status, text); err != nil && !errors.Is(err, store.ErrDeleting) {
 		slog.Error("record database status", "database", id, "err", err)
 	}
+}
+
+// settleVolume decides what a database that its row calls uninitialized does
+// with a volume that is there already. The row can be older than the volume: a
+// reverted update or a restored hanrel.db goes back in time. So the volume has
+// the last word: one marked as initialized holds the data and is used. One
+// without the mark is what a first start that was cut off left, which Postgres
+// can refuse to start on. It is never emptied or removed, only left aside: the
+// database moves to a new volume, and notice says so.
+func (m *Manager) settleVolume(ctx context.Context, db store.Database) (_ store.Database, notice string, err error) {
+	if db.Initialized {
+		return db, "", nil
+	}
+	exists, marked, err := m.Runner.InspectVolume(ctx, db.Volume)
+	if err != nil || !exists {
+		return db, "", err
+	}
+	if marked {
+		db.Initialized = true
+		return db, "", m.Store.SetDatabaseInitialized(db.ID)
+	}
+	b := make([]byte, 4)
+	rand.Read(b)
+	old := db.Volume
+	db.Volume = Container(db.ID) + "-" + hex.EncodeToString(b)
+	if err := m.Store.SetDatabaseVolume(db.ID, db.Volume); err != nil {
+		return db, "", err
+	}
+	return db, "its first start did not finish, so it began again in a new volume; the old volume " + old + " was left as it is and goes when this database is deleted", nil
 }
 
 // start makes db's container run with its current config and waits until it
@@ -250,16 +285,7 @@ func (m *Manager) startWith(ctx context.Context, db store.Database, password str
 			return fmt.Errorf("egress: %w", err)
 		}
 	}
-	if spec.NewVolume = !db.Initialized; spec.NewVolume {
-		// Start from nothing: a first start that was cut off can leave a volume
-		// that is not writable, or half of an initdb, which Postgres refuses.
-		if err := m.Runner.Stop(ctx, spec.Name); err != nil {
-			return err
-		}
-		if err := m.Runner.RemoveVolume(ctx, db.Volume); err != nil {
-			return err
-		}
-	}
+	spec.NewVolume = !db.Initialized
 	if err := m.Runner.StartDatabase(ctx, spec); err != nil {
 		if errors.Is(err, runtime.ErrVolumeMissing) {
 			return fmt.Errorf("%w. hanrel does not start an empty database in its place: bring the volume back, or delete this database and create it again", err)
@@ -273,6 +299,11 @@ func (m *Manager) startWith(ctx context.Context, db store.Database, password str
 		if err := m.setupPostgres(ctx, db, password); err != nil {
 			return fmt.Errorf("set up: %w", err)
 		}
+	}
+	// The proof goes into the volume before the row says so, and again at every
+	// start, so the two can only disagree in the safe direction.
+	if err := m.Runner.Exec(ctx, spec.Name, runtime.ExecSpec{Cmd: []string{"touch", spec.Volume.Path + "/" + runtime.InitializedMark}}); err != nil {
+		return fmt.Errorf("mark the volume: %w", err)
 	}
 	if !db.Initialized {
 		return m.Store.SetDatabaseInitialized(db.ID)
@@ -304,7 +335,7 @@ func (m *Manager) waitReady(ctx context.Context, db store.Database, password str
 // error at any point leaves a row that the next start of hanrel finishes.
 func (m *Manager) remove(ctx context.Context, id, projectID string) {
 	defer m.lock(id)()
-	db, err := m.Store.GetDatabase(projectID, id)
+	_, err := m.Store.GetDatabase(projectID, id)
 	if errors.Is(err, store.ErrNotFound) {
 		return
 	}
@@ -312,7 +343,7 @@ func (m *Manager) remove(ctx context.Context, id, projectID string) {
 		err = m.Runner.Stop(ctx, Container(id))
 	}
 	if err == nil {
-		err = m.Runner.RemoveVolume(ctx, db.Volume)
+		err = m.removeVolumes(ctx, id)
 	}
 	if err == nil {
 		err = m.Store.DeleteDatabase(id)
@@ -324,6 +355,22 @@ func (m *Manager) remove(ctx context.Context, id, projectID string) {
 	if err := m.Store.SetDatabaseStatus(id, store.DBDeleting, "deletion stopped, it is tried again when hanrel restarts: "+err.Error()); err != nil {
 		slog.Error("record database status", "database", id, "err", err)
 	}
+}
+
+// removeVolumes removes every volume of a database that is being deleted, the
+// ones set aside included. Nothing else removes a database's volume.
+func (m *Manager) removeVolumes(ctx context.Context, id string) error {
+	names, err := m.Runner.Volumes(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range names {
+		if name == Container(id) || strings.HasPrefix(name, Container(id)+"-") {
+			errs = append(errs, m.Runner.RemoveVolume(ctx, name))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func redact(s string, values ...string) string {

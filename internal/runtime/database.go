@@ -57,6 +57,34 @@ func (s DatabaseSpec) hash() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// InitializedMark is an empty file at the root of a database's volume, made
+// once the database has answered: proof that the volume holds real data.
+const InitializedMark = ".hanrel-initialized"
+
+// InspectVolume reports whether volume name exists, and whether it carries
+// InitializedMark. It mounts the volume read only.
+func (r *Runtime) InspectVolume(ctx context.Context, name string) (exists, marked bool, err error) {
+	if exists, err = r.VolumeExists(ctx, name); err != nil || !exists {
+		return false, false, err
+	}
+	id, err := r.helper(ctx, "none", "0:0", []string{"sh", "-c", "[ -e /disk/" + InitializedMark + " ] && exit 0; exit 3"},
+		[]mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/disk", ReadOnly: true, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}})
+	if err != nil {
+		return true, false, fmt.Errorf("look into volume %s: %w", name, err)
+	}
+	defer r.discard(ctx, id)
+	wait := r.cli.ContainerWait(ctx, id, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	select {
+	case w := <-wait.Result:
+		if w.Error != nil || (w.StatusCode != 0 && w.StatusCode != 3) {
+			return true, false, fmt.Errorf("look into volume %s: exit code %d", name, w.StatusCode)
+		}
+		return true, w.StatusCode == 0, nil
+	case err := <-wait.Error:
+		return true, false, fmt.Errorf("look into volume %s: %w", name, err)
+	}
+}
+
 // ErrVolumeMissing means a database's volume is gone. Starting it anyway would
 // pass off an empty database for the one that was there.
 var ErrVolumeMissing = errors.New("the volume with the database's data is missing")

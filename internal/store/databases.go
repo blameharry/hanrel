@@ -261,6 +261,11 @@ func (s *Store) SetDatabaseStatus(id, status, errText string) error {
 	return err
 }
 
+// SetDatabaseVolume switches a database to the volume that holds its data.
+func (s *Store) SetDatabaseVolume(id, volume string) error {
+	return mustAffect(s.db.Exec(`UPDATE databases SET volume = ? WHERE id = ?`, volume, id))
+}
+
 // SetDatabaseInitialized records that a database has answered once.
 func (s *Store) SetDatabaseInitialized(id string) error {
 	return mustAffect(s.db.Exec(`UPDATE databases SET initialized = 1 WHERE id = ?`, id))

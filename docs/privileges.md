@@ -161,7 +161,9 @@ write. `runtime.StartDatabase` refuses a root user. Each container has:
 - Its project's bridge network only. No port is published, not even on
   loopback.
 - Its volume mounted where the image declares its `VOLUME`, without Docker's
-  copy-up. No host path is mounted.
+  copy-up. No host path is mounted. Its root holds `.hanrel-initialized` once
+  the database has answered; a short lived helper container without a network
+  reads it, on a read-only mount, when `hanrel.db` says otherwise.
 - An image pinned by digest (`internal/data/engines.go`).
 
 hanrel administers a database by running the image's own client inside the

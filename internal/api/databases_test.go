@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http/httptest"
@@ -188,15 +189,15 @@ func TestDatabaseAPI(t *testing.T) {
 			t.Fatalf("delete%s: %d", q, w.Code)
 		}
 	}
-	if len(r.Volumes()) != 2 {
-		t.Fatalf("volumes %v", r.Volumes())
+	if len(volumes(r)) != 2 {
+		t.Fatalf("volumes %v", volumes(r))
 	}
 	if w := f.req(t, "DELETE", "/api/projects/alpha/databases/main?confirm=main", f.tokA, ""); w.Code != 202 {
 		t.Fatalf("delete: %d %s", w.Code, w.Body)
 	}
 	f.s.Data.Wait()
-	if w := f.req(t, "GET", "/api/projects/alpha/databases/main", f.tokA, ""); w.Code != 404 || len(r.Volumes()) != 1 {
-		t.Fatalf("after delete: %d, volumes %v", w.Code, r.Volumes())
+	if w := f.req(t, "GET", "/api/projects/alpha/databases/main", f.tokA, ""); w.Code != 404 || len(volumes(r)) != 1 {
+		t.Fatalf("after delete: %d, volumes %v", w.Code, volumes(r))
 	}
 }
 
@@ -247,4 +248,9 @@ func (f fixture) reqBody(t *testing.T, method, path, token string, body io.Reade
 	w := httptest.NewRecorder()
 	f.s.ServeHTTP(w, r)
 	return w.Code
+}
+
+func volumes(r *datatest.Runner) []string {
+	names, _ := r.Volumes(context.Background()) // the fake never fails
+	return names
 }

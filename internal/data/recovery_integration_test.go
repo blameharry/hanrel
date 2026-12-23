@@ -56,6 +56,26 @@ func TestDatabaseRecovery(t *testing.T) {
 				t.Fatalf("after a first start that was cut off: %s %s", db.Status, db.Error)
 			}
 
+			if db.Volume == Container(db.ID) || !strings.Contains(db.Error, Container(db.ID)) {
+				t.Fatalf("the old volume was not set aside: %s %q", db.Volume, db.Error)
+			}
+			if out, err := docker("volume", "inspect", Container(db.ID)); err != nil {
+				t.Fatalf("the old volume is gone: %s", out)
+			}
+
+			// An older hanrel.db that thinks the database never started: the
+			// used volume wins, with its data.
+			f.put(t, db, "kept")
+			f.forget(t, db)
+			if out, err := docker("rm", "-f", Container(db.ID)); err != nil {
+				t.Fatal(out)
+			}
+			volume := db.Volume
+			f.restart(t)
+			if db = f.get(t, db.ID); db.Status != store.DBAvailable || !db.Initialized || db.Volume != volume || f.all(t, db) != "kept" {
+				t.Fatalf("with an older row: %+v", db)
+			}
+
 			// An image that cannot be pulled leaves the running server alone.
 			id, _ := docker("inspect", "-f", "{{.Id}}", Container(db.ID))
 			spec, err := containerSpec(db, deploy.Network(f.p), "x")
@@ -87,4 +107,41 @@ func TestDatabaseRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+// put and all write and read one value the way an app does: over the network,
+// with the app's credentials.
+func (f fixture) put(t *testing.T, db store.Database, v string) {
+	t.Helper()
+	c, err := deploy.ProductionConn(f.m.Key, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out string
+	if db.Engine == store.Postgres {
+		out, err = client(db, deploy.Network(f.p), nil, "psql", "-XAtqw", c.URL(), "-c", "CREATE TABLE IF NOT EXISTS t (v text UNIQUE); INSERT INTO t VALUES ('"+v+"')")
+	} else {
+		out, err = client(db, deploy.Network(f.p), []string{"REDISCLI_AUTH=" + c.Password}, "redis-cli", "-e", "-h", db.Name, "RPUSH", "t", v)
+	}
+	if err != nil {
+		t.Fatalf("put %s: %s", v, out)
+	}
+}
+
+func (f fixture) all(t *testing.T, db store.Database) string {
+	t.Helper()
+	c, err := deploy.ProductionConn(f.m.Key, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out string
+	if db.Engine == store.Postgres {
+		out, err = client(db, deploy.Network(f.p), nil, "psql", "-XAtqw", c.URL(), "-c", "SELECT string_agg(v, ' ' ORDER BY v) FROM t")
+	} else {
+		out, err = client(db, deploy.Network(f.p), []string{"REDISCLI_AUTH=" + c.Password}, "redis-cli", "-e", "-h", db.Name, "LRANGE", "t", "0", "-1")
+	}
+	if err != nil {
+		t.Fatalf("read: %s", out)
+	}
+	return strings.Join(strings.Fields(out), " ")
 }

@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"path/filepath"
@@ -17,16 +18,18 @@ import (
 )
 
 type fixture struct {
-	m   *Manager
-	r   *datatest.Runner
-	st  *store.Store
-	p   store.Project
-	tok store.Token
+	file string // hanrel.db
+	m    *Manager
+	r    *datatest.Runner
+	st   *store.Store
+	p    store.Project
+	tok  store.Token
 }
 
 func setup(t *testing.T) fixture {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "hanrel.db"))
+	file := filepath.Join(t.TempDir(), "hanrel.db")
+	st, err := store.Open(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +45,7 @@ func setup(t *testing.T) fixture {
 	r := &datatest.Runner{}
 	m := &Manager{Store: st, Runner: r, Key: make([]byte, 32), ReadyTimeout: 50 * time.Millisecond}
 	t.Cleanup(m.Wait)
-	return fixture{m: m, r: r, st: st, p: p, tok: tok}
+	return fixture{file: file, m: m, r: r, st: st, p: p, tok: tok}
 }
 
 func (f fixture) create(t *testing.T, name, engine string) store.Database {
@@ -113,7 +116,7 @@ func TestCreateFails(t *testing.T) {
 	f.m.Wait()
 	db = f.get(t, db.ID)
 	spec, _ := f.r.Running(Container(db.ID))
-	if db.Status != store.DBAvailable || db.Error != "" || spec.Limits.MemoryBytes != 512<<20 || !slices.Contains(spec.Cmd, "shared_buffers=128MB") {
+	if db.Status != store.DBAvailable || !strings.Contains(db.Error, "left as it is") || spec.Limits.MemoryBytes != 512<<20 || !slices.Contains(spec.Cmd, "shared_buffers=128MB") {
 		t.Fatalf("after the change: %+v %+v", db, spec)
 	}
 
@@ -146,8 +149,8 @@ func TestDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-done
-	if _, err := f.st.GetDatabase(f.p.ID, db.ID); !errors.Is(err, store.ErrNotFound) || len(f.r.Volumes()) != 0 {
-		t.Fatalf("row %v, volumes %v", err, f.r.Volumes())
+	if _, err := f.st.GetDatabase(f.p.ID, db.ID); !errors.Is(err, store.ErrNotFound) || len(volumes(f.r)) != 0 {
+		t.Fatalf("row %v, volumes %v", err, volumes(f.r))
 	}
 	if _, running := f.r.Running(Container(db.ID)); running {
 		t.Fatal("container left")
@@ -215,15 +218,15 @@ func TestMissingVolume(t *testing.T) {
 	}
 	<-done
 	db = f.get(t, db.ID)
-	if db.Status != store.DBFailed || !strings.Contains(db.Error, "missing") || len(f.r.Volumes()) != 0 {
-		t.Fatalf("%s %q, volumes %v", db.Status, db.Error, f.r.Volumes())
+	if db.Status != store.DBFailed || !strings.Contains(db.Error, "missing") || len(volumes(f.r)) != 0 {
+		t.Fatalf("%s %q, volumes %v", db.Status, db.Error, volumes(f.r))
 	}
 	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 512}); err != nil { // a retry does not either
 		t.Fatal(err)
 	}
 	f.m.Wait()
-	if db = f.get(t, db.ID); db.Status != store.DBFailed || len(f.r.Volumes()) != 0 {
-		t.Fatalf("after a retry: %s, volumes %v", db.Status, f.r.Volumes())
+	if db = f.get(t, db.ID); db.Status != store.DBFailed || len(volumes(f.r)) != 0 {
+		t.Fatalf("after a retry: %s, volumes %v", db.Status, volumes(f.r))
 	}
 
 	f.r.OnExec = func(datatest.Exec, io.Writer) error { return errors.New("refused") }
@@ -258,5 +261,62 @@ func TestStillRunning(t *testing.T) {
 	f.m.Wait()
 	if db = f.get(t, db.ID); db.Status != store.DBAvailable || !strings.Contains(db.Error, "still running") || strings.Contains(db.Error, string(raw)) {
 		t.Fatalf("%s %q", db.Status, db.Error)
+	}
+}
+
+// forget puts back what an older hanrel.db says of a database.
+func (f fixture) forget(t *testing.T, db store.Database) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", "file:"+f.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	if _, err := raw.Exec(`UPDATE databases SET initialized = 0 WHERE id = ?`, db.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func volumes(r *datatest.Runner) []string {
+	names, _ := r.Volumes(context.Background()) // the fake never fails
+	return names
+}
+
+// hanrel.db can be older than the volumes (a reverted update, a restored copy).
+// A used volume keeps its data whatever the row says, and an unmarked one is
+// set aside, never emptied. Only deleting the database removes them.
+func TestRowOlderThanVolume(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	f.forget(t, db)
+	done, err := f.m.Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	got := f.get(t, db.ID)
+	if got.Volume != db.Volume || !got.Initialized || got.Status != store.DBAvailable || got.Error != "" || len(volumes(f.r)) != 1 {
+		t.Fatalf("a used volume was not taken back: %+v, volumes %v", got, volumes(f.r))
+	}
+
+	raw, err := f.st.CreateDatabase(f.tok, store.Database{ProjectID: f.p.ID, Name: "cut", Engine: store.Redis, Version: "8", Password: db.Password}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.r.AddVolume(raw.Volume)
+	if err := f.m.Configure(f.tok, raw, raw.Config); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	cut := f.get(t, raw.ID)
+	if cut.Status != store.DBAvailable || cut.Volume == raw.Volume || !strings.Contains(cut.Error, raw.Volume) || !slices.Contains(volumes(f.r), raw.Volume) {
+		t.Fatalf("an unmarked volume was not set aside: %+v, volumes %v", cut, volumes(f.r))
+	}
+	if err := f.m.Delete(f.tok, cut); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	if v := volumes(f.r); len(v) != 1 || v[0] != db.Volume {
+		t.Fatalf("after deleting it: %v", v)
 	}
 }
