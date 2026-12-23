@@ -108,6 +108,13 @@ func (r *Router) LastUsed(hosts []string) time.Time {
 	return last
 }
 
+// Routed reports whether host is served or asleep: not down, retired or unknown.
+func (r *Router) Routed(host string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.routes[normalize(host)] != ""
+}
+
 // hold keeps a request to a sleeping host until the host is awake or its wake
 // has ended, starting one if none runs. The wake belongs to no request: a client that leaves does
 // not stop it. Otherwise hold answers the request and returns false.

@@ -31,6 +31,9 @@ func (e env) calls() string {
 
 func (e env) want(t *testing.T, what, want string) {
 	t.Helper()
+	parts := strings.Split(want, ", ")
+	slices.Sort(parts)
+	want = strings.Join(parts, ", ")
 	if got := e.calls(); got != want {
 		t.Fatalf("%s: %q, want %q", what, got, want)
 	}
@@ -125,7 +128,6 @@ func TestSleepGroup(t *testing.T) {
 			if !worker {
 				names = append(names, verb+" "+id["api"])
 			}
-			slices.Sort(names)
 			return strings.Join(names, ", ")
 		}
 		e.calls()
@@ -414,9 +416,7 @@ func TestWakeNeedsMemory(t *testing.T) {
 	if served(t, e.d.Router, hosts[0]) == "" {
 		t.Fatal("did not wake after making room")
 	}
-	want := []string{"halt " + ids[1], "start " + ids[0]}
-	slices.Sort(want)
-	e.want(t, "make room", strings.Join(want, ", "))
+	e.want(t, "make room", "halt "+ids[1]+", start "+ids[0])
 
 	e.d.Memory = func() (uint64, uint64) { return 5, 100 }
 	if code, _ := fetch(e.d.Router, hosts[1]); code != http.StatusServiceUnavailable {
@@ -492,6 +492,11 @@ func TestCompanionSleepsWithPreview(t *testing.T) {
 		if e.d.Awake(e.p.ID, web.PreviewID) {
 			t.Error("awake while everything is paused")
 		}
+		old := e.d.group(groupKey{projectID: e.p.ID, previewID: web.PreviewID, deployID: "dep_old"})
+		if !e.d.Awake(e.p.ID, web.PreviewID) {
+			t.Error("asleep while a replaced deploy of it is awake")
+		}
+		old.asleep, old.halted = true, true
 		sharedUp = 0
 		served(t, e.d.Router, branch)
 		if sharedUp != 1 || !e.d.Awake(e.p.ID, web.PreviewID) {
@@ -788,6 +793,43 @@ func TestRestoreRacesWake(t *testing.T) {
 		wg.Wait()
 		if n := len(e.r.Running()); n != 3 {
 			t.Fatalf("%d containers, want 3: %s", n, e.calls())
+		}
+	}
+}
+
+// After a restart a sleeping preview does not wait for its turn behind
+// production, or answer 503 until then: its next request wakes it. One that
+// does not sleep still waits.
+func TestSleepingPreviewWakesBeforeItsTurn(t *testing.T) {
+	for _, sleep := range []string{"", store.SleepOff} {
+		e := setup(t)
+		e.productionSleeps(t, sleep)
+		prod := deployOK(t, e)
+		pv, branch := e.preview(t, "a")
+		for _, id := range e.r.Running() {
+			e.r.Kill(id)
+		}
+		e.d = &Deployer{Store: e.d.Store, Builder: e.b, Runner: e.r, Router: proxy.NewRouter(), Key: e.d.Key, BaseDomain: "example.test", DataDir: e.dataDir}
+		e.calls()
+		previews, err := e.d.RestoreProduction(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := e.calls(); strings.Contains(got, pv.ID) || !strings.Contains(got, prod.ID) {
+			t.Fatalf("sleep %q: restored with production: %q", sleep, got)
+		}
+		code, body := fetch(e.d.Router, branch)
+		if sleep == "" && (code != http.StatusOK || body != containerName(pv)) {
+			t.Fatalf("a sleeping preview answers %d %q before its turn", code, body)
+		}
+		if sleep == store.SleepOff && code != http.StatusServiceUnavailable {
+			t.Fatalf("a preview to be restored answers %d before its turn", code)
+		}
+		if err := previews(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if served(t, e.d.Router, branch) != containerName(pv) || len(e.r.Running()) != 2 {
+			t.Fatalf("sleep %q: after its turn: %d containers", sleep, len(e.r.Running()))
 		}
 	}
 }

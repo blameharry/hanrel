@@ -23,17 +23,17 @@ const (
 	TypeStatic  = "static"
 )
 
-// ServiceTypes are all of them.
-var ServiceTypes = []string{TypeWeb, TypePrivate, TypeWorker, TypeCron, TypeStatic}
-
-// MaxServices is the most services a project, or its hanrel.yaml, has.
-const MaxServices = 50
-
 // Values of ServiceConfig.Sleep besides "".
 const (
 	SleepOn  = "on"
 	SleepOff = "off"
 )
+
+// ServiceTypes are all of them.
+var ServiceTypes = []string{TypeWeb, TypePrivate, TypeWorker, TypeCron, TypeStatic}
+
+// MaxServices is the most services a project, or its hanrel.yaml, has.
+const MaxServices = 50
 
 // PrimaryName is the name of the service every project is created with.
 const PrimaryName = "web"
@@ -470,13 +470,6 @@ func (s *Store) LiveSlotDeploy(serviceID, previewID string) (Deploy, error) {
 	return d, notFound(err)
 }
 
-// LatestDeploy returns a service's newest production deploy, whatever became
-// of it.
-func (s *Store) LatestDeploy(serviceID string) (Deploy, error) {
-	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE service_id = ? AND preview_id = '' ORDER BY created_at DESC, rowid DESC LIMIT 1`, serviceID))
-	return d, notFound(err)
-}
-
 // LiveGroup returns the live deploys of a project in one preview, or in
 // production when previewID is "".
 func (s *Store) LiveGroup(projectID, previewID string) ([]Deploy, error) {
@@ -487,6 +480,13 @@ func (s *Store) LiveGroup(projectID, previewID string) ([]Deploy, error) {
 // unlike UpdateDeploy it cannot bring back a status that changed meanwhile.
 func (s *Store) SetContainer(deployID, containerID, addr string) error {
 	return mustAffect(s.db.Exec(`UPDATE deploys SET container_id = ?, addr = ? WHERE id = ?`, containerID, addr, deployID))
+}
+
+// LatestDeploy returns a service's newest production deploy, whatever became
+// of it.
+func (s *Store) LatestDeploy(serviceID string) (Deploy, error) {
+	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE service_id = ? AND preview_id = '' ORDER BY created_at DESC, rowid DESC LIMIT 1`, serviceID))
+	return d, notFound(err)
 }
 
 // migrateServices turns every project of an older database into one primary

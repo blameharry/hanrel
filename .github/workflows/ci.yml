@@ -250,6 +250,7 @@ jobs:
   # rootless setup: cold deploy, then a one line change with unchanged
   # dependencies must be live within HANREL_BENCH_BUDGET, for production
   # (TestWarmNextDeploy) and for a branch preview (TestWarmPreviewDeploy);
+  # TestWakeTimes measures waking from both sleep tiers.
   # TestLoadTime pins the parser behind the logged load time. Runners are slower
   # than the reference box (8 vCPU, 32 GB, NVMe); see README "Speed".
   bench:
@@ -275,4 +276,4 @@ jobs:
           cd /tmp/bench
           uid=$(id -u hanrel)
           sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" HANREL_BENCH_BUDGET=20s \
-            /tmp/bench.test -test.v -test.timeout 30m -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestLoadTime'
+            /tmp/bench.test -test.v -test.timeout 30m -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes|TestLoadTime'

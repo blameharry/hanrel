@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -30,10 +31,11 @@ var errRefused = errors.New("not starting a sleeping service")
 
 // groupKey names what sleeps and wakes together: a project's live deploys in
 // production (previewID "") or in one preview. They call each other inside
-// their network, where the proxy sees nothing.
-type groupKey struct{ projectID, previewID string }
+// their network, where the proxy sees nothing. With a deployID it is one
+// replaced deploy of that preview, alone (replaced.go).
+type groupKey struct{ projectID, previewID, deployID string }
 
-func (s slot) group() groupKey { return groupKey{s.p.ID, s.pv.ID} }
+func (s slot) group() groupKey { return groupKey{projectID: s.p.ID, previewID: s.pv.ID} }
 
 // group is the sleep state of one groupKey. mu is held for every sleep, wake
 // and route switch in it. It is taken after a slot's lock, never before, and
@@ -47,10 +49,11 @@ type group struct {
 	since  time.Time // its last use before it fell asleep
 }
 
-// member is one live deploy of a group.
+// member is one live deploy of a group, or the replaced deploy that is one.
 type member struct {
-	s   slot
-	dep store.Deploy
+	s        slot
+	dep      store.Deploy
+	replaced bool
 }
 
 // ponytail: one small struct per preview ever deployed, never freed, like locks.
@@ -62,13 +65,17 @@ func (d *Deployer) group(k groupKey) *group {
 	}
 	g := d.groups[k]
 	if g == nil {
-		g = &group{swaps: map[string]bool{}}
+		stopped := k.deployID != "" // a replaced deploy starts out without a container
+		g = &group{swaps: map[string]bool{}, asleep: stopped, halted: stopped}
 		d.groups[k] = g
 	}
 	return g
 }
 
 func (d *Deployer) members(k groupKey) ([]member, error) {
+	if k.deployID != "" {
+		return d.replacedMember(k)
+	}
 	deps, err := d.Store.LiveGroup(k.projectID, k.previewID)
 	if err != nil {
 		return nil, err
@@ -85,13 +92,16 @@ func (d *Deployer) members(k groupKey) ([]member, error) {
 		if s.pv.ID != "" && s.pv.State != "active" {
 			return nil, nil // being stopped or torn down
 		}
-		ms = append(ms, member{s, x})
+		ms = append(ms, member{s: s, dep: x})
 	}
 	return ms, nil
 }
 
 // sleepable reports whether m may sleep by its type and its deploy's config.
 func (m member) sleepable() bool {
+	if m.replaced {
+		return true
+	}
 	if typ := m.s.svc.Type; !store.Public(typ) && typ != store.TypePrivate {
 		return false // workers and cron jobs
 	}
@@ -119,9 +129,10 @@ type Companion struct {
 	Up func(ctx context.Context) error
 }
 
-// companions returns the companions of k: none in production.
+// companions returns the companions of k: none in production and for a
+// replaced deploy, which uses its preview's.
 func (d *Deployer) companions(ctx context.Context, k groupKey) ([]Companion, error) {
-	if d.Companions == nil || k.previewID == "" {
+	if d.Companions == nil || k.previewID == "" || k.deployID != "" {
 		return nil, nil
 	}
 	return d.Companions(ctx, k.projectID, k.previewID)
@@ -181,7 +192,11 @@ func sleepers(ms []member) []member {
 func (d *Deployer) publicHosts(ms []member) []string {
 	var hosts []string
 	for _, m := range ms {
-		hosts = append(hosts, d.hosts(m.s, m.dep)...) // none for a private one
+		h := d.hosts(m.s, m.dep) // none for a private one
+		if m.replaced {
+			h = h[1:] // the branch host serves the deploy that replaced it
+		}
+		hosts = append(hosts, h...)
 	}
 	return hosts
 }
@@ -221,29 +236,47 @@ func (d *Deployer) RunSleep() {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				d.SleepTick(ctx, now)
+				d.sleepTick(ctx, now)
 			}
 		}
 	})
 }
 
-// SleepTick pauses the groups idle for pauseAfter at now, and stops those
-// idle for haltAfter.
+// SleepTick is one look for idle groups, as RunSleep makes them, at a time of
+// the caller's choosing, for tests. It first lets the wakes in progress end: a
+// wake holds its group a moment longer than the request it answers.
 func (d *Deployer) SleepTick(ctx context.Context, now time.Time) {
+	d.mu.Lock()
+	groups := slices.Collect(maps.Values(d.groups))
+	d.mu.Unlock()
+	for _, g := range groups {
+		g.mu.Lock()
+		g.mu.Unlock() //nolint:staticcheck // only waiting for whoever held it
+	}
+	d.sleepTick(ctx, now)
+}
+
+// sleepTick pauses the groups idle for pauseAfter at now, and stops those
+// idle for haltAfter.
+func (d *Deployer) sleepTick(ctx context.Context, now time.Time) {
 	live, err := d.Store.ListLiveDeploys()
 	if err != nil {
 		slog.Error("sleep", "err", err)
 		return
 	}
-	seen := map[groupKey]bool{}
+	keys := map[groupKey]bool{}
 	for _, x := range live {
-		k := groupKey{x.ProjectID, x.PreviewID}
-		if seen[k] || ctx.Err() != nil {
-			continue
+		keys[groupKey{projectID: x.ProjectID, previewID: x.PreviewID}] = true
+	}
+	for k := range d.replacedGroups() {
+		keys[k] = true
+	}
+	for k := range keys {
+		if ctx.Err() != nil {
+			return
 		}
-		seen[k] = true
 		if err := d.sleepGroup(ctx, k, now); err != nil && ctx.Err() == nil {
-			slog.Error("sleep", "project", k.projectID, "preview", k.previewID, "err", err)
+			slog.Error("sleep", "project", k.projectID, "preview", k.previewID, "deploy", k.deployID, "err", err)
 		}
 	}
 }
@@ -266,6 +299,9 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 	}
 	if g.asleep {
 		return d.halt(ctx, g, ms, ids)
+	}
+	if k.deployID == "" && d.replacedAwake(k) {
+		return nil // it may call this group's private services
 	}
 	hosts := d.publicHosts(ms)
 	// The routes are held before anything is paused, so no request ever
@@ -303,7 +339,10 @@ func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string
 // Awake reports whether anything of a preview may be running, so that what
 // previews share must be up for it. When in doubt it is.
 func (d *Deployer) Awake(projectID, previewID string) bool {
-	k := groupKey{projectID, previewID}
+	k := groupKey{projectID: projectID, previewID: previewID}
+	if d.replacedAwake(k) {
+		return true
+	}
 	g := d.group(k)
 	if !g.mu.TryLock() {
 		return true // falling asleep, waking up or being switched
@@ -324,6 +363,10 @@ func (d *Deployer) Awake(projectID, previewID string) bool {
 func (d *Deployer) waker(k groupKey) func() {
 	return func() {
 		d.tracked(func(ctx context.Context) {
+			if k.deployID != "" {
+				d.wakeReplaced(ctx, k)
+				return
+			}
 			g := d.group(k)
 			g.mu.Lock()
 			defer g.mu.Unlock()
@@ -392,11 +435,12 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 	}
 	wg.Wait()
 	<-privateUp
-	g.asleep, g.halted = !up.Load(), false
+	g.asleep = !up.Load()
+	g.halted = g.asleep && k.deployID != "" // in a preview, private services may run
 	if g.asleep {
 		g.since = time.Now() // the private ones stop later
 	}
-	slog.Info("wake", "up", up.Load(), "project", k.projectID, "preview", k.previewID, "from_stopped", halted, "ms", time.Since(start).Milliseconds())
+	slog.Info("wake", "up", up.Load(), "project", k.projectID, "preview", k.previewID, "deploy", k.deployID, "from_stopped", halted, "ms", time.Since(start).Milliseconds())
 }
 
 // haltFailed stops the container of m, which did not wake and is not routed.

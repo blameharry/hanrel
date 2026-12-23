@@ -41,18 +41,18 @@ type Router struct {
 	routes   map[string]string
 	active   map[string]int // requests in flight by upstream address
 	retired  map[string]bool
-	aliases  map[string]string       // custom domain to the host whose route it serves
 	used     map[string]time.Time    // by host: its last request, or Set
 	naps     map[string]*nap         // hosts whose route is asleepRoute
 	held     int                     // requests waiting for a wake
 	handlers map[string]http.Handler // hosts hanrel answers itself (the API and the dashboard)
+	aliases  map[string]string       // custom domain to the host whose route it serves
 	rp       *httputil.ReverseProxy
 
 	holdTimeout time.Duration
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}, used: map[string]time.Time{}, naps: map[string]*nap{}, holdTimeout: holdTimeout}
+	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, used: map[string]time.Time{}, naps: map[string]*nap{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}, holdTimeout: holdTimeout}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
@@ -198,8 +198,7 @@ func (r *Router) isAlias(host string) bool {
 }
 
 // SetRetired makes host answer 410 with RetiredBody and no upstream.
-// ponytail: per-push URLs of replaced deploys are retired, not served; Phase 6
-// wakes them from their kept image.
+// It is the end of a per-push URL whose image is gone, or that has a disk.
 func (r *Router) SetRetired(host string) {
 	r.mu.Lock()
 	r.unroute(host)

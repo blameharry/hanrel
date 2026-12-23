@@ -109,17 +109,18 @@ type Deployer struct {
 	// sleep. nil: there are none.
 	Companions func(ctx context.Context, projectID, previewID string) ([]Companion, error)
 
-	mu       sync.Mutex
-	locks    map[string]*sync.Mutex
-	builds   map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
-	drains   sync.WaitGroup
-	jobs     map[string]*job        // running cron runs by slot.lockKey
-	jobSlots map[bool]chan struct{} // places for cron runs, previews' under true; made on first use
-	cronRuns sync.WaitGroup         // runs RunCron started
-	closing  chan struct{}          // closed by WaitDrains; see closingLocked
-	groups   map[groupKey]*group    // see sleep.go
-	starts   chan struct{}          // the wakeStarts turns
-	closed   bool                   // set by WaitDrains; later releases stop old containers at once
+	mu        sync.Mutex
+	locks     map[string]*sync.Mutex
+	builds    map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
+	drains    sync.WaitGroup
+	jobs      map[string]*job        // running cron runs by slot.lockKey
+	jobSlots  map[bool]chan struct{} // places for cron runs, previews' under true; made on first use
+	cronRuns  sync.WaitGroup         // runs RunCron started
+	closing   chan struct{}          // closed by WaitDrains; see closingLocked
+	groups    map[groupKey]*group    // see sleep.go
+	starts    chan struct{}          // the wakeStarts turns
+	replacing sync.Mutex             // one replaced deploy makes way at a time
+	closed    bool                   // set by WaitDrains; later releases stop old containers at once
 }
 
 // closingLocked returns the channel WaitDrains closes. d.mu must be held.
@@ -570,7 +571,9 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 	// The name on the project network. Both containers of a deploy's overlap
 	// carry it: a connection to the one that is not listening is refused at
 	// once, and clients try the next address.
-	if s.svc.Type != store.TypeWorker && s.svc.Type != store.TypeCron {
+	// A replaced deploy, awake for its per-push URL, has none: the name is
+	// its successor's.
+	if s.svc.Type != store.TypeWorker && s.svc.Type != store.TypeCron && dep.Status != "superseded" {
 		spec.Aliases = []string{s.svc.Name}
 	}
 	if c.DiskPath != "" {
@@ -690,7 +693,8 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 		return d.fail(dep, "health check", err, vals)
 	}
 
-	if prev, err = d.switchTo(s, dep, prev); err != nil {
+	prevAsleep := false
+	if prev, prevAsleep, err = d.switchTo(s, dep, prev); err != nil {
 		stopNew()
 		return d.fail(dep, "record", err, vals)
 	}
@@ -700,7 +704,7 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	// live, so a failure above never leaves the project with nothing running.
 	if hasPrev && prev.ContainerID != "" && prev.ContainerID != c.ID {
 		stopOld := func(ctx context.Context) {
-			if err := d.Runner.Stop(ctx, prev.ContainerID); err != nil {
+			if err := d.stopReplaced(ctx, s, prev); err != nil {
 				slog.Warn("stop superseded container", "deploy", prev.ID, "err", err)
 			}
 		}
@@ -710,7 +714,13 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 		drain := d.DrainDelay > 0 && !d.closed
 		if drain {
 			closing := d.closingLocked()
-			d.drains.Go(func() { d.drain(closing, prev, stopOld) })
+			d.drains.Go(func() {
+				if prevAsleep { // no request to finish, and its URL waits for the stop
+					stopOld(context.Background())
+					return
+				}
+				d.drain(closing, prev, stopOld)
+			})
 		}
 		d.mu.Unlock()
 		if !drain {
@@ -722,32 +732,33 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 }
 
 // switchTo makes dep live and routes to it, in place of prev (zero without
-// one). It returns prev as it is now: a request may have woken it, into
-// another container, while dep was starting.
-func (d *Deployer) switchTo(s slot, dep, prev store.Deploy) (store.Deploy, error) {
+// one). It returns prev as it is now (a request may have woken it, into
+// another container, while dep was starting) and whether it was asleep.
+func (d *Deployer) switchTo(s slot, dep, prev store.Deploy) (store.Deploy, bool, error) {
 	g := d.group(s.group())
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if prev.ID != "" {
 		var err error
 		if prev, err = d.Store.GetDeploy(prev.ID); err != nil {
-			return prev, err
+			return prev, false, err
 		}
 	}
 	// One transaction, so a crash can never leave the service with no live deploy.
 	if err := d.Store.PromoteDeploy(dep.ID, prev.ID); err != nil {
-		return prev, err
+		return prev, false, err
 	}
+	asleep := g.asleep
 	for _, h := range d.hosts(s, dep) {
 		d.Router.Set(h, dep.Addr)
 	}
 	g.asleep, g.halted = false, false
-	if prev.ID != "" && s.pv.ID != "" {
-		if old := d.hosts(s, prev); len(old) == 2 {
-			d.Router.SetRetired(old[1])
-		}
+	if prev.ID != "" {
+		// Its per-push URL goes on being served by its container, until
+		// stopReplaced; without one, from now on by the next request's wake.
+		d.keepURL(s, prev, asleep || prev.ContainerID == "")
 	}
-	return prev, nil
+	return prev, asleep, nil
 }
 
 // freeDisk stops every container of the slot that may still mount its disk,
@@ -843,6 +854,11 @@ func (d *Deployer) prune(ctx context.Context, s slot, live store.Deploy) {
 			keep[x.Image] = true
 		}
 	}
+	for i, x := range all {
+		if x.Image != "" && !keep[x.Image] && s.pv.ID != "" {
+			all[i] = d.dropReplaced(ctx, s, x, d.Router.SetRetired)
+		}
+	}
 	removed := map[string]bool{}
 	for _, x := range all {
 		if x.Image == "" || keep[x.Image] {
@@ -888,7 +904,8 @@ func (d *Deployer) Restore(ctx context.Context) error {
 // The returned func does the same for previews, and finishes cut off deletes.
 // It can take long (a preview that does not come up costs a whole health
 // check), so production never waits for it: it may run beside new deploys.
-// Until it gets to a preview, its hosts answer 503.
+// Until it gets to a preview, its hosts answer 503, unless the preview sleeps:
+// a request wakes that one at any time.
 func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context.Context) error, err error) {
 	none := func(context.Context) error { return nil }
 	stuck, err := d.Store.InterruptedDeploys()
@@ -917,16 +934,26 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 	if err != nil {
 		return none, errors.Join(append(errs, err)...)
 	}
-	// Per-push hosts of replaced preview deploys answer the retired page again.
+	// Per-push hosts of replaced preview deploys sleep, or answer the retired
+	// page, again.
 	routes, err := d.Store.DeployRoutes()
 	if err != nil {
 		return none, errors.Join(append(errs, err)...)
 	}
 	for _, rt := range routes {
 		if x, err := d.Store.GetDeploy(rt.DeployID); err == nil && x.Status == "superseded" {
-			d.Router.SetRetired(d.previewHost(rt.Host))
+			if s, err := d.slotOf(x); err == nil {
+				d.keepURL(s, x, true)
+			} else {
+				d.Router.SetRetired(d.previewHost(rt.Host))
+			}
 		}
 	}
+	// What sleeps is found first and for previews too: a request wakes it from
+	// here on. The previews that are to be restored are down until their turn.
+	asleep, err := d.restoreAsleep(ctx, live)
+	errs = append(errs, err) // what it could not check is restored instead
+	live = slices.DeleteFunc(live, func(x store.Deploy) bool { return asleep[x.ID] })
 	for _, x := range live {
 		if x.PreviewID == "" {
 			continue
@@ -938,10 +965,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 		}
 	}
 	part := func(ctx context.Context, preview bool) []error {
-		mine := slices.DeleteFunc(slices.Clone(live), func(x store.Deploy) bool { return (x.PreviewID != "") != preview })
-		asleep, err := d.restoreAsleep(ctx, mine)
-		errs := []error{err} // it brings up instead what it could not check
-		errs = append(errs, d.restoreAll(ctx, slices.DeleteFunc(mine, func(x store.Deploy) bool { return asleep[x.ID] }))...)
+		errs := d.restoreAll(ctx, slices.DeleteFunc(slices.Clone(live), func(x store.Deploy) bool { return (x.PreviewID != "") != preview }))
 		for _, x := range retired {
 			if (x.PreviewID != "") == preview {
 				errs = append(errs, d.stopRetired(ctx, x))
@@ -984,6 +1008,11 @@ func (d *Deployer) restoreAll(ctx context.Context, live []store.Deploy) []error 
 // stopRetired stops the container a retired deploy left, and records it. Stop
 // tolerates one already gone.
 func (d *Deployer) stopRetired(ctx context.Context, x store.Deploy) error {
+	if x.PreviewID != "" && x.Status == "superseded" {
+		if s, err := d.slotOf(x); err == nil { // a request may be waking it for its per-push URL
+			return d.stopReplaced(ctx, s, x)
+		}
+	}
 	if err := d.Runner.Stop(ctx, x.ContainerID); err != nil {
 		return fmt.Errorf("stop retired deploy %s: %w", x.ID, err)
 	}
