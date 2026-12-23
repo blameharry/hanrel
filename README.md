@@ -34,9 +34,30 @@ go build ./cmd/hanrel
 - The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard when there is one, otherwise its own, obtained on demand). With `--tls` the API speaks only HTTPS, on a loopback address too, so point the CLI at `HANREL_URL=https://api.<base-domain>`; the default `http://127.0.0.1:7070` then fails.
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
 - `--preview-domain D` serves previews under another domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain).
+- An admin token holds every action, including ones later releases add. Tokens you create list their actions and never gain any; the API refuses to grant "every action". Bootstrap tokens from older releases are upgraded the first time this release opens the database.
 - When no valid token exists (the first start, or after every token expired or was revoked), `serve` prints a new admin token for the default team, with every action and a 90 day expiry. It is shown once and never written to disk.
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
+
+## Users and sign in
+
+The first user is the box's owner. Create it with a valid admin token, once:
+
+```sh
+printf %s "$PASSWORD" | hanrel owner create you@example.com --name "Your Name"
+```
+
+Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or on loopback without TLS) and get a session cookie.
+
+- **Passwords** are at least 12 characters, hashed with argon2id (64 MiB, 3 passes).
+- **Sessions** live in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Only a hash is stored. A session ends after 24 hours without use, or 14 days after login, and gets a new id at every login and re-auth. Changing the password ends every other session.
+- **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them.
+- **Re-auth**: creating a token or changing the password needs the password again within the last 5 minutes. A login does not count.
+- **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account.
+- **Roles**: an `owner` can do everything in the team; a `member` everything but the audit log and box settings. A token made by a user never exceeds that user's current role and stops working when the user leaves the team.
+- Someone in several teams names one per request in the `X-Hanrel-Team` header.
+
+Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in.
 
 ## CLI
 
@@ -100,7 +121,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `previews:read` | list a project's previews |
 | `previews:approve` | approve a fork pull request's preview build |
 
-- Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), revoke every token (`hanrel token revoke ID`) and restart `hanrel serve`: with no valid token left it prints a new admin token holding every action. A general way to extend existing admin tokens comes with the Phase 9 auth work.
+- A token made with `hanrel token create` holds the actions it was given and never grants itself more: after an upgrade that adds an action (such as `projects:update`), create a new token for it. Admin tokens hold new actions at once (see [Running serve locally](#running-serve-locally)).
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.

@@ -97,7 +97,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
 
 - `builds/` (0700): one temp directory per running build, removed when it ends
 - the SQLite database (mode 0600): projects, deploys, sealed env values,
-  token hashes, and the append-only audit log
+  token hashes, argon2id password hashes, session id hashes, and the
+  append-only audit log
 - the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if
   it is group or world accessible. It never goes in the database or the repo.
   It is created only while the database holds no sealed values; if it goes
