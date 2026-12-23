@@ -77,6 +77,41 @@ func TestServiceTypes(t *testing.T) {
 	}
 }
 
+// One release applies the repo's hanrel.yaml and brings the whole project up.
+func TestBlueprintRelease(t *testing.T) {
+	dir := t.TempDir()
+	h, stopServe := startServe(t, dir)
+	t.Cleanup(func() {
+		if err := stopServe(); err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	var p store.Project
+	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "services")}, &p)
+	t.Cleanup(func() { cleanup(t, dir, p.ID) })
+	t.Cleanup(func() { _ = stopServe() })
+
+	var res struct{ Deploys []store.Deploy }
+	h.call(t, "POST", "/api/projects/"+project+"/releases", map[string]any{}, &res)
+	if len(res.Deploys) != 2 {
+		t.Fatalf("deploys = %+v", res.Deploys)
+	}
+	api := res.Deploys[1].ServiceID
+	t.Cleanup(func() { // the volume can go only after the container that mounts it
+		_ = stopServe()
+		_ = exec.Command("docker", "rm", "-f", "hanrel-"+project+"-"+res.Deploys[1].ID).Run() //nolint:gosec // G204: fixed docker binary, no shell, a store generated ID
+		_ = exec.Command("docker", "volume", "rm", "-f", "hanrel-disk-"+api).Run()            //nolint:gosec // G204: as above
+	})
+	for _, dep := range res.Deploys {
+		for deadline := time.Now().Add(3 * time.Minute); dep.Status != "live"; time.Sleep(300 * time.Millisecond) {
+			if h.call(t, "GET", "/api/deploys/"+dep.ID, nil, &dep); dep.Status == "failed" || time.Now().After(deadline) {
+				t.Fatalf("deploy = %+v\n%s", dep, h.text(t, "/api/deploys/"+dep.ID+"/logs?type=build"))
+			}
+		}
+	}
+	expectVersion(t, h, "web got: starts=1")
+}
+
 func dockerOut(t *testing.T, args ...string) string {
 	t.Helper()
 	out, err := exec.Command("docker", args...).Output() //nolint:gosec // G204: fixed docker binary, no shell, test literals plus store generated IDs

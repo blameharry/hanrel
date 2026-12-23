@@ -330,7 +330,7 @@ func TestGracefulDrain(t *testing.T) {
 
 func (e env) previewStack(t *testing.T, branch, commit string) []store.Deploy {
 	t.Helper()
-	deps, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: branch}, SHA: strings.Repeat(commit, 40)})
+	deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: branch}, SHA: strings.Repeat(commit, 40)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestStopPreviewCancelsAll(t *testing.T) {
 	e := setup(t)
 	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
 	e.b.Block = make(chan struct{})
-	deps, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +651,7 @@ func TestForkPreviewOneBuilder(t *testing.T) {
 	}
 	builders := map[string]int{}
 	for _, commit := range []string{"a", "b"} {
-		deps, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "x", PR: 7, Fork: true}, SHA: strings.Repeat(commit, 40), FetchRef: "refs/pull/7/head"})
+		deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "x", PR: 7, Fork: true}, SHA: strings.Repeat(commit, 40), FetchRef: "refs/pull/7/head"})
 		if err != nil || len(deps) != 10 {
 			t.Fatalf("%d deploys, %v", len(deps), err)
 		}
@@ -702,6 +702,7 @@ func TestDeleteServiceFreesPreviewHosts(t *testing.T) {
 // previews, however slow, hold up nothing: not even a deploy to themselves.
 func TestRestoreProductionFirst(t *testing.T) {
 	e := setup(t)
+	e.productionSleeps(t, store.SleepOff) // previews that sleep are not restored at all (TestSleepingPreviewWakesBeforeItsTurn)
 	var stale []store.Deploy
 	for i := range restoreParallel + 1 { // enough to fill every restore place
 		stale = append(stale, e.previewStack(t, "b"+string(rune('a'+i)), "a")...)
@@ -738,7 +739,7 @@ func TestRestoreProductionFirst(t *testing.T) {
 	if served(t, e.d.Router, host("ba")) != containerName(pushed) || e.d.Router.Has(host("bb")) || served(t, e.d.Router, host("bc")) != containerName(stale[2]) {
 		t.Fatalf("ba serves %q, bb routed %v, bc serves %q", served(t, e.d.Router, host("ba")), e.d.Router.Has(host("bb")), served(t, e.d.Router, host("bc")))
 	}
-	if n := len(e.r.Running()); n != 3 { // production, the push, and bc, which was just requested; the rest sleep
-		t.Fatalf("%d containers run, want 3", n)
+	if n := len(e.r.Running()); n != restoreParallel+1 { // production, and the previews but the one torn down
+		t.Fatalf("%d containers run, want %d", n, restoreParallel+1)
 	}
 }

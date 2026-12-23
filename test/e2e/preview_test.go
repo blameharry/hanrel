@@ -76,7 +76,7 @@ func TestPreviewEndToEnd(t *testing.T) {
 	h.call(t, "PUT", "/api/projects/"+project+"/env/VERSION?environment=preview", map[string]string{"value": "pv"}, nil)
 
 	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
-	deps, err := d.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: head})
+	deps, err := d.PreparePreview(context.Background(), p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: head})
 	if err != nil {
 		t.Fatal(err)
 	}
