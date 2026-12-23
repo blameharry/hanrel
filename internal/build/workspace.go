@@ -7,8 +7,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+
+	"go.yaml.in/yaml/v3"
 
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -28,30 +31,88 @@ var (
 
 // workspaceOf returns the directory, relative to the repo, of the workspace
 // the app in rootDir (checked by inRepo) installs from: the closest one above
-// it, unless the app has a lockfile of its own. ok is false when there is none.
+// it that has the app as a member, unless the app has a lockfile of its own. ok
+// is false when there is none.
 func workspaceOf(repo, rootDir string) (rel string, ok bool, err error) {
 	if anyRegular(filepath.Join(repo, filepath.FromSlash(rootDir)), lockfiles) {
 		return "", false, nil
 	}
 	for rel = path.Dir(rootDir); ; rel = path.Dir(rel) {
-		dir := filepath.Join(repo, filepath.FromSlash(rel))
-		if isRegular(dir, "pnpm-workspace.yaml") {
-			return rel, true, nil
-		}
-		raw, found, err := readCapped(dir, "package.json", maxPackageJSON)
+		globs, err := workspaceGlobs(filepath.Join(repo, filepath.FromSlash(rel)))
 		if err != nil {
 			return "", false, err
 		}
-		var pkg struct {
-			Workspaces json.RawMessage `json:"workspaces"`
-		}
-		if found && json.Unmarshal(raw, &pkg) == nil && len(pkg.Workspaces) > 0 && string(pkg.Workspaces) != "null" {
+		app := strings.TrimPrefix(rootDir, rel+"/") // rel is "." or a parent
+		if isMember(globs, app) {
 			return rel, true, nil
 		}
 		if rel == "." {
 			return "", false, nil
 		}
 	}
+}
+
+// workspaceGlobs are the member patterns of the workspace dir is the root of,
+// none if it is not one.
+func workspaceGlobs(dir string) ([]string, error) {
+	raw, ok, err := readCapped(dir, "pnpm-workspace.yaml", maxManifest)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		var ws struct {
+			Packages []string `yaml:"packages"`
+		}
+		if err := yaml.Unmarshal(raw, &ws); err != nil {
+			return nil, fmt.Errorf("%w: pnpm-workspace.yaml: not valid YAML", validate.ErrInvalid)
+		}
+		return ws.Packages, nil
+	}
+	raw, ok, err = readCapped(dir, "package.json", maxPackageJSON)
+	if err != nil || !ok {
+		return nil, err
+	}
+	// "workspaces" is a list, or {"packages": list}.
+	var pkg struct {
+		Workspaces json.RawMessage `json:"workspaces"`
+	}
+	var list []string
+	var obj struct {
+		Packages []string `json:"packages"`
+	}
+	if json.Unmarshal(raw, &pkg) != nil || pkg.Workspaces == nil {
+		return nil, nil
+	}
+	if json.Unmarshal(pkg.Workspaces, &list) == nil {
+		return list, nil
+	}
+	_ = json.Unmarshal(pkg.Workspaces, &obj) // anything else names no members
+	return obj.Packages, nil
+}
+
+// isMember reports whether the patterns name dir; a later "!pattern" takes it
+// out again. A pattern with syntax hanrel does not know counts as a match: the
+// package manager then says what is wrong.
+func isMember(globs []string, dir string) bool {
+	in := false
+	for _, g := range globs {
+		g, not := strings.CutPrefix(g, "!")
+		g = strings.Trim(strings.TrimPrefix(g, "./"), "/")
+		if strings.ContainsAny(g, "{}[]()") {
+			in = in || !not
+			continue
+		}
+		re := regexp.QuoteMeta(g)
+		re = strings.ReplaceAll(re, `\*\*/`, `(.*/)?`)
+		re = strings.ReplaceAll(re, `/\*\*`, `(/.*)?`)
+		re = strings.ReplaceAll(re, `\*\*`, `.*`)
+		re = strings.ReplaceAll(re, `\*`, `[^/]*`)
+		re = strings.ReplaceAll(re, `\?`, `[^/]`)
+		if regexp.MustCompile("^" + re + "$").MatchString(dir) {
+			in = !not
+		}
+	}
+	return in
 }
 
 // inWorkspace makes d, a Next.js app in rootDir, build from its workspace if it
@@ -108,7 +169,9 @@ func copyManifests(src, dst string) error {
 			return err
 		}
 		if e.IsDir() {
-			if slices.Contains([]string{".git", "node_modules", ".next"}, e.Name()) {
+			// Yarn's cache of a zero install can be huge; the install fetches
+			// what it needs.
+			if slices.Contains([]string{".git", "node_modules", ".next"}, e.Name()) || filepath.ToSlash(rel) == ".yarn/cache" {
 				return fs.SkipDir
 			}
 			return nil
@@ -123,6 +186,9 @@ func copyManifests(src, dst string) error {
 			limit = maxLockfile
 		default:
 			return nil
+		}
+		if fi, err := e.Info(); err == nil && fi.Size() > limit && limit == maxManifest && filepath.Dir(rel) != "." {
+			return nil // a test fixture, not a package
 		}
 		data, ok, err := readCapped(filepath.Dir(p), e.Name(), limit)
 		if err != nil || !ok {

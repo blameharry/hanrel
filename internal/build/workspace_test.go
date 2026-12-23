@@ -36,10 +36,12 @@ func TestInWorkspace(t *testing.T) {
 		pm          PM
 		lock        bool
 	}{
-		"pnpm":                          {map[string]string{"pnpm-workspace.yaml": "", "pnpm-lock.yaml": "", "package.json": "{}", "apps/web/package.json": nextPkg}, "apps/web", ".", "apps/web", PMPnpm, true},
+		"pnpm":                          {map[string]string{"pnpm-workspace.yaml": "packages: ['apps/*']", "pnpm-lock.yaml": "", "package.json": "{}", "apps/web/package.json": nextPkg}, "apps/web", ".", "apps/web", PMPnpm, true},
 		"npm workspaces below the root": {map[string]string{"js/package.json": `{"workspaces":["apps/*"]}`, "js/package-lock.json": "{}", "js/apps/web/package.json": nextPkg}, "js/apps/web", "js", "apps/web", PMNpm, true},
 		"packageManager of the root":    {map[string]string{"package.json": `{"workspaces":{"packages":["web"]},"packageManager":"yarn@4.1.0"}`, "web/package.json": nextPkg}, "web", ".", "web", PMYarnBerry, false},
-		"own lockfile":                  {map[string]string{"pnpm-workspace.yaml": "", "web/package.json": nextPkg, "web/package-lock.json": "{}"}, "web", "web", "", PMNpm, true},
+		"not a member":                  {map[string]string{"pnpm-workspace.yaml": "packages: ['packages/*']", "pnpm-lock.yaml": "", "examples/demo/package.json": nextPkg}, "examples/demo", "examples/demo", "", PMNpm, false},
+		"member of the outer workspace": {map[string]string{"package.json": `{"workspaces":["js/**"]}`, "package-lock.json": "{}", "js/pnpm-workspace.yaml": "onlyBuiltDependencies: [x]", "js/web/package.json": nextPkg}, "js/web", ".", "js/web", PMNpm, true},
+		"own lockfile":                  {map[string]string{"pnpm-workspace.yaml": "packages: [web]", "web/package.json": nextPkg, "web/package-lock.json": "{}"}, "web", "web", "", PMNpm, true},
 		"no workspace":                  {map[string]string{"package.json": "{}", "package-lock.json": "{}", "web/package.json": nextPkg}, "web", "web", "", PMNpm, false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -63,7 +65,7 @@ func TestInWorkspace(t *testing.T) {
 // The repo is attacker controlled: a link must never lead to the host's files.
 func TestWorkspaceSymlinks(t *testing.T) {
 	secret := filepath.Join(writeTree(t, map[string]string{"s": "host secret"}), "s")
-	repo := writeTree(t, map[string]string{"pnpm-workspace.yaml": "", "apps/web/package.json": nextPkg, "apps/web/src/package.json": "{}", "patches/a.patch": "p", "apps/web/index.js": "", "node_modules/x/package.json": "{}"})
+	repo := writeTree(t, map[string]string{"pnpm-workspace.yaml": "packages: ['apps/*']", "apps/web/package.json": nextPkg, "fixtures/big/package.json": strings.Repeat(" ", maxManifest+1), ".yarn/cache/x.zip": "z", "apps/web/src/package.json": "{}", "patches/a.patch": "p", "apps/web/index.js": "", "node_modules/x/package.json": "{}"})
 	for _, l := range []string{"package.json", "apps/.npmrc", "patches/b.patch"} {
 		if err := os.Symlink(secret, filepath.Join(repo, l)); err != nil {
 			t.Fatal(err)
@@ -117,5 +119,21 @@ func TestNextWorkspaceRender(t *testing.T) {
 	d.AppDir = "apps/web\nRUN x"
 	if _, err := renderDockerfile(d, "p_abc", nil); !errors.Is(err, validate.ErrInvalid) {
 		t.Fatalf("an app dir that breaks out of its line: %v", err)
+	}
+}
+
+func TestIsMember(t *testing.T) {
+	for _, tc := range []struct {
+		globs string
+		dir   string
+		want  bool
+	}{
+		{"apps/*", "apps/web", true}, {"apps/*", "apps/a/web", false}, {"apps/**", "apps/a/web", true}, {"**", "a/b", true},
+		{"./web/", "web", true}, {"web", "webx", false}, {"a.b", "axb", false}, {"packages/*", "examples/demo", false},
+		{"apps/* !apps/old", "apps/old", false}, {"!apps/web apps/*", "apps/web", true}, {"{apps,libs}/*", "apps/web", true}, {"", "apps/web", false},
+	} {
+		if got := isMember(strings.Fields(tc.globs), tc.dir); got != tc.want {
+			t.Errorf("%q names %s: %v, want %v", tc.globs, tc.dir, got, tc.want)
+		}
 	}
 }
