@@ -1,0 +1,208 @@
+// Package domains owns custom domains: who may claim a host, the DNS proof
+// that the claimant controls it, and the route and certificate it gets once
+// proven. Nothing is routed and no certificate is requested before that.
+package domains
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/store"
+	"github.com/blameharry/hanrel/internal/validate"
+)
+
+// ErrNotProven means the TXT record is missing or has another value.
+var ErrNotProven = errors.New("ownership not proven")
+
+// Router is satisfied by *proxy.Router.
+type Router interface {
+	SetAlias(host, target string)
+	DeleteAlias(host string)
+}
+
+// Certs is satisfied by *proxy.Certs.
+type Certs interface {
+	ManageDNS(ctx context.Context, host string) error
+	Forget(host string)
+}
+
+// Manager serializes changes, so the store, the router and the certificates
+// never disagree about a host.
+type Manager struct {
+	Store                     *store.Store
+	Router                    Router
+	BaseDomain, PreviewDomain string
+	Certs                     Certs // nil without TLS
+	DNS                       bool  // there is a DNS provider: DNS-01 works
+	// LookupTXT is net.DefaultResolver.LookupTXT outside tests.
+	LookupTXT func(ctx context.Context, name string) ([]string, error)
+
+	mu sync.Mutex
+}
+
+// Record is the TXT record that proves control of a domain.
+func Record(d store.Domain) (name, value string) {
+	return "_hanrel." + d.Host, "hanrel-verify=" + d.Token
+}
+
+// allowed refuses names inside hanrel's own namespace: there a custom
+// domain could shadow another project's host, a preview or the API.
+// ponytail: this includes the bare base domain, which no project can serve.
+func (m *Manager) allowed(host string) error {
+	if err := validate.Domain(host); err != nil {
+		return err
+	}
+	for _, d := range []string{m.BaseDomain, m.PreviewDomain} {
+		if d != "" && validate.Under(host, d) {
+			return fmt.Errorf("%w: domain: names at or under %s are served by hanrel itself", validate.ErrInvalid, d)
+		}
+	}
+	return nil
+}
+
+// Add claims host for p, pending until Verify.
+func (m *Manager) Add(p store.Project, host, challenge string) (store.Domain, error) {
+	if err := m.allowed(host); err != nil {
+		return store.Domain{}, err
+	}
+	switch {
+	case challenge != store.ChallengeHTTP && challenge != store.ChallengeDNS:
+		return store.Domain{}, fmt.Errorf("%w: challenge: must be %s or %s", validate.ErrInvalid, store.ChallengeHTTP, store.ChallengeDNS)
+	case challenge == store.ChallengeDNS && (m.Certs == nil || !m.DNS):
+		return store.Domain{}, fmt.Errorf("%w: challenge: %s needs TLS and a DNS provider (hanrel dns set), and that provider's token must cover the domain's zone", validate.ErrInvalid, store.ChallengeDNS)
+	}
+	return m.Store.AddDomain(p.ID, host, challenge)
+}
+
+// Verify looks for the claim's TXT record and, when it is there, routes the
+// host to p. Verifying a verified domain does nothing.
+func (m *Manager) Verify(ctx context.Context, p store.Project, host string) (store.Domain, error) {
+	d, err := m.Store.GetDomain(p.ID, host)
+	if err != nil || !d.VerifiedAt.IsZero() {
+		return d, err
+	}
+	name, want := Record(d)
+	lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// The trailing dot keeps the resolver's search domains out: a match in
+	// the box's own search domain would prove nothing about host.
+	got, err := m.LookupTXT(lctx, name+".")
+	if de, ok := errors.AsType[*net.DNSError](err); err != nil && (!ok || !de.IsNotFound) {
+		// The error names the box's resolver: for the log, not the caller.
+		slog.Warn("custom domain lookup", "name", name, "err", err)
+		return d, fmt.Errorf("%w: looking up TXT %s failed; try again later", ErrNotProven, name)
+	}
+	if !slices.Contains(got, want) {
+		return d, fmt.Errorf("%w: TXT %s does not have the value %s", ErrNotProven, name, want)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Removed and added again during the lookup: the proof was for a token
+	// that is gone.
+	if now, err := m.Store.GetDomain(p.ID, host); err != nil || now.Token != d.Token {
+		return d, errors.Join(ErrNotProven, err)
+	}
+	if err := m.Store.VerifyDomain(p.ID, host); err != nil {
+		return d, err
+	}
+	if d, err = m.Store.GetDomain(p.ID, host); err != nil {
+		return d, err
+	}
+	m.up(p, d)
+	return d, nil
+}
+
+// Remove drops p's claim and stops serving the host.
+func (m *Manager) Remove(p store.Project, host string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, err := m.Store.GetDomain(p.ID, host)
+	if err != nil {
+		return err
+	}
+	if err := m.Store.DeleteDomain(p.ID, host); err != nil {
+		return err
+	}
+	if !d.VerifiedAt.IsZero() { // otherwise the host may be another project's by now
+		m.down(host)
+	}
+	return nil
+}
+
+// Release removes the verified claim on host, whichever project holds it, so
+// that its current owner can verify it. For the box owner: a domain can
+// change hands while its old project keeps the claim. audit runs once the
+// holder is known and before anything changes; its error stops the release.
+func (m *Manager) Release(host string, audit func(holder store.Project) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, err := m.Store.VerifiedDomain(host)
+	if err != nil {
+		return err
+	}
+	p, err := m.Store.ProjectByID(d.ProjectID)
+	if err != nil {
+		return err
+	}
+	if err := audit(p); err != nil {
+		return err
+	}
+	if err := m.Store.DeleteDomain(p.ID, host); err != nil {
+		return err
+	}
+	m.down(host)
+	return nil
+}
+
+// down stops routing host and drops its certificate.
+func (m *Manager) down(host string) {
+	m.Router.DeleteAlias(host)
+	if m.Certs != nil {
+		m.Certs.Forget(host)
+	}
+}
+
+// Load routes every verified domain, at startup.
+func (m *Manager) Load() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ds, err := m.Store.VerifiedDomains()
+	if err != nil {
+		return err
+	}
+	for _, d := range ds {
+		// The base or preview domain may have changed since it was added.
+		if err := m.allowed(d.Host); err != nil {
+			slog.Warn("custom domain not served", "host", d.Host, "err", err)
+			continue
+		}
+		p, err := m.Store.ProjectByID(d.ProjectID)
+		if err != nil {
+			return err
+		}
+		m.up(p, d)
+	}
+	return nil
+}
+
+// up routes d to p's production host, whatever deploy that serves.
+func (m *Manager) up(p store.Project, d store.Domain) {
+	m.Router.SetAlias(d.Host, deploy.Host(p, m.BaseDomain))
+	if d.Challenge != store.ChallengeDNS {
+		return // HTTP-01: issued on the first request
+	}
+	if m.Certs == nil {
+		return // no TLS
+	}
+	// Issuance outlives the request that verified the domain.
+	if err := m.Certs.ManageDNS(context.Background(), d.Host); err != nil {
+		slog.Warn("no certificate for custom domain", "host", d.Host, "err", err)
+	}
+}

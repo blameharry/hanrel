@@ -532,7 +532,12 @@ one per deploy.
   On-demand issuance is default deny: only hosts with a live deployment get
   one (or the API host), and never a preview host. Production and API hosts
   under a wildcard use their own certificate only while no wildcard is
-  available.
+  available. A custom domain gets one only after its project proved control
+  of it with a TXT record at `_hanrel.<host>`, and at most one project on
+  the box holds a host.
+- **DNS** through the host's resolver, for `_hanrel.<host>` TXT lookups when
+  a project verifies a custom domain. The name is looked up fully qualified,
+  so the host's search domains cannot answer for it.
 - **The Cloudflare API** (`api.cloudflare.com`) when a DNS provider is set,
   to create and delete `_acme-challenge` TXT records. See The Cloudflare DNS
   token below.
@@ -553,7 +558,8 @@ certificates by ACME DNS-01.
 
 - **Scope:** create it with Zone, DNS, Edit on the one zone holding the base
   domain (plus the preview domain's zone if that is a separate zone), and no
-  other permission. hanrel only creates and deletes `_acme-challenge` TXT
+  other permission. Add a custom domain's zone only if that domain should
+  use DNS-01. hanrel only creates and deletes `_acme-challenge` TXT
   records with it, through `github.com/libdns/cloudflare`, while a wildcard
   is issued or renewed.
 - **At rest:** sealed with AES-256-GCM under `master.key` in the `settings`
