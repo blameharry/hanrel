@@ -140,6 +140,19 @@ func (h harness) deploy(t *testing.T, path string, in any) store.Deploy {
 	return dep
 }
 
+// settle polls a deploy until it leaves building and starting.
+func (h harness) settle(t *testing.T, dep store.Deploy) store.Deploy {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Minute); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+		h.call(t, "GET", "/api/deploys/"+dep.ID, nil, &dep)
+		if dep.Status != "building" && dep.Status != "starting" {
+			return dep
+		}
+	}
+	t.Fatalf("deploy %s still %s", dep.ID, dep.Status)
+	return dep
+}
+
 func (h harness) setEnv(t *testing.T, k, v string) {
 	t.Helper()
 	h.call(t, "PUT", "/api/projects/"+project+"/env/"+k, map[string]string{"value": v}, nil)

@@ -40,19 +40,21 @@ func (e *readError) Error() string { return e.err.Error() }
 // readBlueprint reads hanrel.yaml at ref (fetched from fetchRef when set) of
 // p's repo and returns it, nil when there is none, with the commit it is
 // from, which must be want unless that is "".
-func (d *Deployer) readBlueprint(ctx context.Context, p store.Project, ref, fetchRef, want string) (*blueprint.File, string, error) {
+func (d *Deployer) readBlueprint(ctx context.Context, p store.Project, ref, fetchRef, want, dir string) (*blueprint.File, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
-	tok, err := d.token(ctx, p)
-	if err != nil {
-		return nil, "", &readError{err: fmt.Errorf("github token: %w", err)}
+	tok, err := "", error(nil)
+	if dir == "" {
+		if tok, err = d.token(ctx, p); err != nil {
+			return nil, "", &readError{err: fmt.Errorf("github token: %w", err)}
+		}
 	}
 	var vals [][]byte
 	if tok != "" {
 		vals = [][]byte{[]byte(tok), []byte(base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok)))}
 	}
 	var log bytes.Buffer
-	data, commit, ok, err := d.Builder.ReadFile(ctx, build.Request{RepoURL: p.RepoURL, Ref: ref, FetchRef: fetchRef, GitToken: tok, WantCommit: want, Log: &log}, blueprint.Name, blueprint.MaxSize)
+	data, commit, ok, err := d.Builder.ReadFile(ctx, build.Request{RepoURL: p.RepoURL, Ref: ref, FetchRef: fetchRef, GitToken: tok, WantCommit: want, Dir: dir, Log: &log}, blueprint.Name, blueprint.MaxSize)
 	if err != nil {
 		return nil, "", &readError{err: errors.New(redact("read "+blueprint.Name+": "+err.Error(), vals)), log: redact(log.String(), vals)}
 	}
@@ -230,7 +232,7 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 		deps, err := d.refused(primary, "", ref, commit, why)
 		return Release{Deploys: deps}, err
 	}
-	f, got, err := d.readBlueprint(ctx, p, ref, "", commit)
+	f, got, err := d.readBlueprint(ctx, p, ref, "", commit, "")
 	if err != nil {
 		return refuse(commit, err)
 	}
@@ -413,7 +415,7 @@ func (d *Deployer) branchDatabase(projectID string, f *blueprint.File, name stri
 // alone: nothing of it reaches production. A fork's file is not read: its
 // author does not get to add services or raise limits. A nil service list
 // comes with a refused deploy to report instead.
-func (d *Deployer) previewServices(ctx context.Context, p store.Project, pv store.Preview, ref, fetchRef, commit string) ([]store.Service, map[string]*previewExtra, []store.Deploy, error) {
+func (d *Deployer) previewServices(ctx context.Context, p store.Project, pv store.Preview, ref, fetchRef, commit, dir string) ([]store.Service, map[string]*previewExtra, []store.Deploy, error) {
 	refuse := func(why error) ([]store.Service, map[string]*previewExtra, []store.Deploy, error) {
 		primary, err := d.Store.PrimaryService(p.ID)
 		if err != nil {
@@ -428,7 +430,7 @@ func (d *Deployer) previewServices(ctx context.Context, p store.Project, pv stor
 	}
 	var f *blueprint.File
 	if !pv.Fork {
-		if f, _, err = d.readBlueprint(ctx, p, ref, fetchRef, commit); err != nil {
+		if f, _, err = d.readBlueprint(ctx, p, ref, fetchRef, commit, dir); err != nil {
 			return refuse(err)
 		}
 	}

@@ -41,7 +41,7 @@ const (
 // not actions: they need a signed in user, so no token can ever hold them.
 var memberActions = []string{
 	"projects:create", "projects:read", "projects:update",
-	"deploys:create", "deploys:read", "deploys:rollback",
+	"deploys:create", "deploys:upload", "deploys:read", "deploys:rollback",
 	"env:read", "env:write", "logs:read", "tokens:create",
 	"previews:read", "previews:approve",
 	"databases:read", "databases:write", // never databases:delete or backups:target

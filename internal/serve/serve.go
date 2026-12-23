@@ -172,6 +172,10 @@ func Run(ctx context.Context, o Options) error {
 	if err := builders.Cleanup(ctx); err != nil {
 		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
+	// Checkouts and uploads a killed hanrel left, before anything can build.
+	if err := build.Sweep(filepath.Join(o.DataDir, "builds")); err != nil {
+		slog.Warn("remove leftover build directories", "err", err)
+	}
 	go builders.Run(ctx)
 	if has, err := st.HasValidToken(); err != nil {
 		return err
@@ -280,6 +284,7 @@ func Run(ctx context.Context, o Options) error {
 	}()
 	dbs.StartSchedule()
 	apiSrv := api.New(d, rt)
+	apiSrv.Settle = ctrl.Settle
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
 	apiSrv.Data = dbs
 	apiSrv.Web = web.Handler()

@@ -52,6 +52,10 @@ const waitDelay = 5 * time.Second
 // Request names what to build. ImageTag is set by the caller (hanrel/<project>:<deployID>).
 type Request struct {
 	RepoURL, Ref, ImageTag string
+	// Dir is an unpacked upload (Unpack) to build in place of a git ref: the
+	// repo's fields are not used then, and the Result has no Commit. Build never
+	// removes it.
+	Dir string
 	// GitToken is an installation token for RepoURL ("" for public repos). It
 	// only ever reaches the git fetch child, in its env (gitAuthEnv): never
 	// argv, URLs, .git, build secrets, the planner or the image.
@@ -111,9 +115,12 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	if !cacheKeyRe.MatchString(r.CacheKey) {
 		return Result{}, fmt.Errorf("%w: cache key: must match [a-z0-9_-]{1,64}", validate.ErrInvalid)
 	}
-	from, err := b.source(ctx, r)
-	if err != nil {
-		return Result{}, err
+	var from source
+	var err error
+	if r.Dir == "" {
+		if from, err = b.source(ctx, r); err != nil {
+			return Result{}, err
+		}
 	}
 	for _, p := range []string{r.RootDir, r.Dockerfile, r.PublishDir} {
 		if p == "" {
@@ -128,7 +135,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		log = io.Discard
 	}
 
-	tmp, err := b.mkTemp("hanrel-build-")
+	tmp, err := b.mkTemp(tmpPrefix + "build-")
 	if err != nil {
 		return Result{}, err
 	}
@@ -147,25 +154,11 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 			return Result{}, err
 		}
 	}
-	git := b.git(ctx, r, src, home, log)
-	var head bytes.Buffer
-	for _, step := range []struct {
-		remote bool
-		out    io.Writer
-		args   []string
-	}{
-		{false, log, []string{"init", "-q"}},
-		{true, log, from.fetchArgs(r.RepoURL)},
-		{false, log, []string{"checkout", "-q", "FETCH_HEAD"}},
-		{false, &head, []string{"rev-parse", "HEAD"}},
-	} {
-		if err := git(step.remote, step.out, step.args...); err != nil {
-			return Result{}, err
-		}
-	}
-	commit := strings.TrimSpace(head.String())
-	if r.WantCommit != "" && commit != r.WantCommit {
-		return Result{}, fmt.Errorf("fetched commit %s is not the expected %s", commit, r.WantCommit)
+	commit := ""
+	if r.Dir != "" {
+		src = r.Dir
+	} else if commit, err = b.checkout(ctx, r, from, src, home, log); err != nil {
+		return Result{}, err
 	}
 
 	if r.RootDir != "" {
@@ -235,6 +228,31 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: commit}, nil
+}
+
+// checkout fetches r's ref into src and returns its commit.
+func (b *Builder) checkout(ctx context.Context, r Request, from source, src, home string, log io.Writer) (string, error) {
+	git := b.git(ctx, r, src, home, log)
+	var head bytes.Buffer
+	for _, step := range []struct {
+		remote bool
+		out    io.Writer
+		args   []string
+	}{
+		{false, log, []string{"init", "-q"}},
+		{true, log, from.fetchArgs(r.RepoURL)},
+		{false, log, []string{"checkout", "-q", "FETCH_HEAD"}},
+		{false, &head, []string{"rev-parse", "HEAD"}},
+	} {
+		if err := git(step.remote, step.out, step.args...); err != nil {
+			return "", err
+		}
+	}
+	commit := strings.TrimSpace(head.String())
+	if r.WantCommit != "" && commit != r.WantCommit {
+		return "", fmt.Errorf("fetched commit %s is not the expected %s", commit, r.WantCommit)
+	}
+	return commit, nil
 }
 
 // source is where a validated request fetches from: the ref, git's pin to the
@@ -325,6 +343,10 @@ func (b *Builder) git(ctx context.Context, r Request, src, home string, log io.W
 // commit's tree and that one file are downloaded, when the server can filter.
 // A file over limit bytes is an error.
 func (b *Builder) ReadFile(ctx context.Context, r Request, name string, limit int64) (data []byte, commit string, ok bool, err error) {
+	if r.Dir != "" {
+		data, ok, err := readCapped(r.Dir, name, limit)
+		return data, "", ok, err
+	}
 	from, err := b.source(ctx, r)
 	if err != nil {
 		return nil, "", false, err
@@ -333,7 +355,7 @@ func (b *Builder) ReadFile(ctx context.Context, r Request, name string, limit in
 	if log == nil {
 		log = io.Discard
 	}
-	tmp, err := b.mkTemp("hanrel-file-")
+	tmp, err := b.mkTemp(tmpPrefix + "file-")
 	if err != nil {
 		return nil, "", false, err
 	}

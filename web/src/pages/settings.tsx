@@ -82,7 +82,7 @@ function InviteForm({ close }: { close: () => void }) {
 
 const actionGroups: [string, [string, string][]][] = [
   ['Projects', [['projects:read', 'See projects'], ['projects:create', 'Create projects'], ['projects:update', 'Change project settings']]],
-  ['Deploys', [['deploys:read', 'See deploys'], ['deploys:create', 'Deploy'], ['deploys:rollback', 'Roll back'], ['logs:read', 'Read logs'], ['previews:read', 'See previews'], ['previews:approve', 'Approve fork previews']]],
+  ['Deploys', [['deploys:read', 'See deploys'], ['deploys:create', 'Deploy'], ['deploys:upload', 'Deploy a local directory, and so run any code with the variables'], ['deploys:rollback', 'Roll back'], ['logs:read', 'Read logs'], ['previews:read', 'See previews'], ['previews:approve', 'Approve fork previews']]],
   ['Databases', [['databases:read', 'See databases and backups'], ['databases:write', 'Create, change and link databases, and back them up'], ['databases:delete', 'Delete databases and backups, and restore over a database'], ['backups:target', 'Choose the bucket backups are copied to']]],
   ['Variables', [['env:read', 'See variable names'], ['env:write', 'Set and remove variables']]],
   ['Team', [['tokens:create', 'Create and revoke tokens'], ['audit:read', 'Read the audit log'], ['settings:admin', 'Change box settings']]],
@@ -141,7 +141,7 @@ function TokenForm({ close }: { close: () => void }) {
 const actionWords: Record<string, string> = {
   'auth:login': 'Signed in', 'auth:logout': 'Signed out', 'auth:logout_others': 'Signed out other sessions', 'auth:failed': 'Failed a sign in', 'auth:reauth': 'Confirmed identity', 'auth:setup': 'Set up the box', 'auth:password': 'Changed password', 'auth:reset_link': 'Got a reset link', 'auth:reset': 'Reset password',
   'auth:totp_on': 'Added an authenticator app', 'auth:totp_off': 'Removed the authenticator app', 'auth:passkey_add': 'Added a passkey', 'auth:passkey_remove': 'Removed a passkey', 'auth:github_link': 'Linked GitHub', 'auth:github_unlink': 'Unlinked GitHub',
-  'projects:create': 'Created a project', 'projects:update': 'Changed a project', 'projects:github': 'Linked a repo', 'deploys:create': 'Deployed', 'deploys:rollback': 'Rolled back', 'env:write': 'Set a variable', 'env:delete': 'Removed a variable', 'env:reveal': 'Revealed a variable',
+  'projects:create': 'Created a project', 'projects:update': 'Changed a project', 'projects:github': 'Linked a repo', 'deploys:create': 'Deployed', 'deploys:upload': 'Deployed a local directory', 'deploys:rollback': 'Rolled back', 'env:write': 'Set a variable', 'env:delete': 'Removed a variable', 'env:reveal': 'Revealed a variable',
   'services:create': 'Added a service', 'services:update': 'Changed a service', 'services:delete': 'Deleted a service', 'releases:create': 'Deployed all services', 'runs:create': 'Ran a cron job',
   'databases:create': 'Created a database', 'databases:update': 'Changed a database', 'databases:delete': 'Deleted a database', 'databases:link': 'Linked a database', 'databases:unlink': 'Unlinked a database', 'databases:delete-volume': 'Deleted an old volume',
   'databases:backup': 'Backed up a database', 'databases:restore': 'Restored a database', 'backups:delete': 'Deleted a backup', 'backups:target': 'Changed the backup bucket',

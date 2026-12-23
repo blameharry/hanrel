@@ -340,6 +340,16 @@ branch by what the same service has in production, or the defaults. A
 branch's file is applied to that branch's preview only and writes nothing
 production reads.
 
+An uploaded directory (`hanrel deploy --dir`) is streamed into a fresh 0700
+directory there too, and deleted when the last of its builds ends, on every
+error, and at the next start if hanrel was killed; that sweep also removes what
+such a start finds of git checkouts. The archive is untrusted: files,
+directories and symlinks only, relative names without `..`, no symlink that
+could lead out and nothing written through one, no setuid bit, at most 200 MB
+compressed, 1 GB unpacked and 50,000 entries, and 4 uploads on the box at a
+time. All writes go through Go's `os.Root`, which holds even if a check misses
+something.
+
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 

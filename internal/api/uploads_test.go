@@ -1,0 +1,249 @@
+package api
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/store"
+)
+
+func tarball(t *testing.T, files ...string) string {
+	t.Helper()
+	var b bytes.Buffer
+	gz := gzip.NewWriter(&b)
+	w := tar.NewWriter(gz)
+	for _, name := range files {
+		if err := w.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(name)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(w, name)
+	}
+	if err := errors.Join(w.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// dirBuilder reads the uploaded directory while it builds.
+type dirBuilder struct {
+	deploy.Builder
+	seen chan string
+}
+
+func (b dirBuilder) Build(ctx context.Context, r build.Request) (build.Result, error) {
+	data, err := os.ReadFile(filepath.Join(r.Dir, "index.js"))
+	if err != nil {
+		return build.Result{}, err
+	}
+	b.seen <- string(data)
+	res, err := b.Builder.Build(ctx, r)
+	res.Commit = ""
+	return res, err
+}
+
+// uploadsLeft lists what is in the build directory.
+func (f fixture) uploadsLeft(t *testing.T) []string {
+	t.Helper()
+	left, err := filepath.Glob(filepath.Join(f.d.DataDir, "builds", "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return left
+}
+
+type uploaded struct {
+	Deploys []store.Deploy
+	Host    string
+}
+
+func TestUploadPreviewAndProduction(t *testing.T) {
+	f := setup(t)
+	seen := make(chan string, 4)
+	f.d.Builder = dirBuilder{f.d.Builder, seen}
+	settled := make(chan string, 1)
+	f.s.Settle = func(_ context.Context, p store.Project, deps []store.Deploy) {
+		settled <- p.Name + " " + deps[0].Status
+	}
+	body := tarball(t, "index.js", "package.json")
+
+	w := f.req(t, "POST", "/api/projects/alpha/uploads", f.tokA, body)
+	var up uploaded
+	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &up) != nil || len(up.Deploys) != 1 {
+		t.Fatalf("preview: %d %s", w.Code, w.Body)
+	}
+	dep := up.Deploys[0]
+	if dep.PreviewID == "" || dep.Commit != "" || dep.Ref != "from a local directory by token "+f.tokAID || !strings.HasPrefix(up.Host, "alpha-git-local-token-") {
+		t.Errorf("preview deploy %+v on %s", dep, up.Host)
+	}
+	if got := <-seen; got != "index.js" {
+		t.Errorf("built %q", got)
+	}
+	if got := <-settled; got != "alpha live" {
+		t.Errorf("settled %q", got)
+	}
+	f.s.wg.Wait()
+	if got, err := f.st.GetDeploy(dep.ID); err != nil || got.Status != "live" || got.Commit != "" {
+		t.Errorf("preview: %+v %v", got, err)
+	}
+	if left := f.uploadsLeft(t); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
+	}
+	if live, err := f.st.LiveDeploy(f.depA.ServiceID); err != nil || live.ID != f.depA.ID {
+		t.Errorf("a preview replaced production: %+v %v", live, err)
+	}
+
+	// The same person's next one goes to the same preview.
+	w = f.req(t, "POST", "/api/projects/alpha/uploads?environment=preview", f.tokA, body)
+	var again uploaded
+	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &again) != nil || again.Host != up.Host || again.Deploys[0].PreviewID != dep.PreviewID {
+		t.Fatalf("second preview: %d %s", w.Code, w.Body)
+	}
+	<-seen
+	<-settled
+
+	w = f.req(t, "POST", "/api/projects/alpha/uploads?environment=production", f.tokA, body)
+	var prod uploaded
+	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &prod) != nil || len(prod.Deploys) != 1 || prod.Deploys[0].PreviewID != "" || prod.Host != "" {
+		t.Fatalf("production: %d %s", w.Code, w.Body)
+	}
+	<-seen
+	f.s.wg.Wait()
+	live, err := f.st.LiveDeploy(f.depA.ServiceID)
+	if err != nil || live.ID != prod.Deploys[0].ID || !strings.HasPrefix(live.Ref, "from a local directory by ") {
+		t.Fatalf("live: %+v %v", live, err)
+	}
+
+	// Rolling back to it needs no directory.
+	if w := f.req(t, "POST", "/api/deploys/"+f.depA.ID+"/rollback", f.tokA, ""); w.Code != 202 {
+		t.Fatalf("rollback away: %d %s", w.Code, w.Body)
+	}
+	f.s.wg.Wait()
+	if w := f.req(t, "POST", "/api/deploys/"+live.ID+"/rollback", f.tokA, ""); w.Code != 202 {
+		t.Fatalf("rollback to the upload: %d %s", w.Code, w.Body)
+	}
+	f.s.wg.Wait()
+	if back, err := f.st.LiveDeploy(f.depA.ServiceID); err != nil || back.Image != live.Image || back.Ref != live.Ref {
+		t.Errorf("rolled back to %+v %v", back, err)
+	}
+	if w := f.req(t, "GET", "/api/audit", f.tokA, ""); strings.Count(w.Body.String(), `"deploys:upload"`) != 3 || !strings.Contains(w.Body.String(), "alpha environment=production") {
+		t.Errorf("audit: %s", w.Body)
+	}
+}
+
+// failReader fails the test when the body is read.
+type failReader struct{ t *testing.T }
+
+func (r failReader) Read([]byte) (int, error) {
+	r.t.Error("read the body of a request that is not allowed")
+	return 0, io.EOF
+}
+
+func TestUploadRights(t *testing.T) {
+	f := setup(t)
+	var limited struct{ Token string }
+	w := f.req(t, "POST", "/api/tokens", f.tokA, `{"actions":["projects:read","deploys:create","deploys:read"]}`)
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &limited) != nil {
+		t.Fatalf("token: %d %s", w.Code, w.Body)
+	}
+	for name, tc := range map[string]struct {
+		path, token string
+		code        int
+	}{
+		"no token":                        {"/api/projects/alpha/uploads", "", 401},
+		"a token that may only deploy":    {"/api/projects/alpha/uploads", limited.Token, 403},
+		"another team":                    {"/api/projects/alpha/uploads", f.tokB, 404},
+		"another project":                 {"/api/projects/" + f.a2.Name + "/uploads", f.tokScop, 404},
+		"no such project":                 {"/api/projects/nope/uploads", f.tokA, 404},
+		"no such route":                   {"/api/projects/alpha/x/uploads", f.tokA, 403},
+		"no such environment":             {"/api/projects/alpha/uploads?environment=staging", f.tokA, 400},
+		"one service of a preview":        {"/api/projects/alpha/uploads?service=web", f.tokA, 400},
+		"production of another team":      {"/api/projects/alpha/uploads?environment=production", f.tokB, 404},
+		"production with a deploy token":  {"/api/projects/alpha/uploads?environment=production", limited.Token, 403},
+		"production of another's project": {"/api/projects/" + f.a2.Name + "/uploads?environment=production", f.tokScop, 404},
+	} {
+		if code := f.reqBody(t, "POST", tc.path, tc.token, failReader{t}); code != tc.code {
+			t.Errorf("%s: %d, want %d", name, code, tc.code)
+		}
+	}
+
+	// Rights that end while the upload runs end it.
+	body := tarball(t, "index.js")
+	revoke := &hookReader{r: strings.NewReader(body), hook: func() {
+		if err := f.st.RevokeToken(store.DefaultTeam, "", f.tokAID); err != nil {
+			t.Error(err)
+		}
+	}}
+	if code := f.reqBody(t, "POST", "/api/projects/alpha/uploads?environment=production", f.tokA, revoke); code != 401 {
+		t.Errorf("revoked while uploading: %d", code)
+	}
+	if live, err := f.st.LiveDeploy(f.depA.ServiceID); err != nil || live.ID != f.depA.ID || len(f.uploadsLeft(t)) != 0 {
+		t.Errorf("live %+v %v, left %v", live, err, f.uploadsLeft(t))
+	}
+}
+
+// hookReader calls hook once, at the first read.
+type hookReader struct {
+	r    io.Reader
+	hook func()
+}
+
+func (h *hookReader) Read(p []byte) (int, error) {
+	if h.hook != nil {
+		h.hook()
+		h.hook = nil
+	}
+	return h.r.Read(p)
+}
+
+func TestUploadRefused(t *testing.T) {
+	f := setup(t)
+	before, err := f.st.ListDeploys(f.a.ID, "", -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		body io.Reader
+		code int
+	}{
+		"not an archive": {strings.NewReader("hello"), 400},
+		"outside":        {strings.NewReader(tarball(t, "../x")), 400},
+		"cut off":        {strings.NewReader(tarball(t, "index.js")[:60]), 400},
+		"empty":          {strings.NewReader(""), 400},
+	} {
+		if code := f.reqBody(t, "POST", "/api/projects/alpha/uploads", f.tokA, tc.body); code != tc.code {
+			t.Errorf("%s: %d, want %d", name, code, tc.code)
+		}
+	}
+	r := httptest.NewRequest("POST", "/api/projects/alpha/uploads", failReader{t})
+	r.ContentLength = build.MaxUpload + 1
+	r.Header.Set("Authorization", "Bearer "+f.tokA)
+	w := httptest.NewRecorder()
+	if f.s.ServeHTTP(w, r); w.Code != 413 {
+		t.Errorf("too large: %d %s", w.Code, w.Body)
+	}
+	for range maxUploads {
+		f.s.uploads <- struct{}{}
+	}
+	if code := f.reqBody(t, "POST", "/api/projects/alpha/uploads", f.tokA, failReader{t}); code != 429 {
+		t.Errorf("busy: %d", code)
+	}
+	for range maxUploads {
+		<-f.s.uploads
+	}
+	after, err := f.st.ListDeploys(f.a.ID, "", -1)
+	if err != nil || len(after) != len(before) || len(f.uploadsLeft(t)) != 0 || len(f.s.uploads) != 0 {
+		t.Errorf("%d deploys, before %d (%v); left %v, %d places taken", len(after), len(before), err, f.uploadsLeft(t), len(f.s.uploads))
+	}
+}

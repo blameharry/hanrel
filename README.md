@@ -154,6 +154,7 @@ printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # 
 hanrel env list myapp                          # keys only
 hanrel env rm myapp DATABASE_URL [--preview]
 hanrel deploy myapp [--ref v1.2.0] [--wait]
+hanrel deploy myapp --dir . [--prod] [--wait]   # upload a local directory, to a preview of your own by default
 hanrel deploys myapp
 hanrel service create myapp api --port 4000 -- node api.js   # a second web service, at myapp-api.<base-domain>
 hanrel logs DEPLOY_ID [--build] [-f]
@@ -170,6 +171,15 @@ printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard 
 `env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
 
 `deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on its service's port, which is also passed in as `PORT`.
+
+**Deploy a local directory.** `hanrel deploy myapp --dir .` uploads the directory and deploys it as a preview, with no commit and no push; `--prod` deploys it to production.
+
+- It sends what git would track there (`.gitignore` counts, also in a directory that is no repo), without what the `.dockerignore` at its root leaves out. `.git`, `node_modules`, `.env` and `.env.*` never go, even if they are tracked: set those values with `hanrel env set`. It needs git installed.
+- The preview is yours: each user has one per project, which the next upload replaces. It runs every service of the directory with the preview env, like a branch's, and stops by the same limits. `--prod` deploys one service (`--service`, else the primary one) and does not apply `hanrel.yaml`.
+- Deploy lists show `from a local directory by you@example.com` in place of a commit, and rollback works as for any deploy.
+- At most 200 MB compressed, 1 GB unpacked and 50,000 files and directories, in 15 minutes, and 4 uploads on the box at a time. Links that lead out of the directory, and anything but files, directories and symlinks, are refused. hanrel deletes the directory once it is built.
+- It needs the action `deploys:upload`, which is not part of `deploys:create`: an upload runs any code with the service's variables, so whoever may upload can read them. Members have it; a token made before this release needs a new one.
+- API: `POST /api/projects/{name}/uploads[?environment=production[&service=S]]` with a tar.gz as the body, answered with `deploys` and the preview's `host`, and audited as `deploys:upload`.
 
 Deploys are immutable: each one keeps a sealed snapshot of the env, and the service settings, at deploy time. Env and settings changes apply to the next deploy only, and a rollback restores the old image together with both.
 
@@ -402,6 +412,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `projects:read` | list projects and their services |
 | `projects:update` | change project settings (private egress, GitHub link), and create, change and delete services. With `deploys:create` it can run any command in a service (`command`), so the two together can read its env values |
 | `deploys:create` | deploy a project's services |
+| `deploys:upload` | deploy a local directory. It can run any code in a service, so it can read its env values |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
 | `env:read` | list env keys (never values) |

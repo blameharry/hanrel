@@ -41,7 +41,7 @@ const maxBody = 1 << 20
 
 var allActions = []string{
 	"projects:create", "projects:read", "projects:update",
-	"deploys:create", "deploys:read", "deploys:rollback",
+	"deploys:create", "deploys:upload", "deploys:read", "deploys:rollback",
 	"env:read", "env:write", "logs:read", "tokens:create", "audit:read",
 	"settings:admin", "previews:read", "previews:approve",
 	"databases:read", "databases:write", "databases:delete", "backups:target",
@@ -75,6 +75,9 @@ type Server struct {
 	// ForkPull reads a fork PR from GitHub (ghsync.Controller.ForkPull); nil
 	// answers 503 on the fork PR route.
 	ForkPull func(ctx context.Context, p store.Project, pr int) (github.Pull, error)
+	// Settle ends a push to a preview (ghsync.Controller.Settle); nil only stops
+	// the services the preview no longer has.
+	Settle func(ctx context.Context, p store.Project, deps []store.Deploy)
 	// Data runs the managed databases; nil answers 503 on routes that change one.
 	Data *data.Manager
 
@@ -92,6 +95,7 @@ type Server struct {
 
 	ctx        context.Context
 	cancel     context.CancelFunc
+	uploads    chan struct{} // one place for each upload on the box
 	d          *deploy.Deployer
 	st         *store.Store
 	logs       LogSource
@@ -117,7 +121,7 @@ type Server struct {
 // paths are accepted, come from d.Builder when it is a *build.Builder (the
 // production one never allows local paths; only the e2e test does).
 func New(d *deploy.Deployer, logs LogSource) *Server {
-	s := &Server{GitHubWeb: "https://github.com", d: d, st: d.Store, logs: logs, resolve: validate.SystemResolver, authRecheck: 30 * time.Second}
+	s := &Server{GitHubWeb: "https://github.com", d: d, st: d.Store, logs: logs, uploads: make(chan struct{}, maxUploads), resolve: validate.SystemResolver, authRecheck: 30 * time.Second}
 	s.loginIPs.burst, s.loginAccounts.burst = loginIPBurst, loginAccountBurst
 	s.totpTries.per = 15 * time.Minute
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -132,6 +136,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("PATCH /api/projects/{name}", "projects:update", s.updateProject)
 	s.route("POST /api/projects/{name}/deploys", "deploys:create", s.createDeploy)
 	s.route("GET /api/projects/{name}/deploys", "deploys:read", s.listDeploys)
+	s.route(uploadRoute, uploadAction, s.createUpload)
 	s.route("GET /api/deploys/{id}", "deploys:read", s.getDeploy)
 	s.route("GET /api/deploys/{id}/functions", "deploys:read", s.listFunctions)
 	s.route("POST /api/deploys/{id}/rollback", "deploys:rollback", s.rollback)
@@ -240,6 +245,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Here, before either mux, so no route can miss it.
 	if r.Header.Get("Authorization") == "" && foreignPage(r) {
 		writeErr(w, http.StatusForbidden, crossOrigin)
+		return
+	}
+	if isUpload(r) { // far over maxBody, and read only once it is authorized
+		s.upload(w, r)
 		return
 	}
 	if r.ContentLength > maxBody {
