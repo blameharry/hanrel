@@ -25,8 +25,8 @@ import (
 )
 
 // HelperImage is the image of hanrel's own one shot containers (health probes
-// of unpublished services, new disks), pinned like every image hanrel names.
-const HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+// of unpublished services, new disks), pinned like every image hanrel names. Only tests change it.
+var HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
 
 // Volume is a named volume mounted read write at Path.
 type Volume struct{ Name, Path string }

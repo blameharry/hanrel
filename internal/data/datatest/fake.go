@@ -132,11 +132,17 @@ func (r *Runner) Volumes(context.Context) ([]string, error) {
 	return slices.Sorted(maps.Keys(r.volumes)), nil
 }
 
-func (r *Runner) InspectVolume(_ context.Context, name string) (exists, marked bool, err error) {
+func (r *Runner) InspectVolume(_ context.Context, name string) (runtime.VolumeState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	marked, exists = r.volumes[name]
-	return exists, marked, nil
+	marked, ok := r.volumes[name]
+	switch {
+	case !ok:
+		return runtime.VolumeMissing, nil
+	case marked:
+		return runtime.VolumeInitialized, nil
+	}
+	return runtime.VolumeUnmarked, nil
 }
 
 // AddVolume makes a volume without the mark, as a cut off first start leaves.
@@ -168,4 +174,11 @@ func (r *Runner) LoseVolume(name string) {
 	defer r.mu.Unlock()
 	delete(r.volumes, name)
 	delete(r.containers, name)
+}
+
+// MarkVolume marks a volume as initialized.
+func (r *Runner) MarkVolume(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.volumes[name] = true
 }
