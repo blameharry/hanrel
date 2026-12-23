@@ -324,7 +324,8 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 	return errors.Join(errs...) // one that is still running only costs its CPU; a wake takes it as it is
 }
 
-// halt stops the containers ids of the members ms of the sleeping group g.
+// halt stops the containers ids of the members ms of the sleeping group g, one
+// with a disk with at least haltGrace to write what it has.
 // g.mu must be held. If one of them is routed after all, the group is awake and
 // nothing is stopped: a route must not outlive its container.
 func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string, grace time.Duration) error {
@@ -335,6 +336,10 @@ func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string
 	errs := make([]error, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
+		grace := grace
+		if slices.ContainsFunc(ms, func(m member) bool { return m.dep.ContainerID == id && m.dep.Config.DiskPath != "" }) {
+			grace = max(grace, haltGrace)
+		}
 		wg.Go(func() { errs[i] = d.Runner.Halt(ctx, id, grace) })
 	}
 	wg.Wait()
@@ -363,8 +368,9 @@ func (d *Deployer) Awake(projectID, previewID string) bool {
 		return true
 	}
 	// While its public services sleep, a worker or cron job does not, unless
-	// all of it was stopped for memory.
-	return len(all) > 0 && (!g.asleep || (!g.parked && len(sleepers(all)) != len(all)))
+	// all of it was stopped for memory. If one of those stops failed, it may
+	// still run.
+	return len(all) > 0 && (!g.asleep || (!(g.parked && g.halted) && len(sleepers(all)) != len(all)))
 }
 
 // waker is the wake function of k's sleeping hosts.
