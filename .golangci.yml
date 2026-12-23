@@ -18,3 +18,4 @@ run:
     - integration
     - rootless
     - bench
+    - acme

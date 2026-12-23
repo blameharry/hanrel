@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,8 +29,13 @@ import (
 )
 
 const usage = `usage:
-  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D]
+  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D] [--internal]
+  hanrel detect-mode --base-domain D --email E   (prints public or internal; needs port 443 free)
   hanrel token bootstrap --data DIR [--force]   (run as the user hanrel serve runs as; prints a new admin token once)
+  hanrel dns set cloudflare --data DIR           (the same user; API token read from stdin, before or without a running serve)
+  hanrel snapshot --data DIR FILE                (the same user: copy the database to a new file, also while serve runs; master.key is not in it)
+  hanrel version
+  hanrel update [--version vX.Y.Z]               (as root: verify and switch to a newer release; reverts by itself if it is not healthy)
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
@@ -92,6 +98,9 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel dns set cloudflare                 (box owner: API token read from stdin; restart hanrel serve to apply)
 `
 
+// version is set by scripts/build-release.sh.
+var version = "dev"
+
 // errUsage makes main exit 2.
 var errUsage = errors.New("usage")
 
@@ -115,8 +124,24 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	if args[0] == "serve" {
 		return serveCmd(args[1:])
 	}
+	if args[0] == "snapshot" {
+		return snapshotCmd(args[1:])
+	}
+	if args[0] == "update" {
+		return updateCmd(args[1:], out, errOut)
+	}
+	if args[0] == "detect-mode" {
+		return detectModeCmd(args[1:], out, errOut)
+	}
 	if len(args) > 1 && args[0] == "token" && args[1] == "bootstrap" {
 		return tokenBootstrapCmd(args[2:], out, errOut)
+	}
+	if len(args) > 1 && args[0] == "dns" && args[1] == "set" && slices.ContainsFunc(args, isDataFlag) {
+		return dnsSetLocalCmd(args[2:], in)
+	}
+	if args[0] == "version" || args[0] == "--version" {
+		_, err := fmt.Fprintln(out, version)
+		return err
 	}
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)
@@ -190,6 +215,7 @@ func serveCmd(args []string) error {
 	allowRootful := fs.Bool("allow-rootful", false, "allow a rootful Docker daemon (CI only)")
 	githubPoll := fs.Bool("github-poll", false, "poll GitHub instead of receiving webhooks (no public API needed)")
 	githubPollInterval := fs.Duration("github-poll-interval", 0, "with --github-poll, how often to poll (default 30s, minimum 10s)")
+	internal := fs.Bool("internal", false, "the internet cannot reach this box: certificates by DNS-01 only, and GitHub is polled")
 	previewDomain := fs.String("preview-domain", "", "previews are served at <label>.<preview-domain> (default: the base domain)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
@@ -217,7 +243,7 @@ func serveCmd(args []string) error {
 		DataDir: *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
-		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain,
+		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain, Internal: *internal,
 	})
 }
 
