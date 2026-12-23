@@ -1,0 +1,17 @@
+# A full-stack project: the Next.js app of testdata/next-bench is put in web/.
+databases:
+  - {name: main, engine: postgres}
+  - {name: cache, engine: redis}
+services:
+  - name: web
+    type: web
+    port: 3000
+    rootDir: web
+  - name: api
+    type: private
+    port: 4000
+    healthPath: /
+    rootDir: api
+    env:
+      - {key: DATABASE_URL, fromDatabase: {name: main}}
+      - {key: REDIS_URL, fromDatabase: {name: cache}}
