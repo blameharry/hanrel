@@ -62,6 +62,7 @@ The new release is verified like a first install, before hanrel is touched. Then
 - After a revert, the failed version's database stays as `/var/lib/hanrel/hanrel.db.failed-<version>.<time>`. After a good update, the copy from before it stays as `hanrel.db.before-<version>.<time>`. Old releases stay in `/usr/local/lib/hanrel/`. Remove them by hand when you need the space.
 - hanrel does not downgrade, because an older version may not read a newer database.
 - A power cut in the middle of the switch is not reverted: the new version starts at boot.
+- A revert puts an older database back, so what [Putting an older hanrel.db back](#putting-an-older-hanreldb-back) says holds for the minutes the new version ran.
 
 ## Releasing
 
@@ -372,13 +373,35 @@ hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region
 
 #### Moving to a new box
 
-1. Install hanrel and stop it. Copy `hanrel.db`, `master.key` and `backups/` from the old data directory into the new one, owned by the `hanrel` user, files 0600 and directories 0700. Stop the old hanrel first, so the last writes are in them.
-2. Start hanrel. Each database shows as `failed` because its volume is not on this box. None is started empty.
-3. `hanrel db backups myapp`, then `hanrel db restore myapp main bk_...` for each. It comes back under the same name and password, so apps need no change. If `backups/` was lost too, the copies in the bucket are used.
+`hanrel.db` holds projects, settings, env, users and deploys. It does not hold the images of your apps, the contents of their disks or those of databases, so each of these needs its own step.
+
+1. Install hanrel and stop it. Take a last backup of each database on the old box (`hanrel db backup myapp main`), then stop the old hanrel, so the last writes are in its files. Copy `hanrel.db`, `master.key` and `backups/` from the old data directory into the new one, owned by the `hanrel` user, files 0600 and directories 0700.
+2. **Disks**, for each service with a `diskPath`, before anything is deployed on the new box. The volume is `hanrel-disk-<service id>`, with the `id` that `hanrel service list myapp` shows. On both boxes run Docker as the `hanrel` user, for example after `alias d='sudo -u hanrel env DOCKER_HOST=unix:///run/user/$(id -u hanrel)/docker.sock docker'`, from a directory that user can read:
+
+   ```sh
+   d stop $(d ps -q --filter volume=hanrel-disk-s_...)                                        # old box: nothing writes any more
+   d run --rm -v hanrel-disk-s_...:/disk:ro alpine:3 tar -C /disk -cf - . >disk.tar           # old box
+   d volume create --label hanrel=1 hanrel-disk-s_...                                         # new box
+   d run -i --rm -v hanrel-disk-s_...:/disk alpine:3 tar -C /disk -xf - <disk.tar             # new box
+   ```
+
+3. Start hanrel. Each database shows as `failed` because its volume is not on this box; none is started empty. Each deploy that was live shows as `failed` too, with `its image is not on this server, deploy again`, and there is nothing to roll back to.
+4. `hanrel db backups myapp`, then `hanrel db restore myapp main bk_...` for each database. It comes back under the same name and password, so apps need no change. If `backups/` was lost too, the copies in the bucket are used.
+5. `hanrel deploy myapp --all` for each project builds and starts its services again. Previews come back with their next push.
 
 Without `hanrel.db`, the files still restore with stock tools: `pg_restore -d ...` for Postgres, or as the `dump.rdb` of a Redis server without an append only file.
 
 - API: `GET` and `POST .../databases/{db}/backups`, `POST .../databases/{db}/restore` (`{"backup", "confirm": "<name>"}`), `GET .../databases/{db}/restores`, `GET /api/projects/{name}/backups`, `DELETE .../backups/{id}`, and `GET`, `PUT`, `DELETE /api/projects/{name}/backup-target`. Audited as `databases:backup`, `databases:restore`, `backups:delete` and `backups:target`.
+
+#### Putting an older hanrel.db back
+
+Stop hanrel, put the copy in place of `hanrel.db` (owned by `hanrel`, 0600), remove `hanrel.db-wal` and `hanrel.db-shm`, keep `master.key`, and start hanrel. `sudo -u hanrel hanrel snapshot --data /var/lib/hanrel FILE` makes such a copy while hanrel runs.
+
+- **What the older database does not know is stopped.** Before it starts or routes anything, hanrel removes the containers of deploys, cron runs, databases, preview servers and builders that are not in the database, and logs each one. Otherwise they would run for ever, and share network and service names with a project made again under the same name.
+- **Volumes are never removed for it.** `hanrel leftovers` (box owner, `GET /api/leftovers`) lists those no project has, with the project's name and the size; so does the log at every start. If you are sure you do not need one, remove it with `docker volume rm` as the `hanrel` user. The images of forgotten deploys stay too, and are not listed: `docker image ls 'hanrel/*'`.
+- **The wrong database stops nothing.** If it is empty, or knows none of the containers on this server (a wrong `--data`), hanrel does not start and says so. Put the right one back, or, to go on with this one, add `--remove-unknown-containers` to the arguments in `/etc/hanrel/serve.env`, start hanrel once, and take it out again.
+- **Revoked access comes back.** API tokens you revoked, passwords and second factors you changed, members you removed, and sessions that were signed out are as they were in the copy, as long as they have not expired. Right after the start, check `hanrel token list` and revoke again (`hanrel token revoke ID`), look through the members of each team, and have everyone whose password changed since set a new one (`hanrel user reset EMAIL`). If you put the copy back because somebody got in, do this for every token and every user before you let traffic in.
+- Audit entries, deploys and settings from after the copy are gone from hanrel. Keep the database you replaced if you may need them.
 
 ## Private network egress
 

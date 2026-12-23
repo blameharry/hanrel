@@ -257,11 +257,15 @@ func TestImageVolumes(t *testing.T) {
 
 	// A crash leaves a volume without its container: the sweep takes it once it
 	// is old, and never one whose container may still be coming.
-	if err := r.ensureVolume(ctx, scratch, map[string]string{scratchLabel: s.Name}); err != nil {
+	if err := r.ensureVolume(ctx, scratch, "", map[string]string{scratchLabel: s.Name}); err != nil {
 		t.Fatal(err)
 	}
 	sweepOwn(t, r, scratch, scratchAge, true, false)
 	sweepOwn(t, r, disk, 0, true, false)
+	// Nor one of an app the database does not know, however old.
+	r.Known = func(name string) (bool, error) { return name != s.Name, nil }
+	sweepOwn(t, r, scratch, 0, true, false)
+	r.Known = func(string) (bool, error) { return true, nil }
 	sweepOwn(t, r, scratch, 0, true, true)
 }
 

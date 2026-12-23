@@ -55,6 +55,9 @@ type Options struct {
 	// Internal is for a box the internet cannot reach: certificates by
 	// DNS-01 only, and GitHub is polled whatever GitHubPoll says.
 	Internal bool
+	// RemoveUnknown stops and removes every hanrel container the database does
+	// not know, even if it may be the wrong database (see evictOrphans).
+	RemoveUnknown bool
 	// Version is the release the dashboard shows.
 	Version string
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
@@ -139,6 +142,15 @@ func Run(ctx context.Context, o Options) error {
 	if warn != "" {
 		slog.Warn("INSECURE RUNTIME: " + warn)
 	}
+	if rt.Install, err = installID(key); err != nil {
+		return err
+	}
+	rt.Known = st.Owned
+	// Before anything starts, is routed or gets on a network.
+	if err := evictOrphans(ctx, st, rt, orphanOptions{install: rt.Install, dataDir: o.DataDir, dedicated: goruntime.GOOS == "linux" && !o.AllowRootful, all: o.RemoveUnknown}); err != nil {
+		return err
+	}
+	listLeftovers := func(ctx context.Context) ([]api.Leftover, error) { return leftovers(ctx, st, rt, rt.Install) }
 	var egressCheck func(context.Context) error
 	egressNow := &egressState{status: "off"}
 	required, warn := egressMode(goruntime.GOOS, rt.Rootless(), o.AllowRootful)
@@ -264,6 +276,12 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 
+	leftoversDone := make(chan struct{})
+	go func() {
+		defer close(leftoversDone)
+		logLeftovers(ctx, listLeftovers)
+	}()
+
 	go d.RunSleep() // WaitDrains ends it and waits
 	cronDone := make(chan struct{})
 	go func() {
@@ -287,6 +305,7 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv.Domains = dom
 	apiSrv.Network = network(o, previewDomain, dns != nil)
 	apiSrv.Egress = egressNow.get
+	apiSrv.Leftovers = listLeftovers
 	if o.TLS {
 		// Over HTTPS only (port 80 redirects), so a token never crosses the
 		// network in the clear. GitHub webhooks arrive here.
@@ -341,6 +360,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 	if !finished(bctx, ctrlDone, pollDone) {
 		slog.Warn("shutdown: GitHub builds still running")
+		settled = false
+	}
+	if !finished(bctx, leftoversDone) {
 		settled = false
 	}
 	if !finished(bctx, previewsDone) {

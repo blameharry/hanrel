@@ -234,6 +234,7 @@ func (m *Manager) loadRedis(ctx context.Context, r store.Restore, db store.Datab
 	}
 	spec.Name, spec.Alias, spec.Env, spec.StopGrace, spec.NewVolume = loaderContainer(db.ID), "", nil, 0, true
 	spec.Entrypoint = []string{"sleep", "86400"}
+	spec.Project = m.projectName(db.ProjectID)
 	wctx, p, stop := m.watch(ctx, restoreTimeout)
 	defer stop()
 	if err = m.Runner.Stop(ctx, spec.Name); err == nil { // of a restore a crash cut off

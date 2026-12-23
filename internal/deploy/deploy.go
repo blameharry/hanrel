@@ -78,6 +78,7 @@ type Runner interface {
 	Halt(ctx context.Context, id string, grace time.Duration) error
 	Start(ctx context.Context, id string) (runtime.Container, error)
 	RemoveImage(ctx context.Context, ref string) error
+	ImageExists(ctx context.Context, ref string) (bool, error)
 	ImageLabel(ctx context.Context, ref, key string) (string, error)
 }
 
@@ -358,12 +359,17 @@ func appendLog(path, text string) error {
 }
 
 // PrepareRollback records a starting deploy that reuses the image of deployID.
-func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
+func (d *Deployer) PrepareRollback(ctx context.Context, deployID string) (store.Deploy, error) {
 	target, err := d.Store.GetDeploy(deployID)
 	if err != nil {
 		return store.Deploy{}, err
 	}
 	if target.Image == "" {
+		return store.Deploy{}, ErrImagePruned
+	}
+	if ok, err := d.Runner.ImageExists(ctx, target.Image); err != nil {
+		return store.Deploy{}, err
+	} else if !ok {
 		return store.Deploy{}, ErrImagePruned
 	}
 	if _, err := d.Store.DeployService(target); errors.Is(err, store.ErrNotFound) {
@@ -601,6 +607,7 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 		StopGrace:  time.Duration(c.DrainSeconds) * time.Second,
 
 		CacheVolume: s.nextCache(),
+		Project:     p.Name,
 	}
 	if store.Public(s.svc.Type) {
 		spec.Port = c.Port // published on loopback for the proxy; nothing else is
@@ -918,7 +925,7 @@ func (d *Deployer) prune(ctx context.Context, s slot, live store.Deploy) {
 
 // Rollback redeploys the image of deployID as a new deploy, without building.
 func (d *Deployer) Rollback(ctx context.Context, deployID string) (store.Deploy, error) {
-	dep, err := d.PrepareRollback(deployID)
+	dep, err := d.PrepareRollback(ctx, deployID)
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -962,6 +969,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 	}
 	runs, err := d.failInterruptedRuns()
 	errs = append(errs, err)
+	errs = append(errs, d.dropMissingImages(ctx))
 	// Superseded and failed deploys whose stop never ran: the ones above, a
 	// crash during the drain, a failed stop.
 	retired, err := d.Store.RetiredWithContainer()
@@ -1021,6 +1029,49 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 		errs := append(part(ctx, true), d.stopSeeds(ctx, stuck))
 		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepDisks(ctx))...)
 	}, errors.Join(errs...)
+}
+
+// imageMissing is a live deploy's error once its image is gone.
+const imageMissing = "its image is not on this server, deploy again"
+
+// dropMissingImages finds the deploys whose image is not on this server, as
+// after hanrel.db was moved to another one or an older one was put back. There
+// is nothing to roll back to, and a live one that has no container either is
+// not live.
+func (d *Deployer) dropMissingImages(ctx context.Context) error {
+	deps, err := d.Store.DeploysWithImage()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	gone := map[string]bool{} // by image: rollbacks share one
+	for _, x := range deps {
+		missing, seen := gone[x.Image]
+		if !seen {
+			ok, err := d.Runner.ImageExists(ctx, x.Image)
+			if err != nil {
+				return errors.Join(append(errs, err)...)
+			}
+			missing = !ok
+			gone[x.Image] = missing
+		}
+		if !missing {
+			continue
+		}
+		if x.Status == "live" {
+			if x.ContainerID != "" {
+				if c, _, err := d.Runner.Inspect(ctx, x.ContainerID); err != nil || c.ID != "" {
+					errs = append(errs, err)
+					continue // it can still run
+				}
+			}
+			slog.Error("a live deploy cannot run", "deploy", x.ID, "image", x.Image, "err", imageMissing)
+			x.Status, x.Error, x.ContainerID, x.Addr = "failed", imageMissing, "", ""
+		}
+		x.Image = ""
+		errs = append(errs, d.Store.UpdateDeploy(x))
+	}
+	return errors.Join(errs...)
 }
 
 func (d *Deployer) restoreAll(ctx context.Context, live []store.Deploy) []error {

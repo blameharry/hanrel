@@ -86,6 +86,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel token list
   hanrel token revoke ID
   hanrel audit
+  hanrel leftovers                          (box owner: volumes no project has, as after hanrel.db was restored)
   hanrel owner create EMAIL [--name NAME]   (admin token: the box's first user; password read from stdin)
   hanrel user reset EMAIL                   (admin token: print a one-time link to set a new password)
   hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
@@ -220,6 +221,7 @@ func serveCmd(args []string) error {
 	githubPollInterval := fs.Duration("github-poll-interval", 0, "with --github-poll, how often to poll (default 30s, minimum 10s)")
 	internal := fs.Bool("internal", false, "the internet cannot reach this box: certificates by DNS-01 only, and GitHub is polled")
 	previewDisk := fs.Int64("preview-postgres-gb", 10, "disk the Postgres a project's previews share may use, in GiB; over it that server is stopped")
+	removeUnknown := fs.Bool("remove-unknown-containers", false, "stop and remove every hanrel container the database in --data does not know, and keep their volumes; for one start")
 	previewDomain := fs.String("preview-domain", "", "previews are served at <label>.<preview-domain> (default: the base domain)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
@@ -248,6 +250,7 @@ func serveCmd(args []string) error {
 	defer stop()
 	return serve.Run(ctx, serve.Options{
 		PreviewPostgresGB: *previewDisk,
+		RemoveUnknown:     *removeUnknown,
 		DataDir:           *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
@@ -630,6 +633,8 @@ func (c *client) command(args []string) error {
 		}
 		pw := strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
 		return c.show("POST", "/api/setup", map[string]string{"email": pos[0], "name": *fullName, "password": pw})
+	case args[0] == "leftovers":
+		return c.show("GET", "/api/leftovers", nil)
 	case args[0] == "audit":
 		return c.show("GET", "/api/audit", nil)
 	case args[0] == "github" && len(args) > 1:

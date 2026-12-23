@@ -142,6 +142,7 @@ type Runner struct {
 	specs      []runtime.RunSpec
 	networks   []string
 	removed    []string
+	lost       map[string]bool
 	healthErr  error
 	health     func(ctx context.Context, name string) error
 	runErr     error
@@ -532,6 +533,23 @@ func (r *Runner) SetImageLabel(ref, value string) {
 		r.labels = map[string]string{}
 	}
 	r.labels[ref] = value
+}
+
+// ImageExists is true for every image that was not removed (RemoveImage, LoseImage).
+func (r *Runner) ImageExists(_ context.Context, ref string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.lost[ref] && !slices.Contains(r.removed, ref), nil
+}
+
+// LoseImage makes an image missing without a RemoveImage, as on another box.
+func (r *Runner) LoseImage(ref string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lost == nil {
+		r.lost = map[string]bool{}
+	}
+	r.lost[ref] = true
 }
 
 func (r *Runner) RemoveImage(_ context.Context, ref string) error {

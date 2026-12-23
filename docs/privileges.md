@@ -226,6 +226,15 @@ mode. It is removed with its container, or by a sweep
 when `serve` starts once it is an hour old and its container is gone. The
 sweep also takes ones that lost their label, which it knows by the random ID
 of the container in their name; no other unlabelled volume is ever removed.
+Nor is one whose deploy or run is not in the database.
+
+Every container and volume carries `hanrel.install`, an ID derived from the
+master key (HKDF-SHA256, info `hanrel install id v1`), which says nothing about
+the key. By it a restored `hanrel.db` still knows its own containers. When
+`serve` starts, before anything else does, it removes those whose owner is not
+in the database, but never a volume. It refuses to start instead if the
+database has no projects, or knows none of the containers and they are not its
+own, unless it is told to with `--remove-unknown-containers`.
 
 hanrel runs two short lived helper containers of its own, from an alpine image
 pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no

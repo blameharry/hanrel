@@ -188,7 +188,7 @@ const builderStateDir = "/home/user/.local/share/buildkit"
 // builderStateDir too: the BuildKit image declares that dir a VOLUME, and
 // any other target leaves Docker an anonymous volume there to copy up into.
 func (r *Runtime) prepareState(ctx context.Context, volume, image string) error {
-	v, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: map[string]string{"hanrel": "1"}})
+	v, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: r.volumeLabels("")})
 	if err != nil {
 		return err
 	}

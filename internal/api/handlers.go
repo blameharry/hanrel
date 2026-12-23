@@ -350,9 +350,9 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Toke
 	if !ok {
 		return
 	}
-	dep, err := s.d.PrepareRollback(target.ID)
+	dep, err := s.d.PrepareRollback(r.Context(), target.ID)
 	if errors.Is(err, deploy.ErrImagePruned) {
-		writeErr(w, http.StatusConflict, "the image of this deploy was pruned; only the newest 10 are kept")
+		writeErr(w, http.StatusConflict, "the image of this deploy is not on this server any more (only the newest 10 are kept); deploy its commit again")
 		return
 	}
 	if errors.Is(err, deploy.ErrServiceDeleted) {

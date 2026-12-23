@@ -16,6 +16,8 @@ func (r *Runtime) VolumesDir() string { return filepath.Join(r.info.DockerRootDi
 type VolumeInfo struct {
 	CreatedAt time.Time
 	Size      int64 // bytes, -1 if Docker does not know
+	// Install and Project are its labels; "" on one from before there were any.
+	Install, Project string
 }
 
 // VolumeInfos returns the volumes hanrel made, by name.
@@ -32,7 +34,7 @@ func (r *Runtime) VolumeInfos(ctx context.Context) (map[string]VolumeInfo, error
 			continue
 		}
 		made, _ := time.Parse(time.RFC3339, v.CreatedAt) // zero if Docker does not say
-		i := VolumeInfo{CreatedAt: made, Size: -1}
+		i := VolumeInfo{CreatedAt: made, Size: -1, Install: v.Labels[InstallLabel], Project: v.Labels[projectLabel]}
 		if v.UsageData != nil {
 			i.Size = v.UsageData.Size
 		}

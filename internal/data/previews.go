@@ -343,7 +343,7 @@ func (m *Manager) startServer(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	spec.StopGrace = 10 * time.Second
+	spec.StopGrace, spec.Project = 10*time.Second, m.projectName(ps.ProjectID)
 	// The limits a preview's role cannot lift: connections, and temporary files,
 	// which could otherwise fill the box's disk.
 	spec.Cmd = append(spec.Cmd, "-c", "max_connections="+strconv.Itoa(serverConns), "-c", "temp_file_limit=2GB",

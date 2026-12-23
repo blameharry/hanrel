@@ -128,7 +128,7 @@ func TestDeleteService(t *testing.T) {
 	if _, err := e.d.Execute(context.Background(), queued); err == nil || !strings.Contains(err.Error(), ErrServiceDeleted.Error()) {
 		t.Fatalf("a queued deploy of a deleted service: %v", err)
 	}
-	if _, err := e.d.PrepareRollback(dep.ID); !errors.Is(err, ErrImagePruned) && !errors.Is(err, ErrServiceDeleted) {
+	if _, err := e.d.PrepareRollback(context.Background(), dep.ID); !errors.Is(err, ErrImagePruned) && !errors.Is(err, ErrServiceDeleted) {
 		t.Fatalf("rollback: %v", err)
 	}
 	if err := e.d.Restore(context.Background()); err != nil || len(e.r.Running()) != 1 {

@@ -326,6 +326,50 @@ func TestRestore(t *testing.T) {
 	}
 }
 
+// On a new box, or under an older hanrel.db, the images are gone: a live deploy
+// says so instead of sleeping for ever, and nothing offers a rollback to one.
+func TestRestoreWithoutImages(t *testing.T) {
+	e := setup(t)
+	d1 := deployOK(t, e)
+	d2 := deployOK(t, e)
+	e.r.LoseImage(d1.Image)
+	if _, err := e.d.Rollback(context.Background(), d1.ID); !errors.Is(err, ErrImagePruned) {
+		t.Fatalf("rollback to a missing image: %v", err)
+	}
+	e.r.LoseImage(d2.Image)
+
+	// While its container is there it can run, so it stays live.
+	e.d.Router = proxy.NewRouter()
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, e, d2.ID); got.Status != "live" || served(t, e.d.Router, e.host) == "" {
+		t.Fatalf("with its container: %+v", got)
+	}
+	if got := status(t, e, d1.ID); got.Image != "" || got.Status != "superseded" {
+		t.Fatalf("replaced deploy: %+v", got)
+	}
+
+	if err := e.r.Stop(context.Background(), d2.ContainerID); err != nil {
+		t.Fatal(err)
+	}
+	e.d.Router = proxy.NewRouter()
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := status(t, e, d2.ID)
+	if got.Status != "failed" || got.Error != "its image is not on this server, deploy again" || got.Image != "" {
+		t.Fatalf("live deploy without an image: %+v", got)
+	}
+	if e.d.Router.Nap(e.host) != "" || served(t, e.d.Router, e.host) != "" {
+		t.Fatal("its host is asleep or served")
+	}
+	d3 := deployOK(t, e)
+	if served(t, e.d.Router, e.host) != containerName(d3) {
+		t.Fatal("deploying again does not bring it back")
+	}
+}
+
 func TestRestoreRoutesUnhealthyLive(t *testing.T) {
 	e := setup(t)
 	d := deployOK(t, e)
@@ -410,7 +454,7 @@ func TestPrepareThenRun(t *testing.T) {
 	}
 	deployOK(t, e)
 
-	rb, err := e.d.PrepareRollback(d1.ID)
+	rb, err := e.d.PrepareRollback(context.Background(), d1.ID)
 	if err != nil || rb.ID == d1.ID || rb.Status != "starting" || rb.Image != d1.Image || rb.ProjectID != e.p.ID {
 		t.Fatalf("prepare rollback = %+v, %v", rb, err)
 	}
@@ -819,7 +863,7 @@ func TestPruneKeepsQueuedRollbackImage(t *testing.T) {
 	for range 10 {
 		ds = append(ds, deployOK(t, e))
 	}
-	rb, err := e.d.PrepareRollback(ds[0].ID)
+	rb, err := e.d.PrepareRollback(context.Background(), ds[0].ID)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -528,7 +528,7 @@ func (m *Manager) startWith(ctx context.Context, db store.Database, password str
 			return err
 		}
 	}
-	spec.NewVolume = !db.Initialized
+	spec.NewVolume, spec.Project = !db.Initialized, p.Name
 	if err := m.Runner.StartDatabase(ctx, spec); err != nil {
 		if errors.Is(err, runtime.ErrVolumeMissing) {
 			return fmt.Errorf("%w. hanrel does not start an empty database in its place: bring the volume back, or restore a backup into the database (hanrel db restore)", err)
@@ -554,6 +554,15 @@ func (m *Manager) startWith(ctx context.Context, db store.Database, password str
 		}
 	}
 	return nil
+}
+
+// projectName is only a label for people: "" if it cannot be read.
+func (m *Manager) projectName(id string) string {
+	p, err := m.Store.ProjectByID(id)
+	if err != nil {
+		return ""
+	}
+	return p.Name
 }
 
 func (m *Manager) waitReady(ctx context.Context, db store.Database, password string) error {

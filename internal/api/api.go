@@ -87,6 +87,8 @@ type Server struct {
 	// Egress is the last egress check's result for GET /api/network; nil is
 	// "off".
 	Egress func() (status, detail string)
+	// Leftovers lists the volumes no row has, for GET /api/leftovers; nil is none.
+	Leftovers func(context.Context) ([]Leftover, error)
 	// Domains manages custom domains; nil answers 503 on their routes.
 	Domains *domains.Manager
 
@@ -154,6 +156,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("GET /api/projects/{name}/domains/{host}/status", "projects:read", s.domainStatus)
 	s.route("DELETE /api/domains/{host}", "settings:admin", owner(s.releaseDomain))
 	s.route("DELETE /api/projects/{name}/domains/{host}", "projects:update", s.removeDomain)
+	s.route("GET /api/leftovers", "settings:admin", owner(s.leftovers))
 	s.route("GET /api/network", "projects:read", s.network)
 	s.authRoutes()
 	s.teamRoutes()

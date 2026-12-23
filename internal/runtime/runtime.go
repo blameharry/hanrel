@@ -61,6 +61,9 @@ type RunSpec struct {
 	// CacheVolume is the service's Next.js cache volume, created and mounted
 	// only if the image asks for one (NextCacheLabel).
 	CacheVolume string
+	// Project labels the volumes this makes, so that they can be told apart
+	// even when no database knows them (see internal/serve/orphans.go).
+	Project string
 }
 
 // Container is a started container. Addr is "127.0.0.1:<host port>", or ""
@@ -72,6 +75,13 @@ var allowedCaps = []string{"CHOWN", "SETUID", "SETGID", "FOWNER", "DAC_OVERRIDE"
 
 // Runtime wraps a Docker client.
 type Runtime struct {
+	// Install labels every container and volume hanrel makes with the hanrel
+	// they belong to; "" leaves the label out. Known reports whether the owner
+	// in a container's name is one this hanrel's database has, so that Volumes
+	// keeps the scratch volume of any other; nil is always. Set both before use.
+	Install string
+	Known   func(name string) (bool, error)
+
 	cli  *client.Client
 	info system.Info
 
@@ -232,7 +242,7 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 		if err := r.volumeFree(ctx, s.Volume.Name); err != nil {
 			return nil, nil, nil, err
 		}
-		if err := r.ensureVolume(ctx, s.Volume.Name, nil); err != nil {
+		if err := r.ensureVolume(ctx, s.Volume.Name, s.Project, nil); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -240,7 +250,7 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	scratch, err := r.scratchVolumes(ctx, s.Name, s.Image, s.Volume)
+	scratch, err := r.scratchVolumes(ctx, s.Name, s.Image, s.Project, s.Volume)
 	if err != nil {
 		r.dropScratch(ctx, s.Name, scratch)
 		return nil, nil, nil, err
@@ -378,6 +388,9 @@ func IsUnpackRace(msg string) bool { return unpackRace.MatchString(msg) }
 
 // create is ContainerCreate, tried once more after an unpack race.
 func (r *Runtime) create(ctx context.Context, o client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+	if r.Install != "" {
+		o.Config.Labels[InstallLabel] = r.Install // every caller sets hanrel=1, so there is a map
+	}
 	return onceMore(func() (client.ContainerCreateResult, error) { return r.cli.ContainerCreate(ctx, o) },
 		func() { r.dropCreated(ctx, o.Name) })
 }
@@ -523,7 +536,9 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 // Stop sends SIGTERM, waits up to the container's StopGrace (10 s by default),
 // then removes the container and its anonymous volumes. A missing container is not an error; a container without
 // the label hanrel=1 is refused and left alone.
-func (r *Runtime) Stop(ctx context.Context, id string) error {
+func (r *Runtime) Stop(ctx context.Context, id string) error { return r.stop(ctx, id, true) }
+
+func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
 	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("inspect container: %w", err)
@@ -549,9 +564,12 @@ func (r *Runtime) Stop(ctx context.Context, id string) error {
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
 	}
-	_, err = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+	_, err = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: volumes})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("remove container: %w", err)
+	}
+	if !volumes {
+		return nil
 	}
 	var mounts []mount.Mount
 	for _, m := range res.Container.Mounts {
@@ -704,6 +722,18 @@ func (r *Runtime) ImageID(ctx context.Context, ref string) (string, error) {
 		return "", fmt.Errorf("inspect image %s: unexpected ID %q", ref, res.ID)
 	}
 	return res.ID, nil
+}
+
+// ImageExists reports whether the image ref is on this server.
+func (r *Runtime) ImageExists(ctx context.Context, ref string) (bool, error) {
+	_, err := r.cli.ImageInspect(ctx, ref)
+	if cerrdefs.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect image: %w", err)
+	}
+	return true, nil
 }
 
 // ImageLabel returns a label of the image ref names now, "" if the image or

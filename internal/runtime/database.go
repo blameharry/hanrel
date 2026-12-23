@@ -43,6 +43,7 @@ type DatabaseSpec struct {
 	Limits         Limits
 	ShmBytes       int64
 	StopGrace      time.Duration
+	Project        string `json:"-"` // see RunSpec.Project
 }
 
 const specLabel = "hanrel.spec"
@@ -224,7 +225,7 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 	// A tmpfs on the image's VOLUME path keeps Docker from adding a volume there.
 	data := mount.Mount{Type: mount.TypeTmpfs, Target: s.Scratch, TmpfsOptions: &mount.TmpfsOptions{SizeBytes: 1 << 20, Mode: 0o1777}}
 	if s.Volume.Name != "" {
-		if err := r.ensureVolume(ctx, s.Volume.Name, nil); err != nil {
+		if err := r.ensureVolume(ctx, s.Volume.Name, s.Project, nil); err != nil {
 			return err
 		}
 		if err := r.volumeFree(ctx, s.Volume.Name); err != nil { // two servers would corrupt the data

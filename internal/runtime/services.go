@@ -41,13 +41,25 @@ func (r *Runtime) Capacity() (cpuMillis, memoryMB int64) {
 // Volume is a named volume mounted read write at Path.
 type Volume struct{ Name, Path string }
 
-// ensureVolume creates volume name, with labels, if it is missing, and makes
+// volumeLabels are those of a new volume of project ("" if it has none).
+func (r *Runtime) volumeLabels(project string) map[string]string {
+	l := map[string]string{"hanrel": "1"}
+	if r.Install != "" {
+		l[InstallLabel] = r.Install
+	}
+	if project != "" {
+		l[projectLabel] = project
+	}
+	return l
+}
+
+// ensureVolume creates volume name of project, with labels, if it is missing, and makes
 // it writable. An existing one must carry hanrel=1.
-func (r *Runtime) ensureVolume(ctx context.Context, name string, labels map[string]string) error {
+func (r *Runtime) ensureVolume(ctx context.Context, name, project string, labels map[string]string) error {
 	v, err := r.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
 	switch {
 	case cerrdefs.IsNotFound(err):
-		all := map[string]string{"hanrel": "1"}
+		all := r.volumeLabels(project)
 		maps.Copy(all, labels)
 		if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: name, Labels: all}); err != nil {
 			return fmt.Errorf("create volume %s: %w", name, err)
@@ -91,7 +103,7 @@ const scratchLabel = "hanrel.scratch"
 // (set xattr system.posix_acl_default: invalid argument), so the container
 // would not start. These start empty, are writable by any user, and go with
 // the container.
-func (r *Runtime) scratchVolumes(ctx context.Context, name, image string, disk *Volume) ([]mount.Mount, error) {
+func (r *Runtime) scratchVolumes(ctx context.Context, name, image, project string, disk *Volume) ([]mount.Mount, error) {
 	img, err := r.cli.ImageInspect(ctx, image)
 	if err != nil {
 		return nil, fmt.Errorf("inspect image: %w", err)
@@ -118,7 +130,7 @@ func (r *Runtime) scratchVolumes(ctx context.Context, name, image string, disk *
 			return out, err
 		}
 		out = append(out, mount.Mount{Type: mount.TypeVolume, Source: vol, Target: p, VolumeOptions: &mount.VolumeOptions{NoCopy: true}})
-		if err := r.ensureVolume(ctx, vol, map[string]string{scratchLabel: name}); err != nil {
+		if err := r.ensureVolume(ctx, vol, project, map[string]string{scratchLabel: name}); err != nil {
 			return out, err
 		}
 	}
@@ -188,6 +200,11 @@ func (r *Runtime) sweepScratch(ctx context.Context, v volume.Volume, age time.Du
 	}
 	if _, err := r.cli.ContainerInspect(ctx, owner, client.ContainerInspectOptions{}); !cerrdefs.IsNotFound(err) {
 		return true, false
+	}
+	if r.Known != nil {
+		if known, err := r.Known(owner); err != nil || !known {
+			return true, false // of an app this database does not know: data hanrel leaves alone
+		}
 	}
 	if err := r.removeScratch(ctx, v.Name); err != nil { // Docker refuses one that is in use
 		slog.Warn("remove scratch volume", "volume", v.Name, "err", err)
