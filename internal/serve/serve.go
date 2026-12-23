@@ -28,6 +28,7 @@ import (
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/domains"
 	"github.com/blameharry/hanrel/internal/egress"
 	"github.com/blameharry/hanrel/internal/ghsync"
 	"github.com/blameharry/hanrel/internal/github"
@@ -36,6 +37,7 @@ import (
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
+	"github.com/blameharry/hanrel/internal/web"
 )
 
 // Options are hanrel serve's flags, already validated by the caller.
@@ -205,6 +207,13 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
+	dom := &domains.Manager{Store: st, Router: router, BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, LookupTXT: net.DefaultResolver.LookupTXT}
+	if certs != nil {
+		dom.Certs, dom.DNS = certs, dns != nil
+	}
+	if err := dom.Load(); err != nil {
+		return fmt.Errorf("custom domains: %w", err)
+	}
 	if pc.HTTPListener == nil {
 		if pc.HTTPListener, err = net.Listen("tcp", o.HTTPAddr); err != nil {
 			return err
@@ -252,6 +261,9 @@ func Run(ctx context.Context, o Options) error {
 	}()
 	apiSrv := api.New(d, rt)
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
+	apiSrv.Web = web.Handler()
+	apiSrv.AppURL = appURL(o.TLS, pc.HTTPListener.Addr().String(), o.HTTPSAddr)
+	apiSrv.Domains = dom
 	apiLn := o.APIListener
 	if apiLn == nil {
 		if apiLn, err = net.Listen("tcp", o.APIAddr); err != nil {
@@ -401,6 +413,20 @@ func pollInterval(poll bool, interval time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("--github-poll-interval %s is under the %s minimum", interval, ghsync.MinPollInterval)
 	}
 	return interval, nil
+}
+
+// appURL is where the dashboard links an app host: https with TLS, else
+// http, with the port unless it is the scheme's own.
+func appURL(tls bool, httpAddr, httpsAddr string) func(host string) string {
+	scheme, addr, usual := "http", httpAddr, "80"
+	if tls {
+		scheme, addr, usual = "https", httpsAddr, "443"
+	}
+	suffix := ""
+	if _, port, err := net.SplitHostPort(addr); err == nil && port != usual && port != "" {
+		suffix = ":" + port
+	}
+	return func(host string) string { return scheme + "://" + host + suffix }
 }
 
 func apiAddrOf(ln net.Listener, addr string) string {

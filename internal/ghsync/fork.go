@@ -278,7 +278,7 @@ func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, 
 	if err := c.audit(ctx, p, pr, sha, by, ""); err != nil {
 		return "", err
 	}
-	deps, err := c.Deployer.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: pv, SHA: sha, FetchRef: "refs/pull/" + strconv.Itoa(pr) + "/head"})
+	deps, err := c.Deployer.PreparePreview(ctx, p.ID, deploy.PreviewDeploy{Preview: pv, SHA: sha, FetchRef: "refs/pull/" + strconv.Itoa(pr) + "/head"})
 	if err != nil {
 		return "", err
 	}

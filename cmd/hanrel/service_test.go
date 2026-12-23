@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -37,6 +39,8 @@ func TestServiceCommands(t *testing.T) {
 		"service set shop digest --previews":     `PATCH /api/projects/shop/services/digest {"previews":true}`,
 		"service set shop api --sleep on":        `PATCH /api/projects/shop/services/api {"sleep":"on"}`,
 		"service set shop api --sleep auto":      `PATCH /api/projects/shop/services/api {"sleep":""}`,
+		"deploy shop --all --ref v2":             `POST /api/projects/shop/releases {"ref":"v2"}`,
+		"blueprint export shop":                  "GET /api/projects/shop/blueprint",
 		"service delete shop api":                "DELETE /api/projects/shop/services/api",
 		"deploy shop --service api":              "POST /api/projects/shop/services/api/deploys {}",
 		"deploy shop":                            "POST /api/projects/shop/deploys {}",
@@ -48,9 +52,27 @@ func TestServiceCommands(t *testing.T) {
 			t.Errorf("%s:\n got %s\nwant %s (%v)", args, got, want, err)
 		}
 	}
-	for _, args := range []string{"service", "service list", "service set shop api", "service delete shop api --port 1", "service set shop api --type worker --port 1", "service nope shop api", "run shop", "logs r_1 --build"} {
+	for _, args := range []string{"service", "service list", "service set shop api", "service delete shop api --port 1", "service set shop api --type worker --port 1", "service nope shop api", "run shop", "deploy shop --all --service api", "blueprint export", "blueprint check a b", "logs r_1 --build"} {
 		if err := run(strings.Fields(args), strings.NewReader(""), io.Discard, io.Discard); !errors.Is(err, errUsage) {
 			t.Errorf("%s: %v, want a usage error", args, err)
 		}
+	}
+}
+
+func TestBlueprintCheck(t *testing.T) {
+	dir := t.TempDir()
+	good, bad := filepath.Join(dir, "good.yaml"), filepath.Join(dir, "bad.yaml")
+	for path, body := range map[string]string{good: "services: [{name: web, type: web}, {name: jobs, type: worker}]", bad: "services: [{name: web, type: web, prot: 1}]"} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HANREL_TOKEN", "") // needs no server
+	var out strings.Builder
+	if err := run([]string{"blueprint", "check", good}, nil, &out, io.Discard); err != nil || out.String() != "web (web)\njobs (worker)\n" {
+		t.Fatalf("good: %q %v", out.String(), err)
+	}
+	if err := run([]string{"blueprint", "check", bad}, nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "prot") {
+		t.Fatalf("bad: %v", err)
 	}
 }

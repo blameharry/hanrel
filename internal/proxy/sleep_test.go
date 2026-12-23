@@ -276,3 +276,63 @@ func TestRequestsRaceSleep(t *testing.T) {
 	close(stop)
 	<-sleeper
 }
+
+// A custom domain is its service's host in everything sleep does: a request
+// to it wakes the service, counts as a use, and keeps it awake while open.
+func TestCustomDomainSleep(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/slow" {
+			close(entered)
+			<-release
+		}
+		_, _ = io.WriteString(w, "shop")
+	}))
+	t.Cleanup(srv.Close)
+	r := NewRouter()
+	hosts := []string{"shop.base.test"}
+	r.Set("shop.base.test", addr(srv))
+	r.SetAlias("www.shop.test", "shop.base.test")
+	var wakes atomic.Int32
+	sleep := func(before time.Time) bool {
+		return r.Sleep(hosts, before, func() {
+			wakes.Add(1)
+			r.Set("shop.base.test", addr(srv))
+		})
+	}
+	if !sleep(future()) || !r.Has("www.shop.test") {
+		t.Fatal("did not sleep, or the custom domain is unknown while asleep")
+	}
+	if w := do(t, r, "WWW.shop.test:443", nil); w.Code != http.StatusOK || w.Body.String() != "shop" || wakes.Load() != 1 {
+		t.Fatalf("custom domain: %d %q, %d wakes", w.Code, w.Body, wakes.Load())
+	}
+	time.Sleep(time.Millisecond)
+	before := time.Now()
+	do(t, r, "www.shop.test", nil)
+	if sleep(before) || r.LastUsed(hosts).Before(before) {
+		t.Fatal("a request to the custom domain is not a use of the service")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://www.shop.test/slow", nil))
+	}()
+	<-entered
+	if sleep(future()) {
+		t.Fatal("slept under a request open on the custom domain")
+	}
+	close(release)
+	<-done
+	if !sleep(future()) {
+		t.Fatal("did not sleep after it")
+	}
+	// A service that cannot wake says so there too, and a removed domain is unknown.
+	r.SetAsleep(hosts, func() {})
+	if w := do(t, r, "www.shop.test", nil); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("failed wake: %d", w.Code)
+	}
+	r.DeleteAlias("www.shop.test")
+	if w := do(t, r, "www.shop.test", nil); w.Code != http.StatusNotFound {
+		t.Fatalf("removed domain: %d", w.Code)
+	}
+}

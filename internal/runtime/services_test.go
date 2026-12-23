@@ -6,11 +6,11 @@ import (
 	"bytes"
 	"context"
 	goruntime "runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 )
 
@@ -79,9 +79,14 @@ func TestWaitUp(t *testing.T) {
 		if err := r.WaitUp(ctx, c.ID, 2*time.Second); (err == nil) != tc.ok {
 			t.Errorf("%v: %v", tc.cmd, err)
 		}
-		start := time.Now()
-		if err := r.Stop(ctx, c.ID); err != nil || time.Since(start) > 8*time.Second {
-			t.Errorf("stop took %v with a 1 s grace: %v", time.Since(start), err)
+		// The setting, not how long Stop takes: a busy daemon needs half a
+		// minute for any stop.
+		res, err := r.cli.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
+		if err != nil || res.Container.Config.StopTimeout == nil || *res.Container.Config.StopTimeout != 1 {
+			t.Errorf("stop grace of 1 s not set: %+v %v", res.Container.Config, err)
+		}
+		if err := r.Stop(ctx, c.ID); err != nil {
+			t.Error(err)
 		}
 	}
 }
@@ -250,23 +255,73 @@ func TestImageVolumes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A crash leaves a volume without its container: Volumes sweeps it, and
-	// only it.
+	// A crash leaves a volume without its container: the sweep takes it once it
+	// is old, and never one whose container may still be coming.
 	if err := r.ensureVolume(ctx, scratch, map[string]string{scratchLabel: s.Name}); err != nil {
 		t.Fatal(err)
 	}
-	if names, err := r.Volumes(ctx); err != nil || !slices.Contains(names, scratch) {
-		t.Fatalf("swept a volume whose container may still be coming: %v %v", names, err)
+	sweepOwn(t, r, scratch, scratchAge, true, false)
+	sweepOwn(t, r, disk, 0, true, false)
+	sweepOwn(t, r, scratch, 0, true, true)
+}
+
+// sweepOwn judges one volume of the test's own. Never Volumes with a short age:
+// it would take volumes that containers of other tests on this daemon are about
+// to use.
+func sweepOwn(t *testing.T, r *Runtime, name string, age time.Duration, wantOurs, wantSwept bool) {
+	t.Helper()
+	v, err := r.cli.VolumeInspect(context.Background(), name, client.VolumeInspectOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	defer func(d time.Duration) { scratchAge = d }(scratchAge)
-	scratchAge = 0
-	names, err := r.Volumes(ctx)
-	if err != nil || slices.Contains(names, scratch) || !slices.Contains(names, disk) {
-		t.Fatalf("volumes = %v %v", names, err)
+	ours, swept := r.sweepScratch(context.Background(), v.Volume, age)
+	has, err := r.VolumeExists(context.Background(), name)
+	if ours != wantOurs || swept != wantSwept || err != nil || has == wantSwept {
+		t.Fatalf("%s at age %v: ours %v, swept %v, exists %v (%v)", name, age, ours, swept, has, err)
 	}
-	if has, _ := r.VolumeExists(ctx, scratch); has {
-		t.Fatal("the orphan scratch volume is still there")
+}
+
+// A scratch volume that lost its label (Docker makes one again without it) is
+// still removed with its container and by the sweep, and does not keep the
+// container from starting again. A stranger's volume is never touched.
+func TestScratchWithoutLabel(t *testing.T) {
+	r, id := setup(t, redisImage)
+	ctx := context.Background()
+	s := spec(id, redisImage)
+	s.Name = "hanrel-test-" + id + "-d_" + strings.Repeat(id, 3)
+	s.Port, s.StopGrace, s.Entrypoint = 0, time.Second, []string{"sleep", "60"}
+	scratch, stranger := s.Name+"-v0", "hanrel-test-"+id+"-v0"
+	bare := func(name string) {
+		t.Helper()
+		if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: name}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = r.cli.VolumeRemove(ctx, name, client.VolumeRemoveOptions{Force: true}) })
 	}
+	gone := func(when string) {
+		t.Helper()
+		if has, err := r.VolumeExists(ctx, scratch); err != nil || has {
+			t.Fatalf("%s: %v %v", when, has, err)
+		}
+	}
+	bare(scratch)
+	bare(stranger)
+	c, err := r.Run(ctx, s)
+	if err != nil {
+		t.Fatalf("start over a leftover: %v", err)
+	}
+	if err := r.Stop(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	gone("after Stop")
+	bare(scratch)
+	r.dropScratch(ctx, s.Name, []mount.Mount{{Type: mount.TypeVolume, Source: scratch}})
+	gone("dropped without its label")
+
+	bare(scratch)
+	sweepOwn(t, r, scratch, scratchAge, true, false)
+	sweepOwn(t, r, scratch, 0, true, true)
+	sweepOwn(t, r, stranger, 0, false, false)
 }
 
 // Like the web health check, the probe takes a redirect as healthy and does

@@ -111,5 +111,5 @@ func (s *Store) DeleteRun(id string) error {
 // production and in each preview it runs in, across all teams, for the
 // scheduler.
 func (s *Store) LiveCronDeploys() ([]Deploy, error) {
-	return s.deploys(`WHERE status = 'live' AND service_id IN (SELECT id FROM services WHERE type = 'cron') ORDER BY created_at`)
+	return s.deploys(`WHERE status = 'live' AND service_id IN (SELECT id FROM services WHERE type = 'cron' UNION ALL SELECT id FROM preview_services WHERE type = 'cron') ORDER BY created_at`)
 }
