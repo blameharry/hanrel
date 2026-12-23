@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,9 @@ import (
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
+	"github.com/blameharry/hanrel/internal/ghsync"
+	"github.com/blameharry/hanrel/internal/github"
+	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -146,6 +150,12 @@ func projectRoutes(p store.Project, dep store.Deploy) []route {
 		{"GET", "/api/projects/" + p.Name + "/deploys", ""},
 		{"PUT", "/api/projects/" + p.Name + "/env/KEY", `{"value":"x"}`},
 		{"PATCH", "/api/projects/" + p.Name, `{"privateEgress":true}`},
+		{"PATCH", "/api/projects/" + p.Name, `{"forkPreviewEnv":true}`},
+		{"PUT", "/api/projects/" + p.Name + "/env/KEY?environment=preview", `{"value":"x"}`},
+		{"PUT", "/api/projects/" + p.Name + "/github", `{"repo":"x/` + p.Name + `"}`},
+		{"GET", "/api/projects/" + p.Name + "/previews", ""},
+		{"POST", "/api/projects/" + p.Name + "/previews/6/approve", `{"sha":"` + strings.Repeat("a", 40) + `"}`},
+		{"GET", "/api/projects/" + p.Name + "/previews/6", ""},
 		{"GET", "/api/deploys/" + dep.ID, ""},
 		{"POST", "/api/deploys/" + dep.ID + "/rollback", ""},
 		{"GET", "/api/deploys/" + dep.ID + "/logs", ""},
@@ -175,6 +185,7 @@ func listNames(t *testing.T, f fixture, tok string) []string {
 func TestAuthzCrossTeam(t *testing.T) {
 	f := setup(t)
 	routes := append(projectRoutes(f.a, f.depA), route{"DELETE", "/api/tokens/" + f.tokAID, ""})
+	routes = append(routes, ownerRoutes()...)
 	for _, rt := range routes {
 		if w := f.req(t, rt.method, rt.path, f.tokB, rt.body); w.Code != 404 {
 			t.Errorf("%s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
@@ -199,6 +210,7 @@ func TestAuthzCrossProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	routes := append(projectRoutes(f.a2, depA2), route{"DELETE", "/api/tokens/" + f.tokAID, ""})
+	routes = append(routes, ownerRoutes()...)
 	for _, rt := range routes {
 		if w := f.req(t, rt.method, rt.path, f.tokScop, rt.body); w.Code != 404 {
 			t.Errorf("%s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
@@ -340,7 +352,7 @@ func TestProjectCreateValidation(t *testing.T) {
 			t.Errorf("%s: %d %s", body, w.Code, w.Body)
 		}
 	}
-	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"git@github.com:x/b.git"}`); !strings.Contains(w.Body.String(), "phase 3") {
+	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"git@github.com:x/b.git"}`); !strings.Contains(w.Body.String(), "link the GitHub repo") {
 		t.Errorf("ssh message: %s", w.Body)
 	}
 	w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git"}`)
@@ -682,5 +694,261 @@ func TestPrivateEgressSyncsNow(t *testing.T) {
 	// Refused requests never sync.
 	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokB, `{"privateEgress":true}`); w.Code != 404 || calls != 2 {
 		t.Fatalf("cross team: %d, %d syncs", w.Code, calls)
+	}
+}
+
+func TestEnvEnvironmentAPI(t *testing.T) {
+	f := setup(t)
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/K?environment=preview", f.tokA, `{"value":"pv"}`); w.Code != 204 {
+		t.Fatalf("preview: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/P", f.tokA, `{"value":"prod"}`); w.Code != 204 {
+		t.Fatalf("default: %d %s", w.Code, w.Body)
+	}
+	for _, q := range []string{"staging", "PREVIEW", "production,preview"} {
+		if w := f.req(t, "PUT", "/api/projects/alpha/env/K?environment="+q, f.tokA, `{"value":"x"}`); w.Code != 400 {
+			t.Errorf("environment=%s: %d", q, w.Code)
+		}
+	}
+	pv, err := f.st.Env(f.a.ID, store.EnvPreview)
+	if err != nil || len(pv) != 1 || pv["K"] == nil {
+		t.Fatalf("preview env = %v %v", pv, err)
+	}
+	prod, err := f.st.Env(f.a.ID, store.EnvProduction)
+	if err != nil || len(prod) != 1 || prod["P"] == nil {
+		t.Fatalf("production env = %v %v", prod, err)
+	}
+	es, err := f.st.ListAudit(store.DefaultTeam, 10)
+	if err != nil || es[1].Target != "alpha/K environment=preview" || es[0].Target != "alpha/P environment=production" {
+		t.Fatalf("audit: %+v %v", es, err)
+	}
+}
+
+func TestForkPreviewEnvToggle(t *testing.T) {
+	f := setup(t)
+	var syncs int
+	f.d.Egress = func(context.Context) error { syncs++; return nil }
+	w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"forkPreviewEnv":true}`)
+	var p store.Project
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || !p.ForkPreviewEnv || p.PrivateEgress || syncs != 0 {
+		t.Fatalf("patch: %d %s, %d syncs", w.Code, w.Body, syncs)
+	}
+	if got, _ := f.st.GetProject(store.DefaultTeam, "alpha"); !got.ForkPreviewEnv {
+		t.Fatal("not saved")
+	}
+	es, err := f.st.ListAudit(store.DefaultTeam, 1)
+	if err != nil || es[0].Target != "alpha forkPreviewEnv=true" {
+		t.Fatalf("audit: %+v %v", es, err)
+	}
+	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"forkPreviewEnv":"yes"}`); w.Code != 400 {
+		t.Fatalf("bad body: %d", w.Code)
+	}
+}
+
+func TestPreviewsListAuthz(t *testing.T) {
+	f := setup(t)
+	pv, err := f.d.PreparePreview(f.a.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := f.st.GetPreview(store.DefaultTeam, f.a.ID, pv.PreviewID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.HeadSHA = strings.Repeat("a", 40)
+	if err := f.st.UpdatePreview(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.OpenPreviewPR(p.ID, 4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.OpenPreviewPR(p.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ClosePreviewPR(p.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	f.d.PreviewDomain = "preview.test"
+	w := f.req(t, "GET", "/api/projects/alpha/previews", f.tokScop, "")
+	var got []map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 || len(got) != 1 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	g := got[0]
+	if g["label"] != "alpha-git-feat" || g["host"] != "alpha-git-feat.preview.test" || g["state"] != "active" || g["pr"] != float64(0) || g["headSha"] != strings.Repeat("a", 40) || fmt.Sprint(g["openPrs"]) != "[4]" {
+		t.Fatalf("preview = %v", g)
+	}
+	for _, banned := range []string{"env", "approvedBy", "checkRunId", "commentId"} {
+		if _, ok := g[banned]; ok {
+			t.Fatalf("preview shows %s: %v", banned, g)
+		}
+	}
+	// A token without previews:read is refused.
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"projects:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "GET", "/api/projects/alpha/previews", plain, ""); w.Code != 403 {
+		t.Fatalf("without previews:read: %d", w.Code)
+	}
+}
+
+func TestApproveAPI(t *testing.T) {
+	f := setup(t)
+	gh := githubtest.New(t)
+	repo := gh.AddRepo("acme", "alpha", 42, 7)
+	p, err := f.st.LinkRepo(store.DefaultTeam, f.a.ID, repo, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := &ghsync.Controller{Store: f.st, Deployer: f.d, GitHub: gh.Client(), PreviewDomain: "example.test"}
+	f.d.Tokens = ctrl.Token
+	f.s.Approve, f.s.ForkPull = ctrl.Approve, ctrl.ForkPull
+	// Join the approved build (its limit and report steps included) before
+	// setup's cleanup closes the store, as serve does on shutdown.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := ctrl.Start(ctx)
+	t.Cleanup(func() { cancel(); <-done })
+	// A slow health check holds the deploy in "starting", as on a loaded CI runner.
+	f.d.Runner.(*deploytest.Runner).SetHealthDelay(50 * time.Millisecond)
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	pull := github.Pull{Number: 6, HeadSHA: a, HeadRef: "feat", HeadRepoID: 99, BaseRepoID: 42, HeadRepo: "outsider/alpha", Fork: true, User: "outsider", Title: "Speed up"}
+	gh.OpenPR(repo, pull)
+	path := "/api/projects/alpha/previews/6/approve"
+
+	plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"previews:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "POST", path, plain, `{"sha":"`+a+`"}`); w.Code != 403 {
+		t.Fatalf("without previews:approve: %d", w.Code)
+	}
+	// The head a maintainer reviews before approving, readable with previews:read.
+	w := f.req(t, "GET", "/api/projects/alpha/previews/6", plain, "")
+	var head map[string]any
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &head) != nil || head["sha"] != a || head["headRepo"] != "outsider/alpha" || head["branch"] != "feat" || head["title"] != "Speed up" || head["user"] != "outsider" || head["state"] != "open" {
+		t.Fatalf("fork pull: %d %s", w.Code, w.Body)
+	}
+	approver, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"previews:approve"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "GET", "/api/projects/alpha/previews/6", approver, ""); w.Code != 403 {
+		t.Fatalf("fork pull without previews:read: %d", w.Code)
+	}
+	if w := f.req(t, "GET", "/api/projects/alpha/previews/7", plain, ""); w.Code != 404 {
+		t.Fatalf("fork pull of a missing PR: %d", w.Code)
+	}
+	// No approval of "whatever the head is now".
+	for _, body := range []string{"", `{}`, `{"sha":""}`} {
+		if w := f.req(t, "POST", path, f.tokA, body); w.Code != 400 || !strings.Contains(w.Body.String(), "sha: required") {
+			t.Fatalf("no sha %q: %d %s", body, w.Code, w.Body)
+		}
+	}
+	for _, pr := range []string{"0", "abc", "-1", "06", "1e3"} {
+		if w := f.req(t, "POST", "/api/projects/alpha/previews/"+pr+"/approve", f.tokA, `{"sha":"`+a+`"}`); w.Code != 400 {
+			t.Fatalf("pr=%s: %d %s", pr, w.Code, w.Body)
+		}
+	}
+	if w := f.req(t, "POST", path, f.tokA, `{"sha":"ABC"}`); w.Code != 400 {
+		t.Fatalf("bad sha: %d", w.Code)
+	}
+	if w := f.req(t, "POST", path, f.tokA, `{"sha":"`+b+`"}`); w.Code != 409 {
+		t.Fatalf("wrong sha: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "POST", "/api/projects/alpha/previews/7/approve", f.tokA, `{"sha":"`+a+`"}`); w.Code != 404 {
+		t.Fatalf("no such PR: %d %s", w.Code, w.Body)
+	}
+	closed := pull
+	closed.State = "closed"
+	gh.OpenPR(repo, closed)
+	if w := f.req(t, "POST", path, f.tokA, `{"sha":"`+a+`"}`); w.Code != 409 || !strings.Contains(w.Body.String(), "closed") {
+		t.Fatalf("closed PR: %d %s", w.Code, w.Body)
+	}
+	gh.OpenPR(repo, pull)
+	w = f.req(t, "POST", path, f.tokA, `{"sha":"`+a+`"}`)
+	var out struct {
+		PR         int
+		SHA        string
+		ApprovedBy string
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.SHA != a || out.PR != 6 || out.ApprovedBy != "token:"+f.tokAID {
+		t.Fatalf("approve: %d %s", w.Code, w.Body)
+	}
+	es, err := f.st.ListAudit(store.DefaultTeam, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := es[0]; e.Action != "previews:approve" || e.Actor != "token:"+f.tokAID || e.Target != "alpha pr=6 sha="+a+" by=token:"+f.tokAID || e.IP != "192.0.2.1" {
+		t.Fatalf("audit = %+v", e)
+	}
+	if !strings.HasSuffix(es[1].Target, "refused: pull request is closed") || !strings.Contains(es[2].Target, "pr=7 sha="+a) || !strings.Contains(es[3].Target, "sha="+b) || !strings.Contains(es[3].Target, "refused: not the head commit") {
+		t.Fatalf("refusal audits = %+v", es[1:])
+	}
+	pv, err := f.st.PreviewByPR(p.ID, 6, true)
+	if err != nil || pv.ApprovedSHA != a {
+		t.Fatalf("preview = %+v %v", pv, err)
+	}
+	// Wait for the approved build to settle: building and starting are both
+	// in flight.
+	waitDeploy := func() bool {
+		d, _ := f.st.ListSlotDeploys(p.ID, pv.ID)
+		return len(d) == 1 && d[0].Status != "building" && d[0].Status != "starting"
+	}
+	for deadline := time.Now().Add(10 * time.Second); !waitDeploy(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("approved build never finished")
+		}
+	}
+	if d, _ := f.st.ListSlotDeploys(p.ID, pv.ID); d[0].Status != "live" || d[0].Commit != a {
+		t.Fatalf("deploy = %+v", d[0])
+	}
+}
+
+// The DNS token is stored sealed and never leaves: not in the response, the
+// audit log or a log line. Only the box owner may set it.
+func TestDNSSettingAPI(t *testing.T) {
+	f := setup(t)
+	var logs strings.Builder
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	const tok = "cf-SECRET-token-value"
+	good := `{"provider":"cloudflare","token":"` + tok + `"}`
+	for _, other := range []string{f.tokB, f.tokScop} {
+		if w := f.req(t, "PUT", "/api/settings/dns", other, good); w.Code != 404 {
+			t.Fatalf("non owner: %d %s", w.Code, w.Body)
+		}
+	}
+	// Every bad body that carries a token carries the real one, so a 400
+	// that echoes it fails here.
+	for _, bad := range []string{
+		`{"provider":"route53","token":"` + tok + `"}`, `{"provider":"","token":"` + tok + `"}`, `{"provider":"cloudflare","token":""}`,
+		`{"provider":"cloudflare","token":"` + tok[:19] + `"}`, `{"provider":"cloudflare","token":"cf-SECRET token-value"}`,
+		`{"provider":"cloudflare","token":"` + tok + strings.Repeat("a", 257-len(tok)) + `"}`,
+		`{"provider":"cloudflare","token":"` + tok + `","extra":1}`, `{"provider":"cloudflare","token":"` + tok + `"` + `,}`, `{"provider":"cloudflare"}`,
+	} {
+		if w := f.req(t, "PUT", "/api/settings/dns", f.tokA, bad); w.Code != 400 || strings.Contains(w.Body.String(), "SECRET") {
+			t.Errorf("%s: %d %s", bad, w.Code, w.Body)
+		}
+	}
+	if _, err := f.st.Setting(f.d.Key, store.SettingDNS); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a refused request stored a setting: %v", err)
+	}
+	w := f.req(t, "PUT", "/api/settings/dns", f.tokA, good)
+	if w.Code != 202 || !strings.Contains(w.Body.String(), "restart hanrel serve to apply") || strings.Contains(w.Body.String(), tok) {
+		t.Fatalf("set: %d %s", w.Code, w.Body)
+	}
+	var in struct{ Provider, Token string }
+	b, err := f.st.Setting(f.d.Key, store.SettingDNS)
+	if err != nil || json.Unmarshal(b, &in) != nil || in.Provider != "cloudflare" || in.Token != tok {
+		t.Fatalf("stored setting: %v %+v", err, in)
+	}
+	a := f.req(t, "GET", "/api/audit", f.tokA, "")
+	if !strings.Contains(a.Body.String(), "settings:dns") || strings.Contains(a.Body.String(), tok) {
+		t.Fatalf("audit: %s", a.Body)
+	}
+	if strings.Contains(logs.String(), tok) {
+		t.Fatalf("log has the token: %s", logs.String())
 	}
 }

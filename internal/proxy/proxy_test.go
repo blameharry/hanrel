@@ -3,15 +3,29 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/caddyserver/certmagic"
+	"github.com/libdns/libdns"
 )
 
 // upstream returns a test server that replies with body and records the
@@ -150,7 +164,7 @@ func TestServeWithoutTLS(t *testing.T) {
 	r.Set("a.test", addr(upstream(t, "A", nil)))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, r, Config{HTTPAddr: listen}) }()
+	go func() { done <- Serve(ctx, r, Config{HTTPAddr: listen}, nil) }()
 
 	req, _ := http.NewRequest("GET", "http://"+listen+"/", nil)
 	req.Host = "a.test"
@@ -238,5 +252,258 @@ func TestUpstreamErrorLogged(t *testing.T) {
 	do(t, r, "a.test", nil)
 	if s := buf.String(); !strings.Contains(s, "host=a.test") || !strings.Contains(s, "refused") {
 		t.Fatalf("log = %q, want the host and the upstream error", s)
+	}
+}
+
+// A replaced deploy's per-push host answers 410 with a fixed body and never
+// reaches an upstream; Set on the host serves it again, Delete forgets it.
+func TestRetiredPage(t *testing.T) {
+	r := NewRouter()
+	called := false
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	t.Cleanup(up.Close)
+	r.Set("old.test", addr(up))
+	r.SetRetired("old.test")
+	rec := do(t, r, "OLD.test:80", nil)
+	if rec.Code != http.StatusGone || rec.Body.String() != RetiredBody || called {
+		t.Fatalf("retired: %d %q, upstream called %v", rec.Code, rec.Body.String(), called)
+	}
+	if RetiredBody != "This deploy was replaced. The branch URL serves the latest one." {
+		t.Fatalf("body = %q", RetiredBody)
+	}
+	if !r.Has("old.test") {
+		t.Fatal("a retired host keeps its certificate decision")
+	}
+	r.Set("old.test", addr(upstream(t, "back", nil)))
+	if rec := do(t, r, "old.test", nil); rec.Code != 200 || rec.Body.String() != "back" {
+		t.Fatalf("set after retire: %d %q", rec.Code, rec.Body.String())
+	}
+	r.SetRetired("old.test")
+	r.Delete("old.test")
+	if rec := do(t, r, "old.test", nil); rec.Code != 404 || r.Has("old.test") {
+		t.Fatalf("deleted: %d", rec.Code)
+	}
+}
+
+// fakeDNS is a DNS provider that must never be called in these tests.
+type fakeDNS struct{ t *testing.T }
+
+func (f fakeDNS) AppendRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	f.t.Error("DNS provider called")
+	return nil, errors.New("fake")
+}
+
+func (f fakeDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	f.t.Error("DNS provider called")
+	return nil, errors.New("fake")
+}
+
+// Preview hosts are never issued on demand (Let's Encrypt's per domain
+// budget), with or without a DNS provider. Routed hosts and the API host
+// are, so production keeps HTTPS while no wildcard is available.
+func TestDecisionWithWildcard(t *testing.T) {
+	r := NewRouter()
+	for _, h := range []string{"web-git-x.ex.com", "web.ex.com", "shop.custom.org", "web-dpl-abc.prev.net"} {
+		r.Set(h, "127.0.0.1:1")
+	}
+	ctx := context.Background()
+	dec := decision(r, Config{Wildcards: []string{"*.ex.com", "*.prev.net"}, DNS: fakeDNS{t}, APIHost: "api.ex.com"})
+	for _, refused := range []string{"web-git-x.ex.com", "WEB-git-x.ex.com", "web-dpl-abc.prev.net", "unrouted.org", "api.other.org"} {
+		if dec(ctx, refused) == nil {
+			t.Errorf("with DNS: %s allowed on demand", refused)
+		}
+	}
+	for _, allowed := range []string{"shop.custom.org", "web.ex.com", "WEB.ex.com", "api.ex.com"} {
+		if err := dec(ctx, allowed); err != nil {
+			t.Errorf("with DNS: %s refused: %v", allowed, err)
+		}
+	}
+
+	dec = decision(r, Config{})
+	for _, refused := range []string{"web-git-x.ex.com", "web-dpl-abc.prev.net", "unrouted.org"} {
+		if dec(ctx, refused) == nil {
+			t.Errorf("without DNS: %s allowed on demand", refused)
+		}
+	}
+	for _, allowed := range []string{"web.ex.com", "shop.custom.org"} {
+		if err := dec(ctx, allowed); err != nil {
+			t.Errorf("without DNS: routed %s refused: %v", allowed, err)
+		}
+	}
+}
+
+func TestWildcardFor(t *testing.T) {
+	w := []string{"*.ex.com"}
+	for name, want := range map[string]bool{
+		"web.ex.com": true, "WEB.ex.com.": true, "a.b.ex.com": false, "ex.com": false, ".ex.com": false, "web.ex.com.evil": false, "webex.com": false,
+	} {
+		if got := wildcardFor(name, w); (got == "*.ex.com") != want || (!want && got != "") {
+			t.Errorf("wildcardFor(%q) = %q", name, got)
+		}
+	}
+}
+
+// The wildcard issuer solves only DNS-01: an HTTP-01 or TLS-ALPN-01
+// challenge for a wildcard cannot succeed and only burns failed validations.
+func TestIssuerDNSOnly(t *testing.T) {
+	certs, err := NewCerts(NewRouter(), Config{DataDir: t.TempDir(), Email: "a@ex.com", CA: "https://127.0.0.1:1/dir", Wildcards: []string{"*.ex.com"}, DNS: fakeDNS{t}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer certs.Stop()
+	if len(certs.wild.Issuers) != 1 {
+		t.Fatalf("wildcard issuers = %d", len(certs.wild.Issuers))
+	}
+	iss, ok := certs.wild.Issuers[0].(*certmagic.ACMEIssuer)
+	if !ok || iss.DNS01Solver == nil || !iss.DisableHTTPChallenge || !iss.DisableTLSALPNChallenge || iss.CA != "https://127.0.0.1:1/dir" {
+		t.Fatalf("wildcard issuer = %+v", iss)
+	}
+	if certs.wild.OnDemand != nil {
+		t.Fatal("the wildcard config issues on demand")
+	}
+	plain, err := NewCerts(NewRouter(), Config{DataDir: t.TempDir(), Email: "a@ex.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Stop()
+	if plain.wild != nil {
+		t.Fatal("wildcard config without a DNS provider")
+	}
+}
+
+// A handshake for a preview host never reaches the CA: with a DNS provider
+// only the wildcard (not obtained here) may serve it, and without one
+// preview hosts are refused on demand.
+func TestPreviewHandshakeNeverIssues(t *testing.T) {
+	var hits atomic.Int32
+	ca := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ca.Close()
+	r := NewRouter()
+	r.Set("web-git-x.ex.com", "127.0.0.1:1")
+	r.Set("web.ex.com", "127.0.0.1:1")
+	for _, c := range []struct {
+		cfg   Config
+		hosts []string
+	}{
+		{Config{Wildcards: []string{"*.ex.com"}, DNS: fakeDNS{t}}, []string{"web-git-x.ex.com", "other-git-y.ex.com", "web-dpl-abcdefghij.ex.com"}},
+		{Config{}, []string{"web-git-x.ex.com", "other-git-y.ex.com"}},
+	} {
+		c.cfg.DataDir, c.cfg.Email, c.cfg.CA = t.TempDir(), "a@ex.com", ca.URL
+		certs, err := NewCerts(r, c.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc := certs.TLSConfig()
+		conn, peer := net.Pipe() // certmagic logs the remote address
+		for _, h := range c.hosts {
+			if _, err := tc.GetCertificate(&tls.ClientHelloInfo{ServerName: h, Conn: conn}); err == nil {
+				t.Errorf("%s: got a certificate", h)
+			}
+		}
+		certs.Stop()
+		_, _ = conn.Close(), peer.Close()
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the CA was contacted %d times", n)
+	}
+}
+
+// selfSigned returns a PEM certificate and key for names, valid for 60 days.
+func selfSigned(t *testing.T, names ...string) (certPEM, keyPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: names[0]}, DNSNames: names,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(60 * 24 * time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb})
+}
+
+// failingDNS is a DNS provider whose every call fails, like a bad token.
+type failingDNS struct{}
+
+func (failingDNS) AppendRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	return nil, errors.New("401 invalid token")
+}
+
+func (failingDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	return nil, errors.New("401 invalid token")
+}
+
+// With a DNS provider but no wildcard certificate (first issuance, a bad
+// token, a DNS outage), production and API hosts still get their per-host
+// HTTP-01 certificate through the on demand path, while a preview host gets
+// nothing and the CA sees no request for it. Once the wildcard is cached it
+// wins over the per-host certificate.
+func TestProductionFallsBackWithoutWildcard(t *testing.T) {
+	var hits atomic.Int32
+	ca := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ca.Close()
+	r := NewRouter()
+	r.Set("web.ex.com", "127.0.0.1:1")
+	r.Set("web-git-x.ex.com", "127.0.0.1:1")
+	certs, err := NewCerts(r, Config{DataDir: t.TempDir(), Email: "a@ex.com", CA: ca.URL, Wildcards: []string{"*.ex.com"}, DNS: failingDNS{}, APIHost: "api.ex.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer certs.Stop()
+	tc := certs.TLSConfig()
+	conn, peer := net.Pipe()
+	defer func() { _, _ = conn.Close(), peer.Close() }()
+	hello := func(name string) (*tls.Certificate, error) {
+		return tc.GetCertificate(&tls.ClientHelloInfo{ServerName: name, Conn: conn})
+	}
+
+	for _, h := range []string{"web-git-x.ex.com", "web-dpl-abcdefghij.ex.com"} {
+		if _, err := hello(h); err == nil {
+			t.Errorf("preview %s got a certificate", h)
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("a preview handshake reached the CA %d times", n)
+	}
+
+	// Per-host certificates as HTTP-01 left them in storage: the on demand
+	// path loads them (the decision allows these names).
+	ctx := context.Background()
+	ik := certs.http.IssuerKey()
+	for _, h := range []string{"web.ex.com", "api.ex.com"} {
+		c, k := selfSigned(t, h)
+		meta, _ := json.Marshal(map[string]any{"sans": []string{h}})
+		for key, v := range map[string][]byte{certmagic.StorageKeys.SiteCert(ik, h): c, certmagic.StorageKeys.SitePrivateKey(ik, h): k, certmagic.StorageKeys.SiteMeta(ik, h): meta} {
+			if err := certs.demand.Storage.Store(ctx, key, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := hello(h)
+		if err != nil || got.Leaf == nil || !slices.Equal(got.Leaf.DNSNames, []string{h}) {
+			t.Fatalf("%s: per-host fallback failed: %v", h, err)
+		}
+	}
+
+	c, k := selfSigned(t, "*.ex.com")
+	if _, err := certs.wild.CacheUnmanagedCertificatePEMBytes(ctx, c, k, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"web.ex.com", "api.ex.com", "web-git-x.ex.com"} {
+		got, err := hello(h)
+		if err != nil || got.Leaf == nil || !slices.Equal(got.Leaf.DNSNames, []string{"*.ex.com"}) {
+			t.Fatalf("%s with the wildcard cached: %v", h, err)
+		}
 	}
 }

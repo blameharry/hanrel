@@ -104,6 +104,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
 - `logs/` (0700): build logs (0600), with known secret values redacted
+- `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
+  (0644, no secrets) and buildx's builder list
 
 ## Build checkouts
 
@@ -116,37 +118,151 @@ bind-mounts the checkout through rootless dockerd, which runs in a different
 mount namespace. The temp directory (checkout, secret files, generated files,
 planner output) is removed after each build, on every path.
 
+Only https repository URLs are fetched; ssh is refused, because OpenSSH would
+offer the `hanrel` user's own keys and config to any host a tenant names.
+Private GitHub repos are reached by linking the repo to the project: each
+build of a linked project asks the GitHub App for an installation token scoped
+to that one repo with only `contents: read`, which GitHub expires after 1 hour.
+The token lives only in hanrel's memory and in the environment of the one
+`git fetch` child, as `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0`
+setting `http.https://<host>/.extraHeader` to
+`Authorization: Basic base64(x-access-token:<token>)`, so it is sent only to
+the repo's host. It is never in argv (visible to every local user in `ps`),
+the URL, `.git/config`, the build log, build secrets, the Railpack planner or
+the image. The git child inherits no `GIT_ASKPASS`, `SSH_ASKPASS` or
+`GIT_CONFIG_*` from hanrel, runs with `GIT_TERMINAL_PROMPT=0` and an empty
+`credential.helper`, and refuses redirects; the host's IP stays pinned as for
+public repos. hanrel redacts the token and its base64 form from the build log
+and from a failed deploy's error. Deploys from GitHub fetch the commit by SHA,
+and the build fails before anything is built if the fetched HEAD is not that
+commit.
+
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 
+## Build containers (rootless BuildKit per scope)
+
+Every build runs in a rootless BuildKit container
+(`moby/buildkit:<version>-rootless`, pinned by digest in
+`internal/build/pins.go`) chosen by its scope:
+
+| Scope | Container | Used by | Lifetime |
+|---|---|---|---|
+| team | `hanrel-bk-<team ID>` | production deploys of the team's projects | stopped after 15 minutes idle, kept |
+| preview | `hanrel-bkp-<project ID>` | previews of one project | stopped after 15 minutes idle, kept |
+| fork | `hanrel-bkf-<deploy ID>` | one fork pull request deploy | removed after its build |
+
+hanrel creates each through the Docker API on its first build, registers it
+with buildx (`docker buildx create --driver remote
+docker-container://<name>`, kept in `<data dir>/buildkit/buildx` via
+`BUILDX_CONFIG`, never in the hanrel user's `~/.docker`), stops team and
+preview builders after 15 minutes with no build, and starts them again on
+the next one. A fork builder's buildx entry, container and state volume are
+removed as soon as its build ends (success, failure or cancellation), and
+serve removes every `hanrel.builder=fork` container, `hanrel-bkf-*-state`
+volume and buildx entry left by a crash at startup, before the API listens.
+All three scopes use the same flags and the same `buildkitd.toml`. The Railpack planner image (hanrel's own Dockerfile)
+stays on the daemon's `default` builder. Flags, all set by
+`internal/runtime/builder.go`:
+
+- Network `bridge` (`docker0`) only, never a project network. Restart policy
+  `no`.
+- User `1000:1000` (the image's `user`), a hanrel subuid on the host.
+- `CapDrop: ALL`, `CapAdd: SETUID, SETGID` (rootlesskit's `newuidmap` and
+  `newgidmap` need them). Never `Privileged`.
+- Read-only rootfs; tmpfs (64 MB, 0700, uid 1000) on `/run/user/1000`,
+  `/home/user/.local/tmp` and `/tmp`.
+- 2 CPUs, 2 GiB memory (no extra swap), 4096 PIDs.
+- Mounts: the volume `<name>-state` on
+  `/home/user/.local/share/buildkit` (the scope's cache and image store, no
+  copy-up; an existing volume without `hanrel=1` is refused); read-only binds of `<data dir>/buildkit/buildkitd.toml`,
+  `subuid` and `subgid` (written 0644 at every start: the builder's subuid
+  reads them; they hold no secrets). Their contents are part of the
+  builder's spec hash, so a changed config recreates the container. The state volume is handed to uid 1000
+  by a one shot `chown` container: no network, `CapDrop: ALL` plus `CHOWN`,
+  `no-new-privileges`, the default seccomp profile.
+- No Docker socket, no host network, no other mounts.
+- `buildkitd.toml`: `insecure-entitlements = []` (the daemon itself refuses
+  `RUN --security=insecure` and `--network=host`, whatever the client asks),
+  GC at 5 GB, `max-parallelism = 2`, build history kept 1 day or 50 entries,
+  and a frontend allowlist of exactly `docker.io/docker/dockerfile` and
+  `ghcr.io/railwayapp/railpack-frontend`.
+- `subuid` and `subgid`: `user:1:999` and `user:1001:<n-1000>`, where n is
+  the size of hanrel's own range in `/etc/subuid` (or `/etc/subgid`). Step
+  uid 0 is the builder's uid 1000; no step uid maps to the builder's uid 0,
+  which is hanrel itself. serve refuses to start if hanrel has no range,
+  several ranges, or one under 65536 ids (steps need 65534, nobody).
+
+**Approved exception (Harshit, builder container only).** Three of the
+default container rules are off for this container and nothing else:
+
+- No Docker default seccomp profile (`seccomp=unconfined`): rootlesskit
+  creates a nested user namespace and mounts inside it, which the default
+  profile blocks.
+- `systempaths=unconfined` (sent through the API as empty `MaskedPaths` and
+  `ReadonlyPaths`): buildkitd mounts a fresh `/proc` for each build step,
+  which the kernel refuses while `/proc` has masked or read-only sub-mounts.
+- No `no-new-privileges`: `newuidmap` and `newgidmap` are setuid, and
+  no-new-privileges disables setuid.
+
+`apparmor=unconfined` is not set: it is not part of the exception and is a
+no-op under rootless Docker.
+
+What still applies: every build step runs under BuildKit's own process
+sandbox with its own seccomp filter (`Seccomp: 2`, proven by the builder
+gate test) and no capabilities beyond BuildKit's default set; steps run in
+the builder's user namespace, so step root is a hanrel subuid on the host;
+the builder sits on `docker0`, behind the egress table like every other
+build (public internet only); and `"icc": false` in the daemon config drops
+traffic between containers on `docker0`, so one team's builder (or step)
+cannot reach another's.
+
+Residual risk: a build step that escapes BuildKit's sandbox lands in the
+builder container with `SETUID`/`SETGID`, no Docker seccomp filter and
+unmasked `/proc`, as a hanrel subuid. From there the kernel's user namespace
+code is more reachable than from a user container, so a kernel bug in that
+area is the main path out. It still cannot reach the Docker socket, other
+teams' builders or state volumes, hanrel's data directory, or the network
+beyond what the egress table allows.
+
 ## Build cache isolation
 
-BuildKit's cache is shared by every build on the box. hanrel keeps the
-builds it generates (the Next.js and static templates and Railpack plans)
-apart with a per-project cache key: the first 32 hex characters of
-HMAC-SHA256(K, "hanrel-cache-key\0" + project ID), where K is derived from
-the master key with HKDF-SHA256 (info `hanrel cache key v1`; the build
-env hash uses its own subkey, and the master key itself is only the
-AES-256-GCM key). It names every
-cache mount hanrel's templates and Railpack plans use, and it is set in every
-build step's environment (`HANREL_CACHE_KEY`), so two projects with identical
-inputs never share a layer either. A repo Dockerfile or `railpack.json` can
-name any cache mount id or variable it likes, so this isolation rests on the
-key being unguessable to other tenants: it is derived from the master key and
-never shown to users. It is not a secret in the image sense (it ends up in the
-image environment of its own project).
+Each team has its own builder, so its BuildKit cache, cache mounts
+(`RUN --mount=type=cache`, any id), layers built with secret mounts
+(BuildKit leaves secret contents out of cache keys), and the builder's image
+store are its own. Cross-team leaks through any of them are closed, for
+repo Dockerfiles too. `--load` copies the finished image into dockerd's
+image store under `hanrel/<project>:<deploy ID>`.
 
-**Repo Dockerfiles are not isolated.** A repo `Dockerfile` is built as is,
-with no key injected, and it can name any cache mount id; a cache mount
-without an `id` uses its target path as the id. So every
-`RUN --mount=type=cache` in a repo Dockerfile build shares that mount with
-every other project on the box that uses the same id or target (for example
-`/root/.cache/go-build`, `/root/.cache/pip`, `/var/cache/apt`): one tenant
-can write into a cache another tenant's Dockerfile build then reads, and so
-put its code into the other project's image. Only hanrel's generated builds
-are isolated. Until a later phase gives each project its own BuildKit
-instance or rewrites Dockerfile cache mounts, run repo Dockerfiles that use
-cache mounts only for projects that trust each other.
+Previews and production never share a builder. Each project's previews
+build in `hanrel-bkp-<project>`, so a preview never reads production's
+cache (production layers built with secret mounts would otherwise be reused
+under the preview's different secrets, and preview code would see
+production values), and production never reads a preview's cache mounts or
+layers. A project's first preview build is therefore cold. A fork pull
+request (code from outside the team) gets a fresh `hanrel-bkf-<deploy>`
+builder that reads nothing and is removed after the build, so it can neither
+read nor poison any cache.
+
+| Scope | Can read |
+|---|---|
+| team | cache of the team's earlier production builds |
+| preview | cache of the project's earlier preview builds |
+| fork | nothing |
+
+Projects in one team still share their team's builder. Inside it, hanrel
+keeps the builds it generates (the Next.js and static templates and Railpack
+plans) apart with a per-project cache key: the first 32 hex characters of
+HMAC-SHA256(K, "hanrel-cache-key\0" + project ID), where K is derived from
+the master key with HKDF-SHA256 (info `hanrel cache key v1`; the build env
+hash uses its own subkey, and the master key itself is only the AES-256-GCM
+key). It names every cache mount hanrel's templates and Railpack plans use,
+and it is set in every build step's environment (`HANREL_CACHE_KEY`), so two
+projects with identical inputs never share a layer either. It is never shown
+to users (it does end up in the image environment of its own project). A
+repo Dockerfile gets no key: its cache mounts and layers are shared with the
+other projects of the same team, which can write into a cache another
+project's build then reads. Teams are the trust boundary.
 
 ## Railpack planner
 
@@ -309,7 +425,11 @@ is the Layer 1 limit above.
   build step would share dockerd's namespace, past Layer 1). It sets
   `"userland-proxy": false` (published ports become DNAT flows, above). It also sets
   BuildKit garbage collection (`defaultKeepStorage` 20GB), the containerd
-  image store and the crun runtime.
+  image store and the crun runtime. It sets `"default-address-pools":
+  [{"base": "172.18.0.0/15", "size": 24}]`: every project has a bridge and
+  every project with previews a second one, and Docker's default pools run
+  out at about 30 networks. That is 512 `/24`s inside `172.16.0.0/12`,
+  which `@private4` already covers, so the table needs no change.
 
 - **`hanrel-egress.conf`** also sets
   `DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false`. Docker 29 detaches the
@@ -363,6 +483,16 @@ to a private database): the next packet a container sends on one is
 refused, TCP with a reset. If that sync fails the API says the setting is saved but not applied,
 and it applies at the next successful sync.
 
+**Previews never get private egress.** A project's preview containers run
+on its own preview bridge, `hanrel-<name>_pv`, never on the production
+network `hanrel-<name>`. The sync only ever adds production networks to
+`@optin`, and the `_` keeps a preview network name from equalling any
+project's production network (project names have no `_`), so preview
+containers always get the default deny for private ranges, whatever the
+project's opt-in. Preview builds never run in the team builder: same repo
+branches use the project's preview builder, fork pull requests a throwaway
+one per deploy.
+
 ## Outbound network
 
 - **Builds, user containers and the daemon's own build fetches** (`ADD
@@ -380,18 +510,104 @@ and it applies at the next successful sync.
   in `@optin` reaching private ranges (never metadata, never the host); and
   a daemon fetch to `127.0.0.1:<published port>`, which reaches the same
   app as its public URL. See Egress policy above.
-- **Git hosts** over `https://` only in Phase 1 (`ssh` arrives with per-project
-  deploy keys in Phase 3), to clone project repos. Hosts must resolve to
-  public IPs: private, loopback, link-local and metadata addresses (such as
-  `169.254.169.254`) are blocked, and git is pinned to the checked address.
+- **Git hosts** over `https://` only (ssh is refused, see Build checkouts),
+  to clone project repos. Hosts must resolve to public IPs: private,
+  loopback, link-local and metadata addresses (such as `169.254.169.254`)
+  are blocked, and git is pinned to the checked address.
+- **The GitHub API** (`api.github.com`) once a GitHub App is set up: App
+  JWT calls (installation tokens, installations), and installation token
+  calls for branches, pull requests, check runs, PR comments and
+  collaborator permissions. See The GitHub App below.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
-  On-demand issuance is default deny: only hosts with a live deployment get one.
+  On-demand issuance is default deny: only hosts with a live deployment get
+  one (or the API host), and never a preview host. Production and API hosts
+  under a wildcard use their own certificate only while no wildcard is
+  available.
+- **The Cloudflare API** (`api.cloudflare.com`) when a DNS provider is set,
+  to create and delete `_acme-challenge` TXT records. See The Cloudflare DNS
+  token below.
 - **Container registries** (Docker Hub and any registry a project's
   Dockerfile pulls from) on public addresses, via the rootless Docker daemon.
 
 Inbound, hanrel listens on 80 and 443 for the proxy, and the API binds
 loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
-`--tls`.
+`--tls`. GitHub webhooks arrive at `POST /api/github/webhook` on the API,
+so webhook mode needs the API reachable from GitHub; `--github-poll` needs
+no inbound path at all (hanrel polls instead).
+
+## The Cloudflare DNS token
+
+With `hanrel dns set cloudflare`, hanrel holds a Cloudflare API token to
+obtain the `*.<base-domain>` (and `*.<preview-domain>`) wildcard
+certificates by ACME DNS-01.
+
+- **Scope:** create it with Zone, DNS, Edit on the one zone holding the base
+  domain (plus the preview domain's zone if that is a separate zone), and no
+  other permission. hanrel only creates and deletes `_acme-challenge` TXT
+  records with it, through `github.com/libdns/cloudflare`, while a wildcard
+  is issued or renewed.
+- **At rest:** sealed with AES-256-GCM under `master.key` in the `settings`
+  table, like env values. The CLI reads it from stdin, never argv.
+- **Never shown:** the API never returns it, the audit entry
+  (`settings:dns`) records only the provider, and errors from the DNS
+  provider have it replaced with `[redacted]` before certmagic logs them.
+  serve adds it to the log redactor at startup.
+- **Who:** only the box owner (an unscoped default team token with
+  `settings:admin`) can set it; anyone else gets 404.
+- **Changes** apply at the next `hanrel serve` start.
+- What a leaked token can do: edit DNS in that zone, so it could point the
+  base domain anywhere. Revoke it in Cloudflare and set a new one.
+
+## The GitHub App
+
+`hanrel github setup` creates one GitHub App per box from a manifest. The
+server, never the CLI, exchanges GitHub's one time code for the App's
+credentials.
+
+- **What is held:** the App's RSA private key (at least 2048 bits), its
+  webhook secret and its client secret. All three are sealed with
+  AES-256-GCM under `master.key` in the `github_app` table, never returned
+  by the API, never logged. The webhook receiver reads only the App id and
+  the webhook secret, so a webhook never decrypts the private key.
+- **App JWTs:** RS256, signed with `crypto/rsa` (no JWT library), issued a
+  minute back for clock drift and valid 9 minutes. Used only to mint
+  installation tokens and read installations.
+- **Installation tokens:** narrowed to one repo and the one permission the
+  call needs (`contents: read` to fetch, `pull_requests:
+  read` or `write`, `checks: write`, `metadata: read`), kept in memory only
+  and refreshed 5 minutes before GitHub's 1 hour expiry. A token is only
+  sent to the GitHub API base URL, or to git as described in Build
+  checkouts. Tokens are minted only for the installation stored on the
+  project's GitHub link. A signed repo event (webhook, or the same event
+  synthesized by polling) can move that link to the installation it names
+  only when that installation is assigned to the project's team (a repo
+  moved between installations, or renamed); the link then follows, but the
+  event is acted on only if the installation is not suspended. An event
+  naming any other installation leaves the link alone and is dropped. A
+  suspended installation's tokens are not used until it is unsuspended.
+- **Webhooks:** each delivery is authenticated before anything is parsed:
+  `X-Hub-Signature-256` (HMAC-SHA256 with the webhook secret, compared with
+  `hmac.Equal`), unsigned or SHA-1 only deliveries refused, the App id in
+  `X-GitHub-Hook-Installation-Target-ID` checked, bodies capped at 5 MiB and
+  read within 30 s, delivery ids deduplicated (kept 30 days). Failed
+  signatures count against the per-IP auth limiter, which only ever refuses
+  further failed signatures: GitHub sends every customer's webhooks from
+  shared IPs, so a validly signed delivery is never rate limited. A pushed
+  commit is checked against the branch head before it deploys, so a
+  replayed delivery never redeploys an old commit.
+- **Who:** only the box owner (an unscoped default team token with
+  `settings:admin`) can create the App or assign installations to teams.
+  Linking a repo needs `projects:update` and an installation assigned to the
+  token's team.
+- **Fork code:** fork pull requests build only after a maintainer approves
+  the exact commit (a token with `previews:approve`, or a GitHub
+  collaborator with write, maintain or admin, asked from GitHub at click
+  time), in a throwaway builder, with no env unless the project opts in.
+- What a leaked private key can do: act as the App on every installation
+  (read the repos it covers, write check runs and PR comments). Revoke the
+  key in the App's GitHub settings. A box holds one App and
+  `hanrel github setup` refuses a second one, so there is no in place key
+  rotation yet.
 
 ## What hanrel never does
 

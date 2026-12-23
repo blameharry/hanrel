@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"io/fs"
@@ -25,7 +27,14 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/deploy/deploytest"
+	"github.com/blameharry/hanrel/internal/github"
+	"github.com/blameharry/hanrel/internal/github/githubtest"
+	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/runtime"
+	"github.com/blameharry/hanrel/internal/runtime/runtimetest"
+	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
@@ -728,5 +737,500 @@ func TestDetectBuildBun(t *testing.T) {
 	}
 	if code, body := serveStatic(t, img)("/"); code != 200 || !strings.Contains(body, "hello bun") {
 		t.Fatalf("GET /: %d %s", code, body)
+	}
+}
+
+// TestBuildersIdleStop builds through a team builder (the product path:
+// Scope, Acquire, the builder's buildx name, --load), then checks the idle
+// stop: a builder with a holder stays up, and once released it is stopped
+// within IdleStop plus one tick.
+func TestBuildersIdleStop(t *testing.T) {
+	runtimetest.SkipIfBuildersBlocked(t)
+	rt, err := runtime.New(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bk := &build.Builders{Runtime: rt, ConfDir: filepath.Join(t.TempDir(), "buildkit"), IdleStop: 2 * time.Second}
+	if err := bk.WriteConfig(rt.Rootless()); err != nil {
+		t.Fatal(err)
+	}
+	s := build.Scope{Kind: build.ScopeTeam, ID: "itest_" + randHex(t)[:8]}
+	name, err := s.Name()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rt.RemoveBuilder(context.Background(), name); err != nil {
+			t.Errorf("RemoveBuilder: %v", err)
+		}
+	})
+	running := func() bool {
+		t.Helper()
+		_, up, err := rt.Inspect(t.Context(), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return up
+	}
+
+	dir, _ := repo(t, map[string][]byte{"Dockerfile": []byte("FROM alpine:3\nRUN echo built > /built\n")})
+	img := tag(t)
+	var log bytes.Buffer
+	b := &build.Builder{AllowLocal: true, Builders: bk}
+	if _, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: "p_test", Scope: s, Log: &log}); err != nil {
+		t.Fatalf("Build: %v\n%s", err, log.String())
+	}
+	if !strings.Contains(log.String(), name) {
+		t.Errorf("build log does not name the builder %s:\n%s", name, log.String())
+	}
+	if out := run(t, "", "docker", "run", "--rm", img, "cat", "/built"); out != "built" {
+		t.Errorf("image /built = %q", out)
+	}
+
+	_, release, err := bk.Acquire(t.Context(), s, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go bk.Run(ctx)
+	time.Sleep(3 * bk.IdleStop) // at least two ticks past IdleStop
+	if !running() {
+		t.Fatal("builder stopped while a holder had not released it")
+	}
+	release()
+	release() // a second release is a no-op
+	deadline := time.Now().Add(70 * time.Second)
+	for running() {
+		if time.Now().After(deadline) {
+			t.Fatal("idle builder still running 70 s after release")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	// The next Acquire starts it again.
+	_, release, err = bk.Acquire(t.Context(), s, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if !running() {
+		t.Error("Acquire did not restart the stopped builder")
+	}
+}
+
+// itestBuilders returns Builders on the test daemon with a private ConfDir.
+func itestBuilders(t *testing.T) (*build.Builders, *runtime.Runtime) {
+	t.Helper()
+	runtimetest.SkipIfBuildersBlocked(t)
+	rt, err := runtime.New(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bk := &build.Builders{Runtime: rt, ConfDir: filepath.Join(t.TempDir(), "buildkit"), IdleStop: time.Hour}
+	if err := bk.WriteConfig(rt.Rootless()); err != nil {
+		t.Fatal(err)
+	}
+	return bk, rt
+}
+
+// builderLeft lists what is left of builder name: its container, its state
+// volume and its buildx entry in bk's ConfDir.
+func builderLeft(t *testing.T, bk *build.Builders, name string) []string {
+	t.Helper()
+	var left []string
+	if out, err := exec.Command("docker", "container", "inspect", name).CombinedOutput(); err == nil { //nolint:gosec // G204: test, name from Scope.Name
+		left = append(left, "container")
+	} else if !strings.Contains(string(out), "No such") {
+		t.Fatalf("inspect %s: %v\n%s", name, err, out)
+	}
+	if out, err := exec.Command("docker", "volume", "inspect", name+"-state").CombinedOutput(); err == nil { //nolint:gosec // G204: as above
+		left = append(left, "volume")
+	} else if !strings.Contains(string(out), "no such") && !strings.Contains(string(out), "No such") {
+		t.Fatalf("inspect %s-state: %v\n%s", name, err, out)
+	}
+	cmd := exec.Command("docker", "buildx", "ls", "--format", "{{.Name}}")
+	cmd.Env = append(os.Environ(), "BUILDX_CONFIG="+filepath.Join(bk.ConfDir, "buildx"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("buildx ls: %v\n%s", err, out)
+	}
+	if slices.Contains(strings.Fields(string(out)), name) {
+		left = append(left, "buildx")
+	}
+	return left
+}
+
+// cancelAt cancels a context once the log it collects contains marker.
+type cancelAt struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	marker string
+	cancel context.CancelFunc
+}
+
+func (c *cancelAt) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.buf.Write(p)
+	if strings.Contains(c.buf.String(), c.marker) {
+		c.cancel()
+	}
+	return len(p), nil
+}
+
+func TestForkBuilderRemoved(t *testing.T) {
+	bk, rt := itestBuilders(t)
+	s := build.Scope{Kind: build.ScopeFork, ID: "d_" + randHex(t)[:8]}
+	name, err := s.Name()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.RemoveBuilder(context.Background(), name) })
+
+	got, release, err := bk.Acquire(t.Context(), s, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != name {
+		t.Fatalf("Acquire = %q, want %q", got, name)
+	}
+	if left := builderLeft(t, bk, name); len(left) != 3 {
+		t.Fatalf("while held: %v, want container, volume and buildx", left)
+	}
+	release()
+	if left := builderLeft(t, bk, name); len(left) != 0 {
+		t.Fatalf("after release: %v left", left)
+	}
+
+	// A build whose ctx is cancelled mid step removes it too.
+	dir, _ := repo(t, map[string][]byte{"Dockerfile": []byte("FROM alpine:3\nRUN sleep 60\n")})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	log := &cancelAt{marker: "sleep 60", cancel: cancel}
+	b := &build.Builder{AllowLocal: true, Builders: bk}
+	_, err = b.Build(ctx, build.Request{RepoURL: dir, Ref: "main", ImageTag: tag(t), CacheKey: "p_test", Scope: s, Log: log})
+	if err == nil || ctx.Err() == nil {
+		t.Fatalf("Build = %v, ctx %v; want a cancelled build\n%s", err, ctx.Err(), log.buf.String())
+	}
+	if !strings.Contains(log.buf.String(), name) {
+		t.Fatalf("build did not reach %s:\n%s", name, log.buf.String())
+	}
+	if left := builderLeft(t, bk, name); len(left) != 0 {
+		t.Fatalf("after a cancelled build: %v left", left)
+	}
+}
+
+func TestCleanupRemovesForkLeftovers(t *testing.T) {
+	bk, rt := itestBuilders(t)
+	n := randHex(t)[:8]
+	fork, team, preview := build.Scope{Kind: build.ScopeFork, ID: "d_" + n}, build.Scope{Kind: build.ScopeTeam, ID: "itest_" + n}, build.Scope{Kind: build.ScopePreview, ID: "p_" + n}
+	names := map[build.Scope]string{}
+	for _, s := range []build.Scope{fork, team, preview} {
+		name, err := s.Name()
+		if err != nil {
+			t.Fatal(err)
+		}
+		names[s] = name
+		t.Cleanup(func() {
+			if err := rt.RemoveBuilder(context.Background(), name); err != nil {
+				t.Errorf("RemoveBuilder %s: %v", name, err)
+			}
+		})
+		_, release, err := bk.Acquire(t.Context(), s, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s != fork {
+			release()
+		}
+	}
+	// A fresh Builders, as at serve startup after a crash, sharing ConfDir.
+	fresh := &build.Builders{Runtime: rt, ConfDir: bk.ConfDir, IdleStop: time.Hour}
+	if err := fresh.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if left := builderLeft(t, bk, names[fork]); len(left) != 0 {
+		t.Errorf("fork builder after Cleanup: %v left", left)
+	}
+	for _, s := range []build.Scope{team, preview} {
+		if left := builderLeft(t, bk, names[s]); len(left) != 3 {
+			t.Errorf("%s builder after Cleanup: %v, want container, volume and buildx", s.Kind, left)
+		}
+	}
+}
+
+// gitHub is a fake GitHub serving acme/web (repo 42, installation 7) over
+// git http-backend: main at head, and a PR head (refs/pull/3/head, on no
+// branch) at pr. acme/other (repo 43) is on the same installation.
+type gitHub struct {
+	s        *githubtest.Server
+	b        *build.Builder
+	url      string
+	head, pr string
+}
+
+func fakeGitHub(t *testing.T) gitHub {
+	t.Helper()
+	s := githubtest.New(t)
+	r := s.AddRepo("acme", "web", 42, 7)
+	s.AddRepo("acme", "other", 43, 7)
+	// COPY . puts the whole build context, .git included, in the image, so a
+	// token anywhere in the checkout would show up in docker image save.
+	dir, head := repo(t, map[string][]byte{"Dockerfile": []byte("FROM " + busybox + "\nCOPY . /src\n"), "nonce": []byte(randHex(t))})
+	run(t, dir, "git", "checkout", "-q", "-b", "pr")
+	if err := os.WriteFile(filepath.Join(dir, "pr"), []byte("pr\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, dir)
+	pr := run(t, dir, "git", "rev-parse", "HEAD")
+	bare := filepath.Join(t.TempDir(), "web.git")
+	run(t, "", "git", "clone", "-q", "--bare", dir, bare)
+	run(t, bare, "git", "update-ref", "refs/pull/3/head", pr)
+	run(t, bare, "git", "update-ref", "-d", "refs/heads/pr")
+	s.ServeGit(r, bare)
+
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b := &build.Builder{AllowLocal: true, GitCAFile: ca}
+	return gitHub{s: s, b: b, url: s.URL + "/acme/web.git", head: head, pr: pr}
+}
+
+// token mints an installation token for repo with contents:read.
+func (g gitHub) token(t *testing.T, repo int64) string {
+	t.Helper()
+	tok, err := g.s.Client().InstallationToken(t.Context(), 7, repo, map[string]string{"contents": "read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok.Value
+}
+
+// forms are the token and the base64 Basic credential git sends.
+func forms(tok string) []string {
+	return []string{tok, base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))}
+}
+
+func leaks(t *testing.T, where string, data []byte, tok string) {
+	t.Helper()
+	for _, f := range forms(tok) {
+		if bytes.Contains(data, []byte(f)) {
+			t.Errorf("%s contains the token (%d bytes in)", where, bytes.Index(data, []byte(f)))
+		}
+	}
+}
+
+// watchTmp scans every file of each build temp dir just before removal and
+// checks the checkout's .git/config.
+func watchTmp(t *testing.T, b *build.Builder, tok string) *int {
+	t.Helper()
+	seen := new(int)
+	build.SetKeepTmp(b, func(dir string) {
+		*seen++
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || !d.Type().IsRegular() {
+				return err
+			}
+			data, err := os.ReadFile(p) //nolint:gosec // G304: test reads the build temp dir.
+			if err != nil {
+				return err
+			}
+			leaks(t, p, data, tok)
+			return nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		cfg, err := os.ReadFile(filepath.Join(dir, "src", ".git", "config")) //nolint:gosec // G304: test reads the build temp dir.
+		if err != nil {
+			t.Error(err)
+		}
+		if bytes.Contains(bytes.ToLower(cfg), []byte("extraheader")) || bytes.Contains(cfg, []byte("@")) {
+			t.Errorf(".git/config carries auth:\n%s", cfg)
+		}
+	})
+	return seen
+}
+
+// wrapTools puts git and docker wrappers first on PATH that record each
+// call's argv and environment (blocks ended by "--") to the returned file.
+func wrapTools(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls.log")
+	for _, tool := range []string{"git", "docker"} {
+		real, err := exec.LookPath(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh := "#!/bin/sh\n{ echo \"argv: " + tool + " $*\"; env; echo --; } >> '" + log + "'\nexec '" + real + "' \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte(sh), 0o700); err != nil { //nolint:gosec // G306: the wrapper must be executable.
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return log
+}
+
+// checkCalls: no argv carries the token, and only git fetch gets it in env.
+func checkCalls(t *testing.T, log, tok string) (calls []string) {
+	t.Helper()
+	data, err := os.ReadFile(log) //nolint:gosec // G304: test's own log.
+	if err != nil {
+		t.Fatal(err)
+	}
+	for block := range strings.SplitSeq(string(data), "\n--\n") {
+		argv, _, _ := strings.Cut(block, "\n")
+		if argv == "" {
+			continue
+		}
+		if argv == "argv: git http-backend" {
+			continue // the fake GitHub's server side, which must see the credential
+		}
+		calls = append(calls, argv)
+		leaks(t, "argv "+argv, []byte(argv), tok)
+		if !strings.HasPrefix(argv, "argv: git ") || !strings.Contains(argv, " fetch ") {
+			leaks(t, "env of "+argv, []byte(block), tok)
+		}
+	}
+	return calls
+}
+
+func TestCloneTokenNotLeaked(t *testing.T) {
+	g := fakeGitHub(t)
+	tok := g.token(t, 42)
+	calls := wrapTools(t)
+	seen := watchTmp(t, g.b, tok)
+	emptyTmp(t)
+	img := tag(t)
+	var log bytes.Buffer
+	res, err := g.b.Build(t.Context(), build.Request{RepoURL: g.url, Ref: g.head, WantCommit: g.head, GitToken: tok, ImageTag: img, CacheKey: "p_test", Log: &log})
+	if err != nil {
+		t.Fatalf("Build: %v\n%s", err, log.String())
+	}
+	if res.Commit != g.head || *seen != 1 {
+		t.Fatalf("commit %s want %s; temp dirs seen %d", res.Commit, g.head, *seen)
+	}
+	// The fake only serves git to Basic x-access-token:<minted token>, so
+	// this proves the header reached it.
+	if c := g.s.Calls("POST", "/acme/web.git/git-upload-pack"); len(c) == 0 || c[0].Token != tok {
+		t.Fatalf("upload-pack calls %d", len(c))
+	}
+	leaks(t, "build log", log.Bytes(), tok)
+	gitCalls := checkCalls(t, calls, tok)
+	if !slices.ContainsFunc(gitCalls, func(c string) bool { return strings.Contains(c, " fetch ") }) {
+		t.Fatalf("no git fetch recorded: %q", gitCalls)
+	}
+	leaks(t, "docker history", []byte(run(t, "", "docker", "history", "--no-trunc", img)), tok)
+	saved, err := exec.Command("docker", "image", "save", img).Output() //nolint:gosec // G204: img is generated by tag().
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaks(t, "docker image save", saved, tok)
+	// save's layers may be compressed (containerd store); export is the
+	// plain filesystem tar.
+	id := run(t, "", "docker", "create", img)
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", id).Run() }) //nolint:gosec // G204: id is docker's own output.
+	fsTar, err := exec.Command("docker", "export", id).Output()            //nolint:gosec // G204: id is docker's own output.
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaks(t, "docker export", fsTar, tok)
+	if !bytes.Contains(fsTar, []byte("src/.git/config")) || !bytes.Contains(fsTar, []byte("src/.git/FETCH_HEAD")) {
+		t.Fatal("image lacks the checkout's .git: the image scan proves nothing")
+	}
+}
+
+func TestCloneTokenNotLeakedOnFailure(t *testing.T) {
+	g := fakeGitHub(t)
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "hanrel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	p, err := st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "web", RepoURL: g.url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err = st.LinkRepo(store.DefaultTeam, p.ID, github.Repo{ID: 42, Owner: "acme", Name: "web", Installation: 7}, true); err != nil {
+		t.Fatal(err)
+	}
+	runner := &deploytest.Runner{}
+	t.Cleanup(runner.Close)
+	for name, tok := range map[string]string{
+		"wrong token": "ghs_" + randHex(t) + randHex(t),
+		// A token the installation minted for another repo: what a deploy
+		// holds once the repo is removed from the installation.
+		"revoked repo": g.token(t, 43),
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := wrapTools(t)
+			seen := watchTmp(t, g.b, tok)
+			d := &deploy.Deployer{Store: st, Builder: g.b, Runner: runner, Router: proxy.NewRouter(), Key: make([]byte, 32), BaseDomain: "example.test", DataDir: dir,
+				Tokens: func(context.Context, store.Project) (string, error) { return tok, nil }}
+			dep, err := d.Deploy(t.Context(), p.ID, g.head)
+			if err == nil {
+				t.Fatal("deploy succeeded")
+			}
+			log, rerr := os.ReadFile(deploy.BuildLogPath(dir, dep.ID)) //nolint:gosec // G304: test's own data dir.
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			if dep.Status != "failed" || !strings.Contains(dep.Error, "git fetch") || !strings.Contains(string(log), "fatal:") || *seen != 1 {
+				t.Fatalf("deploy %+v, temp dirs seen %d, log:\n%s", dep, *seen, log)
+			}
+			leaks(t, "deploy error", []byte(dep.Error), tok)
+			leaks(t, "returned error", []byte(err.Error()), tok)
+			leaks(t, "build log", log, tok)
+			stored, serr := st.GetDeploy(dep.ID)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			leaks(t, "stored deploy error", []byte(stored.Error), tok)
+			checkCalls(t, calls, tok)
+		})
+	}
+}
+
+func TestCloneNoTokenFails(t *testing.T) {
+	g := fakeGitHub(t)
+	var log bytes.Buffer
+	_, err := g.b.Build(t.Context(), build.Request{RepoURL: g.url, Ref: g.head, ImageTag: tag(t), CacheKey: "p_test", Log: &log})
+	if err == nil || !strings.Contains(err.Error(), "git fetch") {
+		t.Fatalf("got %v, want a git fetch failure\n%s", err, log.String())
+	}
+}
+
+func TestWantCommitMismatch(t *testing.T) {
+	g := fakeGitHub(t)
+	tok := g.token(t, 42)
+	calls := wrapTools(t)
+	var log bytes.Buffer
+	_, err := g.b.Build(t.Context(), build.Request{RepoURL: g.url, Ref: "main", WantCommit: g.pr, GitToken: tok, ImageTag: tag(t), CacheKey: "p_test", Log: &log})
+	want := "fetched commit " + g.head + " is not the expected " + g.pr
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+	if strings.Contains(log.String(), "hanrel: detected") {
+		t.Fatalf("build went past the commit check:\n%s", log.String())
+	}
+	for _, c := range checkCalls(t, calls, tok) {
+		if strings.HasPrefix(c, "argv: docker ") {
+			t.Fatalf("docker ran: %s", c)
+		}
+	}
+}
+
+func TestFetchPullRef(t *testing.T) {
+	g := fakeGitHub(t)
+	var log bytes.Buffer
+	res, err := g.b.Build(t.Context(), build.Request{RepoURL: g.url, Ref: g.pr, FetchRef: "refs/pull/3/head", WantCommit: g.pr, GitToken: g.token(t, 42), ImageTag: tag(t), CacheKey: "p_test", Log: &log})
+	if err != nil {
+		t.Fatalf("Build: %v\n%s", err, log.String())
+	}
+	if res.Commit != g.pr {
+		t.Fatalf("commit %s, want PR head %s", res.Commit, g.pr)
 	}
 }

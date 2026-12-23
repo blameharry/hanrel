@@ -1,12 +1,15 @@
 // Package proxy routes incoming HTTP(S) requests to deployments by Host header
-// and, when TLS is on, obtains certificates on demand for known hosts only.
+// and, when TLS is on, serves DNS-01 wildcard certificates and obtains others
+// on demand for known hosts only.
 package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,15 +30,20 @@ const hsts = "max-age=31536000"
 // clientIPHeaders are stripped from every request (canonical header keys).
 var clientIPHeaders = map[string]bool{"Forwarded": true, "X-Real-Ip": true, "True-Client-Ip": true, "Cf-Connecting-Ip": true}
 
-// Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>").
+// RetiredBody is what a retired host answers, with 410 Gone.
+const RetiredBody = "This deploy was replaced. The branch URL serves the latest one."
+
+// Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>"),
+// or marks them retired.
 type Router struct {
-	mu     sync.RWMutex
-	routes map[string]string
-	rp     *httputil.ReverseProxy
+	mu      sync.RWMutex
+	routes  map[string]string
+	retired map[string]bool
+	rp      *httputil.ReverseProxy
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}}
+	r := &Router{routes: map[string]string{}, retired: map[string]bool{}}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
@@ -79,23 +88,50 @@ func normalize(host string) string {
 func (r *Router) Set(host, upstreamAddr string) {
 	r.mu.Lock()
 	r.routes[normalize(host)] = upstreamAddr
+	delete(r.retired, normalize(host))
+	r.mu.Unlock()
+}
+
+// SetRetired makes host answer 410 with RetiredBody and no upstream.
+// ponytail: per-push URLs of replaced deploys are retired, not served; Phase 6
+// wakes them from their kept image.
+func (r *Router) SetRetired(host string) {
+	r.mu.Lock()
+	delete(r.routes, normalize(host))
+	r.retired[normalize(host)] = true
 	r.mu.Unlock()
 }
 
 func (r *Router) Delete(host string) {
 	r.mu.Lock()
 	delete(r.routes, normalize(host))
+	delete(r.retired, normalize(host))
 	r.mu.Unlock()
 }
 
+// Has reports whether host is routed or retired: both are answered, so both
+// get a certificate.
 func (r *Router) Has(host string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	_, ok := r.routes[normalize(host)]
-	return ok
+	return ok || r.retired[normalize(host)]
+}
+
+func (r *Router) isRetired(host string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.retired[normalize(host)]
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if r.isRetired(req.Host) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusGone)
+		_, _ = io.WriteString(w, RetiredBody) // client went away; nothing to do
+		return
+	}
 	if !r.Has(req.Host) {
 		host := normalize(req.Host)
 		if len(host) > 253 {
@@ -110,12 +146,157 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.rp.ServeHTTP(w, req)
 }
 
-// Config configures Serve. A non nil listener is used instead of its address.
+// Config configures Serve and NewCerts. A non nil listener is used instead
+// of its address.
 type Config struct {
 	HTTPAddr, HTTPSAddr         string
 	HTTPListener, HTTPSListener net.Listener
-	TLS                         bool
 	Email, DataDir              string
+	// Wildcards are "*.<base>" and, if different, "*.<preview domain>",
+	// obtained by DNS-01 through DNS. A nil DNS means no wildcard, and
+	// preview hosts are refused a certificate.
+	Wildcards []string
+	DNS       certmagic.DNSProvider
+	// APIHost (api.<base>) may get a certificate on demand, like a routed
+	// host, when no wildcard serves it.
+	APIHost string
+	// CA is the ACME directory; "" is Let's Encrypt production. Set by tests
+	// and for a staging run only.
+	CA string
+}
+
+// Certs holds the box's certificates. With a DNS provider the wildcards are
+// obtained by DNS-01 and serve every name they cover. Every other allowed
+// host (routed, or the API host) gets one on demand by HTTP-01: hosts
+// outside the wildcards, and production and API hosts under one while no
+// wildcard certificate is available (first issuance, a bad token, a DNS
+// outage). Preview hosts are served only by a wildcard.
+type Certs struct {
+	cache     *certmagic.Cache
+	wild      *certmagic.Config // nil without DNS
+	demand    *certmagic.Config
+	http      *certmagic.ACMEIssuer
+	wildcards []string
+}
+
+// NewCerts sets up certificate storage under c.DataDir and the certmagic
+// configs. Manage starts obtaining the wildcards; Stop ends maintenance.
+func NewCerts(r *Router, c Config) (*Certs, error) {
+	certDir := filepath.Join(c.DataDir, "certs")
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(certDir, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
+		return nil, err
+	}
+	ca := c.CA
+	if ca == "" {
+		ca = certmagic.LetsEncryptProductionCA
+	}
+	m := &Certs{wildcards: c.Wildcards}
+	m.cache = certmagic.NewCache(certmagic.CacheOptions{
+		GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
+			if m.wild != nil && slices.ContainsFunc(cert.Names, func(n string) bool { return slices.Contains(m.wildcards, n) }) {
+				return m.wild, nil
+			}
+			return m.demand, nil
+		},
+	})
+	storage := &certmagic.FileStorage{Path: certDir}
+	m.demand = certmagic.New(m.cache, certmagic.Config{
+		Storage:  storage,
+		OnDemand: &certmagic.OnDemandConfig{DecisionFunc: decision(r, c)},
+	})
+	m.http = certmagic.NewACMEIssuer(m.demand, certmagic.ACMEIssuer{CA: ca, Email: c.Email, Agreed: true})
+	m.demand.Issuers = []certmagic.Issuer{m.http}
+	if c.DNS != nil {
+		// No OnDemand: the wildcard config never issues during a handshake.
+		m.wild = certmagic.New(m.cache, certmagic.Config{Storage: storage})
+		m.wild.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(m.wild, certmagic.ACMEIssuer{
+			CA: ca, Email: c.Email, Agreed: true,
+			DNS01Solver:             &certmagic.DNS01Solver{DNSManager: certmagic.DNSManager{DNSProvider: c.DNS}},
+			DisableHTTPChallenge:    true,
+			DisableTLSALPNChallenge: true,
+		})}
+	}
+	return m, nil
+}
+
+// Manage obtains (in the background) and maintains the wildcards. Without
+// a DNS provider there are none.
+func (m *Certs) Manage(ctx context.Context) error {
+	if m.wild == nil {
+		return nil
+	}
+	return m.wild.ManageAsync(ctx, m.wildcards)
+}
+
+// Stop ends certificate maintenance.
+func (m *Certs) Stop() { m.cache.Stop() }
+
+// TLSConfig serves the proxy and the API. A name a wildcard covers gets the
+// wildcard certificate when there is one; otherwise a preview host gets
+// nothing and any other name goes through on demand issuance (and its
+// decision).
+// ponytail: a production host that fell back keeps its per-host
+// certificate renewed after the wildcard arrives (one HTTP-01 order per
+// host per renewal, as before this task).
+func (m *Certs) TLSConfig() *tls.Config {
+	tc := m.demand.TLSConfig()
+	tc.NextProtos = append([]string{"h2", "http/1.1"}, tc.NextProtos...)
+	if m.wild == nil {
+		return tc
+	}
+	wild, demand := m.wild.TLSConfig(), tc.GetCertificate
+	tc.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		w := wildcardFor(hello.ServerName, m.wildcards)
+		if w == "" {
+			return demand(hello)
+		}
+		// Ask for the wildcard by its own name, so it wins over a per-host
+		// certificate left from a fallback.
+		wh := *hello
+		wh.ServerName = w
+		cert, err := wild.GetCertificate(&wh)
+		if err == nil || isPreviewHost(hello.ServerName) {
+			return cert, err
+		}
+		return demand(hello)
+	}
+	return tc
+}
+
+// wildcardFor returns the one of wildcards ("*.<domain>") that matches
+// name, exactly one non empty label in front of the domain, or "".
+func wildcardFor(name string, wildcards []string) string {
+	label, rest, ok := strings.Cut(strings.TrimSuffix(normalize(name), "."), ".")
+	if !ok || label == "" || !slices.Contains(wildcards, "*."+rest) {
+		return ""
+	}
+	return "*." + rest
+}
+
+// isPreviewHost reports whether host's first label has a preview form
+// (project names may not contain -git- or -dpl-).
+func isPreviewHost(host string) bool {
+	label, _, _ := strings.Cut(normalize(host), ".")
+	return strings.Contains(label, "-git-") || strings.Contains(label, "-dpl-")
+}
+
+// decision is the on demand rule. Default deny: only routed hosts and the
+// API host, and never a preview host, so previews cannot spend Let's
+// Encrypt's per domain budget one host at a time.
+func decision(r *Router, c Config) func(context.Context, string) error {
+	return func(_ context.Context, name string) error {
+		switch {
+		case isPreviewHost(name): // serve warns at startup when there is no DNS provider
+			return errors.New("preview hosts are served only by the wildcard certificate")
+		case c.APIHost != "" && normalize(name) == c.APIHost:
+		case !r.Has(name):
+			return errors.New("no deployment for host")
+		}
+		return nil
+	}
 }
 
 func newServer(addr string, h http.Handler) *http.Server {
@@ -123,49 +304,16 @@ func newServer(addr string, h http.Handler) *http.Server {
 	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 }
 
-// Serve runs the proxy until ctx is cancelled. With TLS off it serves plain
-// HTTP on HTTPAddr. With TLS on, HTTPAddr answers ACME challenges and
-// redirects to HTTPS, and HTTPSAddr serves with on-demand certificates.
-func Serve(ctx context.Context, r *Router, c Config) error {
-	if !c.TLS {
+// Serve runs the proxy until ctx is cancelled. Without certs it serves plain
+// HTTP on HTTPAddr. With certs, HTTPAddr answers HTTP-01 challenges and
+// redirects to HTTPS, and HTTPSAddr serves with certs' certificates.
+func Serve(ctx context.Context, r *Router, c Config, certs *Certs) error {
+	if certs == nil {
 		return run(ctx, []*http.Server{newServer(c.HTTPAddr, r)}, []net.Listener{c.HTTPListener}, false)
 	}
-
-	certDir := filepath.Join(c.DataDir, "certs")
-	if err := os.MkdirAll(certDir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(certDir, 0o700); err != nil { //nolint:gosec // a directory needs the x bit; 0700 is owner only
-		return err
-	}
-	var cfg *certmagic.Config
-	cache := certmagic.NewCache(certmagic.CacheOptions{
-		GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) { return cfg, nil },
-	})
-	defer cache.Stop()
-	cfg = certmagic.New(cache, certmagic.Config{
-		Storage: &certmagic.FileStorage{Path: certDir},
-		OnDemand: &certmagic.OnDemandConfig{
-			// Default deny: only hosts with a live deployment get a certificate.
-			DecisionFunc: func(_ context.Context, name string) error {
-				if r.Has(name) {
-					return nil
-				}
-				return errors.New("no deployment for host")
-			},
-		},
-	})
-	issuer := certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{
-		CA:     certmagic.LetsEncryptProductionCA,
-		Email:  c.Email,
-		Agreed: true,
-	})
-	cfg.Issuers = []certmagic.Issuer{issuer}
-
-	httpSrv := newServer(c.HTTPAddr, issuer.HTTPChallengeHandler(r.httpsRedirect()))
+	httpSrv := newServer(c.HTTPAddr, certs.http.HTTPChallengeHandler(r.httpsRedirect()))
 	httpsSrv := newServer(c.HTTPSAddr, r)
-	httpsSrv.TLSConfig = cfg.TLSConfig()
-	httpsSrv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, httpsSrv.TLSConfig.NextProtos...)
+	httpsSrv.TLSConfig = certs.TLSConfig()
 	return run(ctx, []*http.Server{httpSrv, httpsSrv}, []net.Listener{c.HTTPListener, c.HTTPSListener}, true)
 }
 

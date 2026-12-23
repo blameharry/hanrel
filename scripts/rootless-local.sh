@@ -78,7 +78,8 @@ run)
 	docker cp "$pkg/." "$name:/tmp/run/pkg"
 	docker cp "$bin" "$name:/tmp/run/test"
 	docker exec "$name" chmod -R a+rX /tmp/run
-	docker exec -w /tmp/run/pkg "$name" sh -c 'uid=$(id -u hanrel); exec sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $(cat /etc/hanrel-ci.env) /tmp/run/test "$@"' sh "$@"
+	# mapfile, as in CI, keeps each line of hanrel-ci.env one argument.
+	docker exec -w /tmp/run/pkg "$name" bash -c 'uid=$(id -u hanrel); mapfile -t ci_env </etc/hanrel-ci.env; exec sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "${ci_env[@]}" /tmp/run/test "$@"' bash "$@"
 	;;
 shell) up && docker exec -it "$name" bash ;;
 down) docker rm -f "$name" >/dev/null 2>&1 || true; docker volume rm "$name-home" >/dev/null 2>&1 || true; docker network rm "$name" >/dev/null 2>&1 || true; echo removed ;;

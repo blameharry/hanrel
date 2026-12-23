@@ -136,7 +136,7 @@ func TestRailpackBuildGetsNoEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := Request{CacheKey: "proj-a", SecretsHash: "abc123", Env: env}
-	args := buildxArgs("hanrel/x:1", "/gen/plan.json", "/src", files, railpackArgs(r)...)
+	args := buildxArgs("default", "hanrel/x:1", "/gen/plan.json", "/src", files, railpackArgs(r)...)
 	for _, a := range args {
 		for _, bad := range []string{"--secret", "secrets-hash", "API_KEY", "DB_URL", "s3cr3t-value", "pw@db"} {
 			if strings.Contains(a, bad) {
@@ -223,7 +223,7 @@ func TestPostProcessRejectsMalformed(t *testing.T) {
 }
 
 func TestRailpackCacheKeyPassed(t *testing.T) {
-	args := buildxArgs("hanrel/x:1", "/gen/plan.json", "/src", nil, railpackArgs(Request{CacheKey: "proj-a"})...)
+	args := buildxArgs("default", "hanrel/x:1", "/gen/plan.json", "/src", nil, railpackArgs(Request{CacheKey: "proj-a"})...)
 	for _, want := range []string{"cache-key=proj-a", "BUILDKIT_SYNTAX=" + railpackFrontend} {
 		if i := slices.Index(args, want); i < 1 || args[i-1] != "--build-arg" {
 			t.Errorf("args %v lack --build-arg %s", args, want)

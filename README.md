@@ -4,16 +4,20 @@ A self-hosted Vercel plus Render style platform in one Go binary. Point it at a 
 
 Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). The privileges the daemon needs are listed in [docs/privileges.md](docs/privileges.md).
 
-## What Phase 1 does
+## Features
 
-- Projects from **https** git repos with a `Dockerfile` at the root (ssh arrives with deploy keys in phase 3; framework detection in phase 2).
-- Builds with `docker buildx`, with git URLs validated and pinned to public addresses.
-- Runs every app container rootless, with all capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits of 1 CPU, 1 GiB memory and 512 PIDs, published on loopback only.
+- Projects from **https** git repos (no ssh). A repo with a `Dockerfile` at the root is built as is; Next.js, static sites and anything Railpack can plan build with zero config (see [Zero config builds](#zero-config-builds)). Git URLs are validated and pinned to public addresses.
+- Builds run in rootless BuildKit containers scoped per team (production), per project (branch previews) and per fork pull request (throwaway), so builds never share a cache across those lines (see [Build containers](#build-containers)).
+- Every app container runs rootless, with all capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits of 1 CPU, 1 GiB memory and 512 PIDs, published on loopback only.
 - Zero downtime deploys: the new container must pass a health check before traffic moves; the old one is drained for 2 seconds, then stopped.
 - Rollback to any of the newest 10 images, without rebuilding.
-- Env values sealed with AES-256-GCM under a 0600 key file, never returned by the API, and redacted from build and runtime logs.
+- GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
+- Push to deploy and previews: the production branch deploys on push, every other branch and pull request gets a preview with a branch URL and per push URLs, a check run and a PR comment (see [Previews](#previews)). Fork pull requests build only after a maintainer approves the exact commit.
+- Webhooks, or polling for a box GitHub cannot reach, with a reconcile pass that catches up missed deliveries.
+- Env values per environment (production and preview), sealed with AES-256-GCM under a 0600 key file, never returned by the API, and redacted from build and runtime logs.
 - Scoped, expiring API tokens (only SHA-256 hashes stored) and an append-only audit log.
-- A host routing proxy on ports 80 and 443 with Let's Encrypt certificates obtained on demand, only for hosts with a live deploy.
+- A host routing proxy on ports 80 and 443. Production hosts get Let's Encrypt certificates on demand, only for hosts with a live deploy; previews are served from a DNS-01 wildcard certificate (Cloudflare), optionally on a separate preview domain.
+- Egress policy: builds and containers reach the public internet only (see [Private network egress](#private-network-egress)).
 
 ## Running serve locally
 
@@ -27,8 +31,9 @@ go build ./cmd/hanrel
 
 - `--data` must be an absolute path. It is created with mode 0700 and holds the SQLite database, the master key, certificates and build logs.
 - Back up `master.key` together with `hanrel.db`: the database's env values are sealed under that key and cannot be recovered without it. `serve` creates a key only while the database holds no sealed values; if the key is missing later it refuses to start until you restore it.
-- The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`).
+- The API binds to loopback by default. A non loopback `--api` address requires `--tls` (the API then serves a certificate for `api.<base-domain>`: the `*.<base-domain>` wildcard when there is one, otherwise its own, obtained on demand). With `--tls` the API speaks only HTTPS, on a loopback address too, so point the CLI at `HANREL_URL=https://api.<base-domain>`; the default `http://127.0.0.1:7070` then fails.
 - `--tls --email you@example.com` turns on ACME for the proxy on `--http` and `--https` (default `:80` and `:443`).
+- `--preview-domain D` serves previews under another domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain).
 - When no valid token exists (the first start, or after every token expired or was revoked), `serve` prints a new admin token for the default team, with every action and a 90 day expiry. It is shown once and never written to disk.
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
@@ -41,8 +46,9 @@ The client commands live in the same binary. They read `HANREL_URL` (default `ht
 export HANREL_TOKEN=<admin token>
 hanrel project create myapp --repo https://github.com/you/myapp.git [--branch main] [--port 3000]
 hanrel project list
-hanrel project set myapp --private-egress=true|false
+hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false]
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
+printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # the preview environment
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploys myapp
 hanrel logs DEPLOY_ID [--build] [-f]
@@ -50,6 +56,9 @@ hanrel rollback DEPLOY_ID
 hanrel token create [--project myapp] --actions deploys:create,deploys:read [--ttl-days 30]
 hanrel token revoke TOKEN_ID
 hanrel audit
+hanrel previews list myapp
+hanrel previews approve myapp 42 [--sha COMMIT]   # build exactly that commit of fork PR 42; without --sha it shows the head and asks
+printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard certificates; restart serve to apply
 ```
 
 `env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
@@ -79,7 +88,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 |---|---|
 | `projects:create` | create projects (team wide tokens only) |
 | `projects:read` | list projects |
-| `projects:update` | change project settings (private egress) |
+| `projects:update` | change project settings (private egress, GitHub link) |
 | `deploys:create` | deploy a project |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
@@ -87,12 +96,32 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `logs:read` | stream build and runtime logs, redacted |
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |
+| `settings:admin` | box settings such as the GitHub App (unscoped tokens of the default team only; anyone else gets 404) |
+| `previews:read` | list a project's previews |
+| `previews:approve` | approve a fork pull request's preview build |
 
 - Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), revoke every token (`hanrel token revoke ID`) and restart `hanrel serve`: with no valid token left it prints a new admin token holding every action. A general way to extend existing admin tokens comes with the Phase 9 auth work.
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
 - Project creation and updates, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
+
+## Connect GitHub
+
+hanrel talks to GitHub as one GitHub App per box, created from a manifest, so there is no dashboard form to fill in:
+
+```sh
+hanrel github setup [--org ORG]   # box owner (settings:admin, default team)
+hanrel github link myapp you/myapp
+hanrel github assign INSTALLATION_ID TEAM   # box owner: let another team link repos of an installation
+```
+
+1. `hanrel github setup` runs on your machine. It listens on `127.0.0.1` and prints a local URL; open it in a browser on the same machine. The page sends the App manifest to GitHub (`--org` creates the App under an organization). Click "Create GitHub App". GitHub redirects back to the local listener with a one time code, which the CLI checks against a random `state` and passes to `hanrel serve`. The server exchanges it for the App's private key and secrets and stores them sealed with the master key; they never touch your machine, and the code is never printed or logged. The command waits up to 10 minutes and prints the install URL.
+2. Install the App on the repos you want (`https://github.com/apps/<slug>/installations/new`). It asks for read access to contents and metadata and write access to checks and pull requests, and listens for `push`, `pull_request` and `check_run` (the fork approval button). An App created before `check_run` was added to the manifest does not send it: enable the `Check run` event in the App's settings on GitHub (Permissions and events, Subscribe to events), or fork approval buttons do nothing.
+3. `hanrel github link PROJECT OWNER/REPO` links a project (`projects:update`). The project's `repoUrl` must be `https://github.com/OWNER/REPO` (with or without `.git`). hanrel stores the repo's immutable id, so a rename keeps the link. One repo links to one project.
+4. Installations belong to teams, and only the box owner decides which: a team can link only repos of an installation assigned to it. When the box owner (an unscoped default team token with `settings:admin`) links a repo whose installation has no team yet, it is assigned to the default team. For any other team, the box owner runs `hanrel github assign INSTALLATION_ID TEAM` first (the id is in the installation's GitHub settings URL). Reassigning an installation unlinks the previous team's projects from its repos. A team linking a repo it has no installation for gets the same 404 as a repo the App is not installed on, so it cannot probe which repos the App covers.
+
+Webhook or polling: by default the App delivers webhooks to `https://api.<base-domain>/api/github/webhook`, which needs the API reachable from GitHub. Start `hanrel serve --github-poll` before `hanrel github setup` on a box GitHub cannot reach: the App is then created with webhooks off and hanrel polls instead (see [Polling and reconcile](#polling-and-reconcile)). App creation, every assignment and every link are audited (`github:app`, `github:assign`, `projects:github`). Back up `master.key` with `hanrel.db`: without it the App's key cannot be opened.
 
 ## Zero config builds
 
@@ -133,29 +162,141 @@ Railpack notes:
 
 ```sh
 go test -race ./...                    # unit tests, no Docker
-go test -tags integration ./...        # Docker tests, including the end-to-end test in test/e2e
+go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
 node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper (Node 24)
 ```
+
+On a rootful daemon with AppArmor (GitHub's ubuntu runners) the tests that start a rootless BuildKit builder, including every end-to-end test, skip: Docker's default AppArmor profile blocks the builder and hanrel never runs it unconfined. They run on Docker Desktop and in the rootless job.
+
+The `rootless` tag needs rootless Docker as user `hanrel` with the egress policy loaded, as the CI `rootless` job sets it up; [docs/rootless-local.md](docs/rootless-local.md) runs the same on a dev machine:
+
+```sh
+GOOS=linux GOARCH=arm64 go test -c -tags rootless -o /tmp/build.test ./internal/build/
+scripts/rootless-local.sh run internal/build /tmp/build.test -test.v          # Railpack, builder gate, builder isolation
+GOOS=linux GOARCH=arm64 go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
+scripts/rootless-local.sh run test/e2e /tmp/e2e.test -test.v -test.timeout 20m  # egress proof and every end-to-end flow
+```
+
+The rootless end-to-end binary adds the GitHub flows against a fake GitHub with real builds: `TestGitHubPreviewFlow` (push, preview, check run, comment), `TestForkPreviewFlow` (approval gate, throwaway builder), `TestTeardownFlow` (branch delete, PR close, limits) and `TestPollingFlow` (polling instead of webhooks).
 
 The end-to-end test starts the real serve path in process (`serve.Run`, what `hanrel serve` calls, with the `--allow-rootful` semantics and test only local repo builds) on loopback listeners against the local Docker daemon. It deploys `test/e2e/testdata/app`, redeploys under load with no failed requests, checks log redaction, rolls back, restarts serve on the same data dir and checks the app is routed again at the rolled back version, and removes every container, image and network it created.
 
 ## Speed
 
-The target: a warm push of a typical Next.js app with unchanged dependencies is live in under 20 seconds, `next build` included (the first build of a project is excluded). `TestWarmNextDeploy` measures it on `test/e2e/testdata/next-bench` (Next 16 app router, 12 pages, a shared layout, a client component, a local font, 16 dependencies, `package-lock.json`): one cold deploy, then a one line change to `app/page.tsx`, timed from the deploy POST until `GET /` through the proxy returns the new text. It logs `cold=<d> warm=<d>` and a breakdown (clone and detect, build with per step BuildKit times, container start, health check, route switch), and fails if warm exceeds `HANREL_BENCH_BUDGET` (default `20s`).
+The target: a warm push of a typical Next.js app with unchanged dependencies is live in under 20 seconds, `next build` included (the first build of a project is excluded). Two benchmarks measure it on `test/e2e/testdata/next-bench` (Next 16 app router, 12 pages, a shared layout, a client component, a local font, 16 dependencies, `package-lock.json`), each with one cold deploy and then a one line change to `app/page.tsx`:
+
+- `TestWarmNextDeploy`: production, built in the team's build container, timed from the deploy POST until `GET /` through the proxy returns the new text.
+- `TestWarmPreviewDeploy`: a preview of branch `bench`, linked through a fake GitHub and built in the project's preview build container, timed from the signed push webhook until the branch host returns the new text.
+
+Both log `cold=<d> warm=<d> load=<d>` and a breakdown (clone and detect, build with per step BuildKit times, the `--load` share of the build, container start, health check, route switch), and fail if warm exceeds `HANREL_BENCH_BUDGET` (default `20s`). `load` is what BuildKit spent exporting the image and streaming it into Docker (`exporting to docker image format` or `exporting to oci image format`, then `importing to docker`): the cost of building outside the Docker daemon.
+
+Warm numbers (2026-12-23, per-team builders, dev Mac):
+
+| Where | Production warm | Preview warm | `load` |
+|---|---|---|---|
+| Rootless box (`scripts/rootless-local.sh`) | 5.1 to 5.6 s | 4.7 to 4.9 s | 1.2 to 1.3 s |
+| Docker Desktop (informational) | 5.5 s | 5.5 s | 1.8 s |
+
+Before per-team builders (Docker's default builder, no `--load`) the rootless box's warm production deploy took 4.0 to 4.7 s, so the builders cost about 1 s per deploy, roughly the size of `load`.
 
 On the reference box (8 vCPU, 32 GB, NVMe, Ubuntu 24.04, rootless Docker as user `hanrel`):
 
 ```sh
 go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
-cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run TestWarmNextDeploy
+cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'
 ```
 
-Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run TestWarmNextDeploy -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run TestWarmNextDeploy` with a `GOOS=linux` binary. The CI `bench` job runs it on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'` with a `GOOS=linux` binary. The CI `bench` job runs both benches (and `TestLoadTime`, the check of the `load` parser), on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+
+## Build containers
+
+Every production build runs in its team's own rootless BuildKit container, `hanrel-bk-<team ID>`, so teams never share a build cache, a cache mount, or a layer built with a secret. hanrel starts it on the team's first build (well under a second once the image is pulled) and stops it after 15 minutes without a build; its cache lives on in the volume `hanrel-bk-<team ID>-state` (garbage collected at 5 GB). Branch previews of a project build in that project's own preview builder, `hanrel-bkp-<project ID>`, whose state production never reads; each fork pull request build gets a throwaway builder removed after the build. Disk: up to 5 GB of builder state per team and per previewed project, plus one fork builder's state per concurrent fork build while it runs. Each builder gets 2 CPUs, 2 GiB and 4096 PIDs. It runs with a narrow, approved exception to the container rules, listed with its reasons in `docs/privileges.md` (Build containers).
+
+The cost: the finished image is copied from the builder into Docker with `--load`, about 1.2 s on a dev box and 2.5 s on a GitHub runner per build (see Speed). A loopback registry can replace it if the warm deploy target is missed.
+
+Needs one `/etc/subuid` and one `/etc/subgid` range of at least 65536 ids for the hanrel user (the installer's default); serve refuses to start otherwise.
+
+## Previews
+
+Once a project is linked to its GitHub repo (`hanrel github link`), pushes deploy themselves:
+
+- A push to the project's branch (`main` by default) is a production deploy of exactly the pushed commit.
+- A push to any other branch builds that commit as the branch's preview. Pushing the same commit again does nothing.
+- Before deploying, hanrel asks GitHub whether the pushed commit is still the branch's head, so a replayed old delivery never redeploys an old commit.
+- At most 2 preview builds run at a time on the box (production builds do not count). A push to a branch whose previous build is still waiting for a slot cancels that build; a build that already started is never cancelled.
+- Every preview build gets a check run, `hanrel / <project>`, on its commit: in progress while it builds, then success (its details link is the branch URL) or failure (with the error and the last 50 lines of the build log, redacted). A cancelled build's check run is marked cancelled.
+- Each pull request from a branch of the same repo gets its own comment per project (a branch heading two PRs gets two), created once and edited after every build while the PR is open: the branch URL, the newest push's URL, its commit and status. A reopened PR's comment is edited again, never duplicated. Branch names, fork owners and any other text from GitHub users reach Markdown only as one inline code span, so they never render as links, mentions, issue refs, entities or HTML. A PR whose head is the production branch gets no preview and no comment.
+- Pull requests from forks build only after a maintainer approves that exact commit. See [Fork pull requests](#fork-pull-requests).
+- Preview build logs and check runs are redacted with the preview's own env only. Production values are never redacted there, so preview code cannot use a check run to confirm a guessed production secret.
+
+Preview hosts live under `--preview-domain` (default: the base domain; see [Preview certificates and the preview domain](#preview-certificates-and-the-preview-domain)). `hanrel previews list NAME` (`GET /api/projects/{name}/previews`, `previews:read`) shows each preview's label, host, state, open pull requests, head commit and last push; never env.
+
+### Teardown and limits
+
+- Deleting a branch tears its preview down: the branch and per-push URLs stop answering (404), its containers are stopped and its images removed. The preview's state becomes `closed`; pushing the branch again (even at the same commit) builds it as an active preview.
+- Closing a pull request tears its preview down and edits its comment to `Preview removed (PR closed).` For a same repo PR that is the branch preview, unless another open PR still comes from the branch; the next push to the branch rebuilds it. A fork PR's preview is always torn down.
+- A build running when its preview is torn down is cancelled; if it finishes anyway its result is discarded (no route, no container, image removed) and the deploy fails with `preview closed`.
+- Uninstalling the GitHub App, or removing a repo from the installation, tears down every preview of the affected projects and unlinks them (production keeps running). Suspending the installation stops builds and token use for its projects until it is unsuspended.
+- At most 10 previews per project are live. When a preview goes live and the project has more, the one with the oldest push is stopped (state `stopped`: containers and routes gone, images and the row kept). An hourly pass also stops previews with no push for 7 days. A push to a stopped preview rebuilds it; a rollback does not revive it.
+- A branch or PR host stays claimed by its preview after teardown, so no other branch can take it over.
+
+### Polling and reconcile
+
+With `hanrel serve --github-poll` (for a box GitHub cannot reach), hanrel lists each linked repo's branches and open pull requests every 30 s (`--github-poll-interval`, at least `10s`), or less often when GitHub's `X-Poll-Interval` asks for it. Lists are revalidated with ETags, so an unchanged repo costs only `304` answers; every 10 minutes (and at startup) it lists without them. Each change becomes the event the webhook would have delivered and goes through the same checks: a new or moved branch is a push (still checked against the branch head), a branch gone from the list is a delete, a new or changed PR head is an opened PR, a PR gone from the open list is a closed PR. Installations are listed each cycle too: a suspended, unsuspended or uninstalled installation is handled like its webhook, and repos of a suspended installation are not listed. Rate limit answers (429, or 403 with `Retry-After` or `X-RateLimit-Remaining: 0`) back off: doubling, at least as long as GitHub asks, at most 15 minutes. Any other error on one repo (such as a 403 for a repo the App lost access to) is logged and the other repos are still polled.
+
+- Latency: a push shows up within one interval (30 s by default) plus the build, instead of seconds.
+- The first listing of a newly linked repo only records it; like webhooks, which see only what happens after the link, the branches and PRs it finds build nothing until they move. Linking, unlinking or reassigning drops the recorded listing, so a relinked repo starts over the same way.
+- A polled push to the production branch of a commit production already deployed is skipped, so a listing never undoes a rollback or `hanrel deploy --ref`.
+- A pull request is torn down only once GitHub says it is closed, so a stale close (polled or replayed) never removes a reopened PR's preview.
+- Fork PRs found by polling get the same approval gate. Without webhooks, the check run's "Approve and build" button never reaches hanrel: approve with `hanrel previews approve NAME PR` only.
+
+In webhook mode hanrel also reconciles at startup and every 10 minutes, so a webhook missed while the box was down is caught up. Recorded webhook delivery ids are pruned once a day after 30 days.
+
+## Fork pull requests
+
+Anyone on GitHub can open a pull request from a fork, so hanrel never builds fork code on its own:
+
+- A fork PR (opened, reopened or pushed to) gets a `hanrel / <project>` check run that ends `action_required`, titled `Approval needed`, with an "Approve and build" button, and the PR comment says it waits for approval. Nothing builds.
+- Approve with the button (it approves the commit its check run is on) or with `hanrel previews approve NAME PR [--sha COMMIT]` (`POST /api/projects/{name}/previews/{pr}/approve`, body `{"sha": "<40 hex>"}`, needs `previews:approve`). The API always needs the exact commit: there is no "approve whatever the head is now", since the author could push between your review and your approval. Without `--sha` the CLI reads the PR (`GET /api/projects/{name}/previews/{pr}`, `previews:read`: head commit, fork repo and branch, author, title, state), shows it and asks `approve <sha>? [y/N]`, then sends that commit; with no terminal it refuses. A SHA that is not the current head, or a closed PR, is refused with 409.
+- Who can approve: a token with `previews:approve` for the project, or on GitHub a collaborator whose repository permission (asked from GitHub's collaborator permission API at click time) is admin, maintain or write. Read and triage are refused, and the refusal is shown in the check run; who opened or pushed the PR, or their author association, never counts.
+- Approval is per commit. A new push to the fork clears it, cancels a build of the old commit that has not started yet, and asks again. A click is tied to its PR by the check run's id, never by commit alone (two fork PRs can share a head); a click on any run other than the PR's current approval run, such as one on an older commit, is refused. The build fetches `refs/pull/<n>/head` from the base repo and fails if that is not the approved commit, so a push that lands between approval and fetch builds nothing.
+- Every approval and refusal is in the audit log (`previews:approve`, `<project> pr=<n> sha=<sha> by=<github:login or token:id>`).
+- A fork PR's preview is `<project>-git-pr-<n>`, never a branch host (a fork's `main` is not the project's `main`), and a renamed fork branch keeps the same preview.
+- Fork builds run in a throwaway BuildKit builder of their own, removed after the build. The installation token is only used to fetch that one ref of the base repo.
+- Fork previews get no env. `--fork-preview-env=true` gives them the preview env: only do that if you trust every commit you approve, because approved fork code can read and send out those values. With it on, a failed fork build's check run shows the error but no build log lines.
+
+## Preview URLs
+
+Previews live under the preview domain, one DNS label per host:
+
+- Branch: `<project>-git-<branch>`, when the branch is already a lowercase label of `[a-z0-9-]` that fits. Any other branch becomes `<project>-git-<slug>-<h6>`: the slug is the branch lowercased with every run outside `[a-z0-9]` turned into one `-`, truncated to fit, and `h6` is the first 6 hex of the branch's SHA-256. Branches named `pr-<n>`, and branches that already end in 6 hex characters, always take the hashed form, so no branch can claim a pull request's or another branch's host.
+- Pull request: `<project>-git-pr-<n>`.
+- Deploy: `<project>-dpl-<10 base32 characters of the deploy ID's SHA-256>`.
+
+A branch URL always serves the newest deploy of that branch. A per-push (deploy) URL serves exactly that deploy and never other code: once a newer push to the same branch is live, the older per-push URL answers `410 Gone` with `This deploy was replaced. The branch URL serves the latest one.` The images of a preview's last 3 deploys are kept. A host, once handed to a branch, pull request or deploy, is never given to anything else: a branch whose label collides with another (or with a project's own name) gets no preview.
+
+Env has two environments. Production deploys get `production` (the default for `hanrel env set` and `PUT /api/projects/{name}/env/{key}`); previews get `preview` only (`hanrel env set NAME KEY --preview`, or `?environment=preview`), never a production value. Fork pull request previews get no env at all unless the project opts in with `hanrel project set NAME --fork-preview-env=true` (`PATCH /api/projects/{name}` `{"forkPreviewEnv": true}`, audited), which warns that code from forks will see the preview env vars. Previews run on their own network, `hanrel-<project>_pv`, and never get private egress, even when the project has opted in.
+
+Reserved project names: besides `api`, a name may not contain `-git-` or `-dpl-`, may not end in `-git` or `-dpl`, and may not have `--` as characters 3 and 4 (`xn--` and the other reserved LDH labels). Preview URLs need names of at most 48 characters. Projects created before these rules keep working; serve logs a warning for each at startup. There is no rename yet: recreate such a project under a new name before using previews.
+
+## Preview certificates and the preview domain
+
+Previews are served from DNS-01 wildcard certificates, `*.<base-domain>` and, with a separate preview domain, `*.<preview-domain>`, so a new branch or push never asks Let's Encrypt for a certificate of its own (its per domain rate limits would run out). Only Cloudflare DNS is supported.
+
+1. In Cloudflare, create an API token with **Zone, DNS, Edit** on the zone of the base domain (and the preview domain's zone, if that is a different zone). Nothing else.
+2. Point `*.<base-domain>` (and `*.<preview-domain>`) at the box with A/AAAA records.
+3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
+4. Restart `hanrel serve --tls`. The token is read at startup; changing it needs a restart.
+
+With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard once it is issued. Preview hosts are never issued a certificate of their own. Production hosts and `api.<base-domain>` fall back to their own on demand HTTP-01 certificate while no wildcard is available (the first issuance after `dns set`, which can take minutes, a wrong token, or a Cloudflare outage), so turning DNS on never takes production HTTPS or the remote API down; a host that fell back keeps renewing its own certificate. Hosts outside the wildcards (custom domains, later) get one on demand by HTTP-01, only when routed. The token must be 20 to 256 printable characters; a wrong one shows up as wildcard issuance errors in serve's log. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
+
+`--preview-domain` puts previews on another domain. By default previews share the base domain, so preview code (any branch, or an approved fork) can set a cookie for `<base-domain>` that every production app receives, and could plant a session or CSRF cookie there. A separate preview domain stops that, as long as it is its own registrable domain (`example-preview.com`, not `preview.example.com` or a sibling under `example.com`, which can still set cookies for `example.com`; serve warns when one domain is inside the other). It must be a lowercase domain name and may not be `api.<base-domain>`. Previews never get a host or certificate on the base domain then, and production never gets one on the preview domain.
 
 ## Known limitations
 
-- Repos must be public `https://` URLs. No credentials are supported, and URLs with userinfo are rejected.
+- Repos must be `https://` URLs; URLs with userinfo are rejected and ssh is not supported. Private repos work only on GitHub, through a linked GitHub App installation.
+- Only Cloudflare is supported as the DNS provider for wildcard certificates.
 - On Linux, `DOCKER_HOST` must point at the rootless daemon's socket (for example `unix://$XDG_RUNTIME_DIR/docker.sock`).
-- Build cache mounts in a repo `Dockerfile` are shared by every project on the box: a Dockerfile can name any cache mount id, and a mount without one uses its target path (`/root/.cache/go-build`, `/root/.cache/pip`), so one project can write into a cache another project's Dockerfile build reads. hanrel's own builds (Next.js, static, Railpack) are isolated by an unguessable per-project key. Use cache mounts in repo Dockerfiles only among projects that trust each other (see `docs/privileges.md`, Build cache isolation).
+- Build cache mounts in a repo `Dockerfile` are shared by the projects of one team (each team has its own builder): a Dockerfile can name any cache mount id, so one project can write into a cache another project of the same team reads. hanrel's own builds (Next.js, static, Railpack) are isolated per project by an unguessable key. Put projects that do not trust each other in different teams (see `docs/privileges.md`, Build cache isolation).
 - The egress policy (public internet only for builds and containers) needs Linux with rootless Docker and the files in `install/egress/`; there serve refuses to start without it. On a rootful daemon (`--allow-rootful`, CI only) and on dev Macs it is not enforced and serve logs `INSECURE EGRESS`: do not run hanrel that way on a cloud VM whose metadata service grants real credentials.
 - The bootstrap admin token is printed to stdout, so under systemd it is captured by journald, until the Phase 8 installer hands it over another way.

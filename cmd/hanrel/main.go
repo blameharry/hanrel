@@ -21,26 +21,33 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
 const usage = `usage:
-  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful]
+  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D]
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
   hanrel project list
-  hanrel project set NAME --private-egress=true|false
+  hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]
   hanrel deploy NAME [--ref R] [--wait]
   hanrel deploys NAME
   hanrel rollback DEPLOY_ID
   hanrel logs DEPLOY_ID [--build] [-f]
-  hanrel env set NAME KEY [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
+  hanrel env set NAME KEY [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
   hanrel token create [--project NAME] --actions a,b [--ttl-days N]
   hanrel token revoke ID
   hanrel audit
+  hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
+  hanrel github link NAME OWNER/REPO
+  hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
+  hanrel previews list NAME
+  hanrel previews approve NAME PR [--sha SHA]  (build exactly that fork PR commit; without --sha, shows the head and asks)
+  hanrel dns set cloudflare                 (box owner: API token read from stdin; restart hanrel serve to apply)
 `
 
 // errUsage makes main exit 2.
@@ -133,6 +140,9 @@ func serveCmd(args []string, out io.Writer) error {
 	useTLS := fs.Bool("tls", false, "obtain certificates on demand with ACME")
 	email := fs.String("email", "", "ACME account email")
 	allowRootful := fs.Bool("allow-rootful", false, "allow a rootful Docker daemon (CI only)")
+	githubPoll := fs.Bool("github-poll", false, "poll GitHub instead of receiving webhooks (no public API needed)")
+	githubPollInterval := fs.Duration("github-poll-interval", 0, "with --github-poll, how often to poll (default 30s, minimum 10s)")
+	previewDomain := fs.String("preview-domain", "", "previews are served at <label>.<preview-domain> (default: the base domain)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
 	} else if len(pos) > 0 {
@@ -143,6 +153,9 @@ func serveCmd(args []string, out io.Writer) error {
 	}
 	if *baseDomain == "" {
 		return fmt.Errorf("%w: --base-domain is required", errUsage)
+	}
+	if _, err := serve.PreviewDomain(*baseDomain, *previewDomain); err != nil {
+		return fmt.Errorf("%w: %v", errUsage, err)
 	}
 	if err := checkAPIAddr(*apiAddr, *useTLS); err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
@@ -155,7 +168,8 @@ func serveCmd(args []string, out io.Writer) error {
 	return serve.Run(ctx, serve.Options{
 		DataDir: *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
-		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful,
+		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
+		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain,
 	}, out)
 }
 
@@ -226,7 +240,14 @@ func (c *client) request(method, path string, in any) (*http.Response, error) {
 	if resp.StatusCode >= 300 {
 		defer func() { _ = resp.Body.Close() }()
 		var e struct{ Error string }
-		if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&e) != nil || e.Error == "" {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		switch {
+		case json.Unmarshal(raw, &e) == nil && e.Error != "":
+		case bytes.Contains(raw, []byte("HTTP request to an HTTPS server")):
+			// Go's answer on a TLS port: serve --tls serves the API over
+			// HTTPS on every address, loopback included.
+			e.Error = "this API serves HTTPS (hanrel serve --tls); set HANREL_URL=https://api.<base-domain>"
+		default:
 			e.Error = "no error message"
 		}
 		return nil, fmt.Errorf("%s: %s", resp.Status, e.Error)
@@ -290,19 +311,33 @@ func (c *client) command(args []string) error {
 		return c.show("GET", "/api/projects", nil)
 	case name == "project set":
 		private := fs.String("private-egress", "", "")
+		forkEnv := fs.String("fork-preview-env", "", "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
 		}
-		on, perr := strconv.ParseBool(*private)
-		if len(pos) != 1 || perr != nil {
-			return fmt.Errorf("%w: hanrel project set NAME --private-egress=true|false", errUsage)
+		in := map[string]bool{}
+		for flag, field := range map[*string]string{private: "privateEgress", forkEnv: "forkPreviewEnv"} {
+			if *flag == "" {
+				continue
+			}
+			on, perr := strconv.ParseBool(*flag)
+			if perr != nil {
+				err = perr
+			}
+			in[field] = on
 		}
-		if err := c.show("PATCH", "/api/projects/"+esc(pos[0]), map[string]bool{"privateEgress": on}); err != nil {
+		if len(pos) != 1 || err != nil || len(in) == 0 {
+			return fmt.Errorf("%w: hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]", errUsage)
+		}
+		if err := c.show("PATCH", "/api/projects/"+esc(pos[0]), in); err != nil {
 			return err
 		}
-		if on {
+		if in["privateEgress"] {
 			_, _ = fmt.Fprintf(c.errOut, "warning: %s's containers can now reach private network ranges (your VPC and other hosts). Cloud metadata and this host stay blocked, and builds stay blocked.\n", pos[0])
+		}
+		if in["forkPreviewEnv"] {
+			_, _ = fmt.Fprintf(c.errOut, "warning: code from fork pull requests to %s (anyone on GitHub, once approved) will now see %s's preview env vars.\n", pos[0], pos[0])
 		}
 		return nil
 	case args[0] == "deploy":
@@ -365,6 +400,7 @@ func (c *client) command(args []string) error {
 		return c.logs("/api/deploys/" + esc(pos[0]) + "/logs?" + q.Encode())
 	case name == "env set":
 		allowEmpty := fs.Bool("allow-empty", false, "")
+		preview := fs.Bool("preview", false, "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
@@ -379,7 +415,11 @@ func (c *client) command(args []string) error {
 		if v == "" && !*allowEmpty {
 			return fmt.Errorf("%w: the value for %s is empty (was stdin closed?); pass --allow-empty to set an empty value", errUsage, k)
 		}
-		return c.call("PUT", "/api/projects/"+esc(pos[0])+"/env/"+esc(k), map[string]string{"value": v}, nil)
+		path := "/api/projects/" + esc(pos[0]) + "/env/" + esc(k)
+		if *preview {
+			path += "?environment=" + store.EnvPreview
+		}
+		return c.call("PUT", path, map[string]string{"value": v}, nil)
 	case name == "token create":
 		project := fs.String("project", "", "")
 		actions := fs.String("actions", "", "")
@@ -403,8 +443,92 @@ func (c *client) command(args []string) error {
 		return c.call("DELETE", "/api/tokens/"+esc(pos[0]), nil, nil)
 	case args[0] == "audit":
 		return c.show("GET", "/api/audit", nil)
+	case args[0] == "github" && len(args) > 1:
+		return c.githubCommand(args[1], args[2:])
+	case name == "dns set":
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "dns set cloudflare (token on stdin)"); err != nil {
+			return err
+		}
+		_, tok, err := c.envValue("token")
+		if err != nil {
+			return err
+		}
+		if tok == "" {
+			return fmt.Errorf("%w: the token is empty (was stdin closed?)", errUsage)
+		}
+		return c.show("PUT", "/api/settings/dns", map[string]string{"provider": pos[0], "token": tok})
+	case name == "previews list":
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "previews list NAME"); err != nil {
+			return err
+		}
+		return c.show("GET", "/api/projects/"+esc(pos[0])+"/previews", nil)
+	case name == "previews approve":
+		sha := fs.String("sha", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(2, pos, "previews approve NAME PR [--sha SHA]"); err != nil {
+			return err
+		}
+		if *sha == "" {
+			if *sha, err = c.confirmHead(pos[0], pos[1]); err != nil {
+				return err
+			}
+		}
+		return c.show("POST", "/api/projects/"+esc(pos[0])+"/previews/"+esc(pos[1])+"/approve", map[string]string{"sha": *sha})
 	}
 	return fmt.Errorf("%w: unknown command %q\n%s", errUsage, name, usage)
+}
+
+// isTerminal reports whether r is an interactive terminal. A var so tests
+// can stand in for a TTY.
+var isTerminal = func(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// printable drops control and format characters (terminal escapes, bidi
+// overrides) from GitHub user text before it reaches the terminal.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// confirmHead shows fork PR pr's current head commit, head repo, branch,
+// author and title, and on a terminal asks to approve that exact commit. It
+// returns the commit, so the approval names what the human saw.
+func (c *client) confirmHead(project, pr string) (string, error) {
+	if !isTerminal(c.in) {
+		return "", fmt.Errorf("%w: previews approve needs --sha SHA when stdin is not a terminal", errUsage)
+	}
+	var head struct{ SHA, HeadRepo, Branch, User, Title, State string }
+	if err := c.call("GET", "/api/projects/"+esc(project)+"/previews/"+esc(pr), nil, &head); err != nil {
+		return "", err
+	}
+	_, _ = fmt.Fprintf(c.errOut, "PR %s: %q by %s, from %s branch %s (%s)\nhead %s\napprove %s? [y/N] ",
+		pr, printable(head.Title), printable(head.User), printable(head.HeadRepo), printable(head.Branch), printable(head.State), printable(head.SHA), printable(head.SHA))
+	line, _ := bufio.NewReader(c.in).ReadString('\n')
+	if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
+		return "", errors.New("not approved")
+	}
+	return head.SHA, nil
 }
 
 // envValue splits KEY, KEY=- or KEY=VALUE. The first two read the value from

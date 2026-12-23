@@ -71,6 +71,10 @@ jobs:
       # nothing else sets it (see docs/privileges.md).
       # internal/build runs about 20 sequential image builds (three cold
       # Railpack builds pull the builder image): past the 10 minute default.
+      # The runner's AppArmor default profile blocks the rootless BuildKit
+      # builder (never run unconfined), so tests that start one (the
+      # builder tests and every serve based e2e test) skip here
+      # (runtimetest.SkipIfBuildersBlocked); the rootless job runs them.
       - run: go test -tags integration -timeout 30m ./...
 
   # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
@@ -80,7 +84,11 @@ jobs:
   # public internet. scripts/rootless-local.sh runs the same locally.
   rootless:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # The job took 8.5 min before the Phase 3 tests; locally the build tests
+    # take 4.6 min and the e2e binary 6 min, so about 15 min is expected.
+    # The two test steps' -test.timeout (18m + 20m) stay inside the job
+    # timeout with room for setup, so a hang ends in a goroutine dump.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,21 +103,31 @@ jobs:
         run: go test -c -tags rootless -o /tmp/build.test ./internal/build/
       # hanrel cannot read the runner's checkout, so the binary runs from a
       # world readable copy of the package's testdata.
-      - name: Railpack gate as hanrel
+      # Every rootless tagged test in internal/build: TestRailpackGate,
+      # TestBuilderGate (the scoped rootless BuildKit containers under Ubuntu's
+      # AppArmor userns restriction; the local box has no AppArmor) and the
+      # builder isolation tests (team, preview and fork caches).
+      # /etc/hanrel-ci.env holds one KEY=VALUE per line; mapfile keeps each
+      # line one argument whatever it contains.
+      - name: Railpack and builder gates as hanrel
         run: |
           mkdir -p /tmp/gate
           cp -R internal/build/testdata /tmp/gate/
           chmod -R a+rX /tmp/gate /tmp/build.test
           cd /tmp/gate
           uid=$(id -u hanrel)
-          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH \
-            /tmp/build.test -test.v -test.timeout 30m -test.run TestRailpackGate
+          mapfile -t ci_env </etc/hanrel-ci.env
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" "${ci_env[@]}" \
+            /tmp/build.test -test.v -test.timeout 18m
       - name: Build the e2e test binary (egress proof and end to end)
         run: go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
       # The setup script started the egress fixtures and wrote their
       # addresses to /etc/hanrel-ci.env. TestEgressHostFloor and
       # TestEgressFailClosed delete the Layer 1 table and restart docker
       # (also on failure), so the tests after them see it loaded again.
+      # The binary also holds the end to end flows: TestEndToEnd,
+      # TestPreviewEndToEnd, TestGitHubPreviewFlow, TestForkPreviewFlow,
+      # TestTeardownFlow and TestPollingFlow (a fake GitHub, real builds).
       - name: Egress proof and end to end as hanrel
         run: |
           mkdir -p /tmp/e2e
@@ -117,12 +135,15 @@ jobs:
           chmod -R a+rX /tmp/e2e /tmp/e2e.test
           cd /tmp/e2e
           uid=$(id -u hanrel)
-          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH $(cat /etc/hanrel-ci.env) \
+          mapfile -t ci_env </etc/hanrel-ci.env
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" "${ci_env[@]}" \
             /tmp/e2e.test -test.v -test.timeout 20m
 
-  # Warm Next.js deploy benchmark (test/e2e/bench_test.go) on the same
+  # Warm Next.js deploy benchmarks (test/e2e/bench_test.go) on the same
   # rootless setup: cold deploy, then a one line change with unchanged
-  # dependencies must be live within HANREL_BENCH_BUDGET. Runners are slower
+  # dependencies must be live within HANREL_BENCH_BUDGET, for production
+  # (TestWarmNextDeploy) and for a branch preview (TestWarmPreviewDeploy);
+  # TestLoadTime pins the parser behind the logged load time. Runners are slower
   # than the reference box (8 vCPU, 32 GB, NVMe); see README "Speed".
   bench:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
@@ -139,12 +160,12 @@ jobs:
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
       - name: Build the bench binary
         run: go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
-      - name: Warm Next.js deploy as hanrel
+      - name: Warm Next.js production and preview deploys as hanrel
         run: |
           mkdir -p /tmp/bench
           cp -R test/e2e/testdata /tmp/bench/
           chmod -R a+rX /tmp/bench /tmp/bench.test
           cd /tmp/bench
           uid=$(id -u hanrel)
-          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR=/run/user/$uid DOCKER_HOST=unix:///run/user/$uid/docker.sock PATH=$PATH HANREL_BENCH_BUDGET=20s \
-            /tmp/bench.test -test.v -test.timeout 30m -test.run TestWarmNextDeploy
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" HANREL_BENCH_BUDGET=20s \
+            /tmp/bench.test -test.v -test.timeout 30m -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestLoadTime'

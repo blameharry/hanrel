@@ -5,14 +5,17 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	goruntime "runtime"
 	"strings"
 	"sync"
@@ -20,11 +23,15 @@ import (
 
 	"github.com/caddyserver/certmagic"
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/libdns/cloudflare"
+	"github.com/libdns/libdns"
 
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/egress"
+	"github.com/blameharry/hanrel/internal/ghsync"
+	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/secrets"
@@ -39,17 +46,47 @@ type Options struct {
 	TLS                          bool
 	Email                        string
 	AllowRootful                 bool
+	// GitHubPoll polls GitHub instead of receiving webhooks, every
+	// GitHubPollInterval (0 means 30 s, under 10 s is refused).
+	GitHubPoll         bool
+	GitHubPollInterval time.Duration
+	// PreviewDomain is where preview hosts live; "" means BaseDomain.
+	PreviewDomain string
+	// CA overrides the ACME directory (Let's Encrypt production): tests,
+	// and a staging run before production.
+	CA string
 
 	// Test only; cmd/hanrel never sets these. AllowLocal lets builds use
 	// absolute local repo paths. A non nil listener replaces its address.
 	AllowLocal                bool
 	HTTPListener, APIListener net.Listener
+	// GitCAFile (with AllowLocal) makes builds trust the fake GitHub's cert.
+	GitCAFile string
+	// GitHubAPI replaces api.github.com (its BaseURL and HTTP client are
+	// used), for tests against githubtest.
+	GitHubAPI *github.Client
+	// Deployer, when set, is called with serve's deployer before Restore,
+	// so a test can drive deploys (previews) no API route starts yet.
+	Deployer func(*deploy.Deployer)
 }
 
 // Run serves until ctx ends or a server fails. The proxy listens before
 // Restore, so restored apps are routed one by one as they come back; the API
 // starts after Restore, so no deploy can race it.
 func Run(ctx context.Context, o Options, out io.Writer) error {
+	poll, err := pollInterval(o.GitHubPoll, o.GitHubPollInterval)
+	if err != nil {
+		return err
+	}
+	previewDomain, err := PreviewDomain(o.BaseDomain, o.PreviewDomain)
+	if err != nil {
+		return err
+	}
+	if previewDomain != o.BaseDomain && (strings.HasSuffix(previewDomain, "."+o.BaseDomain) || strings.HasSuffix(o.BaseDomain, "."+previewDomain)) {
+		// ponytail: catches nesting only, not siblings under one registrable
+		// domain (that needs the public suffix list); the README says so.
+		slog.Warn("the preview domain is inside the base domain or contains it, so preview code can still set cookies production receives; use a separate registrable domain", "preview", previewDomain, "base", o.BaseDomain)
+	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	if err := os.MkdirAll(o.DataDir, 0o700); err != nil {
@@ -66,6 +103,14 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	key, err := loadKey(st, filepath.Join(o.DataDir, "master.key"))
 	if err != nil {
 		return err
+	}
+	dns, dnsToken, err := dnsProvider(st, key)
+	if err != nil {
+		return err
+	}
+	if dnsToken != "" {
+		// slog's default handler writes through the log package.
+		log.SetOutput(secrets.Redactor(log.Writer(), [][]byte{[]byte(dnsToken)}))
 	}
 	rt, err := runtime.New(ctx)
 	if err != nil {
@@ -89,6 +134,28 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	} else {
 		slog.Warn("INSECURE EGRESS: " + warn)
 	}
+	// Names that predate the preview URL reservations keep working, but
+	// another project's preview could land on their production host, so say
+	// so once at startup.
+	if all, err := st.AllProjects(); err != nil {
+		slog.Warn("reserved project name check", "err", err)
+	} else {
+		for _, p := range all {
+			if err := validate.ProjectName(p.Name); err != nil {
+				slog.Warn("project name uses a reserved preview form: another project's preview could be served on this project's production host. There is no rename yet; recreate the project under a new name.", "project", p.Name, "err", err)
+			}
+		}
+	}
+	// Every build runs in a rootless BuildKit container: its team's for
+	// production, its project's for previews, a throwaway one for forks.
+	builders := &build.Builders{Runtime: rt, ConfDir: filepath.Join(o.DataDir, "buildkit"), IdleStop: 15 * time.Minute}
+	if err := builders.WriteConfig(rt.Rootless()); err != nil {
+		return fmt.Errorf("build containers: %w", err)
+	}
+	if err := builders.Cleanup(ctx); err != nil {
+		return fmt.Errorf("remove leftover fork build containers: %w", err)
+	}
+	go builders.Run(ctx)
 	if err := bootstrapToken(st, out); err != nil {
 		return err
 	}
@@ -96,7 +163,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	router := proxy.NewRouter()
 	d := &deploy.Deployer{
 		Store:      st,
-		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: o.AllowLocal, Runtime: rt, WorkDir: filepath.Join(o.DataDir, "builds")},
+		Builder:    &build.Builder{Resolve: validate.SystemResolver, AllowLocal: o.AllowLocal, GitCAFile: o.GitCAFile, Runtime: rt, WorkDir: filepath.Join(o.DataDir, "builds"), Builders: builders},
 		Runner:     rt,
 		Router:     router,
 		Key:        key,
@@ -105,8 +172,31 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		DrainDelay: 2 * time.Second,
 		Egress:     egressCheck,
 	}
+	d.PreviewDomain = previewDomain
+	gh := o.GitHubAPI
+	if gh == nil {
+		gh = &github.Client{BaseURL: "https://api.github.com"}
+	}
+	// Builds of linked repos fetch with a token from the project's stored installation.
+	ctrl := &ghsync.Controller{Store: st, Deployer: d, GitHub: gh, PreviewDomain: d.PreviewDomainName(), MaxBuilds: 2, MaxLive: 10, IdleStop: 7 * 24 * time.Hour}
+	d.Tokens = ctrl.Token
 
-	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, TLS: o.TLS, Email: o.Email, DataDir: o.DataDir}
+	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA, APIHost: "api." + o.BaseDomain}
+	var certs *proxy.Certs
+	if o.TLS {
+		if dns != nil {
+			pc.Wildcards = wildcards(o.BaseDomain, previewDomain)
+		} else {
+			slog.Warn("no DNS provider: preview hosts get no certificate; run hanrel dns set cloudflare and restart hanrel serve")
+		}
+		if certs, err = proxy.NewCerts(router, pc); err != nil {
+			return err
+		}
+		defer certs.Stop() // after every server has stopped
+		if err := certs.Manage(ctx); err != nil {
+			return err
+		}
+	}
 	if pc.HTTPListener == nil {
 		if pc.HTTPListener, err = net.Listen("tcp", o.HTTPAddr); err != nil {
 			return err
@@ -118,14 +208,26 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 			return err
 		}
 	}
+	if o.Deployer != nil {
+		o.Deployer(d)
+	}
 	errc := make(chan error, 2)
-	go func() { errc <- proxy.Serve(ctx, router, pc) }()
+	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	if err := d.Restore(ctx); err != nil {
 		slog.Warn("restore", "err", err)
 	}
 
+	ctrlDone := ctrl.Start(ctx) // before the API serves Approve
+	// Poll mode lists linked repos every poll; webhook mode (poll 0)
+	// reconciles at startup and every 10 minutes. Both feed ctrl's queue.
+	pollDone := make(chan struct{})
+	go func() {
+		ctrl.Poll(ctx, poll)
+		close(pollDone)
+	}()
 	apiSrv := api.New(d, rt)
+	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull
 	apiLn := o.APIListener
 	if apiLn == nil {
 		if apiLn, err = net.Listen("tcp", o.APIAddr); err != nil {
@@ -133,7 +235,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		}
 	}
 	if apiLn != nil {
-		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, o.TLS, o.Email, o.DataDir, o.BaseDomain) }()
+		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, certs) }()
 	}
 	slog.Info("hanrel serving", "api", apiAddrOf(apiLn, o.APIAddr), "http", pc.HTTPListener.Addr().String(), "https", o.HTTPSAddr, "tls", o.TLS)
 	var errs []error
@@ -155,8 +257,106 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	if err := apiSrv.Shutdown(sctx); err != nil {
 		slog.Warn("shutdown", "err", err)
 	}
+	select { // the controller's builds, cancelled with ctx
+	case <-ctrlDone:
+	case <-sctx.Done():
+		slog.Warn("shutdown: GitHub builds still running")
+	}
+	select { // the poll loop, before the store closes
+	case <-pollDone:
+	case <-sctx.Done():
+	}
 	d.WaitDrains() // at most DrainDelay: no deploy can start a new drain now
 	return errors.Join(errs...)
+}
+
+var domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// PreviewDomain checks --preview-domain and returns the domain previews live
+// under: base when preview is empty. It may equal base, never the API host.
+func PreviewDomain(base, preview string) (string, error) {
+	switch {
+	case preview == "":
+		return base, nil
+	case !domainRe.MatchString(preview):
+		return "", errors.New("--preview-domain must be a lowercase domain name")
+	case preview == "api."+base:
+		return "", errors.New("--preview-domain may not be the API host api." + base)
+	}
+	return preview, nil
+}
+
+// wildcards are the certificates DNS-01 obtains: the base domain's and,
+// if different, the preview domain's.
+func wildcards(base, preview string) []string {
+	w := []string{"*." + base}
+	if preview != base {
+		w = append(w, "*."+preview)
+	}
+	return w
+}
+
+// dnsProvider builds the stored DNS provider, or returns nil without one.
+// Its token comes back too, for the log redactor.
+func dnsProvider(st *store.Store, key []byte) (certmagic.DNSProvider, string, error) {
+	b, err := st.Setting(key, store.SettingDNS)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var in struct{ Provider, Token string }
+	if err := json.Unmarshal(b, &in); err != nil {
+		return nil, "", errors.New("dns setting: not valid JSON") // never the value: it holds the token
+	}
+	// ponytail: Cloudflare only; another provider is one libdns/<name> import
+	// and a case here.
+	switch in.Provider {
+	case "cloudflare":
+		return redactDNS{p: &cloudflare.Provider{APIToken: in.Token}, token: in.Token}, in.Token, nil
+	}
+	return nil, "", fmt.Errorf("dns setting: unknown provider %q", in.Provider)
+}
+
+// redactDNS strips the provider token from every error the provider
+// returns, so certmagic's logs and errors never carry it.
+type redactDNS struct {
+	p     certmagic.DNSProvider
+	token string
+}
+
+func (r redactDNS) redact(err error) error {
+	if err == nil || r.token == "" || !strings.Contains(err.Error(), r.token) {
+		return err // keeps the error chain
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), r.token, "[redacted]"))
+}
+
+func (r redactDNS) AppendRecords(ctx context.Context, zone string, recs []libdns.Record) ([]libdns.Record, error) {
+	out, err := r.p.AppendRecords(ctx, zone, recs)
+	return out, r.redact(err)
+}
+
+func (r redactDNS) DeleteRecords(ctx context.Context, zone string, recs []libdns.Record) ([]libdns.Record, error) {
+	out, err := r.p.DeleteRecords(ctx, zone, recs)
+	return out, r.redact(err)
+}
+
+// pollInterval is Poll's interval: 0 (webhook mode) unless poll, then
+// interval, 30 s by default and at least ghsync.MinPollInterval.
+func pollInterval(poll bool, interval time.Duration) (time.Duration, error) {
+	switch {
+	case !poll && interval != 0:
+		return 0, errors.New("--github-poll-interval requires --github-poll")
+	case !poll:
+		return 0, nil
+	case interval == 0:
+		return 30 * time.Second, nil
+	case interval < ghsync.MinPollInterval:
+		return 0, fmt.Errorf("--github-poll-interval %s is under the %s minimum", interval, ghsync.MinPollInterval)
+	}
+	return interval, nil
 }
 
 func apiAddrOf(ln net.Listener, addr string) string {
@@ -308,26 +508,15 @@ func bootstrapToken(st *store.Store, out io.Writer) error {
 }
 
 // serveAPI serves h until ctx ends. With TLS (needed for a non loopback
-// address) it uses an on demand ACME certificate for api.<baseDomain>, sharing
-// the proxy's certificate storage so the proxy's port 80 answers challenges.
-func serveAPI(ctx context.Context, h http.Handler, ln net.Listener, useTLS bool, email, dataDir, baseDomain string) error {
+// address) it shares the proxy's certificates: api.<base> gets the
+// "*.<base>" wildcard when there is one, otherwise its own certificate on
+// demand, whose HTTP-01 challenge the proxy's port 80 answers.
+func serveAPI(ctx context.Context, h http.Handler, ln net.Listener, certs *proxy.Certs) error {
 	// No WriteTimeout: it would cut off log streams.
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	errc := make(chan error, 1)
-	if useTLS {
-		var cfg *certmagic.Config
-		cache := certmagic.NewCache(certmagic.CacheOptions{
-			GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) { return cfg, nil },
-		})
-		defer cache.Stop()
-		cfg = certmagic.New(cache, certmagic.Config{Storage: &certmagic.FileStorage{Path: filepath.Join(dataDir, "certs")}})
-		cfg.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{CA: certmagic.LetsEncryptProductionCA, Email: email, Agreed: true})}
-		if err := cfg.ManageAsync(ctx, []string{"api." + baseDomain}); err != nil {
-			_ = ln.Close()
-			return err
-		}
-		srv.TLSConfig = cfg.TLSConfig()
-		srv.TLSConfig.NextProtos = append([]string{"h2", "http/1.1"}, srv.TLSConfig.NextProtos...)
+	if certs != nil {
+		srv.TLSConfig = certs.TLSConfig()
 		go func() { errc <- srv.ServeTLS(ln, "", "") }()
 	} else {
 		go func() { errc <- srv.Serve(ln) }()

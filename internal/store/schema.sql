@@ -12,9 +12,41 @@ CREATE TABLE IF NOT EXISTS projects (
   branch     TEXT NOT NULL,
   port       INTEGER NOT NULL,
   private_egress INTEGER NOT NULL DEFAULT 0, -- runtime opt-in to private ranges; migrate adds it to older databases
+  github_repo_id INTEGER NOT NULL DEFAULT 0,  -- the linked repo's immutable id; 0 is unlinked
+  github_repo    TEXT NOT NULL DEFAULT '',    -- owner/name, refreshed from events
+  installation_id INTEGER NOT NULL DEFAULT 0,
+  fork_preview_env INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS projects_team ON projects(team_id);
+-- projects_github_repo (one project per repo) is created by migrate, after
+-- the github columns exist on older databases.
+
+-- The box's one GitHub App. pem, webhook_secret and client_secret are sealed.
+CREATE TABLE IF NOT EXISTS github_app (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  app_id         INTEGER NOT NULL,
+  slug           TEXT NOT NULL,
+  client_id      TEXT NOT NULL,
+  pem            BLOB NOT NULL,
+  webhook_secret BLOB NOT NULL,
+  client_secret  BLOB NOT NULL,
+  created_at     INTEGER NOT NULL
+);
+
+-- Box settings, each sealed (the DNS provider token, for one).
+CREATE TABLE IF NOT EXISTS settings (
+  key    TEXT PRIMARY KEY,
+  sealed BLOB NOT NULL
+);
+
+-- An installation belongs to the team that linked a repo from it first.
+CREATE TABLE IF NOT EXISTS github_installations (
+  id        INTEGER PRIMARY KEY,
+  team_id   TEXT NOT NULL REFERENCES teams(id),
+  account   TEXT NOT NULL,
+  suspended INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS deploys (
   id           TEXT PRIMARY KEY,
@@ -27,16 +59,60 @@ CREATE TABLE IF NOT EXISTS deploys (
   status       TEXT NOT NULL CHECK (status IN ('building', 'starting', 'live', 'failed', 'superseded')),
   error        TEXT NOT NULL DEFAULT '',
   env          TEXT NOT NULL DEFAULT '{}', -- JSON of key to sealed value; never plaintext
-  created_at   INTEGER NOT NULL
+  created_at   INTEGER NOT NULL,
+  preview_id   TEXT NOT NULL DEFAULT '' -- '' is production; migrate adds it to older databases
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);
 
+-- Older databases (no environment column) are rebuilt by migrate, their
+-- keys kept in production.
 CREATE TABLE IF NOT EXISTS env (
-  project_id TEXT NOT NULL REFERENCES projects(id),
-  key        TEXT NOT NULL,
-  sealed     BLOB NOT NULL,
-  PRIMARY KEY (project_id, key)
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
+  key         TEXT NOT NULL,
+  sealed      BLOB NOT NULL,
+  PRIMARY KEY (project_id, environment, key)
+);
+
+-- One preview per branch, or per pull request (fork = 1 for fork PRs).
+CREATE TABLE IF NOT EXISTS previews (
+  id           TEXT PRIMARY KEY,
+  project_id   TEXT NOT NULL REFERENCES projects(id),
+  branch       TEXT NOT NULL,
+  pr           INTEGER NOT NULL DEFAULT 0,
+  fork         INTEGER NOT NULL DEFAULT 0,
+  label        TEXT NOT NULL,
+  head_sha     TEXT NOT NULL DEFAULT '',
+  approved_sha TEXT NOT NULL DEFAULT '',
+  approved_by  TEXT NOT NULL DEFAULT '',
+  check_run_id INTEGER NOT NULL DEFAULT 0,
+  comment_id   INTEGER NOT NULL DEFAULT 0,
+  state        TEXT NOT NULL CHECK (state IN ('active', 'stopped', 'closed')),
+  last_push_at INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL,
+  UNIQUE (project_id, branch, pr, fork)
+);
+
+-- The one comment hanrel keeps on each pull request a preview serves (a
+-- branch can head several PRs). open is cleared when the PR closes; a reopen
+-- edits the same comment again.
+CREATE TABLE IF NOT EXISTS preview_prs (
+  preview_id TEXT NOT NULL REFERENCES previews(id),
+  pr         INTEGER NOT NULL,
+  comment_id INTEGER NOT NULL DEFAULT 0,
+  open       INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (preview_id, pr)
+);
+
+-- Every preview host ever handed out, by its first label (all live under the
+-- preview domain). A row is never updated or reassigned: a branch host
+-- belongs to its preview (deploy_id ''), a per-push host to its deploy.
+CREATE TABLE IF NOT EXISTS routes (
+  host       TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  preview_id TEXT NOT NULL DEFAULT '',
+  deploy_id  TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS tokens (
@@ -64,3 +140,20 @@ CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
 BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
 BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+
+-- Webhook delivery ids already accepted (X-GitHub-Delivery), pruned after 30 days.
+CREATE TABLE IF NOT EXISTS github_deliveries (
+  id          TEXT PRIMARY KEY,
+  received_at INTEGER NOT NULL
+);
+
+-- The last GitHub listing of a linked repo, for polling and reconcile:
+-- branches is JSON of name to head SHA, pulls of PR number to head SHA, head
+-- ref and fork flag. The ETags are the space separated per page ETags.
+CREATE TABLE IF NOT EXISTS github_poll (
+  repo_id       INTEGER PRIMARY KEY,
+  branches_etag TEXT NOT NULL DEFAULT '',
+  pulls_etag    TEXT NOT NULL DEFAULT '',
+  branches      TEXT NOT NULL DEFAULT '{}',
+  pulls         TEXT NOT NULL DEFAULT '{}'
+);

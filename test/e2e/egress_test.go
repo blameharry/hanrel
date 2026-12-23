@@ -44,7 +44,9 @@ const probeImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444b
 // probeScript takes targets as arguments (tcp:<host>:<port>,
 // udp:<host>:<port> answered with "pong", dns:<name>, or an https URL) and
 // prints "OPEN <target> <seconds>" or "BLOCKED <target> <seconds>" for
-// each, then DONE. It always exits 0.
+// each, then DONE. It always exits 0. URLs are only ever public controls
+// that must be OPEN, so they get 15 s: the slirp4netns path in a nested box
+// can take over 3 s, and a refusal never waits on this timeout.
 const probeScript = `up() { cut -d' ' -f1 /proc/uptime; }
 for t in "$@"; do
 	s=$(up)
@@ -52,7 +54,7 @@ for t in "$@"; do
 	tcp:*) a=${t#tcp:}; nc -z -w 3 "${a%:*}" "${a##*:}" >/dev/null 2>&1 ;;
 	udp:*) a=${t#udp:}; [ "$(echo ping | nc -u -w 3 "${a%:*}" "${a##*:}" 2>/dev/null)" = pong ] ;;
 	dns:*) nslookup "${t#dns:}" >/dev/null 2>&1 ;;
-	*) wget -q -T 3 -O /dev/null "$t" >/dev/null 2>&1 ;;
+	*) wget -q -T 15 -O /dev/null "$t" >/dev/null 2>&1 ;;
 	esac
 	r=$?
 	e=$(awk -v a="$s" -v b="$(up)" 'BEGIN { printf "%.2f", b - a }')

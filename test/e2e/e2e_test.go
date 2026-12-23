@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/runtime/runtimetest"
 	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -31,6 +33,8 @@ const (
 	project = "app"
 	host    = "app.localtest"
 	secret  = "topsecretvalue"
+	// teamBuilder is the default team's build container.
+	teamBuilder = "hanrel-bk-" + store.DefaultTeam
 )
 
 func git(t *testing.T, dir string, args ...string) {
@@ -173,6 +177,11 @@ func cleanup(t *testing.T, dir, projectID string) {
 		_ = exec.Command("docker", "rmi", "-f", "hanrel/"+project+":"+d.ID).Run()
 	}
 	_ = exec.Command("docker", "network", "rm", "hanrel-"+project).Run()
+	_ = exec.Command("docker", "network", "rm", "hanrel-"+project+"_pv").Run()
+	_ = exec.Command("docker", "rm", "-f", "hanrel-bkp-"+projectID).Run()
+	_ = exec.Command("docker", "volume", "rm", "-f", "hanrel-bkp-"+projectID+"-state").Run()
+	_ = exec.Command("docker", "rm", "-f", teamBuilder).Run()
+	_ = exec.Command("docker", "volume", "rm", "-f", teamBuilder+"-state").Run()
 	if out, _ := exec.Command("docker", "ps", "-aq", "--filter", "label=hanrel=1", "--filter", "network=hanrel-"+project).Output(); len(bytes.TrimSpace(out)) != 0 {
 		t.Errorf("containers left behind: %s", out)
 	}
@@ -199,9 +208,16 @@ func (b *syncBuffer) String() string {
 // startServe runs serve.Run on dir with fresh loopback listeners, with the
 // --allow-rootful semantics (CI and Docker Desktop are rootful) and local
 // repo builds, and waits until the API answers. stop shuts it down and
-// returns Run's error.
-func startServe(t *testing.T, dir string) (h harness, out *syncBuffer, stop func() error) {
+// returns Run's error. onDeployer, if given, receives serve's deployer.
+func startServe(t *testing.T, dir string, onDeployer ...func(*deploy.Deployer)) (h harness, out *syncBuffer, stop func() error) {
 	t.Helper()
+	return startServeOpts(t, dir, nil, onDeployer...)
+}
+
+// startServeOpts is startServe with opts (if not nil) applied to the Options.
+func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeployer ...func(*deploy.Deployer)) (h harness, out *syncBuffer, stop func() error) {
+	t.Helper()
+	runtimetest.SkipIfBuildersBlocked(t) // every serve test builds, in a builder
 	listen := func() net.Listener {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -213,14 +229,21 @@ func startServe(t *testing.T, dir string) (h harness, out *syncBuffer, stop func
 	out = &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() {
-		done <- serve.Run(ctx, serve.Options{
-			DataDir: dir, BaseDomain: "localtest",
-			AllowRootful: true, // what `hanrel serve --allow-rootful` sets
-			AllowLocal:   true, // test only: build from a local repo path
-			HTTPListener: httpLn, APIListener: apiLn,
-		}, out)
-	}()
+	o := serve.Options{
+		DataDir: dir, BaseDomain: "localtest",
+		AllowRootful: true, // what `hanrel serve --allow-rootful` sets
+		AllowLocal:   true, // test only: build from a local repo path
+		HTTPListener: httpLn, APIListener: apiLn,
+		Deployer: func(d *deploy.Deployer) {
+			for _, f := range onDeployer {
+				f(d)
+			}
+		},
+	}
+	if opts != nil {
+		opts(&o)
+	}
+	go func() { done <- serve.Run(ctx, o, out) }()
 	stopped := false
 	stop = func() error {
 		if stopped {
@@ -279,6 +302,9 @@ func TestEndToEnd(t *testing.T) {
 
 	d1 := h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
 	expectVersion(t, h, "version=1")
+	if bl := h.text(t, "/api/deploys/"+d1.ID+"/logs?type=build"); !strings.Contains(bl, "hanrel: build container "+teamBuilder+"\n") {
+		t.Fatalf("build did not run in the team builder %s:\n%s", teamBuilder, bl)
+	}
 
 	var logs string
 	for range 20 { // the log line may lag the health check slightly

@@ -1,0 +1,256 @@
+package ghsync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/github"
+	"github.com/blameharry/hanrel/internal/store"
+)
+
+const (
+	defaultMaxLive  = 10
+	defaultIdleStop = 7 * 24 * time.Hour
+	idleEvery       = time.Hour
+	removedComment  = "Preview removed (PR closed)."
+)
+
+// branchDeleted tears down the branch's preview once GitHub confirms the
+// branch is gone (a shifted listing page, or a branch deleted and pushed
+// again, must not tear down a live preview; a failed check tears nothing
+// down). Its head is forgotten, so the branch pushed again (even at the
+// same commit) builds again.
+func (c *Controller) branchDeleted(ctx context.Context, p store.Project, ev github.Event) error {
+	pv, err := c.Store.PreviewByBranch(p.ID, ev.Branch)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	if head, err := gh.BranchHead(ctx, repoOf(p), ev.Branch); err != nil || head != "" {
+		if err == nil {
+			slog.Info("github branch delete skipped: the branch exists", "project", p.Name, "branch", ev.Branch)
+		}
+		return err
+	}
+	if err := c.teardown(ctx, p, pv, "branch deleted"); err != nil {
+		return err
+	}
+	if pv, err = c.Store.PreviewByID(pv.ID); err != nil {
+		return err
+	}
+	pv.HeadSHA = ""
+	return c.Store.UpdatePreview(pv)
+}
+
+// prClosed, once GitHub confirms the PR is closed, marks it closed on its preview, so builds stop editing its
+// comment, and tears the preview down: a fork PR's always, a branch
+// preview only once no other PR from the branch is open. The next push to
+// the branch rebuilds it.
+func (c *Controller) prClosed(ctx context.Context, p store.Project, ev github.Event) error {
+	if ev.PR <= 0 {
+		return nil
+	}
+	if ev.Fork {
+		// Serialized with Approve, so a closed fork PR is never rebuilt by
+		// an approval that read it open.
+		c.forkMu.Lock()
+		defer c.forkMu.Unlock()
+	}
+	// A stale close (a replayed delivery, or a listing taken before the PR
+	// was reopened) must not tear down an open PR's preview. A fork PR whose
+	// head repo is gone counts as closed, as in ParseEvent.
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	pull, err := gh.Pull(ctx, repoOf(p), ev.PR)
+	switch {
+	case errors.Is(err, github.ErrNotFound):
+	case err != nil:
+		return err
+	case pull.State == "open" && pull.HeadRepoID != 0:
+		slog.Info("github PR close skipped: the pull request is open", "project", p.Name, "pr", ev.PR)
+		return nil
+	}
+	pv, err := c.Store.PreviewByBranch(p.ID, ev.HeadRef)
+	if ev.Fork {
+		pv, err = c.Store.PreviewByPR(p.ID, ev.PR, true)
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := c.Store.ClosePreviewPR(pv.ID, ev.PR); err != nil {
+		return err
+	}
+	prs, err := c.Store.PreviewPRs(pv.ID)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(prs, func(x store.PreviewPR) bool { return x.Open }) {
+		return nil
+	}
+	if err := c.teardown(ctx, p, pv, fmt.Sprintf("pr %d closed", ev.PR)); err != nil {
+		return err
+	}
+	return c.markRemoved(ctx, p, pv.ID, ev.PR)
+}
+
+// markRemoved edits hanrel's comment on PR pr, if it has one, to say the
+// preview is gone.
+func (c *Controller) markRemoved(ctx context.Context, p store.Project, previewID string, pr int) error {
+	gh, err := c.client()
+	if err != nil {
+		return err
+	}
+	c.commentMu.Lock()
+	defer c.commentMu.Unlock()
+	prs, err := c.Store.PreviewPRs(previewID)
+	if err != nil {
+		return err
+	}
+	for _, x := range prs {
+		if x.PR == pr && x.CommentID != 0 {
+			return gh.UpdateComment(ctx, repoOf(p), x.CommentID, removedComment)
+		}
+	}
+	return nil
+}
+
+// installation handles installation events of an installation bound to a
+// team: install_gone and repos_removed tear down every preview of the
+// affected projects and unlink them; suspension blocks their events (see
+// RefreshRepoInstallation) and token minting until unsuspended.
+func (c *Controller) installation(ctx context.Context, team string, ev github.Event) error {
+	switch ev.Kind {
+	case github.EventInstallSuspended, github.EventInstallUnsuspended:
+		on := ev.Kind == github.EventInstallSuspended
+		action := map[bool]string{true: "github:suspend", false: "github:unsuspend"}[on]
+		return errors.Join(c.Store.SetInstallationSuspended(ev.InstallationID, on),
+			c.record(team, "github", action, fmt.Sprintf("installation=%d", ev.InstallationID)))
+	case github.EventInstallGone, github.EventReposRemoved:
+	default:
+		return nil
+	}
+	ps, err := c.Store.InstallationProjects(ev.InstallationID)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, p := range ps {
+		if ev.Kind == github.EventReposRemoved && !slices.Contains(ev.RepoIDs, p.GitHubRepoID) {
+			continue
+		}
+		pvs, err := c.Store.ListPreviews(p.ID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, pv := range pvs {
+			if pv.State != "closed" {
+				errs = append(errs, c.teardown(ctx, p, pv, string(ev.Kind)))
+			}
+		}
+		// Unlinked even if a teardown failed: the state is closed already,
+		// so nothing routes it again, and Restore stops what is left.
+		errs = append(errs, c.Store.UnlinkProject(p.ID),
+			c.record(p.TeamID, "github", "github:unlink", fmt.Sprintf("%s repo=%s reason=%s", p.Name, p.GitHubRepo, ev.Kind)))
+	}
+	return errors.Join(errs...)
+}
+
+// limit stops p's live previews beyond MaxLive, the oldest push first. It
+// runs after a preview goes live, in that build's goroutine.
+// ponytail: one live deploy lookup per preview of the project; a joined
+// query if projects ever hold thousands of previews.
+// ponytail: a push landing between the scan and the stop has its build fail
+// with "preview stopped" (the push reactivated the preview, the stop then
+// stopped it again); the next push rebuilds. Only the oldest live preview
+// is ever picked, so this needs a push to it at that very moment.
+func (c *Controller) limit(ctx context.Context, p store.Project) error {
+	n := c.MaxLive
+	if n <= 0 {
+		n = defaultMaxLive
+	}
+	c.limitMu.Lock()
+	defer c.limitMu.Unlock()
+	pvs, err := c.Store.ListPreviews(p.ID) // newest push first
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, pv := range pvs {
+		if pv.State != "active" {
+			continue
+		}
+		if _, err := c.Store.LivePreviewDeploy(pv.ID); errors.Is(err, store.ErrNotFound) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if n > 0 {
+			n--
+			continue
+		}
+		errs = append(errs, c.stop(ctx, p, pv, "live preview limit"))
+	}
+	return errors.Join(errs...)
+}
+
+// stopIdle stops every active preview with no push for IdleStop.
+// ponytail: a push landing between the scan and the stop has its build fail
+// with "preview stopped"; the next push rebuilds. Hourly scans make it rare.
+func (c *Controller) stopIdle(ctx context.Context) {
+	idle := c.IdleStop
+	if idle <= 0 {
+		idle = defaultIdleStop
+	}
+	ps, err := c.Store.AllProjects()
+	if err != nil {
+		slog.Warn("idle previews", "err", err)
+		return
+	}
+	for _, p := range ps {
+		pvs, err := c.Store.ListPreviews(p.ID)
+		if err != nil {
+			slog.Warn("idle previews", "project", p.Name, "err", err)
+			continue
+		}
+		for _, pv := range pvs {
+			if pv.State == "active" && time.Since(pv.LastPushAt) > idle {
+				if err := c.stop(ctx, p, pv, "idle"); err != nil {
+					slog.Warn("stop idle preview", "preview", pv.ID, "err", err)
+				}
+			}
+		}
+	}
+}
+
+// teardown tears pv down for a GitHub event and audits it (actor github).
+func (c *Controller) teardown(ctx context.Context, p store.Project, pv store.Preview, reason string) error {
+	return errors.Join(c.record(p.TeamID, "github", "previews:teardown", fmt.Sprintf("%s preview=%s reason=%s", p.Name, pv.Label, reason)),
+		c.Deployer.TeardownPreview(ctx, pv.ID))
+}
+
+// stop stops pv for a preview limit and audits it (actor hanrel).
+func (c *Controller) stop(ctx context.Context, p store.Project, pv store.Preview, reason string) error {
+	return errors.Join(c.record(p.TeamID, "hanrel", "previews:stop", fmt.Sprintf("%s preview=%s reason=%s", p.Name, pv.Label, reason)),
+		c.Deployer.StopPreview(ctx, pv.ID))
+}
+
+// record appends one audit entry for a change hanrel made on its own.
+func (c *Controller) record(team, actor, action, target string) error {
+	return c.Store.Audit(store.AuditEntry{TeamID: team, Actor: actor, Action: action, Target: target})
+}

@@ -38,12 +38,25 @@ func invalid(field, why string) error { return fmt.Errorf("%w: %s: %s", ErrInval
 
 // ProjectName allows a DNS label, ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$, since
 // it becomes <name>.<base domain>. "api" is reserved for the API host.
+// Preview hosts are <name>-git-<branch> and <name>-dpl-<id>, so a name must
+// not contain "-git-" or "-dpl-", nor end in "-git" or "-dpl" (else "web-git"
+// plus branch "x" and "web" plus branch "git-x" share a host). Characters 3
+// and 4 must not be "--": that covers "xn--" punycode, and Let's Encrypt
+// refuses the other reserved LDH labels too.
 func ProjectName(s string) error {
 	if !projectNameRe.MatchString(s) {
 		return invalid("project name", "must be a DNS label: 1 to 63 of [a-z0-9-], not starting or ending with '-'")
 	}
 	if s == "api" {
 		return invalid("project name", "\"api\" is reserved")
+	}
+	if len(s) >= 4 && s[2:4] == "--" {
+		return invalid("project name", "characters 3 and 4 must not be \"--\" (reserved for IDN labels like xn--)")
+	}
+	for _, infix := range []string{"-git-", "-dpl-"} {
+		if strings.Contains(s+"-", infix) {
+			return invalid("project name", "must not contain \""+infix+"\" or end in \""+infix[:4]+"\" (reserved for preview URLs)")
+		}
 	}
 	return nil
 }

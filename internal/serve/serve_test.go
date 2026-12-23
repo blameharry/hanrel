@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/libdns/cloudflare"
+	"github.com/libdns/libdns"
 
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/store"
@@ -99,7 +102,7 @@ func TestMissingKeyWithSealedData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetEnv(p.ID, "K", []byte("sealed under the lost key")); err != nil {
+	if err := st.SetEnv(p.ID, store.EnvProduction, "K", []byte("sealed under the lost key")); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -184,4 +187,132 @@ func TestEgressResync(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestPollFlagMinimum(t *testing.T) {
+	for _, c := range []struct {
+		poll     bool
+		interval time.Duration
+		want     time.Duration
+		wantErr  bool
+	}{
+		{false, 0, 0, false},
+		{false, 30 * time.Second, 0, true},
+		{true, 0, 30 * time.Second, false},
+		{true, 10 * time.Second, 10 * time.Second, false},
+		{true, 90 * time.Second, 90 * time.Second, false},
+		{true, time.Second, 0, true},
+		{true, 9 * time.Second, 0, true},
+	} {
+		got, err := pollInterval(c.poll, c.interval)
+		if got != c.want || (err != nil) != c.wantErr {
+			t.Errorf("pollInterval(%v, %s) = %s %v", c.poll, c.interval, got, err)
+		}
+	}
+	// serve refuses --github-poll-interval 1s before touching the data dir.
+	dir := filepath.Join(t.TempDir(), "data")
+	err := Run(context.Background(), Options{DataDir: dir, GitHubPoll: true, GitHubPollInterval: time.Second}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "minimum") {
+		t.Fatalf("Run with a 1s poll interval = %v", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("data dir created: %v", err)
+	}
+}
+
+// The preview domain defaults to the base domain, must be a domain name and
+// may not take the API's host.
+func TestPreviewDomainFlag(t *testing.T) {
+	for _, c := range []struct{ base, preview, want string }{
+		{"ex.com", "", "ex.com"},
+		{"ex.com", "ex.com", "ex.com"},
+		{"ex.com", "ex-preview.net", "ex-preview.net"},
+	} {
+		if got, err := PreviewDomain(c.base, c.preview); err != nil || got != c.want {
+			t.Errorf("%q, %q: %q, %v", c.base, c.preview, got, err)
+		}
+	}
+	for _, bad := range []string{"api.ex.com", "API.ex.com", "Ex-Preview.net", "-x.net", "a..b", "a b.net", "a.net."} {
+		if _, err := PreviewDomain("ex.com", bad); err == nil {
+			t.Errorf("--preview-domain %q accepted", bad)
+		}
+	}
+}
+
+func TestWildcards(t *testing.T) {
+	if w := wildcards("ex.com", "ex.com"); !slices.Equal(w, []string{"*.ex.com"}) {
+		t.Fatalf("same domain: %v", w)
+	}
+	if w := wildcards("ex.com", "prev.net"); !slices.Equal(w, []string{"*.ex.com", "*.prev.net"}) {
+		t.Fatalf("preview domain: %v", w)
+	}
+}
+
+// The stored Cloudflare token reaches the provider and never an error.
+func TestDNSProviderFromStore(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "hanrel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	key := make([]byte, 32)
+	if p, tok, err := dnsProvider(st, key); p != nil || tok != "" || err != nil {
+		t.Fatalf("no setting: %v %q %v", p, tok, err)
+	}
+	if err := st.SetSetting(key, store.SettingDNS, []byte(`{"provider":"cloudflare","token":"cf-secret-token"}`)); err != nil {
+		t.Fatal(err)
+	}
+	p, tok, err := dnsProvider(st, key)
+	if err != nil || tok != "cf-secret-token" {
+		t.Fatalf("provider: %q %v", tok, err)
+	}
+	rd, ok := p.(redactDNS)
+	if !ok {
+		t.Fatalf("provider %T is not redacting", p)
+	}
+	if cf, ok := rd.p.(*cloudflare.Provider); !ok || cf.APIToken != "cf-secret-token" {
+		t.Fatalf("inner provider %T", rd.p)
+	}
+	if err := st.SetSetting(key, store.SettingDNS, []byte(`{"provider":"route53","token":"x"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dnsProvider(st, key); err == nil {
+		t.Fatal("unknown provider accepted")
+	}
+}
+
+type leakyDNS struct{}
+
+func (leakyDNS) AppendRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	return nil, errors.New("401: bad token cf-secret-token")
+}
+
+func (leakyDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	return nil, errors.New("cf-secret-token rejected")
+}
+
+func TestRedactDNSErrors(t *testing.T) {
+	p := redactDNS{p: leakyDNS{}, token: "cf-secret-token"}
+	_, err1 := p.AppendRecords(context.Background(), "ex.com.", nil)
+	_, err2 := p.DeleteRecords(context.Background(), "ex.com.", nil)
+	for _, err := range []error{err1, err2} {
+		if err == nil || strings.Contains(err.Error(), "cf-secret-token") || !strings.Contains(err.Error(), "[redacted]") {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	// An error without the token keeps its chain.
+	_, err := redactDNS{p: canceledDNS{}, token: "cf-secret-token"}.AppendRecords(context.Background(), "ex.com.", nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("chain lost: %v", err)
+	}
+}
+
+type canceledDNS struct{}
+
+func (canceledDNS) AppendRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	return nil, fmt.Errorf("append: %w", context.Canceled)
+}
+
+func (canceledDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
+	return nil, context.Canceled
 }

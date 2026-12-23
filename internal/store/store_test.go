@@ -111,9 +111,9 @@ func TestPromoteDeployAtomic(t *testing.T) {
 func TestEnv(t *testing.T) {
 	s, _ := open(t)
 	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "web", RepoURL: "https://github.com/a/b"})
-	require(t, s.SetEnv(p.ID, "A", []byte{1}) == nil && s.SetEnv(p.ID, "A", []byte{2}) == nil, "set")
-	require(t, s.SetEnv(p.ID, "1X", []byte{3}) != nil, "invalid key must fail")
-	env, err := s.Env(p.ID)
+	require(t, s.SetEnv(p.ID, EnvProduction, "A", []byte{1}) == nil && s.SetEnv(p.ID, EnvProduction, "A", []byte{2}) == nil, "set")
+	require(t, s.SetEnv(p.ID, EnvProduction, "1X", []byte{3}) != nil, "invalid key must fail")
+	env, err := s.Env(p.ID, EnvProduction)
 	require(t, err == nil && len(env) == 1 && bytes.Equal(env["A"], []byte{2}), "env: %v %v", env, err)
 }
 
@@ -213,7 +213,7 @@ func TestHasSealedData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s2.SetEnv(p2.ID, "K", []byte("sealed")); err != nil {
+	if err := s2.SetEnv(p2.ID, EnvProduction, "K", []byte("sealed")); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := s2.HasSealedData(); err != nil || !got {
@@ -239,7 +239,7 @@ INSERT INTO projects VALUES ('p_old', 'default', 'old', 'https://github.com/a/b'
 	require(t, err == nil, "open: %v", err)
 	t.Cleanup(func() { _ = s.Close() })
 	p, err := s.GetProject(DefaultTeam, "old")
-	require(t, err == nil && !p.PrivateEgress, "migrated project: %+v %v", p, err)
+	require(t, err == nil && !p.PrivateEgress && p.GitHubRepoID == 0 && p.GitHubRepo == "" && !p.ForkPreviewEnv, "migrated project: %+v %v", p, err)
 	ps, err := s.PrivateEgressProjects()
 	require(t, err == nil && len(ps) == 0, "none opted in: %v %v", ps, err)
 
@@ -262,4 +262,24 @@ INSERT INTO projects VALUES ('p_old', 'default', 'old', 'https://github.com/a/b'
 	require(t, err == nil && p.PrivateEgress, "after reopen: %+v %v", p, err)
 	p, err = s.SetPrivateEgress(DefaultTeam, "p_old", false)
 	require(t, err == nil && !p.PrivateEgress, "unset: %+v %v", p, err)
+}
+
+// Settings are sealed at rest, replaced on set, and count as sealed data.
+func TestSettingSealed(t *testing.T) {
+	s, path := open(t)
+	key := bytes.Repeat([]byte{7}, 32)
+	_, err := s.Setting(key, "dns")
+	require(t, errors.Is(err, ErrNotFound), "missing setting: %v", err)
+	require(t, s.SetSetting(key, "dns", []byte("tok-one-Zq9xK")) == nil, "set")
+	require(t, s.SetSetting(key, "dns", []byte("tok-two-Zq9xK")) == nil, "replace")
+	got, err := s.Setting(key, "dns")
+	require(t, err == nil && string(got) == "tok-two-Zq9xK", "setting = %q, %v", got, err)
+	_, err = s.Setting(bytes.Repeat([]byte{8}, 32), "dns")
+	require(t, err != nil, "a wrong key opened the setting")
+	has, err := s.HasSealedData()
+	require(t, err == nil && has, "HasSealedData = %v, %v", has, err)
+	raw, err := os.ReadFile(path) //nolint:gosec // the test TempDir database
+	require(t, err == nil, "read db: %v", err)
+	wal, _ := os.ReadFile(path + "-wal") //nolint:gosec // the test TempDir database; no WAL is fine
+	require(t, !bytes.Contains(append(raw, wal...), []byte("Zq9xK")), "plaintext setting on disk")
 }

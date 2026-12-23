@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
+	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/secrets"
@@ -60,7 +62,7 @@ func (e env) setEnv(t *testing.T, k, v string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.d.Store.SetEnv(e.p.ID, k, sealed); err != nil {
+	if err := e.d.Store.SetEnv(e.p.ID, store.EnvProduction, k, sealed); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -350,7 +352,7 @@ func TestEnvInjectedNotLeaked(t *testing.T) {
 		t.Fatalf("stored error leaks: %+v", got)
 	}
 
-	vals, err := e.d.SecretValues(e.p.ID, nil)
+	vals, err := e.d.SecretValues(store.Deploy{ProjectID: e.p.ID})
 	if err != nil || len(vals) != 2 {
 		t.Fatalf("secret values: %d %v", len(vals), err)
 	}
@@ -437,7 +439,7 @@ func TestEnvSnapshotPerDeploy(t *testing.T) {
 		t.Fatal("rollback did not copy the target's sealed snapshot")
 	}
 
-	vals, err := e.d.SecretValues(e.p.ID, status(t, e, d1.ID).Env)
+	vals, err := e.d.SecretValues(status(t, e, d1.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -820,5 +822,86 @@ func TestDrainAfterWaitDrains(t *testing.T) {
 	d2 := deployOK(t, e)
 	if run := e.r.Running(); len(run) != 1 || run[0] != d2.ContainerID {
 		t.Fatalf("running = %v, want only %s", run, d2.ContainerID)
+	}
+}
+
+func TestDeployUsesTeamScope(t *testing.T) {
+	e := setup(t)
+	team, err := e.d.Store.CreateTeam("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.d.Store.CreateProject(store.Project{TeamID: team, Name: "other", RepoURL: "https://example.com/other.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.p = p
+	deployOK(t, e)
+	want := build.Scope{Kind: build.ScopeTeam, ID: team}
+	if got := e.b.Requests()[0].Scope; got != want {
+		t.Fatalf("Scope = %+v, want %+v", got, want)
+	}
+}
+
+func TestDeployRedactsToken(t *testing.T) {
+	e := setup(t)
+	const tok = "ghs_deploytesttoken0123456789"
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
+	p, err := e.d.Store.LinkRepo(store.DefaultTeam, e.p.ID, github.Repo{ID: 42, Owner: "acme", Name: "web", Installation: 7}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked []int64
+	e.d.Tokens = func(_ context.Context, p store.Project) (string, error) {
+		asked = append(asked, p.GitHubRepoID)
+		return tok, nil
+	}
+	e.b.Output = "fetch with " + tok + " and Authorization: Basic " + basic + "\n"
+	e.b.SetErr(errors.New("git said " + tok + " / " + basic))
+	sha := strings.Repeat("ab", 20)
+	dep, err := e.d.Deploy(context.Background(), p.ID, sha)
+	if err == nil {
+		t.Fatal("deploy succeeded")
+	}
+	req := e.b.Requests()[0]
+	if req.GitToken != tok || req.Ref != sha || req.WantCommit != sha || !slices.Equal(asked, []int64{42}) {
+		t.Fatalf("request token %t ref %q want %q asked %v", req.GitToken == tok, req.Ref, req.WantCommit, asked)
+	}
+	got := status(t, e, dep.ID)
+	log, rerr := os.ReadFile(BuildLogPath(e.dataDir, dep.ID))
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	for name, s := range map[string]string{"returned error": err.Error(), "stored error": got.Error, "build log": string(log)} {
+		if strings.Contains(s, tok) || strings.Contains(s, basic) || !strings.Contains(s, "[redacted]") {
+			t.Errorf("%s not redacted: %q", name, s)
+		}
+	}
+
+	// A branch deploy of a linked project gets the token but no WantCommit;
+	// an unlinked project never asks for a token.
+	e.b.SetErr(nil)
+	if _, err := e.d.Deploy(context.Background(), p.ID, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if req := e.b.Requests()[1]; req.GitToken != tok || req.WantCommit != "" {
+		t.Fatalf("branch deploy: token %t want %q", req.GitToken == tok, req.WantCommit)
+	}
+	other, err := e.d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "plain", RepoURL: "https://example.com/plain.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Deploy(context.Background(), other.ID, sha); err != nil {
+		t.Fatal(err)
+	}
+	if req := e.b.Requests()[2]; req.GitToken != "" || req.WantCommit != "" || len(asked) != 2 {
+		t.Fatalf("unlinked project: token %t want %q asked %v", req.GitToken != "", req.WantCommit, asked)
+	}
+
+	// A token failure fails the deploy before any build.
+	e.d.Tokens = func(context.Context, store.Project) (string, error) { return "", errors.New("installation suspended") }
+	dep, err = e.d.Deploy(context.Background(), p.ID, sha)
+	if err == nil || !strings.Contains(dep.Error, "installation suspended") || len(e.b.Requests()) != 3 {
+		t.Fatalf("token failure: %v %+v builds %d", err, dep, len(e.b.Requests()))
 	}
 }

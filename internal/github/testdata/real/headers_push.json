@@ -1,0 +1,12 @@
+{
+ "Accept": "*/*",
+ "Content-Type": "application/json",
+ "User-Agent": "GitHub-Hookshot/61a610f",
+ "X-Github-Delivery": "b60abe92-fea6-11f1-9963-0a2a42b1949b",
+ "X-Github-Event": "push",
+ "X-Github-Hook-Id": "728782396",
+ "X-Github-Hook-Installation-Target-Id": "6358266",
+ "X-Github-Hook-Installation-Target-Type": "integration",
+ "X-Hub-Signature": "sha1=<scrubbed>",
+ "X-Hub-Signature-256": "sha256=<scrubbed>"
+}

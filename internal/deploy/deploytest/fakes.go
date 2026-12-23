@@ -19,25 +19,31 @@ import (
 	"github.com/blameharry/hanrel/internal/runtime"
 )
 
-// Commit is the commit every fake build reports.
+// Commit is the commit a fake build reports when the request names none
+// (WantCommit ""); otherwise it reports WantCommit, like a real fetch.
 const Commit = "0123456789abcdef0123456789abcdef01234567"
 
 // Builder records build requests. Output is written to the request's Log;
 // a non nil Err fails the build after that. A non nil Block makes Build wait,
 // after writing Output, until Block is closed or ctx ends (then it returns
-// ctx.Err(), like a killed build).
+// ctx.Err(), like a killed build). With Uncancellable it waits for Block
+// alone and then succeeds, like a build that finishes as it is cancelled.
 type Builder struct {
-	mu       sync.Mutex
-	requests []build.Request
-	Output   string
-	Err      error
-	Block    chan struct{}
+	mu            sync.Mutex
+	requests      []build.Request
+	Output        string
+	Err           error
+	Block         chan struct{}
+	Uncancellable bool
 }
 
 func (b *Builder) Build(ctx context.Context, r build.Request) (build.Result, error) {
 	b.mu.Lock()
 	b.requests = append(b.requests, r)
-	out, err, block := b.Output, b.Err, b.Block
+	out, err, block, done := b.Output, b.Err, b.Block, ctx.Done()
+	if b.Uncancellable {
+		done = nil
+	}
 	b.mu.Unlock()
 	if out == "" {
 		out = "building " + r.ImageTag + "\n"
@@ -48,12 +54,15 @@ func (b *Builder) Build(ctx context.Context, r build.Request) (build.Result, err
 	if block != nil {
 		select {
 		case <-block:
-		case <-ctx.Done():
+		case <-done:
 			return build.Result{}, ctx.Err()
 		}
 	}
 	if err != nil {
 		return build.Result{}, err
+	}
+	if r.WantCommit != "" {
+		return build.Result{Image: r.ImageTag, Commit: r.WantCommit}, nil
 	}
 	return build.Result{Image: r.ImageTag, Commit: Commit}, nil
 }

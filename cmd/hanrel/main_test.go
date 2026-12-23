@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -161,8 +162,144 @@ func TestProjectSetPrivateEgressWarns(t *testing.T) {
 			t.Errorf("%s: stderr %q", c.flag, errOut.String())
 		}
 	}
-	// The flag is required.
-	if err := run([]string{"project", "set", "app"}, strings.NewReader(""), io.Discard, io.Discard); err == nil {
-		t.Fatal("project set without --private-egress accepted")
+	// A flag is required, and must be a bool.
+	for _, args := range [][]string{{"project", "set", "app"}, {"project", "set", "app", "--fork-preview-env=maybe"}} {
+		if err := run(args, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+			t.Fatalf("%v accepted", args)
+		}
+	}
+
+	// Fork preview env warns that fork code sees preview env vars.
+	for _, c := range []struct {
+		flag, body string
+		warn       bool
+	}{
+		{"--fork-preview-env=true", `{"forkPreviewEnv":true}`, true},
+		{"--fork-preview-env=false", `{"forkPreviewEnv":false}`, false},
+	} {
+		got = nil
+		var errOut bytes.Buffer
+		if err := run([]string{"project", "set", "app", c.flag}, strings.NewReader(""), io.Discard, &errOut); err != nil {
+			t.Fatalf("%s: %v", c.flag, err)
+		}
+		if len(got) != 1 || strings.TrimSpace(got[0]) != "PATCH /api/projects/app "+c.body {
+			t.Errorf("%s: sent %q", c.flag, got)
+		}
+		if strings.Contains(errOut.String(), "fork pull requests to app") != c.warn || strings.Contains(errOut.String(), "private network") {
+			t.Errorf("%s: stderr %q", c.flag, errOut.String())
+		}
+	}
+}
+
+func TestEnvSetPreview(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.URL.RequestURI()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	if err := run([]string{"env", "set", "app", "K", "--preview"}, strings.NewReader("v\n"), io.Discard, io.Discard); err != nil || got != "/api/projects/app/env/K?environment=preview" {
+		t.Fatalf("--preview: %v, sent %q", err, got)
+	}
+	if err := run([]string{"env", "set", "app", "K"}, strings.NewReader("v\n"), io.Discard, io.Discard); err != nil || got != "/api/projects/app/env/K" {
+		t.Fatalf("default: %v, sent %q", err, got)
+	}
+}
+
+func TestPreviewsApprove(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		calls = append(calls, r.Method+" "+r.URL.RequestURI()+" "+string(b))
+		if r.Method == "GET" {
+			_, _ = io.WriteString(w, `{"pr":6,"sha":"`+sha+`","headRepo":"eve/web","branch":"feat","user":"eve","title":"Fix\u001b[2J it","state":"open"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"pr":6,"sha":"`+sha+`"}`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	approve := "POST /api/projects/web/previews/6/approve {\"sha\":\"" + sha + "\"}"
+
+	// --sha sends exactly that commit, without asking.
+	if err := run([]string{"previews", "approve", "web", "6", "--sha", sha}, strings.NewReader(""), io.Discard, io.Discard); err != nil || len(calls) != 1 || calls[0] != approve {
+		t.Fatalf("%v: sent %q", err, calls)
+	}
+	// Without --sha and without a terminal it refuses and sends nothing.
+	calls = nil
+	if err := run([]string{"previews", "approve", "web", "6"}, strings.NewReader("y\n"), io.Discard, io.Discard); !errors.Is(err, errUsage) || len(calls) != 0 {
+		t.Fatalf("no tty: %v, sent %q", err, calls)
+	}
+
+	defer func(f func(io.Reader) bool) { isTerminal = f }(isTerminal)
+	isTerminal = func(io.Reader) bool { return true }
+	// On a terminal it shows the head and approves only on yes.
+	var shown bytes.Buffer
+	if err := run([]string{"previews", "approve", "web", "6"}, strings.NewReader("n\n"), io.Discard, &shown); err == nil || len(calls) != 1 || !strings.HasPrefix(calls[0], "GET /api/projects/web/previews/6") {
+		t.Fatalf("declined: %v, sent %q", err, calls)
+	}
+	for _, want := range []string{"eve/web", "feat", "approve " + sha + "? [y/N]", `"Fix[2J it"`} {
+		if !strings.Contains(shown.String(), want) {
+			t.Fatalf("prompt lacks %q:\n%s", want, shown.String())
+		}
+	}
+	if strings.Contains(shown.String(), "\x1b") {
+		t.Fatal("terminal escape from the PR title reached the terminal")
+	}
+	calls = nil
+	if err := run([]string{"previews", "approve", "web", "6"}, strings.NewReader("y\n"), io.Discard, io.Discard); err != nil || len(calls) != 2 || calls[1] != approve {
+		t.Fatalf("confirmed: %v, sent %q", err, calls)
+	}
+}
+
+// dns set reads the token from stdin and never prints it.
+func TestDNSSetFromStdin(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Provider, Token string }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		got = append(got, r.Method+" "+r.URL.Path+" "+in.Provider+" "+in.Token)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"message":"restart hanrel serve to apply"}`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "tok")
+	var out, errOut bytes.Buffer
+	if err := run([]string{"dns", "set", "cloudflare"}, strings.NewReader("cf-token-xyz\n"), &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "PUT /api/settings/dns cloudflare cf-token-xyz" {
+		t.Fatalf("sent %q", got)
+	}
+	if strings.Contains(out.String()+errOut.String(), "cf-token-xyz") || !strings.Contains(out.String(), "restart hanrel serve") {
+		t.Fatalf("output %q %q", out.String(), errOut.String())
+	}
+	for _, c := range []struct {
+		args  []string
+		stdin string
+	}{{[]string{"dns", "set", "cloudflare"}, ""}, {[]string{"dns", "set"}, "x\n"}, {[]string{"dns", "set", "cloudflare", "extra"}, "x\n"}} {
+		got = nil
+		if err := run(c.args, strings.NewReader(c.stdin), io.Discard, io.Discard); !errors.Is(err, errUsage) || len(got) != 0 {
+			t.Errorf("%v stdin %q: %v, sent %q", c.args, c.stdin, err, got)
+		}
+	}
+}
+
+// Task 17: with --tls the API serves HTTPS on loopback too. A plain http
+// HANREL_URL then gets Go's non JSON 400, which must reach the user instead
+// of "no error message".
+func TestHTTPToTLSAPIExplains(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", strings.Replace(srv.URL, "https://", "http://", 1))
+	t.Setenv("HANREL_TOKEN", "tok")
+	err := run([]string{"project", "list"}, strings.NewReader(""), io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "HTTPS") || !strings.Contains(err.Error(), "HANREL_URL=https://") {
+		t.Fatalf("err = %v, want the HTTPS server message and the HANREL_URL hint", err)
 	}
 }

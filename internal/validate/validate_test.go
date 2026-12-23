@@ -54,7 +54,7 @@ func TestValidateRef(t *testing.T) {
 }
 
 func TestValidateNamesAndKeys(t *testing.T) {
-	for _, n := range []string{"web", "a-1", "a", "a--b", strings.Repeat("a", 63)} {
+	for _, n := range []string{"web", "a-1", "a", "a--b", "a-b--c", strings.Repeat("a", 63)} {
 		require(t, ProjectName(n) == nil, "%q should be a valid name", n)
 	}
 	for _, n := range []string{"Web", "-a", "a_b", "a-", "web-", "api", strings.Repeat("a", 64), ""} {
@@ -63,6 +63,15 @@ func TestValidateNamesAndKeys(t *testing.T) {
 	require(t, EnvKey("DATABASE_URL") == nil, "DATABASE_URL should be valid")
 	for _, k := range []string{"1X", "A-B"} {
 		require(t, errors.Is(EnvKey(k), ErrInvalid), "%q should be invalid", k)
+	}
+}
+
+func TestProjectNameReserved(t *testing.T) {
+	for _, n := range []string{"foo-git-bar", "a-dpl-b", "xn--abc", "ab--c", "foo-git", "foo-dpl"} {
+		require(t, errors.Is(ProjectName(n), ErrInvalid), "%q should be reserved", n)
+	}
+	for _, n := range []string{"git", "dpl", "foo-gitx", "a-b-c", "git-foo", "dpl-foo"} {
+		require(t, ProjectName(n) == nil, "%q should be accepted, got %v", n, ProjectName(n))
 	}
 }
 

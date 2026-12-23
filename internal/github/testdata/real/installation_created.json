@@ -1,0 +1,85 @@
+{
+ "action": "created",
+ "installation": {
+  "access_tokens_url": "https://api.github.com/app/installations/196436694/access_tokens",
+  "account": {
+   "avatar_url": "https://avatars.githubusercontent.com/u/367300616?v=4",
+   "events_url": "https://api.github.com/users/blameharry/events{/privacy}",
+   "followers_url": "https://api.github.com/users/blameharry/followers",
+   "following_url": "https://api.github.com/users/blameharry/following{/other_user}",
+   "gists_url": "https://api.github.com/users/blameharry/gists{/gist_id}",
+   "gravatar_id": "",
+   "html_url": "https://github.com/blameharry",
+   "id": 367300616,
+   "login": "blameharry",
+   "node_id": "U_kgDOFeSQCA",
+   "organizations_url": "https://api.github.com/users/blameharry/orgs",
+   "received_events_url": "https://api.github.com/users/blameharry/received_events",
+   "repos_url": "https://api.github.com/users/blameharry/repos",
+   "site_admin": false,
+   "starred_url": "https://api.github.com/users/blameharry/starred{/owner}{/repo}",
+   "subscriptions_url": "https://api.github.com/users/blameharry/subscriptions",
+   "type": "User",
+   "url": "https://api.github.com/users/blameharry",
+   "user_view_type": "public"
+  },
+  "app_id": 6358266,
+  "app_slug": "hanrel-smoke",
+  "client_id": "Iv23liu9zpkchFoD3XC5",
+  "created_at": "2026-12-23T13:26:55.000+05:30",
+  "events": [
+   "check_run",
+   "pull_request",
+   "push"
+  ],
+  "has_multiple_single_files": false,
+  "html_url": "https://github.com/settings/installations/196436694",
+  "id": 196436694,
+  "permissions": {
+   "checks": "write",
+   "contents": "read",
+   "metadata": "read",
+   "pull_requests": "write"
+  },
+  "repositories_url": "https://api.github.com/installation/repositories",
+  "repository_selection": "selected",
+  "single_file_name": null,
+  "single_file_paths": [],
+  "suspended_at": null,
+  "suspended_by": null,
+  "target_id": 367300616,
+  "target_type": "User",
+  "updated_at": "2026-12-23T13:26:55.000+05:30"
+ },
+ "repositories": [
+  {
+   "full_name": "blameharry/hanrel-smoke",
+   "id": 1508305746,
+   "name": "hanrel-smoke",
+   "node_id": "R_kgDOWebrUg",
+   "private": true
+  }
+ ],
+ "requester": null,
+ "sender": {
+  "avatar_url": "https://avatars.githubusercontent.com/u/367300616?v=4",
+  "events_url": "https://api.github.com/users/blameharry/events{/privacy}",
+  "followers_url": "https://api.github.com/users/blameharry/followers",
+  "following_url": "https://api.github.com/users/blameharry/following{/other_user}",
+  "gists_url": "https://api.github.com/users/blameharry/gists{/gist_id}",
+  "gravatar_id": "",
+  "html_url": "https://github.com/blameharry",
+  "id": 367300616,
+  "login": "blameharry",
+  "node_id": "U_kgDOFeSQCA",
+  "organizations_url": "https://api.github.com/users/blameharry/orgs",
+  "received_events_url": "https://api.github.com/users/blameharry/received_events",
+  "repos_url": "https://api.github.com/users/blameharry/repos",
+  "site_admin": false,
+  "starred_url": "https://api.github.com/users/blameharry/starred{/owner}{/repo}",
+  "subscriptions_url": "https://api.github.com/users/blameharry/subscriptions",
+  "type": "User",
+  "url": "https://api.github.com/users/blameharry",
+  "user_view_type": "public"
+ }
+}

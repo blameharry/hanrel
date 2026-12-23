@@ -1,0 +1,25 @@
+{
+ "hook": {
+  "active": true,
+  "app_id": 6358266,
+  "config": {
+   "content_type": "json",
+   "insecure_ssl": "0",
+   "secret": "********",
+   "url": "https://api.smoke/api/github/webhook"
+  },
+  "created_at": "2026-12-23T07:52:01Z",
+  "deliveries_url": "https://api.github.com/app/hook/deliveries",
+  "events": [
+   "check_run",
+   "pull_request",
+   "push"
+  ],
+  "id": 728782396,
+  "name": "web",
+  "type": "App",
+  "updated_at": "2026-12-23T07:52:01Z"
+ },
+ "hook_id": 728782396,
+ "zen": "Keep it logically awesome."
+}

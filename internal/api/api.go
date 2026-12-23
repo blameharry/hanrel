@@ -23,6 +23,7 @@ import (
 
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -38,6 +39,7 @@ var allActions = []string{
 	"projects:create", "projects:read", "projects:update",
 	"deploys:create", "deploys:read", "deploys:rollback",
 	"env:write", "logs:read", "tokens:create", "audit:read",
+	"settings:admin", "previews:read", "previews:approve",
 }
 
 // AllActions returns every action a token can hold.
@@ -47,6 +49,21 @@ func AllActions() []string { return slices.Clone(allActions) }
 // background under a server lifetime context, not the request's; Shutdown
 // cancels them and waits for them to finish.
 type Server struct {
+	// GitHub is the base client for GitHub calls (BaseURL and HTTP); nil
+	// answers 503 on the GitHub routes. GitHubPoll means the box polls
+	// instead of receiving webhooks. Set both before serving.
+	GitHub     *github.Client
+	GitHubPoll bool
+	// Enqueue hands a verified webhook event to the event controller; false
+	// means its queue is full. nil answers 503 on the webhook route.
+	Enqueue func(github.Event) bool
+	// Approve approves a fork PR's commit (ghsync.Controller.Approve); nil
+	// answers 503 on the approve route.
+	Approve func(ctx context.Context, p store.Project, pr int, sha, by string) (string, error)
+	// ForkPull reads a fork PR from GitHub (ghsync.Controller.ForkPull); nil
+	// answers 503 on the fork PR route.
+	ForkPull func(ctx context.Context, p store.Project, pr int) (github.Pull, error)
+
 	ctx        context.Context
 	cancel     context.CancelFunc
 	d          *deploy.Deployer
@@ -85,6 +102,14 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/tokens", "tokens:create", s.createToken)
 	s.route("DELETE /api/tokens/{id}", "tokens:create", s.revokeToken)
 	s.route("GET /api/audit", "audit:read", s.listAudit)
+	s.route("GET /api/github/manifest", "settings:admin", owner(s.githubManifest))
+	s.route("POST /api/github/app", "settings:admin", owner(s.createGitHubApp))
+	s.route("PUT /api/github/installations/{id}/team", "settings:admin", owner(s.assignInstallation))
+	s.route("PUT /api/settings/dns", "settings:admin", owner(s.setDNS))
+	s.route("PUT /api/projects/{name}/github", "projects:update", s.linkGitHub)
+	s.route("GET /api/projects/{name}/previews", "previews:read", s.listPreviews)
+	s.route("GET /api/projects/{name}/previews/{pr}", "previews:read", s.forkPull)
+	s.route("POST /api/projects/{name}/previews/{pr}/approve", "previews:approve", s.approvePreview)
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })
@@ -139,6 +164,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	if r.TLS != nil {
 		h.Set("Strict-Transport-Security", "max-age=31536000")
+	}
+	// GitHub authenticates webhooks by signature, not bearer token, and its
+	// payloads can exceed the 1 MiB API cap.
+	if r.Method == http.MethodPost && r.URL.Path == webhookPath {
+		s.webhook(w, r)
+		return
 	}
 	if r.ContentLength > maxBody {
 		writeErr(w, http.StatusRequestEntityTooLarge, "request body over 1 MiB")

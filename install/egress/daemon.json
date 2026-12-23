@@ -1,6 +1,8 @@
 {
   "dns": ["10.0.2.3"],
   "userland-proxy": false,
+  "icc": false,
+  "default-address-pools": [{"base": "172.18.0.0/15", "size": 24}],
   "builder": {
     "entitlements": {"network-host": false, "security-insecure": false},
     "gc": {"enabled": true, "defaultKeepStorage": "20GB"}
