@@ -365,3 +365,116 @@ func TestDiskHeldByOlderContainers(t *testing.T) {
 		t.Fatal("started beside a failed container that holds the disk")
 	}
 }
+
+// Another team cannot take a deleted service's host until its last deploy has
+// ended and its route is gone, so neither ever serves or unroutes the other.
+func TestDeleteServiceHoldsHost(t *testing.T) {
+	e := setup(t)
+	api := e.service(t, "api", store.ServiceConfig{})
+	e.b.Block, e.b.Uncancellable = make(chan struct{}), true // a build that finishes as it is cancelled
+	dep, err := e.d.PrepareService(api, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _, _ = e.d.Execute(context.Background(), dep); close(done) }()
+	for len(e.b.Requests()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- e.d.DeleteService(context.Background(), api, false) }()
+	for {
+		if _, err := e.d.Store.GetService(e.p.ID, "api"); errors.Is(err, store.ErrNotFound) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	claim := func() (store.Project, error) {
+		return e.d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "app-api", RepoURL: "https://example.com/b.git"})
+	}
+	if _, err := claim(); !errors.Is(err, store.ErrHostTaken) {
+		t.Fatalf("claimed the host during the delete: %v", err)
+	}
+	close(e.b.Block)
+	<-done
+	if err := <-deleted; err != nil {
+		t.Fatal(err)
+	}
+	b, err := claim()
+	if err != nil {
+		t.Fatalf("the host after the delete: %v", err)
+	}
+	e.b.Block = nil
+	live, err := e.d.Deploy(context.Background(), b.ID, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := served(t, e.d.Router, "app-api.example.test"); got != "hanrel-app-api-"+live.ID {
+		t.Fatalf("the new owner's host serves %q", got)
+	}
+}
+
+// A delete that was cut off is finished by the next start.
+func TestDeleteServiceResumes(t *testing.T) {
+	e := setup(t)
+	api := e.service(t, "api", store.ServiceConfig{})
+	dep := e.deployService(t, api)
+	if err := e.d.Store.MarkServiceDeleting(api.ID); err != nil { // and then a crash
+		t.Fatal(err)
+	}
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.r.Running()) != 0 || e.d.Router.Has("app-api.example.test") || !slices.Contains(e.r.RemovedImages(), dep.Image) {
+		t.Fatalf("%d running, removed %v", len(e.r.Running()), e.r.RemovedImages())
+	}
+	if left, err := e.d.Store.DeletingServices(); err != nil || len(left) != 0 {
+		t.Fatalf("left = %+v %v", left, err)
+	}
+}
+
+// Dropping the disk, deploying and rolling back starts at once, while the
+// first container still drains with the disk mounted.
+func TestRollbackToDiskWhileDraining(t *testing.T) {
+	e := setup(t)
+	e.d.DrainDelay = 2 * time.Second
+	t.Cleanup(e.d.WaitDrains)
+	svc := e.service(t, "files", store.ServiceConfig{DiskPath: "/data"})
+	d1 := e.deployService(t, svc)
+	if err := e.d.Store.SetServiceConfig(svc, store.ServiceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	svc, _ = e.d.Store.GetService(e.p.ID, "files")
+	e.deployService(t, svc)
+	back, err := e.d.Rollback(context.Background(), d1.ID)
+	if err != nil || e.r.SharedDisk() || served(t, e.d.Router, "app-files.example.test") != containerName(back) {
+		t.Fatalf("rollback: %v, shared %v", err, e.r.SharedDisk())
+	}
+}
+
+// A closed preview's disk that its teardown could not remove goes at the next
+// start; the volumes of previews this database does not know stay.
+func TestSweepDisks(t *testing.T) {
+	e := setup(t)
+	web, _ := e.d.Store.PrimaryService(e.p.ID)
+	pv, err := e.d.Store.EnsurePreview(store.Preview{ProjectID: e.p.ID, Branch: "feat", Label: "app-git-feat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, unknown, prod := slot{svc: web, pv: pv}.disk(), "hanrel-disk-"+web.ID+"-pv_elsewhere", slot{svc: web}.disk()
+	for i, name := range []string{closed, unknown, prod} {
+		if _, err := e.r.Run(context.Background(), runtime.RunSpec{Name: string(rune('a' + i)), Volume: &runtime.Volume{Name: name, Path: "/data"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := func() []string { v, _ := e.r.Volumes(context.Background()); return v }
+	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 3 {
+		t.Fatalf("open preview: %v %v", left(), err)
+	}
+	if err := e.d.Store.RetirePreview(pv.ID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 2 || slices.Contains(left(), closed) {
+		t.Fatalf("closed preview: %v %v", left(), err)
+	}
+}

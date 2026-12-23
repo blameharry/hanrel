@@ -62,6 +62,7 @@ type Runner interface {
 	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
 	WaitUp(ctx context.Context, id string, d time.Duration) error
 	VolumeExists(ctx context.Context, name string) (bool, error)
+	Volumes(ctx context.Context) ([]string, error)
 	RemoveVolume(ctx context.Context, name string) error
 	Stop(ctx context.Context, id string) error
 	RemoveImage(ctx context.Context, ref string) error
@@ -799,6 +800,9 @@ func (d *Deployer) Restore(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if err := d.resumeDeletes(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	// Superseded and failed deploys whose stop never ran (a crash during the
 	// drain delay, a failed stop). Stop tolerates containers already gone.
 	retired, err := d.Store.RetiredWithContainer()
@@ -814,6 +818,9 @@ func (d *Deployer) Restore(ctx context.Context) error {
 		if err := d.Store.UpdateDeploy(x); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if err := d.sweepDisks(ctx); err != nil {
+		errs = append(errs, err)
 	}
 	// Per-push hosts of replaced preview deploys answer the retired page again.
 	routes, err := d.Store.DeployRoutes()
