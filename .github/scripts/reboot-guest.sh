@@ -1,0 +1,94 @@
+#!/bin/bash
+# Runs as root inside the VM of reboot-test.sh, one phase per call:
+#
+#   install DIST VERSION KEY   install hanrel, deploy an app with a disk
+#   back WHAT                  after a boot nobody touched: everything is up
+#   no-table                   after a boot without Layer 1's table: nothing is
+#   no-floor                   after a boot without the host floor
+set -euo pipefail
+fail() {
+	echo "FAIL: $*" >&2
+	journalctl -b --no-pager -n 60 -u hanrel -u hanrel-egress >&2 || true
+	exit 1
+}
+pass() { echo "ok: $*"; }
+uid() { id -u hanrel; }
+as_hanrel() { (cd / && runuser -u hanrel -- env "XDG_RUNTIME_DIR=/run/user/$(uid)" "DOCKER_HOST=unix:///run/user/$(uid)/docker.sock" "$@"); }
+page() { curl -fsS -m 5 -H 'Host: demo.apps.example.test' http://127.0.0.1/ 2>/dev/null; }
+app() { as_hanrel docker ps -q --filter label=hanrel.deploy | head -n 1; }
+
+install_phase() {
+	sh "$1/install.sh" --domain apps.example.test --no-tls --from "$1" --version "$2" --trust-key "$3"
+	runuser -u hanrel -- hanrel token bootstrap --data /var/lib/hanrel >/root/token
+	export HANREL_TOKEN
+	HANREL_TOKEN=$(cat /root/token)
+	hanrel project create demo --repo https://github.com/octocat/Spoon-Knife.git >/dev/null
+	hanrel service set demo web --disk-path /data >/dev/null
+	hanrel deploy demo --wait
+	page | grep -i fork >/dev/null || fail "the app is not served"
+	as_hanrel docker exec "$(app)" sh -c 'echo kept >/data/probe'
+	sync
+	pass "installed, app with a disk deployed"
+}
+
+back() {
+	local i=0 out egress user
+	until page | grep -i fork >/dev/null; do
+		i=$((i + 1))
+		[ "$i" -le 180 ] || fail "$1: the app did not come back in 3 minutes"
+		sleep 1
+	done
+	echo "app served $(cut -d. -f1 /proc/uptime) s after boot, hanrel retried $(systemctl show -p NRestarts --value hanrel) times"
+	systemctl is-active --quiet hanrel hanrel-egress || fail "$1: a unit is not active"
+	[ "$(as_hanrel docker exec "$(app)" cat /data/probe)" = kept ] || fail "$1: the disk lost its data"
+	HANREL_TOKEN=$(cat /root/token) hanrel project list | grep '"name": "demo"' >/dev/null || fail "$1: the token or the project is gone"
+	if systemctl is-active --quiet docker.service; then fail "$1: the rootful Docker daemon runs"; fi
+
+	# Both egress layers, and what they are for: refused at once (a reset),
+	# not a timeout, while the public internet works.
+	nft list table inet hanrel_host_egress >/dev/null || fail "$1: no host egress floor"
+	out=$(as_hanrel docker exec "$(app)" wget -T 10 -O /dev/null http://169.254.169.254/ 2>&1) && fail "$1: a container reached the metadata address"
+	grep -i 'refused' <<<"$out" >/dev/null || fail "$1: metadata was not refused by the policy: $out"
+	as_hanrel docker exec "$(app)" wget -q -T 20 -O /dev/null https://github.com/ || fail "$1: a container cannot reach the internet"
+
+	# The floor is loaded before anything of hanrel's can run.
+	egress=$(systemctl show -p ActiveEnterTimestampMonotonic --value hanrel-egress)
+	user=$(systemctl show -p InactiveExitTimestampMonotonic --value "user@$(uid)")
+	[ "$egress" -gt 0 ] && [ "$egress" -le "$user" ] || fail "$1: the floor came up at $egress, hanrel's user manager started at $user"
+	if journalctl -b --no-pager | grep -i 'ordering cycle'; then fail "$1: systemd broke an ordering cycle"; fi
+	pass "$1"
+}
+
+# still_down WHY: for a minute, no app answers and hanrel does not run.
+still_down() {
+	local i
+	for i in $(seq 60); do
+		if page >/dev/null; then fail "$1: the app is served after $i s"; fi
+		if systemctl is-active --quiet hanrel; then fail "$1: hanrel runs after $i s"; fi
+		sleep 1
+	done
+}
+
+no_table() {
+	still_down "no egress table"
+	systemctl is-active --quiet "user@$(uid)" || fail "hanrel's user manager is not up, so this proves nothing"
+	journalctl -b --no-pager "_UID=$(uid)" | grep 'egress.nft' >/dev/null || fail "Docker was never tried"
+	if pgrep -u hanrel -x dockerd; then fail "dockerd runs without the egress table"; fi
+	if pgrep -f containerd-shim; then fail "a container runs without the egress table"; fi
+	pass "without the egress table neither Docker, nor a container, nor hanrel starts"
+}
+
+no_floor() {
+	still_down "no host floor"
+	systemctl is-failed --quiet hanrel-egress || fail "hanrel-egress did not fail"
+	pass "without the host floor hanrel does not start"
+	echo "containers Docker itself brought back behind Layer 1: $(as_hanrel docker ps -q --filter label=hanrel.deploy | wc -l)"
+}
+
+case $1 in
+install) shift; install_phase "$@" ;;
+back) back "$2" ;;
+no-table) no_table ;;
+no-floor) no_floor ;;
+*) fail "unknown phase $1" ;;
+esac
