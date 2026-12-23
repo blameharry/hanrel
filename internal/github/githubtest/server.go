@@ -119,6 +119,7 @@ func New(t *testing.T) *Server {
 	mux.HandleFunc("GET /app/installations", s.app(s.installations))
 	mux.HandleFunc("POST /app/installations/{id}/access_tokens", s.app(s.accessToken))
 	mux.HandleFunc("GET /repos/{owner}/{name}/installation", s.app(s.repoInstallation))
+	mux.HandleFunc("GET /installation/repositories", s.tokenRepos)
 	mux.HandleFunc("GET /repos/{owner}/{name}", s.repo("metadata", "read", s.getRepo))
 	mux.HandleFunc("GET /repos/{owner}/{name}/branches", s.repo("contents", "read", s.listBranches))
 	mux.HandleFunc("GET /repos/{owner}/{name}/branches/{branch...}", s.repo("contents", "read", s.getBranch))
@@ -157,6 +158,14 @@ func (s *Server) AddRepo(owner, name string, id, inst int64) github.Repo {
 	r := github.Repo{ID: id, Owner: owner, Name: name, DefaultBranch: "main", Installation: inst}
 	s.repos[id] = &repo{Repo: r, branches: map[string]string{}, pulls: map[int]github.Pull{}, perms: map[string]string{}}
 	return r
+}
+
+// Rename renames r to owner/name; only the new name answers from now on.
+func (s *Server) Rename(r github.Repo, owner, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.get(r)
+	x.Owner, x.Name = owner, name
 }
 
 func (s *Server) get(r github.Repo) *repo {
@@ -486,6 +495,25 @@ func (s *Server) repoInstallation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": x.Installation})
+}
+
+// tokenRepos lists the repos the caller's installation token covers.
+func (s *Server) tokenRepos(w http.ResponseWriter, r *http.Request) {
+	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.tokens[tok]
+	if !ok || time.Now().After(g.expires) {
+		fail(w, http.StatusUnauthorized, "Bad credentials")
+		return
+	}
+	var out []map[string]any
+	for _, id := range g.repos {
+		if x := s.repos[id]; x != nil {
+			out = append(out, map[string]any{"id": x.ID, "full_name": x.Owner + "/" + x.Name})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total_count": len(out), "repositories": out})
 }
 
 func (s *Server) getRepo(w http.ResponseWriter, r *http.Request, x *repo) {

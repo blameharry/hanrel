@@ -35,7 +35,7 @@ type pullState struct {
 // Poll reconciles every linked repo with GitHub until ctx ends: at
 // startup, then every interval, or every X-Poll-Interval when GitHub asks for
 // longer. interval 0 is webhook mode: every 10 minutes. Events go through
-// Start's queue, the webhook path, so Start must have been called. A rate limited
+// Start's loop, the webhook path, so Start must have been called. A rate limited
 // cycle backs off: doubling, at least GitHub's Retry-After or rate limit
 // reset, at most 15 minutes. Delivery ids older than 30 days are pruned
 // once a day.
@@ -86,7 +86,7 @@ func (c *Controller) Poll(ctx context.Context, interval time.Duration) {
 }
 
 // cycle reconciles installations, then every linked repo of a bound,
-// unsuspended installation, queueing the events. hint is the largest
+// unsuspended installation, handing the events to Start's loop. hint is the largest
 // X-Poll-Interval seen. A rate limit ends the cycle and is returned; any
 // other per repo error (a permission 403, a repo gone) is logged and the
 // cycle goes on to the next repo, so err is only box wide.
@@ -102,7 +102,7 @@ func (c *Controller) cycle(ctx context.Context, full bool) (hint time.Duration, 
 	if err != nil {
 		return 0, err
 	}
-	if err := c.enqueueAll(ctx, evs); err != nil {
+	if _, err := c.deliver(ctx, evs); err != nil { // compared with the store, so a failed one comes back next cycle
 		return 0, err
 	}
 	ps, err := c.Store.AllProjects()
@@ -119,7 +119,7 @@ func (c *Controller) cycle(ctx context.Context, full bool) (hint time.Duration, 
 			}
 			continue
 		}
-		evs, h, err := c.reconcile(ctx, gh, p, full)
+		l, h, err := c.reconcile(ctx, gh, p, full)
 		hint = max(hint, h)
 		if errors.Is(err, github.ErrRateLimited) {
 			return hint, fmt.Errorf("%s: %w", p.Name, err)
@@ -128,8 +128,12 @@ func (c *Controller) cycle(ctx context.Context, full bool) (hint time.Duration, 
 			slog.Warn("github poll", "project", p.Name, "err", err)
 			continue
 		}
-		if err := c.enqueueAll(ctx, evs); err != nil {
-			return hint, err
+		failed, err := c.deliver(ctx, l.evs)
+		if serr := c.save(l, failed); serr != nil {
+			slog.Warn("github poll", "project", p.Name, "err", serr)
+		}
+		if err != nil {
+			return hint, fmt.Errorf("%s: %w", p.Name, err)
 		}
 	}
 	return hint, nil
@@ -149,20 +153,32 @@ func (c *Controller) mayPoll(p store.Project) (bool, error) {
 	return err == nil && !off, err
 }
 
-// enqueueAll queues evs for Start's loop in order, waiting for room.
-// ponytail: while it holds the queue full (hundreds of events at once), the
-// webhook receiver's non blocking Enqueue answers 503 and GitHub does not
-// redeliver on its own; the next reconcile catches the change. A separate
-// queue for polled events if that ever happens in practice.
-func (c *Controller) enqueueAll(ctx context.Context, evs []github.Event) error {
-	for _, ev := range evs {
+// deliver has Start's loop handle evs in order and returns those to try again
+// (see passing). A rate limit or ctx ending stops it: that event and the ones
+// after it are all to try again, and the error is returned. It waits for each
+// event before sending the next, so a long listing holds one place in the
+// queue, never the ones webhooks need.
+func (c *Controller) deliver(ctx context.Context, evs []github.Event) (failed []github.Event, err error) {
+	for i, ev := range evs {
+		it := item{ev: ev, done: make(chan error, 1)}
 		select {
-		case c.queue <- ev:
+		case c.queue <- it:
 		case <-ctx.Done():
-			return ctx.Err()
+			return append(failed, evs[i:]...), ctx.Err()
+		}
+		select {
+		case err = <-it.done:
+		case <-ctx.Done():
+			return append(failed, evs[i:]...), ctx.Err()
+		}
+		if errors.Is(err, github.ErrRateLimited) {
+			return append(failed, evs[i:]...), err
+		}
+		if passing(err) {
+			failed = append(failed, ev)
 		}
 	}
-	return nil
+	return failed, nil
 }
 
 // installationEvents compares GitHub's installations with the bound ones: a
@@ -198,33 +214,92 @@ func (c *Controller) installationEvents(ctx context.Context, gh *github.Client) 
 
 // Reconcile lists a linked repo's branches and open pulls (with stored
 // ETags), diffs them against the stored snapshot, and returns the same
-// Events the webhook path produces. The first listing of a repo only
-// records the snapshot: branches and PRs that predate it build nothing,
-// as with webhooks, which see only what happens after the link.
+// Events the webhook path produces, recording the new snapshot. The first
+// listing of a repo only records it: branches and PRs that predate it build
+// nothing, as with webhooks, which see only what happens after the link.
 func (c *Controller) Reconcile(ctx context.Context, p store.Project) ([]github.Event, error) {
 	gh, err := c.client()
 	if err != nil {
 		return nil, err
 	}
-	evs, _, err := c.reconcile(ctx, gh, p, false)
-	return evs, err
+	l, _, err := c.reconcile(ctx, gh, p, false)
+	if err != nil {
+		return nil, err
+	}
+	return l.evs, c.save(l, nil)
 }
 
-// reconcile is Reconcile; full lists without ETags. The snapshot is saved
-// before the events are handled.
-// ponytail: an event queued but not yet handled when hanrel stops is lost
-// (the snapshot already has it), like a webhook whose handling failed; the
-// next push to that branch or PR catches up.
-func (c *Controller) reconcile(ctx context.Context, gh *github.Client, p store.Project, full bool) ([]github.Event, time.Duration, error) {
+// listing is one repo's new listing, not yet recorded, and its events.
+type listing struct {
+	snap       store.GitHubPoll // Branches and Pulls unset until save
+	oldB, newB map[string]string
+	oldP, newP map[int]pullState
+	evs        []github.Event
+}
+
+// save records l as the repo's snapshot, except what the failed events
+// reported: that stays as it was before, and its list is fetched without
+// ETags next time, so the next cycle finds the same change again. It runs
+// after the events were handled, so a crash repeats events, never loses one.
+func (c *Controller) save(l listing, failed []github.Event) error {
+	for _, ev := range failed {
+		switch ev.Kind {
+		case github.EventPush, github.EventBranchDeleted:
+			restore(l.newB, l.oldB, ev.Branch)
+			l.snap.BranchesETag = ""
+		case github.EventPROpen, github.EventPRClosed:
+			restore(l.newP, l.oldP, ev.PR)
+			l.snap.PullsETag = ""
+		}
+	}
+	bj, err := json.Marshal(l.newB)
+	if err != nil {
+		return err
+	}
+	pj, err := json.Marshal(l.newP)
+	if err != nil {
+		return err
+	}
+	l.snap.Branches, l.snap.Pulls = string(bj), string(pj)
+	return c.Store.SaveGitHubPoll(l.snap)
+}
+
+// restore makes m's entry k what it is in old.
+func restore[K comparable, V any](m, old map[K]V, k K) {
+	if v, ok := old[k]; ok {
+		m[k] = v
+	} else {
+		delete(m, k)
+	}
+}
+
+// reconcile lists p's repo; the caller handles the events, then calls save.
+// full lists without ETags, and first asks GitHub for the repo's current
+// name, so a rename no webhook reported does not break clones.
+func (c *Controller) reconcile(ctx context.Context, gh *github.Client, p store.Project, full bool) (listing, time.Duration, error) {
+	if full {
+		name, err := gh.RepoFullName(ctx, repoOf(p))
+		if err == nil {
+			_, err = c.Store.RefreshRepoInstallation(p.GitHubRepoID, p.InstallationID, name)
+		}
+		if errors.Is(err, github.ErrRateLimited) {
+			return listing{}, 0, err
+		}
+		if err != nil {
+			slog.Warn("github repo name", "project", p.Name, "err", err) // list under the known name
+		} else {
+			p.GitHubRepo = name
+		}
+	}
 	snap, err := c.Store.GitHubPoll(p.GitHubRepoID)
 	seed := errors.Is(err, store.ErrNotFound)
 	if err != nil && !seed {
-		return nil, 0, err
+		return listing{}, 0, err
 	}
 	oldB, oldP := map[string]string{}, map[int]pullState{}
 	if !seed {
 		if err := errors.Join(json.Unmarshal([]byte(snap.Branches), &oldB), json.Unmarshal([]byte(snap.Pulls), &oldP)); err != nil {
-			return nil, 0, fmt.Errorf("github poll snapshot: %w", err)
+			return listing{}, 0, fmt.Errorf("github poll snapshot: %w", err)
 		}
 	}
 	if full || seed {
@@ -233,12 +308,12 @@ func (c *Controller) reconcile(ctx context.Context, gh *github.Client, p store.P
 	r := repoOf(p)
 	bs, bTag, bSame, bPoll, err := gh.Branches(ctx, r, snap.BranchesETag)
 	if err != nil {
-		return nil, bPoll, err
+		return listing{}, bPoll, err
 	}
 	pulls, pTag, pSame, pPoll, err := gh.OpenPulls(ctx, r, snap.PullsETag)
 	hint := max(bPoll, pPoll)
 	if err != nil {
-		return nil, hint, err
+		return listing{}, hint, err
 	}
 	newB, newP := oldB, oldP
 	if !bSame {
@@ -255,27 +330,17 @@ func (c *Controller) reconcile(ctx context.Context, gh *github.Client, p store.P
 			}
 		}
 	}
-	bj, err := json.Marshal(newB)
-	if err != nil {
-		return nil, hint, err
-	}
-	pj, err := json.Marshal(newP)
-	if err != nil {
-		return nil, hint, err
-	}
-	snap = store.GitHubPoll{RepoID: p.GitHubRepoID, BranchesETag: bTag, PullsETag: pTag, Branches: string(bj), Pulls: string(pj)}
-	if err := c.Store.SaveGitHubPoll(snap); err != nil {
-		return nil, hint, err
-	}
+	l := listing{snap: store.GitHubPoll{RepoID: p.GitHubRepoID, BranchesETag: bTag, PullsETag: pTag}, oldB: oldB, newB: newB, oldP: oldP, newP: newP}
 	if seed {
-		return nil, hint, nil
+		return l, hint, nil
 	}
-	evs := diff(oldB, newB, oldP, newP)
-	for i := range evs {
-		evs[i].Delivery, evs[i].Polled = pollDelivery, true
-		evs[i].InstallationID, evs[i].RepoID, evs[i].Repo = p.InstallationID, p.GitHubRepoID, p.GitHubRepo
+	l.evs = diff(oldB, newB, oldP, newP)
+	for i := range l.evs {
+		ev := &l.evs[i]
+		ev.Delivery, ev.Polled = pollDelivery, true
+		ev.InstallationID, ev.RepoID, ev.Repo = p.InstallationID, p.GitHubRepoID, p.GitHubRepo
 	}
-	return evs, hint, nil
+	return l, hint, nil
 }
 
 // diff turns two listings into webhook events, in a fixed order: pushes,
