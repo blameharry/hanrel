@@ -24,8 +24,13 @@ const (
 	maxRepairWait  = time.Hour
 )
 
+// repairSlack is how much too early a try may be: a look comes once a minute, and
+// one that is due exactly then must not miss it by a moment.
+const repairSlack = ReconcileEvery / 4
+
 // Repairs is how long to wait before the next try to start each thing that is
-// down: a minute after the first, then twice as long each time, up to an hour.
+// down: a minute after the first that failed, then twice as long each time, up to
+// an hour.
 type Repairs struct {
 	mu  sync.Mutex
 	all map[string]repair
@@ -36,22 +41,35 @@ type repair struct {
 	next time.Time
 }
 
-// Due reports whether id, which is down, may be tried at now, and if so counts
-// the try.
+// Due reports whether id, which is down, may be tried at now.
 func (r *Repairs) Due(id string, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	x, tried := r.all[id]
-	if tried && now.Before(x.next) {
-		return false
+	return !now.Add(repairSlack).Before(r.all[id].next)
+}
+
+// Try counts a try at now that ended in err. One that the box refused, for its
+// firewall, memory or disk, is none: nothing was started, and it goes ahead at
+// the first look after that is over.
+func (r *Repairs) Try(id string, now time.Time, err error) {
+	if Refused(err) {
+		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.all == nil {
 		r.all = map[string]repair{}
 	}
+	x := r.all[id]
 	x.wait = min(max(ReconcileEvery, 2*x.wait), maxRepairWait)
 	x.next = now.Add(x.wait)
 	r.all[id] = x
-	return true
+}
+
+// Refused reports whether err is of a start that the box refused, whatever the
+// container.
+func Refused(err error) bool {
+	return errors.Is(err, ErrRefused) || errors.Is(err, ErrPaused) || errors.Is(err, ErrDiskLow)
 }
 
 // Up notes that id runs. Its waits start over once it has outlived the last one
@@ -59,7 +77,7 @@ func (r *Repairs) Due(id string, now time.Time) bool {
 func (r *Repairs) Up(id string, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if x, ok := r.all[id]; ok && !now.Before(x.next.Add(x.wait)) {
+	if x, ok := r.all[id]; ok && !now.Add(repairSlack).Before(x.next.Add(x.wait)) {
 		delete(r.all, id)
 	}
 }
@@ -229,6 +247,9 @@ func (d *Deployer) repairCompanions(ctx context.Context, k groupKey, up map[stri
 		g.busy++ // it does not fall asleep meanwhile
 		g.mu.Unlock()
 		err := d.inTurn(ctx, k, c.Up)
+		if ctx.Err() == nil {
+			d.repairs.Try(c.Container, now, err)
+		}
 		g.mu.Lock()
 		g.busy--
 		g.mu.Unlock()
@@ -281,14 +302,15 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 		return
 	}
 	defer release()
+	// First of all, before any reason to leave it for later: its address is free,
+	// and may be the container of somebody else by the next request.
+	for _, h := range d.hosts(s, x) {
+		d.Router.SetDown(h)
+	}
 	if !d.repairs.Due(x.ID, now) {
 		return
 	}
 	log := slog.With("project", s.p.Name, "service", s.svc.Name, "preview", s.pv.ID, "deploy", x.ID)
-	// Its address may be another container's by now.
-	for _, h := range d.hosts(s, x) {
-		d.Router.SetDown(h)
-	}
 	if ok, err := d.Runner.ImageExists(ctx, x.Image); err != nil {
 		log.Warn("a live service is down; its image could not be looked up", "err", err)
 		return
@@ -305,18 +327,23 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 	if ctx.Err() != nil {
 		return // shutting down or deleted
 	}
+	d.repairs.Try(x.ID, now, err)
 	if addr != "" { // healthy or not, as after a restart: it may be slow to warm
 		for _, h := range d.hosts(s, x) {
 			d.Router.Set(h, addr)
 		}
 	}
 	if err != nil {
+		wait := ReconcileEvery
+		if !Refused(err) {
+			wait = d.repairs.Wait(x.ID)
+		}
 		if vals, verr := d.SecretValues(x); verr == nil {
 			err = errors.New(redact(err.Error(), vals))
 		} else {
 			err = errors.New("the error cannot be redacted: " + verr.Error())
 		}
-		log.Error("a live service is down, and starting it again did not work", "err", err, "next_try_in", d.repairs.Wait(x.ID).String())
+		log.Error("a live service is down, and starting it again did not work", "err", err, "next_try_in", wait.String())
 		return
 	}
 	log.Warn("a live service was down (its container was stopped or removed outside hanrel); it runs again")

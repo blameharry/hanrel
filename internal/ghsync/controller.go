@@ -42,9 +42,11 @@ type Controller struct {
 	// PreviewDomain is the domain of preview URLs in check runs and
 	// comments; it must equal Deployer.PreviewDomainName().
 	PreviewDomain string
-	MaxBuilds     int           // concurrent preview builds box wide; 0 means 2
-	MaxLive       int           // live previews per project; 0 means 10
-	IdleStop      time.Duration // previews with no push for this long are stopped; 0 means 7 days
+	// DashboardURL is where check runs link to; "" links nowhere.
+	DashboardURL string
+	MaxBuilds    int           // concurrent preview builds box wide; 0 means 2
+	MaxLive      int           // live previews per project; 0 means 10
+	IdleStop     time.Duration // previews with no push for this long are stopped; 0 means 7 days
 
 	initOnce sync.Once
 	queue    chan item
@@ -182,11 +184,12 @@ func (c *Controller) process(ctx context.Context, it item) {
 }
 
 // passing reports whether err may go away by itself: GitHub down, slow or
-// rate limiting, or hanrel stopping. A refusal (403, 404, a name with no
+// rate limiting, hanrel stopping, or an audit entry that could not be written
+// (nothing deploys without it). A refusal (403, 404, a name with no
 // preview label) is not.
 func passing(err error) bool {
 	return errors.Is(err, github.ErrTemporary) || errors.Is(err, github.ErrRateLimited) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, errStopped)
+		errors.Is(err, context.Canceled) || errors.Is(err, errStopped) || errors.Is(err, store.ErrAudit)
 }
 
 // Handle acts on one event. Builds it starts run in the background under ctx.
@@ -215,7 +218,7 @@ func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
-	if err != nil {
+	if err != nil || p.Deleting {
 		return err
 	}
 	switch ev.Kind {
@@ -280,19 +283,19 @@ func repoOf(p store.Project) github.Repo {
 	return github.Repo{ID: p.GitHubRepoID, Owner: owner, Name: name, Installation: p.InstallationID}
 }
 
-// isHead reports whether ev's SHA is still its branch's head on GitHub, so
+// headOf returns the head of ev's branch, and whether ev's SHA is still its branch's head on GitHub, so
 // an old signed delivery replayed inside the dedupe window cannot redeploy
 // an old commit.
-func isHead(ctx context.Context, gh *github.Client, p store.Project, ev github.Event) (bool, error) {
-	head, err := gh.BranchHead(ctx, repoOf(p), ev.Branch)
+func headOf(ctx context.Context, gh *github.Client, p store.Project, ev github.Event) (head github.Head, ok bool, err error) {
+	head, err = gh.BranchHead(ctx, repoOf(p), ev.Branch)
 	if err != nil {
-		return false, err
+		return head, false, err
 	}
-	if head != ev.SHA {
-		slog.Info("github push skipped: no longer the branch head", "project", p.Name, "branch", ev.Branch, "sha", ev.SHA, "head", head)
-		return false, nil
+	if head.SHA != ev.SHA {
+		slog.Info("github push skipped: no longer the branch head", "project", p.Name, "branch", ev.Branch, "sha", ev.SHA, "head", head.SHA)
+		return head, false, nil
 	}
-	return true, nil
+	return head, true, nil
 }
 
 // push deploys the project's branch to production (every service), any other branch as its
@@ -327,7 +330,8 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return err
 	}
-	if ok, err := isHead(ctx, gh, p, ev); !ok {
+	head, ok, err := headOf(ctx, gh, p, ev)
+	if !ok {
 		return err
 	}
 	deps, err := c.Deployer.PreparePreview(ctx, p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: ev.Branch}, SHA: ev.SHA})
@@ -337,6 +341,9 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 	j := &job{key: deps[0].PreviewID, sha: ev.SHA, deps: deps, p: p, preview: true}
 	if pv, err = c.Store.GetPreview(p.TeamID, p.ID, j.key); err != nil {
 		c.abandon(j, err)
+		return err
+	}
+	if err := c.auditDeploys(p, ev, head.Author, "previews:deploy", " preview="+pv.Label, deps); err != nil {
 		return err
 	}
 	j.check, err = gh.CreateCheckRun(ctx, repoOf(p), github.CheckRun{Name: checkName(p), HeadSHA: ev.SHA, Status: "in_progress", Title: "Building preview", Summary: "Building " + ev.SHA + "."})
@@ -370,11 +377,17 @@ func (c *Controller) pushProduction(ctx context.Context, gh *github.Client, p st
 	if !any {
 		return nil
 	}
-	if ok, err := isHead(ctx, gh, p, ev); !ok {
+	head, ok, err := headOf(ctx, gh, p, ev)
+	if !ok {
 		return err
 	}
-	rel, err := c.Deployer.PrepareRelease(ctx, p.ID, ev.SHA, ev.SHA, due)
+	rel, err := c.Deployer.PrepareRelease(deploy.WithBy(ctx, deploy.By{Actor: who(ev), IP: fromGitHub}), p.ID, ev.SHA, ev.SHA, due)
 	errs := []error{err}
+	if len(rel.Deploys) > 0 {
+		if err := c.auditDeploys(p, ev, head.Author, "deploys:push", "", rel.Deploys); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+	}
 	for _, dep := range rel.Deploys { // whatever was prepared deploys, even if a later one could not be
 		errs = append(errs, c.start(ctx, &job{key: dep.ServiceID, sha: ev.SHA, deps: []store.Deploy{dep}, p: p}))
 	}

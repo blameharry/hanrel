@@ -99,7 +99,7 @@ func (m *Manager) perform(ctx context.Context, r store.Restore) error {
 	if db.Status == store.DBDeleting {
 		return store.ErrDeleting
 	}
-	b, err := m.Store.GetBackup(r.ProjectID, r.BackupID)
+	b, err := m.Store.BackupFor(r.ProjectID, r.BackupID)
 	if err != nil {
 		return errUnchanged{fmt.Errorf("the backup: %w", err)}
 	}
@@ -180,16 +180,22 @@ func up(err error) error {
 
 // errNotUndone means an empty server still stands where a lost one was. Its
 // restore stays on record as running, so the next start undoes it first.
-var errNotUndone = errors.New("could not remove the empty server a failed restore left; hanrel tries again before it next starts this database")
+var errNotUndone = errors.New("could not set aside what a failed restore left; hanrel tries again before it next starts this database")
 
 // undoStartOver ends a restore into a new, empty server that took a lost one's
-// place. That server and its volume, which carries the mark, go first, and the
-// row last: killed anywhere in between, the restore is still running on record,
+// place. That server goes first, then the mark of its volume, so that it is not
+// taken for the database, and the row last. The volume itself stays: the row can
+// be older than it, in a hanrel.db that was put back, and then the restore has
+// long finished and the volume is the database. Killed anywhere in between, or failing there, the restore is still running on record,
 // and this is done again before the database is started.
 func (m *Manager) undoStartOver(ctx context.Context, r store.Restore, volume, why string) error {
 	err := m.Runner.Stop(ctx, Container(r.DatabaseID))
 	if err == nil {
-		err = m.Runner.RemoveVolume(ctx, volume) // it only ever held part of a backup
+		var state runtime.VolumeState
+		if state, err = m.Runner.InspectVolume(ctx, volume); err == nil && state != runtime.VolumeMissing {
+			err = m.Runner.RetireVolume(ctx, volume)
+			why += ". What was loaded is set aside in volume " + volume
+		}
 	}
 	if err == nil {
 		err = m.Store.UndoStartOver(r, why)
@@ -239,7 +245,7 @@ func (m *Manager) resume(ctx context.Context, r store.Restore, before string, up
 		if _, err := m.settleSwap(ctx, r, db); err != nil {
 			slog.Warn("clean up after a restore", "restore", r.ID, "err", err)
 		}
-		m.setAside(ctx, r.OldVolume, db)
+		m.setAside(ctx, r.OldVolume, db, false)
 		unlock()
 		if ctx.Err() == nil {
 			m.endRestore(r, nil)

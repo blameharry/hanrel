@@ -2,10 +2,12 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,10 +32,31 @@ func (s *Server) audit(r *http.Request, tok store.Token, action, target string) 
 	return s.st.Audit(store.AuditEntry{TeamID: tok.TeamID, Actor: tok.ID, Action: action, Target: target, IP: remoteIP(r)})
 }
 
+// changes names the settings a patch sets, for the audit log. The patch was read
+// into a config before, so these are only names hanrel knows; no values, since a
+// command can hold a secret.
+func changes(patch json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(patch, &fields) != nil || len(fields) == 0 {
+		return ""
+	}
+	return " changes=" + strings.Join(slices.Sorted(maps.Keys(fields)), ",")
+}
+
 // project resolves the {name} path value inside tok's team and project scope.
 // It writes a 404 (or 500) and returns false otherwise.
 func (s *Server) project(w http.ResponseWriter, r *http.Request, tok store.Token) (store.Project, bool) {
-	return s.projectByRef(w, tok, r.PathValue("name"))
+	p, ok := s.projectByRef(w, tok, r.PathValue("name"))
+	return p, ok && unchanging(w, r, p)
+}
+
+// unchanging refuses a request that would change a project being deleted.
+func unchanging(w http.ResponseWriter, r *http.Request, p store.Project) bool {
+	if !p.Deleting || safeMethod(r.Method) {
+		return true
+	}
+	writeErr(w, http.StatusConflict, store.ErrProjectDeleting.Error())
+	return false
 }
 
 func (s *Server) projectByRef(w http.ResponseWriter, tok store.Token, idOrName string) (store.Project, bool) {
@@ -65,7 +88,7 @@ func (s *Server) deploy(w http.ResponseWriter, r *http.Request, tok store.Token)
 		internal(w, "get deploy", err)
 		return store.Deploy{}, store.Project{}, false
 	}
-	return dep, p, true
+	return dep, p, unchanging(w, r, p)
 }
 
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request, tok store.Token) {
@@ -158,9 +181,16 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store
 	if !decode(w, r, &in, false) {
 		return
 	}
-	if in.PrivateEgress == nil && in.ForkPreviewEnv == nil {
-		writeErr(w, http.StatusBadRequest, "privateEgress or forkPreviewEnv: required")
+	if in.PrivateEgress == nil && in.ForkPreviewEnv == nil && in.Branch == nil {
+		writeErr(w, http.StatusBadRequest, "privateEgress, forkPreviewEnv or branch: required")
 		return
+	}
+	role := store.RoleMember
+	if in.Branch != nil {
+		if !s.checkBranch(w, r, tok, p, *in.Branch) {
+			return
+		}
+		role = store.RoleOwner
 	}
 	// Turning private egress on needs the host egress floor, which keeps the
 	// host's own private addresses out of reach. Tested before anything is
@@ -179,14 +209,25 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store
 	if in.ForkPreviewEnv != nil {
 		target += fmt.Sprintf(" forkPreviewEnv=%t", *in.ForkPreviewEnv)
 	}
-	if err := s.audit(r, tok, "projects:update", target); err != nil {
-		internal(w, "audit", err)
-		return
+	if in.PrivateEgress != nil || in.ForkPreviewEnv != nil {
+		if err := s.audit(r, tok, "projects:update", target); err != nil {
+			internal(w, "audit", err)
+			return
+		}
 	}
-	p, err := s.st.ChangeProject(actor(r, tok, store.RoleMember), p.ID, in)
+	if in.Branch != nil {
+		if err := s.audit(r, tok, "projects:branch", p.Name+" "+p.Branch+" -> "+*in.Branch); err != nil {
+			internal(w, "audit", err)
+			return
+		}
+	}
+	p, err := s.st.ChangeProject(actor(r, tok, role), p.ID, in)
 	if err != nil {
 		writeFailed(w, "update project", err)
 		return
+	}
+	if in.Branch != nil {
+		s.closeBranchPreview(p)
 	}
 	if in.PrivateEgress == nil {
 		writeJSON(w, http.StatusOK, p)
@@ -461,8 +502,20 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 	defer stop()
 	switch kind {
 	case "runtime":
-		if dep.ContainerID == "" {
-			writeErr(w, http.StatusNotFound, "deploy has no container")
+		if dep.Status == "failed" {
+			f, err := os.Open(deploy.RuntimeLogPath(s.d.DataDir, dep.ID))
+			if err == nil {
+				defer func() { _ = f.Close() }() // read only
+				src = func(out io.Writer) error { _, err := io.Copy(out, f); return err }
+				break
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				internal(w, "open runtime log", err)
+				return
+			}
+		}
+		if dep.ContainerID == "" || dep.Status == "failed" {
+			writeErr(w, http.StatusNotFound, "this deploy never ran, or it was replaced: its app's output is gone")
 			return
 		}
 		src = func(out io.Writer) error { return s.logs.Logs(ctx, dep.ContainerID, follow, out) }

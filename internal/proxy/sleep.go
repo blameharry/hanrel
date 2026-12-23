@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"net/http"
@@ -30,6 +31,7 @@ type nap struct {
 	keep   bool                     // a client was told that the running wake goes on
 	waking chan struct{}            // closed when the running wake ends; nil without one
 	failed time.Time                // when the last wake left a host asleep
+	why    string                   // what its visitors read then, see Explain
 	left   map[string]chan struct{} // by host: closed when it stops sleeping
 }
 
@@ -171,8 +173,9 @@ func (r *Router) hold(w http.ResponseWriter, req *http.Request) bool {
 		r.mu.Unlock()
 		return true
 	case n.waking == nil && time.Since(n.failed) < wakeRetry:
+		why := n.why
 		r.mu.Unlock()
-		wakeFailed(w)
+		wakeFailed(w, why)
 		return false
 	case n.held >= maxHeld || r.held[n.kind] >= maxHeldTotal:
 		r.mu.Unlock()
@@ -180,7 +183,7 @@ func (r *Router) hold(w http.ResponseWriter, req *http.Request) bool {
 		return false
 	}
 	if n.waking == nil {
-		n.waking, n.keep = make(chan struct{}), false
+		n.waking, n.keep, n.why = make(chan struct{}), false, ""
 		go r.wake(n) //nolint:gosec // G118: the wake is shared, so no request's context may end it (abandon does)
 	}
 	waking, left := n.waking, n.left[host]
@@ -256,8 +259,29 @@ func (r *Router) wake(n *nap) {
 	n.waking = nil
 }
 
-func wakeFailed(w http.ResponseWriter) {
-	unavailable(w, http.StatusServiceUnavailable, wakeRetry, "This service was asleep and could not be started. Its logs say why.")
+// Explain sets what the visitors of sleeping hosts read when the wake that is
+// going on ends without one, instead of that the logs say why.
+func (r *Router) Explain(hosts []string, why string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, h := range hosts {
+		if n := r.naps[normalize(h)]; n != nil {
+			n.why = why
+		}
+	}
+}
+
+func (r *Router) why(host string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if n := r.naps[r.target(host)]; n != nil {
+		return n.why
+	}
+	return ""
+}
+
+func wakeFailed(w http.ResponseWriter, why string) {
+	unavailable(w, http.StatusServiceUnavailable, wakeRetry, cmp.Or(why, "This service was asleep and could not be started. Its logs say why."))
 }
 
 func unavailable(w http.ResponseWriter, code int, retry time.Duration, msg string) {
@@ -265,5 +289,5 @@ func unavailable(w http.ResponseWriter, code int, retry time.Duration, msg strin
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())))
 	w.WriteHeader(code)
-	_, _ = io.WriteString(w, msg) // client went away; nothing to do
+	_, _ = io.WriteString(w, msg) //nolint:gosec // G705: only hanrel's own texts, as text/plain with nosniff. An error is a client that went away
 }

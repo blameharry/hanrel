@@ -90,7 +90,7 @@ func TestBranchDeleteTeardown(t *testing.T) {
 	if got := f.preview(t, "feat"); got.State != "closed" {
 		t.Fatalf("state = %q", got.State)
 	}
-	if !f.audited(t, "github", "previews:teardown", "web preview=web-git-feat reason=branch deleted") {
+	if !f.audited(t, "github:unknown", "previews:teardown", "web preview=web-git-feat reason=branch deleted") {
 		t.Fatal("teardown not audited")
 	}
 
@@ -283,7 +283,7 @@ func TestInstallationRemoved(t *testing.T) {
 			if _, err := f.c.Store.LiveDeploy(primary(t, f.c.Store, f.p.ID)); err != nil {
 				t.Fatalf("production touched: %v", err)
 			}
-			if !f.audited(t, "github", "previews:teardown", "web preview=web-git-feat") || !f.audited(t, "github", "github:unlink", "web repo=acme/web") {
+			if !f.audited(t, "github:unknown", "previews:teardown", "web preview=web-git-feat") || !f.audited(t, "github:unknown", "github:unlink", "web repo=acme/web") {
 				t.Fatal("teardown or unlink not audited")
 			}
 		})
@@ -334,7 +334,7 @@ func TestInstallationSuspended(t *testing.T) {
 	if n := len(f.b.Requests()); n != 1 {
 		t.Fatalf("%d builds after unsuspend", n)
 	}
-	if !f.audited(t, "github", "github:suspend", "installation=7") || !f.audited(t, "github", "github:unsuspend", "installation=7") {
+	if !f.audited(t, "github:unknown", "github:suspend", "installation=7") || !f.audited(t, "github:unknown", "github:unsuspend", "installation=7") {
 		t.Fatal("suspension not audited")
 	}
 }
@@ -359,7 +359,45 @@ func TestBranchDeleteConfirmed(t *testing.T) {
 	if _, err := f.c.Store.LivePreviewDeploy(pv.ID); err != nil {
 		t.Fatalf("not live: %v", err)
 	}
-	if f.audited(t, "github", "previews:teardown", "web-git-feat") {
+	if f.audited(t, "github:unknown", "previews:teardown", "web-git-feat") {
 		t.Fatal("teardown audited")
 	}
+}
+
+// A project being deleted takes no events, and its open PRs are told.
+func TestProjectGone(t *testing.T) {
+	f := setup(t)
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, Branch: "main", HeadRef: "feat", SHA: sha("a")})
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	_, saved, err := f.c.Store.CreateToken(store.Token{TeamID: f.p.TeamID, Actions: []string{store.AdminAction}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Store.BeginDeleteProject(store.Actor{TokenID: saved.ID, TeamID: f.p.TeamID, Role: store.RoleOwner}, f.p.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	n := len(f.b.Requests())
+	f.push(t, "feat", sha("b"))
+	f.push(t, "main", sha("c"))
+	f.c.wg.Wait()
+	if got := len(f.b.Requests()); got != n {
+		t.Errorf("%d builds of a project being deleted", got-n)
+	}
+	if ok, err := f.c.mayPoll(mustProject(t, f)); ok || err != nil {
+		t.Errorf("polled: %v %v", ok, err)
+	}
+	f.c.ProjectGone(t.Context(), mustProject(t, f))
+	if c := f.gh.Comments(f.repo, 5); len(c) != 1 || c[0] != goneComment {
+		t.Errorf("comment = %q", c)
+	}
+}
+
+func mustProject(t *testing.T, f fixture) store.Project {
+	t.Helper()
+	p, err := f.c.Store.ProjectByID(f.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

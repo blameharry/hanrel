@@ -21,9 +21,9 @@ const (
 	haltGrace   = 5 * time.Second  // after SIGTERM: nothing is in flight, and a request may be waiting
 )
 
-// errRefused marks a start that the box refuses, whatever the container: no
+// ErrRefused marks a start that the box refuses, whatever the container: no
 // egress policy, or not enough free memory.
-var errRefused = errors.New("not starting a sleeping service")
+var ErrRefused = errors.New("not starting a sleeping service")
 
 // groupKey names what sleeps and wakes together: a project's live deploys in
 // production (previewID "") or in one preview. They call each other inside
@@ -45,7 +45,11 @@ type group struct {
 	// by themselves. Written under mu; Nap reads it without.
 	parked atomic.Bool
 	halted bool      // its containers are stopped, not only paused
+	frozen bool      // all of it was paused for the disk, see freeze; until a wake or a new deploy
 	since  time.Time // its last use before it fell asleep
+	// After a stop for the disk: when it may come back by itself, see holdBack.
+	diskNext time.Time
+	diskWait time.Duration
 }
 
 // member is one live deploy of a group, or the replaced deploy that is one.
@@ -295,7 +299,7 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 	if g.busy > 0 {
 		return nil
 	}
-	if g.parked.Load() && d.free(5) && !d.diskLow() {
+	if g.parked.Load() && d.free(5) && !now.Before(g.diskNext) && !d.DiskLow() {
 		go d.waker(k)(context.Background()) //nolint:gosec // G118: it outlives this tick on purpose (WaitDrains ends it); takes g.mu once this returns
 		return nil
 	}
@@ -408,12 +412,19 @@ func (d *Deployer) waker(k groupKey) func(context.Context) {
 // try. A public member that is routed is never touched, whatever its health:
 // its route must not outlive its container. g.mu must be held.
 func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
+	if d.diskFor(k.previewID) != nil { // not even a paused one
+		if ms, err := d.members(k); err == nil {
+			d.Router.Explain(d.publicHosts(ms), stoppedForDisk)
+		}
+		return
+	}
 	if k.previewID != "" {
 		var end func()
 		ctx, end = d.wakeOf(ctx, k)
 		defer end()
 	}
 	start, halted := time.Now(), g.halted
+	g.frozen = false
 	all, err := d.members(k)
 	if err != nil {
 		slog.Error("wake", "project", k.projectID, "preview", k.previewID, "err", err)
@@ -469,7 +480,7 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 	for _, m := range workers {
 		wg.Go(func() {
 			if _, err := d.rise(ctx, m, privateUp); err != nil {
-				refused.Store(refused.Load() || errors.Is(err, errRefused) || ctx.Err() != nil)
+				refused.Store(refused.Load() || errors.Is(err, ErrRefused) || ctx.Err() != nil)
 				slog.Warn("wake: worker", "deploy", m.dep.ID, "err", err)
 			}
 		})
@@ -563,7 +574,7 @@ func (d *Deployer) rise(ctx context.Context, m member, ready <-chan struct{}) (s
 		start = d.restart
 	}
 	err := d.inTurn(ctx, m.s.group(), func(ctx context.Context) (err error) { addr, err = start(ctx, m); return err })
-	if err == nil || ctx.Err() != nil || errors.Is(err, errRefused) {
+	if err == nil || ctx.Err() != nil || errors.Is(err, ErrRefused) {
 		return addr, err
 	}
 	slog.Info("wake: replacing the container", "deploy", x.ID, "why", redacted(err))
@@ -582,6 +593,9 @@ func (d *Deployer) rise(ctx context.Context, m member, ready <-chan struct{}) (s
 // restart starts m's stopped container and waits until it is healthy. It
 // returns its address, as does replace.
 func (d *Deployer) restart(ctx context.Context, m member) (string, error) {
+	// It comes back on the port it had, which was free while it was stopped: a
+	// route of a container that had it since, and is gone, must not lead here.
+	d.Router.Vacate(m.dep.Addr)
 	c, err := d.Runner.Start(ctx, m.dep.ContainerID)
 	if err != nil {
 		return "", err

@@ -17,6 +17,9 @@ const (
 	projectLabel = "hanrel.project"
 )
 
+// evictGrace is how many seconds an evicted app gets after SIGTERM.
+const evictGrace = 10
+
 // Found is a container with the label hanrel=1, running or not.
 type Found struct {
 	ID, Name string

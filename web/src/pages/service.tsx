@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link, useLocation } from 'wouter'
 import { ApiError, call, enc } from '../api.ts'
 import { joinArgv, megabytes, parseArgv, scheduleWords, seconds, shortSha } from '../format.ts'
-import { fieldProblem, problem, useAction, usePutService } from '../queries.ts'
+import { fieldProblem, problem, useAction, useDatabases, useEnv, useLinks, usePutService } from '../queries.ts'
 import type { Overview, Service, ServiceConfig, ServiceType } from '../types.ts'
 import { Button, Dialog, Empty, External, Field, Problem, Section, Status, useTitle } from '../ui.tsx'
 import { useUnsaved } from '../unsaved.ts'
@@ -54,12 +54,21 @@ export function ServicePage({ project, name }: { project: Overview; name: string
   )
 }
 
-/** The settings that differ from hanrel's defaults, as rows. */
+const isSet = (v: unknown) => !!v && (typeof v !== 'object' || Object.keys(v).length > 0)
+/**
+ * The settings that differ from hanrel's defaults, as rows. One that this page
+ * does not know, or that a service of this type has no field for, is listed
+ * by its name: the page must never call a setting a default that is not.
+ */
 function ReadOnly({ service: s }: { service: Service }) {
-  const rows = fieldsOf(s.type).map((f) => [f, shown(s.config, f)] as const).filter(([, v]) => v !== null)
+  const known = fieldsOf(s.type)
+  const rows: [string, ReactNode][] = known.map((f): [string, ReactNode] => [labels[f], shown(s.config, f)]).filter(([, v]) => v !== null)
+  for (const [k, v] of Object.entries(s.config)) {
+    if (k !== 'pids' && !known.includes(k as FieldName) && isSet(v)) rows.push([labels[k as FieldName] ?? k, <code key={k} translate="no">{typeof v === 'object' ? JSON.stringify(v) : String(v)}</code>])
+  }
   return (
     <>
-      {rows.length > 0 && <ul className="ledger plain-rows">{rows.map(([f, v]) => <li key={f}><p>{labels[f]}</p><div className="end">{v}</div></li>)}</ul>}
+      {rows.length > 0 && <ul className="ledger plain-rows">{rows.map(([k, v]) => <li key={k}><p>{k}</p><div className="end" style={{ overflowWrap: 'anywhere' }}>{v}</div></li>)}</ul>}
       <p className="muted" style={{ marginTop: 14 }}>{s.config.pids && s.config.pids !== 512 ? `The file also limits it to ${s.config.pids} processes. ` : ''}{rows.length || s.config.pids ? 'Everything else is hanrel’s default.' : 'Everything is hanrel’s default.'}</p>
     </>
   )
@@ -69,14 +78,15 @@ function ReadOnly({ service: s }: { service: Service }) {
 type FieldName = Exclude<keyof ServiceConfig, 'pids'>
 const labels: Record<FieldName, string> = {
   schedule: 'Schedule', port: 'Port', healthPath: 'Health check path', command: 'Command', rootDir: 'Directory', dockerfile: 'Dockerfile', publishPath: 'Publish',
-  cpuMillis: 'CPU', memoryMB: 'Memory', diskPath: 'Disk', drainSeconds: 'Time to finish', timeoutSeconds: 'Time limit', previews: 'Runs in previews', sleep: 'Sleep', previewSeed: 'Preview setup',
+  cpuMillis: 'CPU', memoryMB: 'Memory', diskPath: 'Disk', drainSeconds: 'Time to finish', timeoutSeconds: 'Time limit', previews: 'Runs in previews', sleep: 'Sleep', previewSeed: 'Preview setup', nextCacheRedis: 'Next.js cache',
 }
 const running: FieldName[] = ['cpuMillis', 'memoryMB', 'diskPath', 'drainSeconds']
 const building: FieldName[] = ['command', 'rootDir', 'dockerfile']
 /** The settings each type takes, in the order they are shown. */
 export function fieldsOf(type: ServiceType): FieldName[] {
   switch (type) {
-    case 'web': case 'private': return ['port', 'healthPath', ...building, ...running, 'sleep', 'previewSeed']
+    case 'web': return ['port', 'healthPath', ...building, ...running, 'sleep', 'previewSeed', 'nextCacheRedis']
+    case 'private': return ['port', 'healthPath', ...building, ...running, 'sleep', 'previewSeed']
     case 'worker': return [...building, ...running, 'previewSeed']
     case 'cron': return ['schedule', ...building, 'cpuMillis', 'memoryMB', 'diskPath', 'timeoutSeconds', 'previews']
     case 'static': return ['rootDir', 'publishPath', 'cpuMillis', 'memoryMB', 'drainSeconds', 'sleep']
@@ -93,6 +103,7 @@ function shown(c: ServiceConfig, f: FieldName): ReactNode {
     case 'command': return c.command.length ? <code translate="no">{joinArgv(c.command)}</code> : null
     case 'previewSeed': return c.previewSeed.length ? <code translate="no">{joinArgv(c.previewSeed)}</code> : null
     case 'previews': return c.previews ? 'Yes' : null
+    case 'nextCacheRedis': return c.nextCacheRedis ? <>In the Redis <code translate="no">{c.nextCacheRedis}</code></> : null
     case 'sleep': return c.sleep ? naps[c.sleep] : null
     case 'port': return c.port && c.port !== 3000 ? <code>{c.port}</code> : null
     case 'schedule': return <>{scheduleWords(c.schedule)} <code>{c.schedule}</code></>
@@ -109,7 +120,7 @@ export function draftOf(c?: ServiceConfig): Draft {
   return {
     port: num(c?.port ?? 0), healthPath: c?.healthPath ?? '', command: joinArgv(c?.command ?? []), previewSeed: joinArgv(c?.previewSeed ?? []), rootDir: c?.rootDir ?? '', dockerfile: c?.dockerfile ?? '', publishPath: c?.publishPath ?? '',
     cpuMillis: c?.cpuMillis ? String(c.cpuMillis / 1000) : '', memoryMB: num(c?.memoryMB ?? 0), diskPath: c?.diskPath ?? '', drainSeconds: num(c?.drainSeconds ?? 0),
-    schedule: c?.schedule ?? '', timeoutSeconds: num(c?.timeoutSeconds ?? 0), previews: c?.previews ?? false, sleep: c?.sleep ?? '',
+    schedule: c?.schedule ?? '', timeoutSeconds: num(c?.timeoutSeconds ?? 0), previews: c?.previews ?? false, sleep: c?.sleep ?? '', nextCacheRedis: c?.nextCacheRedis ?? '',
   }
 }
 
@@ -121,7 +132,7 @@ export function configOf(type: ServiceType, d: Draft): Partial<ServiceConfig> | 
   const all: Omit<ServiceConfig, 'pids'> = {
     port: Number(d.port), healthPath: d.healthPath.trim(), command, previewSeed, rootDir: d.rootDir.trim(), dockerfile: d.dockerfile.trim(), publishPath: d.publishPath.trim(),
     cpuMillis: Math.round(Number(d.cpuMillis) * 1000), memoryMB: Number(d.memoryMB), diskPath: d.diskPath.trim(), drainSeconds: Number(d.drainSeconds),
-    schedule: d.schedule.trim().replace(/\s+/g, ' '), timeoutSeconds: Number(d.timeoutSeconds), previews: d.previews, sleep: d.sleep,
+    schedule: d.schedule.trim().replace(/\s+/g, ' '), timeoutSeconds: Number(d.timeoutSeconds), previews: d.previews, sleep: d.sleep, nextCacheRedis: d.nextCacheRedis,
   }
   return Object.fromEntries(fieldsOf(type).map((f) => [f, all[f]]))
 }
@@ -150,7 +161,7 @@ function Fold({ title, start, children }: { title: string; start: boolean; child
   return <details open={open}><summary>{title}</summary><div className="stack">{children}</div></details>
 }
 
-function Fields({ type, draft: d, set, hadDisk, refusal }: { type: ServiceType; draft: Draft; set: (d: Draft) => void; hadDisk?: boolean; refusal: Refusal }) {
+function Fields({ project, service, type, draft: d, set, hadDisk, refusal }: { project: string; service?: string; type: ServiceType; draft: Draft; set: (d: Draft) => void; hadDisk?: boolean; refusal: Refusal }) {
   const wrong = (f: FieldName) => (refusal?.field === f ? refusal.text : undefined)
   const has = new Set(fieldsOf(type))
   const text = (f: Exclude<FieldName, 'previews' | 'sleep'>, hint: ReactNode, more: object = {}) => has.has(f) &&
@@ -176,12 +187,55 @@ function Fields({ type, draft: d, set, hadDisk, refusal }: { type: ServiceType; 
           {!d.diskPath && hadDisk && <p className="note">The files stay on the box, out of the app’s reach. Set the path again to get them back.</p>}
         </Fold>
       )}
-      <Fold title="Advanced" start={!!(d.drainSeconds || d.timeoutSeconds || d.previewSeed)}>
+      <Fold title="Advanced" start={!!(d.drainSeconds || d.timeoutSeconds || d.previewSeed || d.nextCacheRedis)}>
         {text('drainSeconds', `A replaced copy gets ${seconds(Number(d.drainSeconds) || 30)} to finish ${type === 'web' || type === 'private' ? 'open requests' : type === 'static' ? 'open downloads' : 'its work'} before it is stopped.`, whole(1, 300, '30'))}
         {text('previewSeed', parseArgv(d.previewSeed) ? 'A command that runs once in each new preview with a database, before this service first starts there. For migrations and sample data. Written like the command above.' : <span className="bad">A quote is not closed.</span>, { className: 'mono', placeholder: 'npm run db:seed' })}
         {text('timeoutSeconds', `A run that takes longer than ${seconds(Number(d.timeoutSeconds) || 3600)} is ended.`, whole(1, 86400, '3600'))}
+        {has.has('nextCacheRedis') && <NextCacheField project={project} service={service} value={d.nextCacheRedis} onChange={(nextCacheRedis) => set({ ...d, nextCacheRedis })} error={wrong('nextCacheRedis')} />}
       </Fold>
       {has.has('previews') && <label className="check"><input type="checkbox" checked={d.previews} onChange={(e) => set({ ...d, previews: e.target.checked })} /><span>Run it in previews too<br /><span className="muted">Every open preview then runs it on the same schedule.</span></span></label>}
+    </>
+  )
+}
+
+/** The app would take a REDIS_URL for its own data, which must not end up in the cache's Redis. */
+const cacheKey = 'NEXT_CACHE_REDIS_URL'
+/** service is missing while it is being created: it has no links then. */
+function NextCacheField({ project, service, value, onChange, error }: { project: string; service?: string; value: string; onChange: (v: string) => void; error?: string }) {
+  const dbs = useDatabases(project).data
+  const redis = dbs?.filter((d) => d.engine === 'redis').map((d) => d.name)
+  const gone = !!value && !!redis && !redis.includes(value)
+  return (
+    <div className="field">
+      <label htmlFor="next-cache">Next.js cache</label>
+      <select id="next-cache" name="nextCacheRedis" value={value} onChange={(e) => onChange(e.target.value)} aria-invalid={!!error || gone || undefined} aria-describedby="next-cache-note">
+        <option value="">On disk</option>
+        {value && !redis?.includes(value) && <option value={value}>{gone ? `In ${value}, which is not there` : `In ${value}`}</option>}
+        {redis?.map((n) => <option key={n} value={n}>In the Redis {n}</option>)}
+      </select>
+      <div id="next-cache-note" className="stack">
+        {error && <p className="note bad">{error}</p>}
+        <p className="note">Only for Next.js apps. The cache on disk already survives deploys, so most apps need nothing else.</p>
+        {value && <p className="note">A full Redis can push out your app’s own data, such as login sessions: use a separate Redis for the cache.</p>}
+        {gone ? <p className="note bad">This project has no Redis called {value}, so the cache is on disk.</p>
+          : value && (service ? <CacheLink project={project} service={service} redis={value} /> : <p className="note">It also needs a link to that Redis. You can make it on the service’s page, once the service is there.</p>)}
+      </div>
+    </div>
+  )
+}
+
+/** Without a link the service has no password for the Redis, and the setting does nothing. */
+function CacheLink({ project, service, redis }: { project: string; service: string; redis: string }) {
+  const links = useLinks(project, service).data
+  const env = useEnv(project, service).data
+  const link = useAction(() => call('PUT', `/projects/${enc(project)}/services/${enc(service)}/links/${cacheKey}`, { database: redis }), { refresh: ['links'], done: `Linked ${service} to ${redis}. It counts from the next deploy.` })
+  // A variable set by hand under the same name hides a link.
+  const counts = (key: string) => !env?.some((v) => v.key === key && v.environment === 'production')
+  if (!links || !env || links.some((l) => l.database.name === redis && (l.property === 'url' || l.property === 'password') && counts(l.key))) return null
+  return (
+    <>
+      <p className="note bad">{service} has no link to {redis} with its URL or password, so the cache stays on disk.</p>
+      <div className="row"><Button busy={link.isPending} onClick={() => link.mutate()}>Link {redis}</Button><span className="note">As <code translate="no">{cacheKey}</code>, so that your app does not take it for its own Redis.</span></div>
     </>
   )
 }
@@ -277,7 +331,7 @@ function Settings({ project, service: s }: { project: Overview; service: Service
       {s.leftBlueprint && <p className="muted" style={{ marginBottom: 14 }}><code>hanrel.yaml</code> stopped declaring this service at <code>{shortSha(s.leftBlueprint)}</code>. It runs on as it was, and is yours to change or delete here.</p>}
       {waiting && <p className="notice">What is running still has its old settings. Deploy to apply the saved ones.</p>}
       <form ref={form} className="narrow" onSubmit={(e) => { e.preventDefault(); save.mutate() }}>
-        <Fields type={s.type} draft={draft} set={set} hadDisk={!!s.config.diskPath} refusal={refusal} />
+        <Fields project={project.name} service={s.name} type={s.type} draft={draft} set={set} hadDisk={!!s.config.diskPath} refusal={refusal} />
         <Problem>{!refusal && problem(save.error)}</Problem>
         <div className="row"><Button kind="main" type="submit" busy={save.isPending} disabled={!config || !dirty} onClick={() => showInvalid(form.current)}>Save Settings</Button>{dirty && <Button onClick={() => { setEdits({}); save.reset() }}>Undo Changes</Button>}</div>
       </form>
@@ -314,7 +368,7 @@ export function NewService({ project }: { project: Overview }) {
         </fieldset>
         <Field label="Name" name="service-name" autoComplete="off" spellCheck={false} required maxLength={40} pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="Lowercase letters, digits and hyphens" value={name} onChange={(e) => { if (refusal?.field === 'name') create.reset(); setName(e.target.value) }} error={refusal?.field === 'name' ? refusal.text : undefined}
           hint={!name ? 'Lowercase letters, digits and hyphens.' : type === 'web' || type === 'static' ? <>It will live at <strong translate="no">{project.name}-{name}{domain}</strong></> : type === 'private' ? <>The other services reach it at <strong translate="no">http://{name}:{draft.port || 3000}</strong></> : 'It has no address.'} />
-        <Fields type={type} draft={draft} set={set} refusal={refusal} />
+        <Fields project={project.name} type={type} draft={draft} set={set} refusal={refusal} />
         <Problem>{!refusal && problem(create.error)}</Problem>
         <div className="row"><Button kind="main" type="submit" busy={create.isPending} disabled={!config} onClick={() => showInvalid(form.current)}>Create Service</Button><Link className="button" href={`/projects/${project.name}`}>Cancel</Link></div>
       </form>

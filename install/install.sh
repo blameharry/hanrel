@@ -52,7 +52,10 @@ preflight() {
 	# Private to root. The system's temp cleanup removes it; only the DNS
 	# token is removed at once.
 	work=$(mktemp -d)
-	trap 'rm -f "$work/dns-token"; [ -z "${noecho:-}" ] || stty echo </dev/tty' EXIT
+	# The DNS token alone lives in /run, which is memory: if this script is
+	# killed or the power goes, no trap runs, and /tmp is on the disk.
+	private=$(mktemp -d /run/hanrel-install.XXXXXX)
+	trap 'rm -f "$private/dns-token"; rmdir "$private"; [ -z "${noecho:-}" ] || stty echo </dev/tty' EXIT
 }
 
 check_version() {
@@ -151,10 +154,10 @@ as_hanrel() {
 		-p "AmbientCapabilities=$cap" -p NoNewPrivileges=true -p PrivateTmp=true -- "$@"
 }
 
-# Puts the DNS token, if there is one, in $work/dns-token (root only).
+# Puts the DNS token, if there is one, in $private/dns-token (root only).
 read_dns_token() {
 	if [ -n "$dns_token_file" ]; then
-		(umask 077 && cat "$dns_token_file" >"$work/dns-token")
+		(umask 077 && cat "$dns_token_file" >"$private/dns-token")
 	elif [ "$tls" = 1 ] && (exec </dev/tty) 2>/dev/null; then
 		printf "Cloudflare API token for the zone of %s (Zone, DNS, Edit; empty to skip): " "$domain" >/dev/tty
 		noecho=1
@@ -163,7 +166,7 @@ read_dns_token() {
 		stty echo </dev/tty
 		noecho=''
 		echo >/dev/tty
-		(umask 077 && printf %s "$token" >"$work/dns-token")
+		(umask 077 && printf %s "$token" >"$private/dns-token")
 		unset token
 	fi
 }
@@ -226,14 +229,14 @@ install_cmd() {
 			[ "$mode" = public ] || tail -n 1 "$work/detect.log" >&2
 		fi
 		say "mode: $mode"
-		[ "$mode" = public ] || [ -s "$work/dns-token" ] ||
+		[ "$mode" = public ] || [ -s "$private/dns-token" ] ||
 			die "internal mode gets certificates through DNS only: run again with --dns-token-file"
 		args="$args --tls --email $email"
 		[ "$mode" = public ] || args="$args --internal"
 	fi
 	install -d -o hanrel -g hanrel -m 0700 /var/lib/hanrel
-	if [ -s "$work/dns-token" ]; then
-		as_hanrel "" /usr/local/bin/hanrel dns set cloudflare --data /var/lib/hanrel <"$work/dns-token"
+	if [ -s "$private/dns-token" ]; then
+		as_hanrel "" /usr/local/bin/hanrel dns set cloudflare --data /var/lib/hanrel <"$private/dns-token"
 	fi
 	printf 'HANREL_SERVE_ARGS=%s\n' "$args" >/etc/hanrel/serve.env
 	chmod 0644 /etc/hanrel/serve.env

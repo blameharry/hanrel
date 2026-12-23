@@ -34,8 +34,8 @@ function warn(what, err) {
 // when that is too much are the oldest invalidations given up: then what was
 // stored before them counts as invalidated (floor).
 class Tags {
-  constructor(dir, { maxFile = 2 * MB, keep = 3, onChange = () => {} } = {}) {
-    Object.assign(this, { dir, maxFile, keep, onChange });
+  constructor(dir, { maxFile = 2 * MB, keep = 3, onChange = () => {}, clock = now } = {}) {
+    Object.assign(this, { dir, maxFile, keep, onChange, clock });
     fs.mkdirSync(dir, { recursive: true });
     this.load();
   }
@@ -82,7 +82,7 @@ class Tags {
         try {
           this.apply(JSON.parse(line));
         } catch {
-          this.floor = now(); // a damaged line may have named any tag
+          this.floor = this.clock(); // a damaged line may have named any tag
         }
       }
       this.pos.set(n, pos + end);
@@ -114,7 +114,7 @@ class Tags {
   // revalidateTag(tag, profile) does: served stale until expire seconds passed.
   update(tags, durations) {
     if (tags.length === 0) return;
-    const at = now();
+    const at = this.clock();
     const lines = tags.map((t) => [t, at, durations ? 1 : 0, durations?.expire !== undefined ? at + durations.expire * 1000 : 0]);
     try {
       this.sync();
@@ -167,7 +167,7 @@ class Tags {
 
   // expiredAt is when the latest expiry of any of tags was, 0 for never.
   expiredAt(tags) {
-    const t0 = now();
+    const t0 = this.clock();
     let max = this.floor;
     for (const tag of tags) {
       const t = this.map.get(tag);
@@ -189,8 +189,9 @@ class Tags {
 // ponytail: lists every file each time; keep an index if caches get large.
 async function trim(dir, maxBytes, { dropDirs = false } = {}) {
   let slice = performance.now();
+  let n = 0;
   const pause = async () => {
-    if (performance.now() - slice < 5) return;
+    if (++n % 200 !== 0 || performance.now() - slice < 5) return; // at least 200 files a turn, however slow the machine
     await new Promise(setImmediate);
     slice = performance.now();
   };

@@ -83,11 +83,22 @@ func labelled(name, install string, kv ...string) runtime.Found {
 func TestEvictOrphans(t *testing.T) {
 	st := testStore(t)
 	p, live := app(t, st, "shop")
-	// The row is older than the container: it was replaced since.
+	// The row is older than the container, which was replaced since: it is the app.
 	_, moved := app(t, st, "moved")
 	moved.ID = "another"
+	of := func(status, containerID string) runtime.Found {
+		t.Helper()
+		dep, err := st.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: "main", Status: status, ContainerID: containerID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return runtime.Found{ID: "c-of", Name: "hanrel-shop-" + dep.ID, Labels: map[string]string{"hanrel": "1", "hanrel.deploy": dep.ID, "hanrel.install": "me"}}
+	}
+	seed := live
+	seed.ID, seed.Name = "c-seed", live.Name+"-seed"
 	keep := []runtime.Found{
-		live,
+		live, moved,
+		of("superseded", "c-of"), // Restore stops it
 		labelled("hanrel-bk-default", "me", "hanrel.builder", "team"),
 		labelled("hanrel-bkp-"+p.ID, "me", "hanrel.builder", "preview"),
 		labelled("hanrel-bkf-x", "me", "hanrel.builder", "fork"),
@@ -95,7 +106,10 @@ func TestEvictOrphans(t *testing.T) {
 		labelled("brave_bose", "me", "hanrel.role", "once"),
 	}
 	orphans := []runtime.Found{
-		moved,
+		seed, of("superseded", ""),
+		// Cut off by a restart, or live by the time the copy was put back: Restore
+		// would take its scratch volumes with it.
+		of("starting", "c-of"), of("building", ""),
 		labelled("hanrel-late-d"+gone, "me", "hanrel.deploy", "d"+gone),
 		labelled("hanrel-late-d"+gone+"-seed", "me", "hanrel.deploy", "d"+gone),
 		labelled("hanrel-shop-r"+gone, "me", "hanrel.run", "r"+gone),
@@ -131,6 +145,32 @@ func TestEvictOrphans(t *testing.T) {
 		if slices.Sort(rt.evicted); !slices.Equal(rt.evicted, c.want) {
 			t.Errorf("%s: evicted\n%v, want\n%v", name, rt.evicted, c.want)
 		}
+	}
+	if dep, err := st.GetDeploy(moved.Labels["hanrel.deploy"]); err != nil || dep.ContainerID != "another" {
+		t.Errorf("the live deploy names %q, %v", dep.ContainerID, err)
+	}
+}
+
+// A database whose projects were all deleted is not an empty one: what a
+// deletion left behind goes, and hanrel starts.
+func TestNoProjectsLeft(t *testing.T) {
+	st := testStore(t)
+	left := []runtime.Found{labelled("hanrel-shop-d"+gone, "me"), labelled("hanrel-bkp-p"+gone, "me", "hanrel.builder", "preview")}
+	opts := orphanOptions{install: "me", dataDir: "/data", dedicated: true}
+	if err := evictOrphans(context.Background(), st, &fakeDocker{found: left}, opts); err == nil {
+		t.Fatal("a database that never had a project was taken")
+	}
+	if err := st.Audit(store.AuditEntry{TeamID: store.DefaultTeam, Actor: "u", Action: "projects:create", Target: "shop"}); err != nil {
+		t.Fatal(err)
+	}
+	rt := &fakeDocker{found: left}
+	if err := evictOrphans(context.Background(), st, rt, opts); err != nil || len(rt.evicted) != 2 {
+		t.Fatalf("%v, evicted %v", err, rt.evicted)
+	}
+	// Another hanrel's data directory with a history is still refused.
+	opts.install = "other"
+	if err := evictOrphans(context.Background(), st, &fakeDocker{found: left}, opts); err == nil {
+		t.Fatal("a foreign database was taken")
 	}
 }
 
@@ -200,6 +240,33 @@ func TestLeftovers(t *testing.T) {
 	d.volumes["hanrel-db"+gone+"-0a1b2c3d"] = runtime.VolumeInfo{Install: "me", Project: "late", Size: 5 << 20}
 	d.volumes["hanrel-disk-s"+gone] = runtime.VolumeInfo{Size: -1}
 	d.volumes["hanrel-disk-"+svc.ID+"-pv"+gone] = runtime.VolumeInfo{Install: "me"}
+	// A closed preview's disk, and the scratch volume of a deploy a restart cut
+	// off: known, but nothing else will ever say that they are there.
+	pv, err := st.EnsurePreview(store.Preview{ProjectID: p.ID, Branch: "x", Label: "shop-git-x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.volumes["hanrel-disk-"+svc.ID+"-"+pv.ID] = runtime.VolumeInfo{Install: "me"}
+	cut, err := st.CreateDeploy(store.Deploy{ProjectID: p.ID, Ref: "main", Status: "failed", Error: store.Interrupted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut.Status, cut.Error = "failed", store.Interrupted
+	if err := st.UpdateDeploy(cut); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := leftovers(context.Background(), st, d, "me"); err != nil || len(got) != 3 {
+		t.Fatalf("with an open preview: %+v %v", got, err)
+	}
+	if err := st.RetirePreview(pv.ID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	d.volumes["hanrel-shop-"+cut.ID+"-v0"] = runtime.VolumeInfo{Install: "me"}
+	if got, err := leftovers(context.Background(), st, d, "me"); err != nil || len(got) != 5 {
+		t.Fatalf("closed and cut off: %+v %v", got, err)
+	}
+	delete(d.volumes, "hanrel-shop-"+cut.ID+"-v0")
+	delete(d.volumes, "hanrel-disk-"+svc.ID+"-"+pv.ID)
 	d.volumes["hanrel-ps"+gone] = runtime.VolumeInfo{Install: "them"}
 	got, err := leftovers(context.Background(), st, d, "me")
 	if err != nil || len(got) != 3 {

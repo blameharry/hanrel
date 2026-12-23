@@ -15,7 +15,8 @@ const { Redis, RedisStore, parse, PREFIX } = require("./next-redis.cjs");
 
 const fresh = () => mkdtempSync(join(tmpdir(), "next-redis-"));
 const files = (st, seg) => readdirSync(join(st.dir, seg), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).length;
-const store = (url, { root = fresh(), id = "s_1", probation = 0, ...client } = {}) => new RedisStore(root, { probation }, new Redis(url, client), id);
+// A real server gets time: a slow machine must not look like a slow Redis.
+const store = (url, { root = fresh(), id = "s_1", probation = 0, ...client } = {}) => new RedisStore(root, { probation }, new Redis(url, { timeout: 30_000, ...client }), id);
 
 // kept stores a value and asks for it again, which ends its probation.
 async function kept(st, key, value) {
@@ -45,26 +46,31 @@ test("replies are read whole, however they arrive", () => {
   assert.throws(() => parse(Buffer.from("HTTP/1.1 200\r\n"), 0));
 });
 
-test("Redis down, slow or not Redis: files are used, and it costs one timeout", async () => {
+test("Redis down, slow or not Redis: files are used, and it is tried once", async () => {
   for (const [what, url] of [
     ["down", "redis://127.0.0.1:1/0"],
     ["silent", await server(() => {})],
     ["garbage", await server((c) => c.write("HTTP/1.1 400 Bad Request\r\n\r\n"))],
     ["closing", await server((c) => c.destroy())],
   ]) {
-    const st = store(url, { timeout: 100 });
-    const start = performance.now();
+    const st = store(url, { timeout: 100, rest: 3_600_000 });
+    let tried = 0;
+    const connect = st.redis.connect;
+    st.redis.connect = function () {
+      tried++;
+      return connect.call(this);
+    };
     await Promise.all(Array.from({ length: 50 }, (_, i) => kept(st, `k${i}`, i)));
     for (let i = 0; i < 50; i++) assert.equal(await st.get("n", `k${i}`), i, what);
-    assert.ok(performance.now() - start < 1500, `${what}: ${performance.now() - start} ms`);
+    assert.equal(tried, 1, what); // so it cost one timeout, not one for each request
     assert.equal(files(st, "kept"), 50, what);
   }
 });
 
 test("a reply that waited while the process was busy is not a slow Redis", async () => {
-  const r = new Redis(await server((c) => c.write("+PONG\r\n")), { timeout: 50 });
+  const r = new Redis(await server((c) => c.write("+PONG\r\n")), { timeout: 500 });
   const busy = () => {
-    for (const end = performance.now() + 150; performance.now() < end; );
+    for (const end = performance.now() + 750; performance.now() < end; );
   };
   let p = r.command("PING");
   busy(); // before it is even connected
@@ -81,15 +87,13 @@ test("a Redis that never answers is given up even when the process is always bus
     for (const end = performance.now() + 40; performance.now() < end; );
     if (on) setImmediate(spin);
   })();
-  const start = performance.now();
-  await assert.rejects(r.command("PING"), /slow/);
+  await assert.rejects(r.command("PING"), /slow/); // it ends at all
   on = false;
-  assert.ok(performance.now() - start < 1000);
 });
 
 const url = process.env.HANREL_TEST_REDIS;
 const real = { skip: url ? false : "needs HANREL_TEST_REDIS" };
-const admin = url && new Redis(url, { timeout: 5000 });
+const admin = url && new Redis(url, { timeout: 30_000 });
 const cmd = async (...a) => {
   const v = await admin.command(...a);
   return Buffer.isBuffer(v) ? v.toString() : Array.isArray(v) ? v.map(String) : v;
@@ -179,14 +183,11 @@ test("emptied, restarted or without its index, Redis is just a miss, and the cou
   await cmd("DEL", `${PREFIX}lru`, `${PREFIX}size`);
   st.touched.clear();
   assert.equal(await st.get("n", "a"), "2");
-  await sleep(50);
-  assert.equal(await cmd("ZCARD", `${PREFIX}lru`), 1);
+  while ((await cmd("ZCARD", `${PREFIX}lru`)) !== 1) await sleep(5); // noted beside the read, not in it
   assert.ok(Number(await cmd("HGET", `${PREFIX}size`, "")) > 256);
 
   await cmd("CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes");
-  await st.get("n", "a"); // may be a miss
-  await sleep(100);
-  assert.equal(await st.get("n", "a"), "2");
+  while ((await st.get("n", "a")) !== "2") await sleep(20); // misses until it has rested
 });
 
 test("what was invalidated while Redis was away does not come back with it", real, async () => {

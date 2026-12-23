@@ -563,6 +563,7 @@ func TestDeleteServiceResumes(t *testing.T) {
 	if err := e.d.Store.MarkServiceDeleting(api.ID); err != nil { // and then a crash
 		t.Fatal(err)
 	}
+	e.d.Router = proxy.NewRouter()
 	if err := e.d.Restore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -593,9 +594,10 @@ func TestRollbackToDiskWhileDraining(t *testing.T) {
 	}
 }
 
-// A closed preview's disk that its teardown could not remove goes at the next
-// start; the volumes of previews this database does not know stay.
-func TestSweepDisks(t *testing.T) {
+// A start removes no disk, whatever hanrel.db says: one that was put back can say
+// that a preview is closed which was pushed to again since. That goes for one
+// with a live deploy too, whose teardown a crash seems to have cut off.
+func TestStartRemovesNoDisk(t *testing.T) {
 	e := setup(t)
 	web, _ := e.d.Store.PrimaryService(e.p.ID)
 	pv, err := e.d.Store.EnsurePreview(store.Preview{ProjectID: e.p.ID, Branch: "feat", Label: "app-git-feat"})
@@ -616,8 +618,22 @@ func TestSweepDisks(t *testing.T) {
 	if err := e.d.Store.RetirePreview(pv.ID, "closed"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 2 || slices.Contains(left(), closed) || slices.Contains(left(), cache) {
+	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 4 {
 		t.Fatalf("closed preview: %v %v", left(), err)
+	}
+	dep, err := e.d.Store.CreateDeploy(store.Deploy{ProjectID: e.p.ID, PreviewID: pv.ID, Ref: "feat", Image: "x", Status: "live", ContainerID: "gone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 4 || status(t, e, dep.ID).Status == "live" {
+		t.Fatalf("closed preview with a live deploy: %v %v, %s", left(), err, status(t, e, dep.ID).Status)
+	}
+	// Told to close it, this process removes them.
+	if err := e.d.TeardownPreview(context.Background(), pv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(left(), closed) || slices.Contains(left(), cache) || len(left()) != 2 {
+		t.Fatalf("after a teardown: %v", left())
 	}
 }
 

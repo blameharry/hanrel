@@ -30,6 +30,8 @@ type Runner struct {
 	// Disk is what a database's volume uses, in bytes; nil is 1 GiB.
 	Disk func(container string) (used int64, err error)
 
+	FailedStarts int // of StartDatabase, see Fail; read it while nothing runs
+
 	mu          sync.Mutex
 	containers  map[string]runtime.DatabaseSpec
 	volumes     map[string]bool // whether it is marked as initialized
@@ -65,6 +67,7 @@ func (r *Runner) StartDatabase(_ context.Context, s runtime.DatabaseSpec) error 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.err["StartDatabase"]; err != nil {
+		r.FailedStarts++
 		return err
 	}
 	if _, ok := r.volumes[s.Volume.Name]; !ok && !s.NewVolume && s.Volume.Name != "" {
@@ -208,6 +211,13 @@ func (r *Runner) InspectVolumes(ctx context.Context, names []string) (map[string
 	return out, nil
 }
 
+// Starts counts the containers started, or found running as they should be.
+func (r *Runner) Starts() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.starts
+}
+
 // Inspections counts the calls of InspectVolumes, each a helper container.
 func (r *Runner) Inspections() int {
 	r.mu.Lock()
@@ -310,6 +320,7 @@ func (r *Runner) MarkVolume(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.volumes[name] = true
+	delete(r.retired, name)
 }
 
 func (r *Runner) RetireVolume(_ context.Context, name string) error {
@@ -320,4 +331,13 @@ func (r *Runner) RetireVolume(_ context.Context, name string) error {
 	}
 	r.retired[name], r.volumes[name] = true, false
 	return nil
+}
+
+// Marked reports whether a volume exists and carries the mark of an initialized
+// one.
+func (r *Runner) Marked(name string) (exists, marked bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	marked, exists = r.volumes[name]
+	return exists, marked
 }

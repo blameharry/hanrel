@@ -1,0 +1,54 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/blameharry/hanrel/internal/deploy/deploytest"
+	"github.com/blameharry/hanrel/internal/runtime"
+)
+
+// The runtime log of a deploy that did not come up is its kept output, for
+// whoever may read the project's logs.
+func TestFailedStartRuntimeLog(t *testing.T) {
+	f := setup(t)
+	r := f.d.Runner.(*deploytest.Runner)
+	r.SetOutput("Error: DATABASE_URL is not set\n", runtime.Postmortem{Exited: true, Code: 1})
+	r.SetHealthErr(errors.New("no"))
+	dep, err := f.d.Deploy(context.Background(), f.a.ID, "main")
+	if err == nil {
+		t.Fatal("it came up")
+	}
+	path := "/api/deploys/" + dep.ID
+	var got struct {
+		Error      string
+		RuntimeLog bool
+	}
+	if w := f.req(t, "GET", path, f.tokA, ""); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || !got.RuntimeLog || !strings.HasPrefix(got.Error, "the app exited with code 1") {
+		t.Errorf("deploy: %d %+v", w.Code, got)
+	}
+	for _, q := range []string{"", "?type=runtime", "?type=runtime&follow=1"} {
+		if w := f.req(t, "GET", path+"/logs"+q, f.tokA, ""); w.Code != 200 || !strings.Contains(w.Body.String(), "data: Error: DATABASE_URL is not set\n") || !strings.Contains(w.Body.String(), "data: hanrel: the app exited with code 1") {
+			t.Errorf("logs%s: %d %q", q, w.Code, w.Body)
+		}
+	}
+	if w := f.req(t, "GET", path+"/logs", f.tokB, ""); w.Code != 404 || strings.Contains(w.Body.String(), "DATABASE_URL") {
+		t.Errorf("another team: %d %s", w.Code, w.Body)
+	}
+
+	// One that failed in its build never ran.
+	f.d.Builder.(*deploytest.Builder).SetErr(errors.New("exit status 1"))
+	built, err := f.d.Deploy(context.Background(), f.a.ID, "main")
+	if err == nil {
+		t.Fatal("it built")
+	}
+	if w := f.req(t, "GET", "/api/deploys/"+built.ID+"/logs", f.tokA, ""); w.Code != 404 || !strings.Contains(w.Body.String(), "never ran") {
+		t.Errorf("a failed build: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "GET", "/api/deploys/"+f.depA.ID, f.tokA, ""); strings.Contains(w.Body.String(), "runtimeLog") {
+		t.Errorf("a live deploy: %s", w.Body)
+	}
+}

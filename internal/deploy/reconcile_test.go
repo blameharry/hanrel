@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ func (e env) reconcileAt(d time.Duration) { e.d.Reconcile(context.Background(), 
 // remove takes a container away behind hanrel, as docker rm -f does.
 func (e env) remove(t *testing.T, id string) {
 	t.Helper()
+	e.r.Kill(id) // not by hanrel, which would have taken its route away first
 	if err := e.r.Stop(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
@@ -84,11 +86,20 @@ func TestRepairsForgetWhatStaysUp(t *testing.T) {
 	var r Repairs
 	now := time.Now()
 	at := func(m int) time.Time { return now.Add(time.Duration(m) * time.Minute) }
-	if !r.Due("a", at(0)) || r.Due("a", at(0)) || !r.Due("b", at(0)) {
+	bad := errors.New("it broke")
+	if !r.Due("a", at(0)) {
 		t.Fatal("first try")
 	}
+	r.Try("a", at(0), bad)
+	if r.Due("a", at(0)) || !r.Due("b", at(0)) {
+		t.Fatal("tried again at once")
+	}
+	if !r.Due("a", at(1).Add(-time.Second)) {
+		t.Fatal("a look that comes a moment early misses it")
+	}
 	r.Up("a", at(1)) // it ran a minute: not long enough
-	if !r.Tried("a") || !r.Due("a", at(1)) || r.Wait("a") != 2*time.Minute {
+	r.Try("a", at(1), bad)
+	if !r.Tried("a") || r.Wait("a") != 2*time.Minute {
 		t.Fatalf("one that dies again starts over: %v", r.Wait("a"))
 	}
 	r.Up("a", at(4))
@@ -98,6 +109,85 @@ func TestRepairsForgetWhatStaysUp(t *testing.T) {
 	r.Up("a", at(5))
 	if r.Tried("a") {
 		t.Fatal("never forgotten")
+	}
+	for _, err := range []error{ErrRefused, ErrPaused, ErrDiskLow} {
+		r.Try("c", at(0), fmt.Errorf("start: %w", err))
+	}
+	if r.Tried("c") || !r.Due("c", at(0)) {
+		t.Fatal("a start the box refused counts as a try")
+	}
+}
+
+// A start that the box refuses is no failed try: production is back at the first
+// look after the firewall, the memory or the disk is in order again.
+func TestRefusedStartsDoNotWait(t *testing.T) {
+	e := setup(t)
+	prod := deployOK(t, e)
+	pv, host := e.preview(t, "a")
+	for what, block := range map[string]func() (undo func()){
+		"egress": func() func() {
+			e.d.Egress = func(context.Context) error { return errors.New("no table") }
+			return func() { e.d.Egress = nil }
+		},
+		"memory": func() func() {
+			e.d.Memory = func() (uint64, uint64) { return 5, 100 }
+			return func() { e.d.Memory = nil }
+		},
+	} {
+		for _, id := range e.r.Running() {
+			e.remove(t, id)
+		}
+		undo := block()
+		for m := range 70 {
+			e.reconcileAt(time.Duration(m) * time.Minute)
+		}
+		if n := len(e.r.Running()); n != 0 {
+			t.Fatalf("%s: %d started", what, n)
+		}
+		undo()
+		e.reconcileAt(70 * time.Minute)
+		if served(t, e.d.Router, e.host) != containerName(prod) || served(t, e.d.Router, host) != containerName(pv) {
+			t.Fatalf("%s: not both are back at the next look", what)
+		}
+		e.reconcileAt(500 * time.Minute) // both have stayed up
+	}
+}
+
+// While a service waits for its next try its host leads nowhere, and whatever
+// starts meanwhile on the port it had is not reached through it.
+func TestDownServiceHasNoRoute(t *testing.T) {
+	e := setup(t)
+	dep := deployOK(t, e)
+	addr := status(t, e, dep.ID).Addr
+	e.remove(t, dep.ContainerID)
+	e.reconcileAt(0) // runs again, on another port
+	now := status(t, e, dep.ID)
+	e.remove(t, now.ContainerID)
+	e.r.SetRunErr(errors.New("no"))
+	if !e.d.Router.Routes(now.Addr) {
+		t.Fatal("the test sees nothing")
+	}
+	e.reconcileAt(10 * time.Second) // too early for a try
+	if e.d.Router.Routes(now.Addr) || e.d.Router.Routes(addr) {
+		t.Fatal("routed to a dead container while it waits")
+	}
+	if code, _ := fetch(e.d.Router, e.host); code != http.StatusServiceUnavailable {
+		t.Fatalf("answers %d", code)
+	}
+	// Before the first look: a sleeping container of another project comes back
+	// on a port that a dead one was routed to.
+	e.r.SetRunErr(nil)
+	e.reconcileAt(time.Hour)
+	other := e.project(t, "other")
+	odep := deployOK(t, other)
+	other.idle(6 * time.Minute)
+	other.idle(time.Hour)
+	e.d.Router.Set(e.host, status(t, e, odep.ID).Addr)
+	if got := served(t, e.d.Router, other.host); got != "hanrel-other-"+odep.ID {
+		t.Fatalf("the other project serves %q", got)
+	}
+	if got := served(t, e.d.Router, e.host); got != "" {
+		t.Fatalf("this host serves %q", got)
 	}
 }
 

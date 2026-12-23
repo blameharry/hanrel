@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -506,6 +507,168 @@ func TestPreviewDisk(t *testing.T) {
 	}
 }
 
+// An awake preview whose server was stopped for the disk gets it back by itself
+// once there is room, on its network, and not before.
+func TestStoppedServerComesBack(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	a := f.preview(t, f.p, "a", false)
+	if _, err := f.ready(a, db); err != nil {
+		t.Fatal(err)
+	}
+	srv, awake, memory, free := f.server(t), true, true, uint64(4<<30)
+	f.m.Awake = func(string, string) bool { return awake }
+	f.m.MemoryFree = func() bool { return memory }
+	f.m.Free = func(string) (uint64, error) { return free, nil }
+	f.m.CheckServers()
+	f.m.Wait()
+	now := time.Now()
+	f.m.clock = func() time.Time { return now }
+	later := now.Add(reviveAfter + time.Minute)
+	try := func(what string, at time.Time, want string) {
+		t.Helper()
+		now = at
+		f.m.ReviveServers()
+		f.m.Wait()
+		if got := f.r.State(srv); got != want {
+			t.Fatalf("%s: %s, want %s", what, got, want)
+		}
+	}
+	try("the box is still low", later, "stopped")
+	free = 5<<30 + 100<<20
+	try("barely over the floor", later, "stopped")
+	free = 50 << 30
+	try("a moment later", later.Add(-2*time.Minute), "stopped")
+	memory = false
+	try("memory is short", later, "stopped")
+	memory, awake = true, false
+	try("nobody needs it", later, "stopped")
+	awake = true
+	try("there is room", later, "running")
+	if all, _ := f.m.PreviewServers(f.p.ID); all[0].Error != "" || f.r.Connected(srv, "net-a") != "main" {
+		t.Fatalf("%+v, on the preview's network as %q", all[0], f.r.Connected(srv, "net-a"))
+	}
+
+	// Over its cap it cannot have shrunk: no start in vain every few minutes.
+	f.r.Disk = func(string) (int64, error) { return 11 << 30, nil }
+	f.m.CheckServers()
+	f.m.Wait()
+	starts := len(f.r.Execs("du -sk"))
+	try("over its cap", later.Add(24*time.Hour), "stopped")
+	if len(f.r.Execs("du -sk")) != starts {
+		t.Fatal("it was started to find out")
+	}
+}
+
+// A comeback that ends in a stop, or a start that fails, is tried less and less
+// often, until the server has run well for some minutes.
+func TestComebackWaitsLonger(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	if _, err := f.ready(f.preview(t, f.p, "a", false), db); err != nil {
+		t.Fatal(err)
+	}
+	srv, now := f.server(t), time.Now()
+	f.m.clock = func() time.Time { return now }
+	blind := func(string) (int64, error) { return 0, errors.New("too slow") }
+	hours := func(n int) (starts int) {
+		t.Helper()
+		step := time.Duration(min(n, 5)) * time.Minute // coarser over a long time
+		for range time.Duration(n) * time.Hour / step {
+			now = now.Add(step)
+			before := f.r.Starts()
+			f.m.ReviveServers()
+			f.m.Wait()
+			f.m.CheckServers()
+			f.m.Wait()
+			starts += f.r.Starts() - before
+		}
+		return starts
+	}
+	f.r.Disk = blind
+	f.m.CheckServers()
+	f.m.Wait()
+	if n := hours(1); n < 2 || n > 4 { // after 5, 15 and 35 minutes
+		t.Fatalf("%d starts in the first hour of a server that cannot be measured", n)
+	}
+	if n := hours(24); n < 5 || n > 9 {
+		t.Fatalf("%d starts in the next day", n)
+	}
+	// One that cannot start at all is no different.
+	f.r.Fail("StartDatabase", errors.New("no such image"))
+	f.r.FailedStarts = 0
+	if hours(24); f.r.FailedStarts < 5 || f.r.FailedStarts > 7 {
+		t.Fatalf("%d failed starts in a day", f.r.FailedStarts)
+	}
+	// It comes back, passes the check at its start, and is blinded again by its
+	// previews: that was not a good run.
+	f.r.Fail("StartDatabase", nil)
+	f.r.Disk = nil
+	for f.r.State(srv) != "running" {
+		now = now.Add(time.Minute)
+		f.m.ReviveServers()
+		f.m.Wait()
+	}
+	f.r.Disk = blind
+	f.m.CheckServers()
+	f.m.Wait()
+	if n := hours(3); n != 0 {
+		t.Fatalf("a check at the start reset the wait: %d starts", n)
+	}
+	// A good run does reset it.
+	f.r.Disk = nil
+	hours(5)
+	f.r.Disk = blind
+	f.m.CheckServers()
+	f.m.Wait()
+	if n := hours(1); n < 2 {
+		t.Fatalf("%d starts in an hour after a good run", n)
+	}
+}
+
+// When the disk was low for all projects at once, their servers come back one by
+// one, each only if there is still memory after the last.
+func TestServersComeBackOneByOne(t *testing.T) {
+	f := setup(t)
+	free := uint64(50 << 30)
+	f.m.Free = func(string) (uint64, error) { return free, nil }
+	for i := range 4 {
+		p, err := f.st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: fmt.Sprintf("p%d", i), RepoURL: "https://github.com/a/c"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.ready(f.preview(t, p, "x", false), store.Database{ProjectID: p.ID, Name: "main", Engine: store.Postgres}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	running := func() (n int) {
+		all, _ := f.st.PreviewServers()
+		for _, ps := range all {
+			if f.r.State(Container(ps.ID)) == "running" {
+				n++
+			}
+		}
+		return n
+	}
+	f.m.MemoryFree = func() bool { return running() < 2 } // room for two
+	free = 1 << 30
+	f.m.CheckServers()
+	f.m.Wait()
+	if n := running(); n != 0 {
+		t.Fatalf("%d run on a full disk", n)
+	}
+	free = 50 << 30
+	now := time.Now().Add(time.Hour)
+	f.m.clock = func() time.Time { return now }
+	for round, want := range []int{1, 2, 2, 2} {
+		f.m.ReviveServers()
+		f.m.Wait()
+		if n := running(); n != want {
+			t.Fatalf("round %d: %d servers run, want %d", round+1, n, want)
+		}
+	}
+}
+
 // A server that is slow to answer holds up no other project's check, and the
 // next round does not wait for it either.
 func TestDiskChecksRunSideBySide(t *testing.T) {
@@ -581,5 +744,71 @@ func TestStuckDropGoesWithTheServer(t *testing.T) {
 	vols, _ := f.r.VolumeNames(ctx)
 	if pds, _ := f.st.PreviewDatabases(""); len(pds) != 0 || f.r.State(srv) != "gone" || strings.Contains(strings.Join(vols, " "), srv) {
 		t.Fatalf("left: %+v, %v", pds, vols)
+	}
+}
+
+// The server and the previews go by one state of the disk: stopped under the
+// floor, back only once previews may start too, whoever asks, and in between
+// one that runs is not stopped.
+func TestServerAndPreviewsAgreeOnTheDisk(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	a := f.preview(t, f.p, "a", false)
+	free := uint64(50 << 30)
+	f.m.Free = func(string) (uint64, error) { return free, nil }
+	d := &deploy.Deployer{DiskFree: f.m.FreeDisk}
+	f.m.DiskLow = d.DiskLow
+	if _, err := f.ready(a, db); err != nil {
+		t.Fatal(err)
+	}
+	srv, now := f.server(t), time.Now()
+	f.m.clock = func() time.Time { return now }
+	starts := func() int { return f.r.Starts() }
+	look := func(gb float64, want string) {
+		t.Helper()
+		free = uint64(gb * (1 << 30))
+		now = now.Add(5 * time.Hour) // past every wait
+		d.DiskLow()                  // the look every second
+		f.m.CheckServers()
+		f.m.Wait()
+		f.m.ReviveServers()
+		f.m.Wait()
+		if got := f.r.State(srv); got != want {
+			t.Fatalf("%.1f GiB free: %s, want %s", gb, got, want)
+		}
+	}
+	look(5.5, "running")
+	// It was never low, so previews start, and so does their server.
+	if err := f.r.Halt(context.Background(), srv, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ready(a, db); err != nil || f.r.State(srv) != "running" {
+		t.Fatalf("refused on a box that was never low: %v", err)
+	}
+	look(4.9, "stopped")
+	before := starts()
+	for _, gb := range []float64{5.1, 5.9, 4.8, 5.9} {
+		look(gb, "stopped")
+		if _, err := f.ready(a, db); err == nil || !strings.Contains(err.Error(), "disk") {
+			t.Fatalf("a push with %.1f GiB free: %v", gb, err)
+		}
+	}
+	if starts() != before {
+		t.Fatalf("%d starts while previews wait", starts()-before)
+	}
+	look(6.1, "running")
+	look(5.5, "running")
+
+	// Closing a preview starts it all the same: that is what frees the space.
+	look(4.9, "stopped")
+	before = starts()
+	if err := f.st.RetirePreview(a.ID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.DropPreview(context.Background(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := f.st.PreviewServers(); len(left) != 0 {
+		t.Fatalf("left behind: %+v (%d starts)", left, starts()-before)
 	}
 }

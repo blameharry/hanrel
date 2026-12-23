@@ -68,6 +68,7 @@ type Runner interface {
 	WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error
 	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
 	WaitUp(ctx context.Context, id string, d time.Duration) error
+	Postmortem(ctx context.Context, id string, lines int, log io.Writer) (runtime.Postmortem, error)
 	Capacity() (cpuMillis, memoryMB int64)
 	VolumeExists(ctx context.Context, name string) (bool, error)
 	Volumes(ctx context.Context) ([]string, error)
@@ -80,8 +81,9 @@ type Runner interface {
 	RemoveImage(ctx context.Context, ref string) error
 	ImageExists(ctx context.Context, ref string) (bool, error)
 	ImageLabel(ctx context.Context, ref, key string) (string, error)
-	Containers(ctx context.Context) ([]runtime.Found, error)
 	ContainerSizes(ctx context.Context) (map[string]int64, error)
+	Containers(ctx context.Context) ([]runtime.Found, error)
+	VolumeInfos(ctx context.Context) (map[string]runtime.VolumeInfo, error)
 }
 
 // Deployer runs deploys. Deploys of one service in production, or in one
@@ -115,10 +117,10 @@ type Deployer struct {
 	// Memory returns the box's available and total memory in bytes; a wake
 	// starts nothing while under a tenth is free (memory.go). nil skips the check.
 	Memory func() (avail, total uint64)
-	// DiskFree returns the bytes free where Docker and hanrel keep their data;
+	// DiskFree returns what is free where Docker and hanrel keep their data;
 	// see disk.go. nil skips every check of it. DiskFloor is what is kept free
 	// for production; 0 is the constant DiskFloor.
-	DiskFree  func() (uint64, error)
+	DiskFree  func() (DiskSpace, error)
 	DiskFloor uint64
 	// Companions returns the containers of a preview that are not services of
 	// its project, such as its own Redis. They sleep and wake with it (see
@@ -436,6 +438,11 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	if err != nil && cutOff(ctx) {
 		return d.fail(dep, "deploy", ErrDiskLow, nil)
 	}
+	if err == nil && cutOff(ctx) { // live a moment before, perhaps with its container paused
+		if _, uerr := d.Runner.Unpause(context.WithoutCancel(ctx), dep.ContainerID); uerr != nil {
+			slog.Warn("resume a deploy", "deploy", dep.ID, "err", uerr)
+		}
+	}
 	return dep, err
 }
 
@@ -457,7 +464,7 @@ func (d *Deployer) execute(ctx context.Context, s slot, dep store.Deploy) (store
 		if err := d.CheckEgress(ctx); err != nil {
 			return d.fail(dep, "egress", err, vals)
 		}
-		if d.diskLow() {
+		if d.DiskLow() {
 			return d.fail(dep, "disk", ErrDiskLow, vals)
 		}
 		tok, err := d.token(ctx, p)
@@ -585,9 +592,14 @@ func secretsHash(key []byte, projectID string, env map[string]string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// fail marks dep failed with a redacted error and returns that error.
+// fail marks dep failed with a redacted error and returns that error. step says
+// what failed, "" when err does.
 func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte) (store.Deploy, error) {
-	msg := redact(step+": "+err.Error(), vals)
+	msg := err.Error()
+	if step != "" {
+		msg = step + ": " + msg
+	}
+	msg = redact(msg, vals)
 	for _, whole := range []error{ErrPaused, ErrDiskLow} {
 		if errors.Is(err, whole) {
 			msg = whole.Error()
@@ -663,6 +675,7 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 
 		CacheVolume: s.nextCache(),
 		Project:     p.Name,
+		Routed:      d.Router.Routes,
 	}
 	if store.Public(s.svc.Type) {
 		spec.Port = c.Port // published on loopback for the proxy; nothing else is
@@ -772,8 +785,9 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	}
 	c, err := d.run(ctx, s, dep) // Run removes its own container on error
 	if err != nil {
+		err = d.startFailure(ctx, s, dep, runtime.Container{}, vals, err)
 		revive()
-		return d.fail(dep, "start", err, vals)
+		return d.fail(dep, "", err, vals)
 	}
 	stopNew := func() {
 		if err := d.Runner.Stop(context.WithoutCancel(ctx), c.ID); err != nil {
@@ -788,8 +802,9 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 		return d.fail(dep, "record", err, vals)
 	}
 	if err := d.waitHealthy(ctx, s, dep, c); err != nil {
+		err = d.startFailure(ctx, s, dep, c, vals, err) // before the container goes
 		stopNew()
-		return d.fail(dep, "health check", err, vals)
+		return d.fail(dep, "", err, vals)
 	}
 
 	prevAsleep := false
@@ -851,7 +866,7 @@ func (d *Deployer) switchTo(s slot, dep, prev store.Deploy) (store.Deploy, bool,
 	for _, h := range d.hosts(s, dep) {
 		d.Router.Set(h, dep.Addr)
 	}
-	g.asleep, g.halted = false, false
+	g.asleep, g.halted, g.frozen = false, false, false
 	g.parked.Store(false)
 	if prev.ID != "" {
 		// Its per-push URL goes on being served by its container, until
@@ -1019,7 +1034,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 		if p, err := d.Store.ProjectByID(x.ProjectID); err == nil && x.ContainerID == "" {
 			x.ContainerID = containerFor(p, x)
 		}
-		x.Status, x.Error = "failed", "interrupted by restart"
+		x.Status, x.Error = "failed", store.Interrupted
 		errs = append(errs, d.Store.UpdateDeploy(x))
 	}
 	runs, err := d.failInterruptedRuns()
@@ -1082,7 +1097,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 	errs = append(errs, part(ctx, false)...)
 	return func(ctx context.Context) error {
 		errs := append(part(ctx, true), d.stopSeeds(ctx, stuck))
-		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepDisks(ctx))...)
+		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepVolumes(ctx))...)
 	}, errors.Join(errs...)
 }
 
@@ -1134,6 +1149,15 @@ func (d *Deployer) loseImage(x store.Deploy) error {
 	}
 	x.Image = ""
 	return d.Store.UpdateDeploy(x)
+}
+
+// sweepVolumes removes the scratch volumes whose container is gone (see
+// runtime.Volumes). Disks stay, a closed preview's too: at a start only
+// hanrel.db says that it is closed, and one that was put back can be older than
+// its next push. The box owner sees them (serve's leftovers).
+func (d *Deployer) sweepVolumes(ctx context.Context) error {
+	_, err := d.Runner.Volumes(ctx)
+	return err
 }
 
 func (d *Deployer) restoreAll(ctx context.Context, live []store.Deploy) []error {
@@ -1193,7 +1217,7 @@ func (d *Deployer) restore(ctx context.Context, id string) error {
 	if s.pv.ID != "" && s.pv.State != "active" {
 		// A crash between a stop or teardown and its cleanup: finish it,
 		// never route the preview again.
-		return d.shutdown(ctx, s)
+		return d.shutdown(ctx, s, false)
 	}
 	if s.svc.Type == store.TypeCron {
 		return nil // the scheduler starts its runs

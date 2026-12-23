@@ -3,9 +3,11 @@ package data
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -105,5 +107,32 @@ func TestReconcilePreviewServer(t *testing.T) {
 	f.reconcileAt(2 * time.Hour)
 	if f.r.State(srv) != "stopped" {
 		t.Fatal("started against the disk limit")
+	}
+}
+
+// A start the box refuses is no failed try: the database is back at the next look.
+func TestRefusedDatabaseDoesNotWait(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	refuse := true
+	f.m.Turn = func(ctx context.Context, _, _ string, start func(context.Context) error) error {
+		if refuse {
+			return fmt.Errorf("%w: memory", deploy.ErrRefused)
+		}
+		return start(ctx)
+	}
+	if err := f.r.Stop(context.Background(), Container(db.ID)); err != nil {
+		t.Fatal(err)
+	}
+	for m := range 70 {
+		f.reconcileAt(time.Duration(m) * time.Minute)
+	}
+	if got := f.get(t, db.ID); f.runs(db) || got.Status != store.DBAvailable {
+		t.Fatalf("%+v", got)
+	}
+	refuse = false
+	f.reconcileAt(70 * time.Minute)
+	if !f.runs(db) {
+		t.Fatal("still down a look later")
 	}
 }

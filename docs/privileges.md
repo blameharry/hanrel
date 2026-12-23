@@ -148,7 +148,11 @@ setuid helpers the daemon needs.
 
 Owned by `hanrel`, mode 0700, created on first start. It holds:
 
-- `builds/` (0700): one temp directory per running build, removed when it ends
+- `serve.lock`: empty; `serve` holds a lock on it, so a second one on the same
+  directory refuses to start
+- `builds/` (0700): one temp directory per running build, removed when it
+  ends. It never holds a secret (see Build checkouts). If hanrel is killed
+  during a build, `serve` clears it at its next start, before anything builds
 - the SQLite database (mode 0600): projects, services, deploys, sealed env values,
   token hashes, argon2id password hashes, session id hashes, sealed
   TOTP secrets, passkey public keys, and the append-only audit log
@@ -156,8 +160,10 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   it is group or world accessible. It never goes in the database or the repo.
   It is created only while the database holds no sealed values; if it goes
   missing later, `serve` refuses to start until it is restored from backup.
-- `certs/` (0700): ACME account and TLS certificates managed by certmagic
-- `logs/` (0700): build and cron run logs (0600), with known secret values redacted
+- `certs/` (0700): ACME account and TLS certificates managed by certmagic. The
+  certificates and keys of a deleted project's hosts are deleted with it
+- `logs/` (0700): build and cron run logs, and the last output of apps that did not
+  come up (0600), with known secret values redacted
 - `backups/` (0700): database backups (0600). Not encrypted, so that they restore
   without the master key; they hold whatever the apps store
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
@@ -226,20 +232,28 @@ mode. It is removed with its container, or by a sweep
 when `serve` starts once it is an hour old and its container is gone. The
 sweep also takes ones that lost their label, which it knows by the random ID
 of the container in their name; no other unlabelled volume is ever removed.
-Nor is one whose deploy or run is not in the database.
+Nor is one whose deploy or run is not in the database, or was cut off by a
+restart.
 
 Every container and volume carries `hanrel.install`, an ID derived from the
 master key (HKDF-SHA256, info `hanrel install id v1`), which says nothing about
 the key. By it a restored `hanrel.db` still knows its own containers. When
 `serve` starts, before anything else does, it removes those whose owner is not
 in the database, but never a volume. It refuses to start instead if the
-database has no projects, or knows none of the containers and they are not its
-own, unless it is told to with `--remove-unknown-containers`.
+database never had a project (the audit log knows), or knows none of the
+containers and they are not its own, unless it is told to with
+`--remove-unknown-containers`. A volume is removed only for a decision of the
+running process, for a deletion that has begun, which nothing takes back, or for
+what the volume or its server says itself, never because a row says so at a
+start: `hanrel.db` can be older than the volumes.
 
-hanrel runs two short lived helper containers of its own, from an alpine image
+hanrel runs three short lived helper containers of its own, from an alpine image
 pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
-network), and one checks the health of a private service from inside the
-project network, so its port is never published on the host. Both have
+network), one checks the health of a private service from inside the
+project network, so its port is never published on the host, and one joins the
+network namespace of a container that failed its health check, to read from
+`/proc/net/tcp` which ports it listens on. That one sees no process, file or
+variable of the app. All have
 `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a read-only
 rootfs and limits of half a CPU, 64 MiB and 32 PIDs, get no env, and are
 removed as soon as they are done. The probe runs as uid 65534. Commands are
@@ -288,6 +302,24 @@ environment, never in an argument list, which every local user could read in
 its container. The password is in the container's environment, as every user
 env value is, readable by whoever holds the Docker socket: the `hanrel` user.
 
+**Accepted exception (Harshit): the environment of existing containers is on
+the disk in plain text.** Docker writes the environment of every container,
+an app's env values and a database's password included, to its own
+`containers/<id>/config.v2.json` under the `hanrel` user's home (0700). This is
+the one place where the rule "encrypt all secrets at rest" does not hold for a
+value hanrel seals itself.
+
+- Why: Docker has to be able to start the container again after a crash or a
+  reboot, and has no way to encrypt that file. An app expects its settings in
+  its environment.
+- Who can read it: the `hanrel` user and root on the server, and whoever gets
+  hold of the disk or a copy of it. No app, build or other user can.
+- How long: as long as the container exists. The file goes with it, when a
+  deploy replaces it or its service, preview, database or project is deleted.
+- What to do: **encrypt the server's disk** (LUKS, or your provider's volume
+  encryption). That protects a stolen or discarded disk and its snapshots, not
+  a server that is running.
+
 Previews never reach a server that holds production's data. A project's
 previews share a Postgres container of their own (`hanrel-ps_<id>`), built like
 the ones above with a volume of its own. It is on a network of its own and on
@@ -334,8 +366,20 @@ directory is 0700 and owned by `hanrel`, so the checkout is private to the
 `hanrel` uid. It cannot live in `/tmp`: under the unit's `PrivateTmp=true` that
 is a mount namespace only hanrel serve sees, and the Railpack planner
 bind-mounts the checkout through rootless dockerd, which runs in a different
-mount namespace. The temp directory (checkout, secret files, generated files,
-planner output) is removed after each build, on every path.
+mount namespace. The temp directory (checkout, generated files, planner
+output) is removed when the build ends, however it ends. Only if hanrel itself
+is killed (out of memory, a power cut) it stays, until `serve` clears
+`builds/` at its next start.
+
+So no secret goes there. Env values reach the build as BuildKit secrets, and
+buildx reads each from a variable of its own process
+(`--secret id=<KEY>,env=HANREL_SECRET_<n>`): they exist in the memory of
+hanrel, buildx and the step that mounts them, never in a file or in argv. Only
+the `hanrel` user and root can read a process's environment. Files on a tmpfs
+would outlive a killed hanrel; a process's environment goes with the process.
+Like any memory, both can reach the disk through swap, if the server has it.
+Versions before this wrote them to files under `builds/`; the first start of
+this one removes what is left of them, but not from backups of the disk.
 
 Only https repository URLs are fetched; ssh is refused, because OpenSSH would
 offer the `hanrel` user's own keys and config to any host a tenant names.
@@ -368,6 +412,25 @@ CPU, three quarters of the memory, 8192 processes per service), on any other
 branch by what the same service has in production, or the defaults. A
 branch's file is applied to that branch's preview only and writes nothing
 production reads.
+
+**Secrets in plain text on the disk.** Every secret in `hanrel.db` is sealed or
+hashed. These are not, each readable by `hanrel` and root only:
+
+- the env of every container that exists, app or database, in Docker's own
+  `containers/<id>/config.v2.json` under the `hanrel` user's home. Docker
+  needs it to restart them, and it goes with the container;
+- database backups (`backups/`), and what the databases and disks hold;
+- the private keys in `certs/`, and `master.key` itself;
+- images: Next.js puts its server action key into the server files, and a build
+  can put any value it reads into its output;
+- the cache volume of a builder, which keeps the layers of those builds, and
+  Next's draft mode keys (`.previewinfo`);
+- container logs, at most 30 MB each, with whatever the app prints. hanrel
+  redacts them when it shows them, not in Docker's file.
+
+The copies of the database that `hanrel update` keeps
+(`hanrel.db.before-*`, `hanrel.db.failed-*`) hold sealed values, as the database
+does, those deleted since included.
 
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
@@ -404,7 +467,10 @@ stays on the daemon's `default` builder. Flags, all set by
 - `CapDrop: ALL`, `CapAdd: SETUID, SETGID` (rootlesskit's `newuidmap` and
   `newgidmap` need them). Never `Privileged`.
 - Read-only rootfs; tmpfs (64 MB, 0700, uid 1000) on `/run/user/1000`,
-  `/home/user/.local/tmp` and `/tmp`.
+  `/home/user/.local/tmp`, `/tmp`, and on `runc-*/executor` in the state
+  volume: BuildKit writes each running step's environment there, build secrets
+  included, and leaves it if the builder is killed. On a tmpfs it never reaches
+  the disk.
 - 2 CPUs, 2 GiB memory (no extra swap), 4096 PIDs.
 - Mounts: the volume `<name>-state` on
   `/home/user/.local/share/buildkit` (the scope's cache and image store, no
@@ -413,7 +479,10 @@ stays on the daemon's `default` builder. Flags, all set by
   reads them; they hold no secrets). Their contents are part of the
   builder's spec hash, so a changed config recreates the container. The state volume is handed to uid 1000
   by a one shot `chown` container: no network, `CapDrop: ALL` plus `CHOWN`,
-  `no-new-privileges`, the default seccomp profile.
+  `no-new-privileges`, the default seccomp profile. A second one, as uid 1000
+  with no capability at all, empties `runc-*/executor` of what older versions
+  of hanrel left there. Both run when the container is made, so a builder made
+  by an older version is cleaned at its first build with this one.
 - No Docker socket, no host network, no other mounts.
 - `buildkitd.toml`: `insecure-entitlements = []` (the daemon itself refuses
   `RUN --security=insecure` and `--network=host`, whatever the client asks),

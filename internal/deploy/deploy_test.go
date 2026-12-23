@@ -53,6 +53,7 @@ func setup(t *testing.T) env {
 	b, r := &deploytest.Builder{}, &deploytest.Runner{}
 	t.Cleanup(r.Close)
 	d := &Deployer{Store: st, Builder: b, Runner: r, Router: proxy.NewRouter(), Key: make([]byte, 32), BaseDomain: "example.test", DataDir: dir}
+	noRouteOutlives(t, r, d)
 	// As in serve: it asks which previews are awake, whatever locks are held.
 	d.StopIdle = func(context.Context) bool {
 		keys, err := d.previewGroups()
@@ -65,6 +66,16 @@ func setup(t *testing.T) env {
 		return false
 	}
 	return env{d: d, b: b, r: r, p: p, host: Host(p, "example.test"), dataDir: dir}
+}
+
+// noRouteOutlives holds d to the rule, in every test: a route never outlives its
+// container, whose port another project's can get.
+func noRouteOutlives(t *testing.T, r *deploytest.Runner, d *Deployer) {
+	r.OnDown = func(name, addr string) {
+		if d.Router.Routes(addr) {
+			t.Errorf("%s goes down while a host is routed to it", name)
+		}
+	}
 }
 
 func (e env) setEnv(t *testing.T, k, v string) {
@@ -350,7 +361,7 @@ func TestRestoreWithoutImages(t *testing.T) {
 		t.Fatalf("replaced deploy: %+v", got)
 	}
 
-	if err := e.r.Stop(context.Background(), d2.ContainerID); err != nil {
+	if err := func() error { e.r.Kill(d2.ContainerID); return e.r.Stop(context.Background(), d2.ContainerID) }(); err != nil {
 		t.Fatal(err)
 	}
 	e.d.Router = proxy.NewRouter()

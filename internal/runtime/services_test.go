@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -263,9 +264,9 @@ func TestImageVolumes(t *testing.T) {
 	sweepOwn(t, r, scratch, scratchAge, true, false)
 	sweepOwn(t, r, disk, 0, true, false)
 	// Nor one of an app the database does not know, however old.
-	r.Known = func(name string) (bool, error) { return name != s.Name, nil }
+	r.Spent = func(name string) (bool, error) { return name != s.Name, nil }
 	sweepOwn(t, r, scratch, 0, true, false)
-	r.Known = func(string) (bool, error) { return true, nil }
+	r.Spent = func(string) (bool, error) { return true, nil }
 	sweepOwn(t, r, scratch, 0, true, true)
 }
 
@@ -402,5 +403,26 @@ func TestContainerSizes(t *testing.T) {
 		} else if time.Now().After(end) {
 			t.Fatalf("%d bytes, want about 8 MiB", n)
 		}
+	}
+}
+
+// A port that a host is still routed to is not given to a new container.
+func TestRunAvoidsRoutedPorts(t *testing.T) {
+	r, id := setup(t, nginxImage)
+	s := spec(id, nginxImage)
+	var refused []string
+	s.Routed = func(addr string) bool {
+		if len(refused) < 3 {
+			refused = append(refused, addr)
+			return true
+		}
+		return false
+	}
+	c, err := r.Run(context.Background(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refused) != 3 || slices.Contains(refused, c.Addr) {
+		t.Fatalf("runs on %s, refused %v", c.Addr, refused)
 	}
 }

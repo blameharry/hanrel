@@ -33,6 +33,10 @@ const HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444
 // helperImage is what helper runs; only a test changes it.
 var helperImage = HelperImage
 
+// PullHelper has HelperImage there before it is needed, when a pull would take
+// the time of a deploy.
+func (r *Runtime) PullHelper(ctx context.Context) error { return r.ensureImage(ctx, HelperImage) }
+
 // Capacity returns the daemon's CPUs in thousandths and its memory in MB.
 func (r *Runtime) Capacity() (cpuMillis, memoryMB int64) {
 	return int64(r.info.NCPU) * 1000, r.info.MemTotal >> 20
@@ -201,9 +205,9 @@ func (r *Runtime) sweepScratch(ctx context.Context, v volume.Volume, age time.Du
 	if _, err := r.cli.ContainerInspect(ctx, owner, client.ContainerInspectOptions{}); !cerrdefs.IsNotFound(err) {
 		return true, false
 	}
-	if r.Known != nil {
-		if known, err := r.Known(owner); err != nil || !known {
-			return true, false // of an app this database does not know: data hanrel leaves alone
+	if r.Spent != nil {
+		if spent, err := r.Spent(owner); err != nil || !spent {
+			return true, false
 		}
 	}
 	if err := r.removeScratch(ctx, v.Name); err != nil { // Docker refuses one that is in use
@@ -319,7 +323,7 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 		if err == nil {
 			st, ns := res.Container.State, res.Container.NetworkSettings
 			if st == nil || !st.Running || st.Restarting || res.Container.RestartCount > 0 {
-				return errors.New("container exited before becoming healthy")
+				return errExited
 			}
 			if ns != nil && ns.Networks[network] != nil && ns.Networks[network].IPAddress.IsValid() {
 				addr := ns.Networks[network].IPAddress.String()
@@ -334,7 +338,7 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 				}
 			}
 		} else if cerrdefs.IsNotFound(err) {
-			return errors.New("container exited before becoming healthy")
+			return errExited
 		}
 		select {
 		case <-ctx.Done():
@@ -461,7 +465,7 @@ func (r *Runtime) RunJob(ctx context.Context, s RunSpec, log io.Writer) (exit in
 	defer cancel()
 	wait := r.cli.ContainerWait(bg, res.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
 	if _, err := r.cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
-		return 0, fmt.Errorf("start container: %w", err)
+		return 0, startError(err)
 	}
 	copied := make(chan error, 1)
 	go func() { copied <- r.Logs(bg, res.ID, true, log) }()

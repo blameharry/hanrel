@@ -50,10 +50,10 @@ func (d *Deployer) inTurn(ctx context.Context, k groupKey, start func(context.Co
 		}
 	}
 	if err := d.CheckEgress(ctx); err != nil {
-		return fmt.Errorf("%w: egress: %w", errRefused, err)
+		return fmt.Errorf("%w: egress: %w", ErrRefused, err)
 	}
 	if err := d.diskFor(k.previewID); err != nil {
-		return fmt.Errorf("%w: %w", errRefused, err)
+		return fmt.Errorf("%w: %w", ErrRefused, err)
 	}
 	if err := d.room(ctx, k); err != nil {
 		return err
@@ -84,6 +84,10 @@ func (d *Deployer) free(nth uint64) bool {
 	avail, total := d.Memory()
 	return avail >= total/nth
 }
+
+// MemoryFree reports whether a preview may start something without making room
+// first.
+func (d *Deployer) MemoryFree() bool { return d.free(10) }
 
 // room makes sure a tenth of the box's memory is free before a container of k
 // starts, so that waking services cannot push the ones that never sleep out of
@@ -122,7 +126,7 @@ func (d *Deployer) room(ctx context.Context, k groupKey) error {
 			continue
 		}
 		if !d.haltOldest(ctx, production) && !d.free(10) { // what a failed stop did stop may be enough
-			return fmt.Errorf("%w: under a tenth of the box's memory is free", errRefused)
+			return fmt.Errorf("%w: under a tenth of the box's memory is free", ErrRefused)
 		}
 	}
 	return nil
@@ -198,7 +202,7 @@ func (d *Deployer) reclaim(ctx context.Context, until time.Time) bool {
 			waking = append(waking, victim{k: k, g: g})
 			continue
 		}
-		if v, ok := d.victim(k, g, false); ok {
+		if v, ok := d.victim(k, g); ok {
 			victims = append(victims, v)
 		}
 		g.mu.Unlock()
@@ -217,7 +221,7 @@ func (d *Deployer) reclaim(ctx context.Context, until time.Time) bool {
 		var wg sync.WaitGroup
 		for _, v := range victims[:n] {
 			wg.Go(func() {
-				if d.park(ctx, v.k, v.g, false) {
+				if d.park(ctx, v.k, v.g) {
 					stopped.Store(true)
 				}
 			})
@@ -271,15 +275,14 @@ func (d *Deployer) previewGroups() ([]groupKey, error) {
 }
 
 // victim describes k if there is something in it to stop. One that a deploy is
-// being released into, or that waits to be restored, is left alone. With
-// stopped, one whose containers are all stopped but still there counts too.
-// g.mu must be held.
-func (d *Deployer) victim(k groupKey, g *group, stopped bool) (victim, bool) {
+// being released into, or that waits to be restored, is left alone. g.mu must
+// be held.
+func (d *Deployer) victim(k groupKey, g *group) (victim, bool) {
 	ms, err := d.members(k)
 	if err != nil || g.busy > 0 {
 		return victim{}, false
 	}
-	if !stopped && g.halted && (g.parked.Load() || len(sleepers(ms)) == len(ms)) {
+	if g.halted && (g.parked.Load() || len(sleepers(ms)) == len(ms)) {
 		return victim{}, false // all of it is stopped
 	}
 	hosts := d.publicHosts(ms)
@@ -289,7 +292,7 @@ func (d *Deployer) victim(k groupKey, g *group, stopped bool) (victim, bool) {
 	}
 	v := victim{k: k, g: g, rank: 1, used: d.Router.LastUsed(hosts)}
 	switch {
-	case g.asleep && (stopped || !g.halted):
+	case g.asleep && !g.halted:
 		v.rank, v.used = 0, g.since
 	case d.Router.InUse(hosts):
 		v.rank = 2
@@ -299,21 +302,20 @@ func (d *Deployer) victim(k groupKey, g *group, stopped bool) (victim, bool) {
 
 // park stops all of preview k, what never sleeps included. The next request
 // wakes it, and what never sleeps comes back by itself once a fifth of the
-// memory is free (sleepGroup). With remove its containers go, not only stop:
-// that is what frees the disk they wrote to.
-func (d *Deployer) park(ctx context.Context, k groupKey, g *group, remove bool) bool {
+// memory is free (sleepGroup).
+func (d *Deployer) park(ctx context.Context, k groupKey, g *group) bool {
 	if !g.mu.TryLock() {
 		return false
 	}
 	defer g.mu.Unlock()
-	v, ok := d.victim(k, g, remove)
+	v, ok := d.victim(k, g)
 	if !ok {
 		return false
 	}
 	ms, err := d.members(k)
 	cs, cerr := d.companions(ctx, k)
 	if err := errors.Join(err, cerr); err != nil {
-		slog.Warn("stop a preview to make room", "project", k.projectID, "preview", k.previewID, "err", err)
+		slog.Warn("stop a preview for memory", "project", k.projectID, "preview", k.previewID, "err", err)
 		return false
 	}
 	var ids []string
@@ -333,17 +335,8 @@ func (d *Deployer) park(ctx context.Context, k groupKey, g *group, remove bool) 
 	// Before the stops: if one fails, those that worked come back all the same.
 	g.parked.Store(len(sleepers(ms)) != len(ms))
 	if err := d.halt(ctx, g, ms, ids, reclaimGrace); err != nil {
-		slog.Warn("stop a preview to make room", "project", k.projectID, "preview", k.previewID, "err", err)
+		slog.Warn("stop a preview for memory", "project", k.projectID, "preview", k.previewID, "err", err)
 		return false
-	}
-	if remove {
-		if !g.asleep { // halt found one routed after all
-			return false
-		}
-		if err := d.removeContainers(ctx, ms); err != nil {
-			slog.Warn("remove the containers of a preview for disk space", "project", k.projectID, "preview", k.previewID, "err", err)
-			return false
-		}
 	}
 	slog.Info("stopped a preview to make room for production", "project", k.projectID, "preview", k.previewID, "deploy", k.deployID)
 	return true

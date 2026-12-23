@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/runtime"
 )
 
@@ -185,13 +186,14 @@ func (m *Manager) free(path string) (uint64, error) {
 	if m.Free != nil {
 		return m.Free(path)
 	}
-	return freeBytes(path)
+	s, err := freeSpace(path)
+	return s.Free, err
 }
 
-func freeBytes(path string) (uint64, error) {
+func freeSpace(path string) (deploy.DiskSpace, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {
-		return 0, err
+		return deploy.DiskSpace{}, err
 	}
-	return uint64(st.Bavail) * uint64(st.Bsize), nil //nolint:gosec,unconvert // G115: the types differ by OS, and neither is negative
+	return deploy.DiskSpace{Free: uint64(st.Bavail) * uint64(st.Bsize), Inodes: st.Ffree, InodesTotal: st.Files}, nil //nolint:gosec,unconvert // G115: the types differ by OS, and neither is negative
 }

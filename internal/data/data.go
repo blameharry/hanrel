@@ -73,6 +73,12 @@ type Manager struct {
 	// previewID), under the box's rules for that (deploy.Deployer.InTurn); nil
 	// runs it at once.
 	Turn func(ctx context.Context, projectID, previewID string, start func(context.Context) error) error
+	// MemoryFree reports whether the box has the memory to start something for
+	// previews (deploy.Deployer.MemoryFree); nil is always.
+	MemoryFree func() bool
+	// DiskLow reports whether the box holds previews back for disk space
+	// (deploy.Deployer.DiskLow); nil goes by the free space alone.
+	DiskLow func() bool
 	// PreviewDisk is how many bytes a preview server may use; 0 is
 	// DefaultPreviewDisk.
 	PreviewDisk int64
@@ -83,11 +89,14 @@ type Manager struct {
 	locks  map[string]chan struct{}
 	busy   map[string]bool               // see once
 	dumps  chan struct{}                 // see slots
+	drops  map[string]bool               // closed previews, and servers, whose drop is not done; see dropping
 	used   map[string]time.Time          // see touchServer
 	idle   map[string]bool               // preview servers known to be stopped, see StopIdleServers
 	sizes  map[string]int64              // of preview servers, as last measured
 	infos  map[string]runtime.VolumeInfo // see volumeInfos
 	infoAt time.Time
+	backs  map[string]comeback // of preview servers that were stopped or did not start
+	clock  func() time.Time    // for tests; nil is time.Now
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed bool
@@ -215,7 +224,7 @@ func (m *Manager) Create(by store.Actor, db store.Database, services []string) (
 	}
 	db.Version = v
 	if db.RestoreFrom != "" {
-		b, err := m.Store.GetBackup(db.ProjectID, db.RestoreFrom)
+		b, err := m.Store.BackupFor(db.ProjectID, db.RestoreFrom)
 		if err != nil {
 			return store.Database{}, err
 		}
@@ -320,7 +329,7 @@ func (m *Manager) Restore() (<-chan struct{}, error) {
 			})
 		}
 		wg.Wait()
-		if err := m.sweepPreviews(ctx); err != nil && ctx.Err() == nil {
+		if err := errors.Join(m.restUnused(ctx), m.sweepPreviews(ctx)); err != nil && ctx.Err() == nil {
 			slog.Error("drop the databases of closed previews", "err", err)
 		}
 	})

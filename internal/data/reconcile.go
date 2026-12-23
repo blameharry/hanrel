@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -95,7 +96,7 @@ func (m *Manager) repairDatabase(ctx context.Context, db store.Database, now tim
 	// bringUp reads the row again under the lock, records how it went, and does
 	// nothing to one that runs or is being deleted.
 	err = m.turn(ctx, db.ProjectID, "", func(ctx context.Context) error { return m.bringUp(ctx, db.ID, db.ProjectID) })
-	m.repaired(ctx, "database", db.ProjectID, db.ID, err)
+	m.repaired(ctx, now, "database", db.ProjectID, db.ID, err)
 }
 
 func (m *Manager) repairServer(ctx context.Context, ps store.PreviewServer, now time.Time) {
@@ -118,7 +119,7 @@ func (m *Manager) repairServer(ctx context.Context, ps store.PreviewServer, now 
 		pv, err := m.Store.PreviewByID(p.PreviewID)
 		if err == nil && pv.State == "active" {
 			err = m.turn(ctx, ps.ProjectID, pv.ID, func(ctx context.Context) error { return m.wakePostgres(ctx, ps.ID, pv) })
-			m.repaired(ctx, "the Postgres a project's previews share", ps.ProjectID, ps.ID, err)
+			m.repaired(ctx, now, "the Postgres a project's previews share", ps.ProjectID, ps.ID, err)
 			if err != nil {
 				return
 			}
@@ -126,9 +127,14 @@ func (m *Manager) repairServer(ctx context.Context, ps store.PreviewServer, now 
 	}
 }
 
-func (m *Manager) repaired(ctx context.Context, what, projectID, id string, err error) {
+func (m *Manager) repaired(ctx context.Context, now time.Time, what, projectID, id string, err error) {
+	if ctx.Err() != nil {
+		return // shutting down
+	}
+	m.repairs.Try(id, now, err)
 	switch {
-	case ctx.Err() != nil: // shutting down
+	case deploy.Refused(err):
+		slog.Error("a database is down, and this server does not let it start now", "what", what, "project", m.projectName(projectID), "id", id, "err", err)
 	case err != nil:
 		slog.Error("a database was down, and starting it again did not work", "what", what, "project", m.projectName(projectID), "id", id, "err", err, "next_try_in", m.repairs.Wait(id).String())
 	default:

@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react'
 import { Link, useLocation, useSearchParams } from 'wouter'
 import { call, enc } from '../api.ts'
 import { megabytes, when } from '../format.ts'
-import { fieldProblem, problem, useAction, useAllLinks, useBackups, useDatabases, useEnv, useOverview, useOwner, useProject, usePutDatabase } from '../queries.ts'
+import { fieldProblem, problem, useAction, useAllLinks, useBackups, useDatabases, useEnv, useKeptBackups, useOverview, useOwner, useProject, usePutDatabase } from '../queries.ts'
 import { useReachable } from '../reach.ts'
 import type { Database, DatabaseConfig, DatabaseStatus, Engine, LinkProperty, Overview } from '../types.ts'
 import { Ago, Button, Copy, Dialog, Empty, Field, Loaded, Problem, Section, toast, useTitle } from '../ui.tsx'
@@ -221,7 +221,12 @@ export function NewDatabase({ project }: { project: Overview }) {
   const stored = useBackups(project.name)
   const backups = stored.data?.filter((b) => b.status === 'done')
   const wanted = params.get('from')
-  const from = backups?.find((b) => b.id === wanted)
+  const own = backups?.find((b) => b.id === wanted)
+  // Not one of this project's: then it can be one of a deleted project's.
+  const kept = useKeptBackups(!!wanted && !!backups && !own)
+  const from = own ?? kept.data?.find((b) => b.id === wanted && b.status === 'done')
+  const owner = useOwner()
+  const refused = !!from && !own && !owner
   // Asked for, but not here. Going on would make an empty database for someone
   // who believes that their data is in it.
   const missing = !!wanted && !from
@@ -256,16 +261,17 @@ export function NewDatabase({ project }: { project: Overview }) {
           <select id="db-from" value={wanted ?? ''} aria-invalid={missing || undefined} aria-describedby="db-from-note" onChange={(x) => { setVersion(''); setEngine(engine); setParams(x.target.value ? { from: x.target.value } : {}, { replace: true }) }}>
             <option value="">Nothing in it</option>
             {missing && <option value={wanted}>The backup you chose</option>}
+            {from && !own && <option value={from.id}>The backup of {from.databaseName} of the deleted project {from.projectName} from {when(from.startedAt)}</option>}
             {backups?.filter((b) => b.engine === engine).map((b) => <option key={b.id} value={b.id}>The backup of {b.databaseName} from {when(b.startedAt)}</option>)}
           </select>
-          <p id="db-from-note" className={missing ? 'note bad' : 'note'} role="status">{!missing ? from && 'A backup loads only into the engine it came from.' : stored.data ? 'That backup is not there any more. Choose another, or nothing.' : stored.error ? 'The list of backups did not load, so hanrel cannot use the one you chose. Try again in a moment.' : 'Looking for the backup you chose…'}</p></div>}
+          <p id="db-from-note" className={missing || refused ? 'note bad' : 'note'} role="status">{refused ? 'Only an owner of this team can use the backup of a deleted project.' : !missing ? from && 'A backup loads only into the engine it came from.' : stored.data && kept.data ? 'That backup is not there any more. Choose another, or nothing.' : stored.error || kept.error ? 'The list of backups did not load, so hanrel cannot use the one you chose. Try again in a moment.' : 'Looking for the backup you chose…'}</p></div>}
         <DatabaseSize size={size} set={(s) => { create.reset(); setSize(s) }} refusal={refusal} />
         <fieldset><legend>Hand its address to</legend>
           {project.services.map((s) => <label key={s.id} className="check"><input type="checkbox" checked={services.includes(s.name)} onChange={(x) => setServices(x.target.checked ? [...services, s.name] : services.filter((y) => y !== s.name))} /><span translate="no">{s.name}</span></label>)}
           <p className="note">They get it as <code translate="no">{e.key}</code> at their next deploy.</p>
         </fieldset>
         <Problem>{!refusal && problem(create.error)}</Problem>
-        <div className="row"><Button kind="main" type="submit" busy={create.isPending} disabled={missing}>Create Database</Button><Link className="button" href={`/projects/${project.name}/databases`}>Cancel</Link></div>
+        <div className="row"><Button kind="main" type="submit" busy={create.isPending} disabled={missing || refused}>Create Database</Button><Link className="button" href={`/projects/${project.name}/databases`}>Cancel</Link></div>
       </form>
     </>
   )

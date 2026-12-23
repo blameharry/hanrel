@@ -38,6 +38,8 @@ It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed
 
 If the install is interrupted, run the same command again.
 
+**Use a server with an encrypted disk** (LUKS, or your provider's volume encryption). hanrel encrypts the secrets it stores, but Docker keeps the environment of every existing container, env values and database passwords included, in plain text in its own files, and database backups are not encrypted either. Only the `hanrel` user and root can read them on a running server; disk encryption covers a stolen disk or a copy of it. Details: `docs/privileges.md`, Managed databases.
+
 Nothing from a release runs before it is verified: cosign is pinned by sha256, `checksums.txt` must be signed by this repository's release workflow for that exact version, and the archive must match it. To check the script itself before running it:
 
 ```sh
@@ -101,7 +103,7 @@ Apps are then reachable through the proxy by Host header, for example `curl -H '
 
 The API address also serves the dashboard: `https://api.<base-domain>`, or `http://localhost:7070` without TLS (use Chrome or Firefox there: Safari can refuse `Secure` cookies on plain http). The first visit asks for the admin token and creates the owner.
 
-It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, services (web, private, worker, cron and static, with limits and disks), databases with their links, backups and restores, cron runs with their logs and Run Now, sleep, functions, previews, variables, custom domains, team, tokens, audit log and account security. **Deploy** on a project is a full release, like `hanrel deploy NAME --all`: it applies `hanrel.yaml` if the repo has one. What that file declares is read only here. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
+It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, services (web, private, worker, cron and static, with limits and disks), databases with their links, backups (also those of deleted projects) and restores, cron runs with their logs and Run Now, sleep, functions, previews, variables, custom domains, team, tokens, audit log and account security. **Deploy** on a project is a full release, like `hanrel deploy NAME --all`: it applies `hanrel.yaml` if the repo has one. What that file declares is read only here. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
 
 The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
 
@@ -149,7 +151,8 @@ The client commands live in the same binary. They read `HANREL_URL` (default `ht
 export HANREL_TOKEN=<admin token>
 hanrel project create myapp --repo https://github.com/you/myapp.git [--branch main] [--port 3000]
 hanrel project list
-hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false]
+hanrel project set myapp [--private-egress=true|false] [--fork-preview-env=true|false] [--branch release]
+hanrel project delete myapp                    # asks for the name; owners only
 printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on stdin, never in argv
 printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # the preview environment
 hanrel env list myapp                          # keys only
@@ -169,6 +172,8 @@ printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard 
 ```
 
 `env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
+
+**When a deploy does not come up,** its error says why: the app exited, with which code and after how long; the command does not exist; or it runs and nothing answers on its port, and then which port it does listen on. The last 100 lines it printed (16 KB at most, with known secret values redacted) are kept as the deploy's runtime log: `hanrel logs DEPLOY_ID`, or Runtime on its page in the dashboard. A preview's check run on GitHub shows the error and a link, never what the app printed.
 
 `deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on its service's port, which is also passed in as `PORT`.
 
@@ -242,7 +247,7 @@ A service that sleeps is **paused** once none of its hosts has had a request for
 - The API and the dashboard say so: a deploy in `GET /api/overview`, `GET /api/deploys/{id}` and the deploy list, and a preview in the preview list, has `sleep`: `asleep`, `waking`, `failed` (the last request could not wake it) or `parked` (stopped to free memory for production, in a preview with a worker or a service that never sleeps), and nothing while awake. `served` marks a replaced preview deploy that its own URL still serves.
 - After hanrel or the box restarts, services that slept, or did not come back by themselves, wait for their next request.
 
-**What should run is kept running.** Docker restarts an app or database that crashes. If a container was removed, or stopped for good, behind hanrel, hanrel notices within a minute and starts it again: live services that are not asleep, databases, and what awake previews use. Its host answers `503` until then. Production comes first, one service at a time in each project. One that does not come up is tried again after 1, 2, 4 minutes and so on, up to an hour. The rules for memory, disk space and the firewall check hold here too, and what hanrel stopped itself stays stopped. Each repair is in the log. If the image is gone, the deploy becomes `failed` and says `its image is not on this server, deploy again`. To stop an app on purpose, delete its service instead of stopping its container.
+**What should run is kept running.** Docker restarts an app or database that crashes. If a container was removed, or stopped for good, behind hanrel, hanrel notices within a minute and starts it again: live services that are not asleep, databases, and what awake previews use. From then until it is up its host answers `503`. Production comes first, one service at a time in each project. One that does not come up is tried again after 1, 2, 4 minutes and so on, up to an hour. The rules for memory, disk space and the firewall check hold here too; a start they refuse does not count as a try, so it goes ahead within a minute once they allow it. What hanrel stopped itself stays stopped. Each repair is in the log. If the image is gone, the deploy becomes `failed` and says `its image is not on this server, deploy again`. To stop an app on purpose, delete its service instead of stopping its container.
 
 **Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
 
@@ -308,6 +313,23 @@ services:
 - **Previews** run the file of their own commit, and a branch's file reaches nothing but that branch's preview. Services it adds or gives another type exist only there and never get in production's way; they start without variables set through the API. Each preview gets its own generated values, the same on every push. CPU, memory, processes, cron timeouts and `drainSeconds` are lowered to what the same service has in production, or to the defaults if it has none, and the build log says so. A preview has at most five services more than the project, or ten. A fork pull request's `hanrel.yaml` is not read: forks run the project's own services and settings.
 - Services start side by side, in no set order. Make a service that needs another retry.
 
+## Deleting a project, changing its branch, deleting a team
+
+**Deleting a project** (`hanrel project delete`, `DELETE /api/projects/{name}?confirm=<name>`; `projects:delete`, owners only) answers 202 and goes on in the background:
+
+1. It takes a final backup of every database, while everything still runs. If one fails, or hanrel restarts meanwhile, the deletion ends there: nothing was deleted, the project works as before, and `deleteError` says why. `--skip-final-backup` (`&skipFinalBackup=true`) does without. What is written after a database's backup is lost.
+2. Then it removes the services, previews, disks, databases, images, network, logs, domains, certificates, variables, tokens made for the project, history and GitHub link. There is no way back from here. If something stops it, `deleting` stays true with a `deleteError`; delete the project again, or restart hanrel, and it goes on where it was.
+
+- While `deleting` is true, a request that changes the project answers 409, and pushes are ignored.
+- The name, hosts, domains and repo are free once the project is gone, not before.
+- **All backups of its databases stay**, on this server and in the bucket, until an owner deletes them ([Backups of a deleted project](#backups-of-a-deleted-project)). The audit log stays too.
+- hanrel does not touch the repo, except for its own comment on open pull requests.
+- The team's production build cache is shared, so layers of the project age out of it. It is removed with the team's last project.
+
+**Changing the production branch** (`hanrel project set myapp --branch release`, `PATCH` with `{"branch": "release"}`; `projects:branch`, owners only) deploys nothing by itself: the next push to that branch does, or `hanrel deploy myapp`, and `hanrel.yaml` is read from there from then on. A preview of that branch is closed. The old branch gets a preview at its next push, like any other. For a linked repo the branch must exist.
+
+**Deleting a team** (`DELETE /api/teams/{id}?confirm=<name>`) needs an owner who is signed in, not a token, so the CLI cannot do it. It is refused while the team has a project or backups of a deleted one, and always for the default team. Members keep their accounts; invites, tokens and the assignment of GitHub installations go.
+
 ## Databases
 
 ```sh
@@ -327,7 +349,7 @@ hanrel db delete myapp main                               # asks for the name; t
 - `status` is `creating`, `available`, `restoring`, `failed` (with `error`) or `deleting`. Changing a limit or restarting hanrel tries a failed one again. An `available` one with an `error` could not be changed (its new image could not be pulled, for example) and runs on as before.
 - A database whose volume is gone becomes `failed`; restore a backup into it. hanrel never starts an empty one in its place, and never removes the volume a database is in except when you delete the database. A volume that holds a database carries a mark, so the right one is found even if `hanrel.db` is older than it. If the very first start was cut off, it begins again in a new volume and `error` names the old one; after three such volumes it stops trying.
 - `hanrel db volumes myapp main` lists the volumes a database has set aside, with size and reason: `replaced` (a Redis restore put another in its place; the next one removes it), `unfinished` (a first start that did not finish) or `data` (it holds data and is not the one in use). They go with the database. An owner can delete one before that with `hanrel db delete-volume myapp main <volume>` (`databases:delete`, audited). The one in use, and the last one known to hold the data, are refused. If several hold data and hanrel cannot tell which is current, deleting the wrong ones is how you decide.
-- A failed statement is not written to the Postgres log, and neither are parameters: they hold your data. The error itself is, in production.
+- A failed statement is not written to the Postgres log, and neither are its parameters or an error's details: they hold your data. The error's one line is, in production.
 - A project has at most 10 databases. When hanrel starts, databases and apps come back side by side, so an app may have to retry its first connection.
 - API: `GET` and `POST /api/projects/{name}/databases`, `GET`, `PATCH` and `DELETE /api/projects/{name}/databases/{db}` (`DELETE` needs `?confirm=<name>`), `GET .../{db}/volumes` and `DELETE .../{db}/volumes/{volume}`, `GET /api/projects/{name}/services/{service}/links`, and `PUT` (`{"database", "property"}`) and `DELETE` on `links/{key}`. Create, change and delete answer 202 and finish in the background. Audited as `databases:create`, `databases:update`, `databases:delete`, `databases:link`, `databases:unlink` and `databases:delete-volume`.
 
@@ -344,12 +366,13 @@ hanrel db delete myapp main                               # asks for the name; t
 
 - A preview never touches a database server of production's. The previews of a project share **one small Postgres of their own** (one per Postgres version in use): 1 CPU, 768 MB, its own volume and passwords. Each preview has a database and a role there that can connect to nothing else, under the same env vars its services have in production. It exists from the preview's first deploy until the preview closes; stopping a preview keeps it.
 - That server starts when the first preview needs it, is paused 5 minutes after the last awake preview used it, stopped after 30, and removed with the last preview. When production needs the memory it stops as soon as none of its previews is awake. A request that wakes a preview wakes it first.
-- **Its disk is capped**: 10 GiB (`hanrel serve --preview-postgres-gb N`), checked every 10 seconds, every project's by itself. Over that, when the size cannot be measured (a preview with very many tables that also keeps the server busy), or when the box has under 5 GiB of disk left, hanrel stops that server, never production's. Deploys and wakes of the project's previews then fail with the reason, which `hanrel db preview-servers myapp` shows too. Close a preview that holds much data, or raise the cap; the next push or wake tries again.
+- **Its disk is capped**: 10 GiB (`hanrel serve --preview-postgres-gb N`), checked every 10 seconds, every project's by itself. Over that, when the size cannot be measured (a preview with very many tables that also keeps the server busy), or when the box has under 5 GiB of disk left, hanrel stops that server, never production's. Deploys and wakes of the project's previews then fail with the reason, which `hanrel db preview-servers myapp` shows too. Close a preview that holds much data, or raise the cap. The server comes back at the next push or wake, or by itself for a preview that is awake: 5 minutes later at the earliest, once it fits its cap, the box has 6 GiB of disk left and memory is not short. Each comeback that fails doubles that wait, up to 4 hours, and one server a minute comes back at most.
 - **One preview can take the project's other previews down**, not only slow them: they share the server's 210 connections, CPU and memory. It reaches neither their data, nor production, nor other projects.
 - A preview database starts empty. `hanrel service set myapp web --preview-seed -- npm run db:seed` (`previewSeed`) runs a command once in each new preview, in the service's image and with its env, before the service first starts: use it for migrations and sample data. Its output is in the build log. If it fails, the deploy fails, and the next push starts over with a new database. Migrations a later push adds are for the app to run when it starts.
 - `hanrel db set myapp main --preview-copy=true` fills new previews from the newest backup instead, without touching production. Preview code then sees **production's data**, so it is off by default and only an owner can turn it on (`databases:delete` for a token). It needs a backup to exist. Turning it off holds from the next fill on, also for a preview that starts over; copies that are there stay until their previews close.
 - A preview's **Redis is a container of its own**: 128 MB, nothing on disk, any key may be evicted when it is full. `REDIS_PREFIX` is set beside it, for apps written to share one Redis; you need not use it.
-- **How many fit in 32 GB** (the reference box). A preview at its limits needs 1024 MB per service and 128 MB for a Redis, and each project with an awake preview 768 MB for the shared Postgres. hanrel starts no preview while under a tenth of the memory is free, which leaves 28.8 GB. So with nothing else on the box, **24 awake previews of one project** with one service, Postgres and Redis fit, or 13 with two services; if every preview is of another project, 15 or 10. Subtract what production and builds use. This is arithmetic from the limits, not a measurement: most services use far less than their limit, and lower limits (`--memory-mb`) fit more. A preview that sleeps for 30 minutes uses no memory.
+- **How many fit.** Measured on a GitHub runner with 4 CPUs and 15.6 GiB (2026-12-23): 40 awake previews of one project beside its production, each with a Next.js app, a private API, a database and a Redis, used 5.8 GiB and 0.3 cores of the whole box. That is **112 MiB for each awake preview**. The bench stopped at 40, not the box. These were small apps, nearly idle: one request every 2 seconds. Paused previews keep their memory and use almost no CPU; stopped ones give nearly all of it back.
+- **Extrapolated, not measured:** on the reference box (8 vCPU, 32 GB), 20 such previews and production need 3.6 GiB, which leaves room for apps ten times that size (1.3 GiB for each preview). What runs out first is the Postgres a project's previews share: its 210 connections are 42 previews with 5 each, and its 768 MiB about 49. The limits are ceilings, not what is used: if every container used all of its own (1024 MB for a service), only 12 previews with two services would fit. Builds take up to 2 GiB each while they run. See [Speed](#speed) for the bench.
 - Fork pull requests get a Redis like that too, but no Postgres unless the project gives them the preview env (`--fork-preview-env`), and then always an empty one. A fork never gets production's data.
 
 ### Backups
@@ -359,6 +382,8 @@ hanrel db backup myapp main                               # one now; one a night
 hanrel db backups myapp                                   # all of the project's, deleted databases included
 hanrel db restore myapp main bk_...                       # asks for the name
 hanrel db create myapp main2 --engine postgres --from-backup bk_...
+hanrel db kept                                            # backups of deleted projects
+hanrel db delete-kept bk_...
 hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region eu-central-1 --bucket acme-backups --access-key AKIA... <secret.txt
 ```
 
@@ -372,6 +397,13 @@ hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region
 - **Delete** takes a final backup first. If that fails nothing is deleted; repeat the delete, with `--skip-final-backup` to go on without one.
 - A Redis restore leaves the volume it replaced on the disk, until the next restore or the deletion of the database.
 - A restore into a database whose volume is lost checks the backup first. If it fails, the database stays `failed` and waits for its volume as before: nothing empty takes its place.
+
+#### Backups of a deleted project
+
+- They stay until an owner deletes them. `hanrel db kept` (`GET /api/backups`, `databases:read`) lists the team's, with the project's old name. A token made for one project sees none.
+- An owner can make a new database from one in any project of the same team: `hanrel db create other main --engine postgres --from-backup bk_...` (`databases:delete`, audited with the old project's name). Not over a database that exists.
+- hanrel keeps the bucket settings, sealed, as long as the deleted project has a backup, so copies in the bucket can still be used.
+- `hanrel db delete-kept bk_...` (`DELETE /api/backups/{id}`, `databases:delete`) deletes one here and in the bucket. If the bucket is gone or refuses the key, `--keep-copy` (`?keepCopy=true`) leaves the copy there and deletes the rest.
 
 #### Moving to a new box
 
@@ -400,8 +432,10 @@ Without `hanrel.db`, the files still restore with stock tools: `pg_restore -d ..
 Stop hanrel, put the copy in place of `hanrel.db` (owned by `hanrel`, 0600), remove `hanrel.db-wal` and `hanrel.db-shm`, keep `master.key`, and start hanrel. `sudo -u hanrel hanrel snapshot --data /var/lib/hanrel FILE` makes such a copy while hanrel runs.
 
 - **What the older database does not know is stopped.** Before it starts or routes anything, hanrel removes the containers of deploys, cron runs, databases, preview servers and builders that are not in the database, and logs each one. Otherwise they would run for ever, and share network and service names with a project made again under the same name.
-- **Volumes are never removed for it.** `hanrel leftovers` (box owner, `GET /api/leftovers`) lists those no project has, with the project's name and the size; so does the log at every start. If you are sure you do not need one, remove it with `docker volume rm` as the `hanrel` user. The images of forgotten deploys stay too, and are not listed: `docker image ls 'hanrel/*'`.
-- **The wrong database stops nothing.** If it is empty, or knows none of the containers on this server (a wrong `--data`), hanrel does not start and says so. Put the right one back, or, to go on with this one, add `--remove-unknown-containers` to the arguments in `/etc/hanrel/serve.env`, start hanrel once, and take it out again.
+- **Volumes are never removed for it**, not even on the word of the older database: it can say that a preview is closed which was opened again since, or that a restore is half done which has long finished. `hanrel leftovers` (box owner, `GET /api/leftovers`) lists the volumes nothing uses, with the project's name and the size: those no project has, disks and the shared Postgres of closed previews that a cut off teardown left, or whose Postgres did not start, and scratch volumes of deploys a restart cut off. So does the log at every start. If you are sure you do not need one, remove it with `docker volume rm` as the `hanrel` user. The images of forgotten deploys stay too, and are not listed: `docker image ls 'hanrel/*'`.
+- **A copy taken while a backup was being loaded into a database whose volume was lost** counts that restore as cut off. The database is `failed`, and its `error` names the volume with what was loaded (`hanrel db volumes` lists it). Restore the backup again, or, if the restore had finished and newer data matters, make that volume the database's again and restart hanrel: `docker run --rm -v VOLUME:/v alpine:3 sh -c 'rm /v/.hanrel-replaced; touch /v/.hanrel-initialized'`, as the `hanrel` user. A copy taken while a database was being created from a backup loads that backup again; what is there is backed up first.
+- A preview whose database was being made at the moment of the copy gets a new, empty one.
+- **The wrong database stops nothing.** If it never had a project, or knows none of the containers on this server (a wrong `--data`), hanrel does not start and says so. Put the right one back, or, to go on with this one, add `--remove-unknown-containers` to the arguments in `/etc/hanrel/serve.env`, start hanrel once, and take it out again.
 - **Revoked access comes back.** API tokens you revoked, passwords and second factors you changed, members you removed, and sessions that were signed out are as they were in the copy, as long as they have not expired. Right after the start, check `hanrel token list` and revoke again (`hanrel token revoke ID`), look through the members of each team, and have everyone whose password changed since set a new one (`hanrel user reset EMAIL`). If you put the copy back because somebody got in, do this for every token and every user before you let traffic in.
 - Audit entries, deploys and settings from after the copy are gone from hanrel. Keep the database you replaced if you may need them.
 
@@ -410,7 +444,11 @@ Stop hanrel, put the copy in place of `hanrel.db` (owned by `hanrel`, 0600), rem
 Docker cannot hold an app, a disk or a build to a size here (see [docs/privileges.md](docs/privileges.md#disk-space)), and a full disk would stop databases and hanrel itself. So hanrel looks every second at how much is free where Docker and hanrel keep their data. **Under 5 GiB**, and until 6 GiB are free again:
 
 - New builds are refused, production's too: `Deploys are paused because this server is low on disk space. Ask the server owner to free some.` Builds, deploys and cron runs of previews that are going on are cancelled; production's builds only under 2.5 GiB.
-- Previews are stopped until there is enough: those that sleep first, then the ones that wrote the most. Their containers are removed to get the space back, so what they wrote outside a disk or a database is lost. Their disks stay. None wakes meanwhile; after it, the next request wakes them as usual.
+- So **a server needs more than 6 GiB free** to deploy again. One that has 5.5 GiB at the best of times stays paused after a single dip: give it a larger disk.
+- **The writing stops first.** Every awake preview is paused at once, workers included, which loses nothing. Then the containers of previews are removed to get space back, those that wrote the most first, until there is enough; what they wrote outside a disk or a database is lost. One that wrote next to nothing keeps its container and goes on as it was.
+- No preview wakes meanwhile; a visitor reads that it is stopped because the server is low on disk space. After it, the next request wakes it as usual. A preview with a worker comes back by itself. If its container was removed, or it has a disk, that is 5 minutes later at the earliest, and twice as long each time it did not last, up to 4 hours, so that one that fills the disk does not do so over and over. The Postgres that previews share stops and returns by the same limits.
+- **A preview's own disk stays**, so one that filled it keeps the space low for everyone. The box owner is told which previews use the most, with project, branch and size (dashboard, `diskError` in `GET /api/network`, log). Closing the preview, by deleting its branch or closing its pull request, frees its disk.
+- Free inodes count too, since each file takes one: under 10% is low, until 12% are free.
 - **Production is never stopped for it**: its apps, databases, cron jobs, rollbacks and domains go on. **Limit:** so an app or a disk of production that grows without end can still fill the box.
 - The dashboard, `GET /api/network` (`disk`; the numbers and what to do for the box owner only) and the log say so.
 
@@ -440,6 +478,8 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `projects:create` | create projects (team wide tokens only) |
 | `projects:read` | list projects and their services |
 | `projects:update` | change project settings (private egress, GitHub link), and create, change and delete services. With `deploys:create` it can run any command in a service (`command`), so the two together can read its env values |
+| `projects:delete` | delete a project with everything in it; owners only, and someone signed in confirms their password first |
+| `projects:branch` | change the production branch (with `projects:update`); owners only, with the same confirmation |
 | `deploys:create` | deploy a project's services |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
@@ -453,14 +493,17 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `previews:approve` | approve a fork pull request's preview build |
 | `databases:read` | list databases and links (never credentials) |
 | `databases:write` | create databases, change their limits, link them to services, take backups. Showing previews production's data and keeping fewer backups need `databases:delete` too |
-| `databases:delete` | delete databases and backups, and restore over a database; owners only, and someone signed in confirms their password first |
+| `databases:delete` | delete databases and backups, restore over a database, and use the backups of a deleted project; owners only, and someone signed in confirms their password first |
 | `backups:target` | set or remove the bucket a project's backups are copied to; its holder can send all of the data anywhere. Owners only, with the same confirmation |
 
 - A token made with `hanrel token create` holds the actions it was given and never grants itself more: after an upgrade that adds an action (such as `projects:update`), create a new token for it. Admin tokens hold new actions at once (see [Running serve locally](#running-serve-locally)).
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
-- Project and service creation, changes and deletion, applied blueprints, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
+- Project and service creation, changes and deletion, applied blueprints, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails. A changed service or database names the settings that changed (`changes=memoryMB,sleep`), not their values.
+- **Deploys from GitHub** are entries too: `deploys:push` for production and `previews:deploy` for a preview, with the branch, commit and deploy IDs, `previews:approve` for a fork, and `previews:teardown`. The actor is `github:<login>`, as GitHub signed it in the webhook. A box that polls cannot know who pushed: the actor is then `github:unknown`, and `claimed_author` is the name in the commit, which anyone can write. Without its entry nothing deploys, and the push is tried again. A preview is removed even if its entry cannot be written, and the entry is tried again.
+- **The server itself:** when `serve` starts as another release than before, or with other flags, that is a `server:update` or `server:settings` entry of the default team, by `local`: an admin of the box. When an update fails its health check, the database from before it is put back; the entries the failed release wrote stay in the copy that is set aside beside it.
+- Not in the audit log, since they are listed elsewhere and nobody did them: scheduled cron runs, nightly backups, sleep and wake, and restarts of databases and apps.
 
 ## Connect GitHub
 
@@ -642,6 +685,8 @@ cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWa
 ```
 
 Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes'` with a `GOOS=linux` binary. The CI `bench` job runs all three (and `TestLoadTime`, the check of the `load` parser), on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+
+**Capacity.** `TestCapacity` measures what a full-stack preview costs beside production, awake, paused and stopped: a Next.js app, a private API with five open Postgres connections, a database on the shared preview Postgres and a Redis, with a request every 2 seconds. It adds previews until under an eighth of the memory would be free or there are `HANREL_CAPACITY_PREVIEWS` (20) of them, and reports what was measured apart from what that means for the reference box. It needs a box that does nothing else, and says so in the report if that was not the case. The CI job `capacity` runs it, only when started by hand.
 
 ## Build containers
 
