@@ -10,16 +10,6 @@ dir=$1 version=$2 broken=${3:-}
 arch=$(dpkg --print-architecture)
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$dir"
-cd "$dir"
-export COSIGN_PASSWORD=
-if [ ! -e cosign ]; then
-	# The version and sha256 install.sh pins.
-	pin() { sed -n "s/^$1=//p" "$repo/install/install.sh"; }
-	curl -fsSL --retry 5 -o cosign "https://github.com/sigstore/cosign/releases/download/$(pin cosign_version)/cosign-linux-$arch"
-	echo "$(pin "cosign_sha_$arch")  cosign" | sha256sum -c -
-	chmod 0755 cosign
-	./cosign generate-key-pair
-fi
 "$repo/scripts/build-release.sh" "$version" "$dir/$version" "linux/$arch"
 if [ -n "$broken" ]; then
 	x=$(mktemp -d)
@@ -40,5 +30,4 @@ BROKEN
 	tar --owner=0 --group=0 -C "$x" -czf "$archive" .
 	(cd "$dir/$version" && sha256sum -- hanrel_* install.sh >checksums.txt)
 fi
-./cosign sign-blob --yes --key cosign.key --use-signing-config=false --tlog-upload=false \
-	--bundle "$version/checksums.txt.sigstore.json" "$version/checksums.txt"
+"$repo/.github/scripts/sign-release.sh" "$dir/$version" "$dir"

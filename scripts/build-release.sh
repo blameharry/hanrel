@@ -21,7 +21,8 @@ for target; do
 	name=hanrel_${version}_${os}_$arch
 	dir=$work/$name
 	mkdir "$dir"
-	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$version" -o "$dir/hanrel" ./cmd/hanrel
+	# No VCS stamp: it would record that OUT itself dirties the checkout.
+	CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$version" -o "$dir/hanrel" ./cmd/hanrel
 	[ "$os" != linux ] || cp -R install "$dir/install"
 	go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 bin -json -version "$version" -output "$out/$name.cdx.json" "$dir/hanrel"
 	# Same input, same bytes: fixed order, owner, mode and time.

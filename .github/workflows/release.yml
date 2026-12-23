@@ -1,0 +1,153 @@
+name: release
+
+# A version tag (v1.2.3) builds, signs, tries and then publishes a release.
+# A pull request that touches the release files, or a manual run, does the
+# build and the same checks with a throwaway key and publishes nothing: those
+# runs never hold a token that could sign as hanrel or write to the repo.
+#
+# install.sh and hanrel update trust exactly this file's path at the
+# version's tag. Renaming it breaks both.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
+  pull_request:
+    paths: ['.github/workflows/release.yml', '.github/scripts/installer-test.sh', 'scripts/build-release.sh', 'install/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false # a release never builds from a cache other runs can write
+      - id: version
+        run: |
+          version=v0.0.0-dryrun publish=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+            version=$GITHUB_REF_NAME publish=true
+          fi
+          printf 'version=%s\npublish=%s\n' "$version" "$publish" >>"$GITHUB_OUTPUT"
+      - run: scripts/build-release.sh "$VERSION" dist
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+      - name: The same source gives the same files
+        run: |
+          scripts/build-release.sh "$VERSION" again
+          grep tar.gz dist/checksums.txt | diff - <(grep tar.gz again/checksums.txt)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned
+          path: dist
+          if-no-files-found: error
+
+  # The only job that can sign as hanrel (id-token), and it runs none of the
+  # code it signs.
+  sign:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps: &sign
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned
+          path: dist
+      - name: Sign the checksums
+        run: |
+          if [ "${DRY_RUN:-}" = true ]; then
+            .github/scripts/sign-release.sh dist /tmp/key
+            cp /tmp/key/cosign.pub dist/
+          else
+            .github/scripts/sign-release.sh dist
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: dist
+          if-no-files-found: error
+
+  sign-dry-run:
+    needs: build
+    if: needs.build.outputs.publish != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      DRY_RUN: 'true'
+    steps: *sign
+
+  # The signed files, through the real installer, with the trust a user gets
+  # (a dry run trusts its throwaway key).
+  try:
+    needs: [build, sign, sign-dry-run]
+    if: ${{ !cancelled() && (needs.sign.result == 'success' || needs.sign-dry-run.result == 'success') }}
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: /tmp/dist
+      - run: sudo .github/scripts/remove-docker.sh
+      - run: |
+          if [ "$PUBLISH" = true ]; then
+            sudo .github/scripts/installer-test.sh /tmp/dist "$VERSION"
+          else
+            mv /tmp/dist/cosign.pub /tmp/cosign.pub
+            sudo .github/scripts/installer-test.sh /tmp/dist "$VERSION" /tmp/cosign.pub
+          fi
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          PUBLISH: ${{ needs.build.outputs.publish }}
+
+  publish:
+    needs: [build, sign, try]
+    if: ${{ !cancelled() && needs.build.outputs.publish == 'true' && needs.sign.result == 'success' && needs.try.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: dist
+      # A draft until every file is up, so nobody meets half a release.
+      - run: |
+          flags=(--repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --title "$VERSION")
+          case $VERSION in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$VERSION" "${flags[@]}" dist/*
+          gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}

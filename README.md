@@ -60,6 +60,17 @@ The new release is verified like a first install, before hanrel is touched. Then
 - hanrel does not downgrade, because an older version may not read a newer database.
 - A power cut in the middle of the switch is not reverted: the new version starts at boot.
 
+## Releasing
+
+Pushing a tag such as `v1.2.3` on a commit of `main` runs `.github/workflows/release.yml`:
+
+1. **build** makes archives for Linux and macOS (amd64 and arm64), a CycloneDX SBOM for each, `install.sh` and `checksums.txt`, twice, and fails if the two builds differ.
+2. **sign** signs `checksums.txt` with cosign, keyless. It is the only job that can sign as hanrel, and it runs none of the code it signs.
+3. **try** installs those files with `install.sh` on clean amd64 and arm64 runners, with the trust a user gets, and deploys an app.
+4. **publish** creates the GitHub release once all of that passed. A tag with a suffix (`v1.2.3-rc.1`) becomes a pre-release, which `latest` skips.
+
+A tag publishes, so pushing one is the decision to release. A manual run, or a pull request that changes the release files, does the same with a throwaway key and publishes nothing.
+
 ## Running serve locally
 
 Needs Go, git, and Docker with buildx. On Linux, Docker must run in rootless mode with a seccomp profile; `serve` refuses to start otherwise (`--allow-rootful` exists for CI only). On macOS it warns and continues, for development.

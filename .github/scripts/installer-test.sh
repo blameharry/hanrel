@@ -1,15 +1,17 @@
 #!/bin/bash
 # Prove install.sh on a clean Ubuntu 24.04 host, as root (CI job installer):
 #
-#   installer-test.sh DIST VERSION KEY.pub
+#   installer-test.sh DIST VERSION [KEY.pub]
 #
 # DIST holds release files of VERSION built by scripts/build-release.sh and
-# signed with KEY. First every tampered release must be refused before
+# signed with KEY, or without KEY by hanrel's release workflow. First every tampered release must be refused before
 # anything of it runs or is installed, then the real one must install, serve,
 # deploy an app under the hardened systemd unit, and keep the admin token out
 # of the journal.
 set -euo pipefail
-dist=$(realpath "$1") version=$2 key=$(realpath "$3")
+dist=$(realpath "$1") version=$2
+trust=()
+[ $# -lt 3 ] || trust=(--trust-key "$(realpath "$3")")
 arch=$(dpkg --print-architecture)
 archive=hanrel_${version}_linux_$arch.tar.gz
 domain=apps.example.test
@@ -29,17 +31,17 @@ copy() { local d; d=$(mktemp -d); cp "$dist"/* "$d/"; echo "$d"; }
 
 d=$(copy)
 printf x >>"$d/$archive"
-refused "archive changed after signing" "$d" "$version" "does not match the signed checksums" --trust-key "$key"
+refused "archive changed after signing" "$d" "$version" "does not match the signed checksums" "${trust[@]}"
 (cd "$d" && sha256sum "$archive" install.sh >checksums.txt)
-refused "archive and checksums changed" "$d" "$version" "has no valid signature" --trust-key "$key"
+refused "archive and checksums changed" "$d" "$version" "has no valid signature" "${trust[@]}"
 d=$(copy)
 mv "$d/$archive" "$d/hanrel_v9.9.9_linux_$arch.tar.gz"
-refused "genuine archive renamed to another version" "$d" v9.9.9 "is not in the signed checksums" --trust-key "$key"
+refused "genuine archive renamed to another version" "$d" v9.9.9 REFUSED "${trust[@]}"
 d=$(copy)
 echo '{}' >"$d/checksums.txt.sigstore.json"
-refused "signature missing" "$d" "$version" "has no valid signature" --trust-key "$key"
-refused "signed by someone other than hanrel's release workflow" "$dist" "$version" "has no valid signature"
-refused "shell in an argument" "$dist" "$version" "must be a lowercase domain name" --trust-key "$key" --preview-domain 'a.com;id'
+refused "signature missing" "$d" "$version" "has no valid signature" "${trust[@]}"
+[ $# -lt 3 ] || refused "signed by someone other than hanrel's release workflow" "$dist" "$version" "has no valid signature"
+refused "shell in an argument" "$dist" "$version" "must be a lowercase domain name" "${trust[@]}" --preview-domain 'a.com;id'
 
 # interrupted WHEN: runs the installer until its output matches WHEN, then
 # kills it with everything it started, as a power cut or a lost VM would.
@@ -47,7 +49,7 @@ interrupted() {
 	local out=/run/interrupted.log i=0
 	: >"$out"
 	systemd-run --quiet --unit hanrel-interrupted -p StandardOutput="append:$out" -p StandardError="append:$out" \
-		sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" --trust-key "$key"
+		sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" "${trust[@]}"
 	until grep -q "$1" "$out"; do
 		i=$((i + 1))
 		if [ "$i" -gt 6000 ] || ! systemctl is-active --quiet hanrel-interrupted; then
@@ -67,7 +69,7 @@ interrupted 'starting rootless Docker'
 interrupted 'hanrel: starting hanrel'
 
 log=$(mktemp)
-sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" --trust-key "$key" 2>&1 | tee "$log"
+sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" "${trust[@]}" 2>&1 | tee "$log"
 token=$(tail -n 1 "$log")
 [[ $token =~ ^[0-9a-f]{64}$ ]] || fail "the installer did not end with a token"
 [ "$(hanrel version)" = "$version" ] || fail "hanrel version"
@@ -78,7 +80,7 @@ grep -q 'hanrel serving' "$log.journal" || fail "the journal was not read"
 if grep -q "$token" "$log.journal"; then fail "the admin token is in the journal"; fi
 pass "installed after three interrupted runs; token not in the journal"
 if systemctl is-active --quiet docker.service || systemctl is-enabled --quiet docker.service; then fail "the rootful Docker daemon was left on"; fi
-if sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" --trust-key "$key" &>/dev/null; then fail "a second install ran"; fi
+if sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" "${trust[@]}" &>/dev/null; then fail "a second install ran"; fi
 
 pid=$(systemctl show -p MainPID --value hanrel)
 [ "$(stat -c %U "/proc/$pid")" = hanrel ] || fail "hanrel does not run as hanrel"

@@ -65,11 +65,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Remove the runner's Docker, for a host as a fresh VM has it
-        run: |
-          sudo systemctl disable --now docker.service docker.socket containerd.service
-          sudo apt-get purge -y -q 'docker-ce*' 'docker-buildx-plugin' 'docker-compose-plugin' containerd.io
-          sudo ip link del docker0 || true
-          if command -v docker; then exit 1; fi
+        run: sudo .github/scripts/remove-docker.sh
       - name: Build releases, two of them broken, and sign them with a throwaway key
         run: |
           .github/scripts/sign-test-release.sh /tmp/release v0.0.1
