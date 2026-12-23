@@ -16,13 +16,12 @@ import (
 // each deploy.
 func TestServiceTypes(t *testing.T) {
 	dir := t.TempDir()
-	h, out, stopServe := startServe(t, dir)
+	h, stopServe := startServe(t, dir)
 	t.Cleanup(func() {
 		if err := stopServe(); err != nil {
 			t.Errorf("serve: %v", err)
 		}
 	})
-	h.token = strings.Split(out.String(), "\n")[1]
 
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "services")}, &p)

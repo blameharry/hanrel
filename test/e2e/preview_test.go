@@ -62,9 +62,8 @@ func featBranch(t *testing.T, src string) string {
 func TestPreviewEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	var d *deploy.Deployer
-	h, out, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
+	h, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
 	t.Cleanup(func() { _ = stopServe() })
-	h.token = strings.Split(out.String(), "\n")[1]
 
 	src := repo(t, "app")
 	head := featBranch(t, src)

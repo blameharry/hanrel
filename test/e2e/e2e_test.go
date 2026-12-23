@@ -190,35 +190,17 @@ func cleanup(t *testing.T, dir, projectID string) {
 	}
 }
 
-// syncBuffer is serve's stdout: written by Run, read by the test.
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.b.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.b.String()
-}
-
 // startServe runs serve.Run on dir with fresh loopback listeners, with the
 // --allow-rootful semantics (CI and Docker Desktop are rootful) and local
 // repo builds, and waits until the API answers. stop shuts it down and
-// returns Run's error. onDeployer, if given, receives serve's deployer.
-func startServe(t *testing.T, dir string, onDeployer ...func(*deploy.Deployer)) (h harness, out *syncBuffer, stop func() error) {
+// returns Run's error; h holds an admin token on the first start of dir. onDeployer, if given, receives serve's deployer.
+func startServe(t *testing.T, dir string, onDeployer ...func(*deploy.Deployer)) (h harness, stop func() error) {
 	t.Helper()
 	return startServeOpts(t, dir, nil, onDeployer...)
 }
 
 // startServeOpts is startServe with opts (if not nil) applied to the Options.
-func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeployer ...func(*deploy.Deployer)) (h harness, out *syncBuffer, stop func() error) {
+func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeployer ...func(*deploy.Deployer)) (h harness, stop func() error) {
 	t.Helper()
 	runtimetest.SkipIfBuildersBlocked(t) // every serve test builds, in a builder
 	listen := func() net.Listener {
@@ -229,7 +211,6 @@ func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeplo
 		return ln
 	}
 	httpLn, apiLn := listen(), listen()
-	out = &syncBuffer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	o := serve.Options{
@@ -246,7 +227,7 @@ func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeplo
 	if opts != nil {
 		opts(&o)
 	}
-	go func() { done <- serve.Run(ctx, o, out) }()
+	go func() { done <- serve.Run(ctx, o) }()
 	stopped := false
 	stop = func() error {
 		if stopped {
@@ -271,7 +252,12 @@ func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeplo
 		}
 		if resp, err := http.Get(h.api + "/api/projects"); err == nil {
 			_ = resp.Body.Close()
-			return h, out, stop
+			// A restart on the same dir keeps the token of the first start.
+			if h.token, _, err = serve.BootstrapToken(dir, false); err != nil && !errors.Is(err, serve.ErrTokenExists) {
+				_ = stop()
+				t.Fatal(err)
+			}
+			return h, stop
 		}
 		if time.Now().After(deadline) {
 			_ = stop()
@@ -283,17 +269,12 @@ func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeplo
 
 func TestEndToEnd(t *testing.T) {
 	dir := t.TempDir()
-	h, out, stopServe := startServe(t, dir)
+	h, stopServe := startServe(t, dir)
 	t.Cleanup(func() {
 		if err := stopServe(); err != nil {
 			t.Errorf("serve: %v", err)
 		}
 	})
-	lines := strings.Split(out.String(), "\n")
-	if len(lines) < 2 || !strings.HasPrefix(lines[0], "Admin token") {
-		t.Fatalf("serve printed no bootstrap token: %q", out.String())
-	}
-	h.token = lines[1]
 
 	var p store.Project
 	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "app"), "port": 3000}, &p)
@@ -371,15 +352,12 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	// Restart serve on the same data dir: Restore routes the rolled back
-	// deploy again, on a new proxy listener, and no new token is printed.
+	// deploy again, on a new proxy listener, and the first token still works.
 	if err := stopServe(); err != nil {
 		t.Fatalf("stop serve: %v", err)
 	}
-	h2, out2, stop2 := startServe(t, dir)
+	h2, stop2 := startServe(t, dir)
 	t.Cleanup(func() { _ = stop2() })
-	if s := out2.String(); strings.Contains(s, "Admin token") {
-		t.Fatalf("restart printed a new token: %q", s)
-	}
 	h2.token = h.token
 	expectVersion(t, h2, "version=1")
 	h2.call(t, "GET", "/api/projects/"+project+"/deploys", nil, &ds)
