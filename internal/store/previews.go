@@ -51,18 +51,18 @@ type querier interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
 
-// claim inserts r unless its host is a project name (a legacy production
-// host) or already claimed by anything but exactly r. It never updates a row.
+// claim inserts r unless its host is a service's production host (only a
+// legacy project name can have a preview form) or already claimed by anything but exactly r. It never updates a row.
 func claim(q querier, r Route) error {
 	if r.Host == "" || r.ProjectID == "" {
 		return errors.New("route: host and project required")
 	}
 	var named bool
-	if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM projects WHERE name = ?)`, r.Host).Scan(&named); err != nil {
+	if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM services WHERE host = ?)`, r.Host).Scan(&named); err != nil {
 		return err
 	}
 	if named {
-		return fmt.Errorf("%w: %s is a project's production host", ErrHostTaken, r.Host)
+		return fmt.Errorf("%w: %s is a production host", ErrHostTaken, r.Host)
 	}
 	var got Route
 	err := q.QueryRow(`SELECT host, project_id, preview_id, deploy_id FROM routes WHERE host = ?`, r.Host).Scan(&got.Host, &got.ProjectID, &got.PreviewID, &got.DeployID)
@@ -217,7 +217,8 @@ func (s *Store) RetirePreview(id, state string) error {
 	return tx.Commit()
 }
 
-// LivePreviewDeploy returns the newest live deploy of a preview.
+// LivePreviewDeploy returns the newest live deploy of a preview, whatever its
+// service.
 func (s *Store) LivePreviewDeploy(previewID string) (Deploy, error) {
 	if previewID == "" {
 		return Deploy{}, ErrNotFound

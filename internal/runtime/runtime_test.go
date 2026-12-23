@@ -114,7 +114,7 @@ func TestRunHealthyStop(t *testing.T) {
 	if !strings.HasPrefix(c.Addr, "127.0.0.1:") || c.Addr == "127.0.0.1:0" {
 		t.Fatalf("Addr = %q, want 127.0.0.1:<port>", c.Addr)
 	}
-	if err := r.WaitHealthy(ctx, c.Addr, 10*time.Second); err != nil {
+	if err := r.WaitHealthy(ctx, c.Addr, "", 10*time.Second); err != nil {
 		t.Fatalf("WaitHealthy: %v", err)
 	}
 	got, running, err := r.Inspect(ctx, c.ID)
@@ -284,7 +284,7 @@ func TestWaitHealthyFailsOnExit(t *testing.T) {
 		start := time.Now()
 		c, err := r.Run(ctx, s)
 		if err == nil {
-			err = r.WaitHealthy(ctx, c.Addr, 10*time.Second)
+			err = r.WaitHealthy(ctx, c.Addr, "", 10*time.Second)
 			if err == nil {
 				t.Fatalf("%v: WaitHealthy succeeded for an exiting container", cmd)
 			}
@@ -588,5 +588,41 @@ func TestStopRefusesForeignContainer(t *testing.T) {
 	}
 	if _, err := r.cli.ContainerInspect(ctx, res.ID, client.ContainerInspectOptions{}); err != nil {
 		t.Fatalf("foreign container removed: %v", err)
+	}
+}
+
+// RunSpec.Entrypoint replaces the image's entrypoint and command, an empty one
+// keeps both, and a health path must answer under 400.
+func TestEntrypointAndHealthPath(t *testing.T) {
+	r, id := setup(t, nginxImage)
+	ctx := context.Background()
+	s := spec(id, nginxImage)
+	s.Entrypoint = []string{"nginx", "-g", "daemon off; error_log /dev/stderr notice;"} // one argument with spaces and ';'
+	c, err := r.Run(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WaitHealthy(ctx, c.Addr, "/index.html", 10*time.Second); err != nil {
+		t.Fatalf("health path: %v", err)
+	}
+	if err := r.WaitHealthy(ctx, c.Addr, "/missing", time.Second); err == nil {
+		t.Fatal("a 404 on the health path passed")
+	}
+	res, err := r.cli.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
+	if err != nil || !slices.Equal(res.Container.Config.Entrypoint, s.Entrypoint) || len(res.Container.Config.Cmd) != 0 {
+		t.Fatalf("config = %+v, %v", res.Container.Config, err)
+	}
+
+	img, err := r.cli.ImageInspect(ctx, nginxImage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Name, s.Entrypoint = s.Name+"-b", []string{}
+	if c, err = r.Run(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	res, err = r.cli.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
+	if err != nil || !slices.Equal(res.Container.Config.Entrypoint, img.Config.Entrypoint) {
+		t.Fatalf("entrypoint = %v, want the image's %v (%v)", res.Container.Config.Entrypoint, img.Config.Entrypoint, err)
 	}
 }

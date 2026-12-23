@@ -40,12 +40,14 @@ var DefaultLimits = Limits{NanoCPUs: 1e9, MemoryBytes: 1 << 30, PIDs: 512}
 // RunSpec describes a container to start.
 type RunSpec struct {
 	Name, Image, Network string
-	Cmd                  []string
-	Env                  map[string]string
-	Port                 int
-	Labels               map[string]string
-	Limits               *Limits
-	CapAdd               []string
+	// Entrypoint, when set, replaces the image's entrypoint and command.
+	Entrypoint []string
+	Cmd        []string
+	Env        map[string]string
+	Port       int
+	Labels     map[string]string
+	Limits     *Limits
+	CapAdd     []string
 }
 
 // Container is a started container. Addr is "127.0.0.1:<host port>", or ""
@@ -197,7 +199,10 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (Container, error) {
 	}
 	slices.Sort(env)
 
-	cfg := &container.Config{Image: s.Image, Cmd: s.Cmd, Env: env, Labels: labels}
+	if len(s.Entrypoint) == 0 {
+		s.Entrypoint = nil // an empty, non nil one makes Docker drop the image's entrypoint
+	}
+	cfg := &container.Config{Image: s.Image, Entrypoint: s.Entrypoint, Cmd: s.Cmd, Env: env, Labels: labels}
 	pids := lim.PIDs
 	hc := &container.HostConfig{
 		NetworkMode:    container.NetworkMode(netName),
@@ -334,11 +339,15 @@ func (r *Runtime) exited(ctx context.Context, addr string) bool {
 	return st == nil || !st.Running || st.Restarting || res.Container.RestartCount > 0
 }
 
-// WaitHealthy polls GET http://addr/ every 100 ms until a response under 500
-// arrives. It fails when the timeout passes or the container has exited.
-func (r *Runtime) WaitHealthy(ctx context.Context, addr string, timeout time.Duration) error {
+// WaitHealthy polls GET http://addr<path> every 100 ms until a healthy
+// response arrives: under 400, or under 500 on "/" when path is "". It fails when the timeout passes or the container has exited.
+func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	limit := 400
+	if path == "" {
+		path, limit = "/", 500
+	}
 	hc := &http.Client{
 		Timeout: time.Second,
 		// A redirect is already a healthy answer; never follow it off host.
@@ -347,14 +356,14 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr string, timeout time.Dur
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
 		if err != nil {
 			return err
 		}
 		resp, err := hc.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
-			if resp.StatusCode < 500 {
+			if resp.StatusCode < limit {
 				return nil
 			}
 		}

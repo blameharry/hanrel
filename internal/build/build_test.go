@@ -347,7 +347,7 @@ func buildNext(t *testing.T, fixture string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Stop(context.Background(), ctr.ID) })
-	if err := rt.WaitHealthy(t.Context(), ctr.Addr, time.Minute); err != nil {
+	if err := rt.WaitHealthy(t.Context(), ctr.Addr, "", time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := http.Get("http://" + ctr.Addr + "/") //nolint:gosec // G107: loopback address of the test container.
@@ -472,7 +472,7 @@ func serveStatic(t *testing.T, img string) func(path string) (int, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Stop(context.Background(), ctr.ID) })
-	if err := rt.WaitHealthy(t.Context(), ctr.Addr, time.Minute); err != nil {
+	if err := rt.WaitHealthy(t.Context(), ctr.Addr, "", time.Minute); err != nil {
 		out, _ := exec.Command("docker", "logs", ctr.ID).CombinedOutput() //nolint:gosec // G204: container ID from the runtime.
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -654,7 +654,7 @@ func railpackServes(t *testing.T, fixture, name string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Stop(context.Background(), ctr.ID) })
-	if err := rt.WaitHealthy(t.Context(), ctr.Addr, time.Minute); err != nil {
+	if err := rt.WaitHealthy(t.Context(), ctr.Addr, "", time.Minute); err != nil {
 		out, _ := exec.Command("docker", "logs", ctr.ID).CombinedOutput() //nolint:gosec // G204: container ID from the runtime.
 		t.Fatalf("%v\n%s", err, out)
 	}
