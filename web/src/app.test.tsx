@@ -816,6 +816,34 @@ test.each([
   await accessible()
 })
 
+const left = 'This server has 1.0 GiB of disk space left, and hanrel keeps 5.0 GiB free for production. Make the disk larger, or remove what you do not need.'
+test.each([
+  ['its owner, with what is left and where to look', true, 'ok', 1],
+  ['everyone else, with whom to ask', false, 'ok', 0],
+  ['its owner, next to missing network protection', true, 'failing', 2],
+])('a server that is low on disk space says so to %s', async (_, boxOwner, egress, commands) => {
+  routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress, disk: 'low', ...(boxOwner && { egressError: floor, diskFreeBytes: 0, diskFloorBytes: 5, diskError: left }) }
+  routes['GET /box'] = { ...(routes['GET /box'] as object), boxOwner }
+  if (!boxOwner) routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], role: 'member' }] }
+  open('/projects/web')
+  if (boxOwner) {
+    expect(await screen.findByText(new RegExp(left))).toBeTruthy()
+    expect(screen.getByText('hanrel leftovers')).toBeTruthy()
+  } else {
+    expect(await screen.findByText(/because this server is low on disk space\. Ask the server owner to free some\./)).toBeTruthy()
+    expect(document.body.textContent).not.toContain('leftovers')
+  }
+  expect(screen.queryAllByRole('button', { name: 'Copy command' })).toHaveLength(commands)
+  await accessible()
+})
+
+test.each(['ok', undefined])('nothing about the disk while it is %s', async (disk) => {
+  routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress: 'enforced', disk, diskFreeBytes: 0 }
+  open('/settings/box')
+  await screen.findByText('Webhooks')
+  expect(document.body.textContent).not.toMatch(/paused|disk space/)
+})
+
 test.each(['enforced', 'off', undefined])('no banner while the network protection is %s', async (egress) => {
   routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress, egressError: '' }
   open('/settings/box')

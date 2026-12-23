@@ -156,27 +156,34 @@ function Down() {
   return <div role="status">{down && <p className="down">hanrel is not answering. This page shows what it said {ago(new Date(at).toISOString())}; your apps may still be running. Trying again…</p>}</div>
 }
 
-/** hanrel starts nothing while the network protection of its server is not in place. */
+/** Why hanrel starts nothing new: its network protection is not in place, or the disk is nearly full. Or both. */
 function Paused() {
   const net = useNetwork().data
   const box = useBox().data
   // The first team is the box's. Its owners see the repair there.
   const own = useMe().data?.teams.find((t) => t.id === 'default' && t.role === 'owner')
   const { down } = useReachable()
-  if (down || net?.egress !== 'failing') return <div role="status" />
-  const repair = /run: (.+)$/.exec(net.egressError ?? '')?.[1]
-  const log = /journalctl [\w -]+?(?= on the server|$)/.exec(net.egressError ?? '')?.[0]
-  const command = repair ?? log
+  if (down) return <div role="status" />
+  const repair = /run: (.+)$/.exec(net?.egressError ?? '')?.[1]
+  const log = /journalctl [\w -]+?(?= on the server|$)/.exec(net?.egressError ?? '')?.[0]
   return (
     <div role="status">
-      <div className="paused">
-        <p><strong>Deploys are paused.</strong> Apps that are running stay up. {!box ? null : box.boxOwner
+      {net?.egress === 'failing' && <Pause command={box?.boxOwner && (repair ?? log)}>
+        <strong>Deploys are paused.</strong> Apps that are running stay up. {!box ? null : box.boxOwner
           ? <>The network protection of this server is not in place, so hanrel starts nothing new until it is repaired. {repair ? 'Run this on the server:' : log ? 'The reason is in its log. On the server, run:' : net.egressError}</>
-          : own ? <>The server needs a repair first. Switch to the team {own.name} to see how.</> : 'The server needs a repair first: ask an owner of this box.'}</p>
-        {box?.boxOwner && command && <div className="row"><code translate="no">{command}</code><Copy text={command} label="Copy command" /></div>}
-      </div>
+          : own ? <>The server needs a repair first. Switch to the team {own.name} to see how.</> : 'The server needs a repair first: ask an owner of this box.'}
+      </Pause>}
+      {net?.disk === 'low' && <Pause command={box?.boxOwner && 'hanrel leftovers'}>
+        <strong>Deploys are paused</strong>{box?.boxOwner && net.diskError ? '. ' : ' because this server is low on disk space. '}{!box ? null : box.boxOwner
+          ? <>{net.diskError} Production stays up. This command lists the volumes that no project has any more:</>
+          : own ? <>Switch to the team {own.name} to see what to do.</> : 'Ask the server owner to free some.'}
+      </Pause>}
     </div>
   )
+}
+
+function Pause({ command, children }: { command?: string | false; children: ReactNode }) {
+  return <div className="paused"><p>{children}</p>{command && <div className="row"><code translate="no">{command}</code><Copy text={command} label="Copy command" /></div>}</div>
 }
 
 function Theme() {
