@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,6 +32,7 @@ const usage = `usage:
   hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D] [--internal]
   hanrel detect-mode --base-domain D --email E   (prints public or internal; needs port 443 free)
   hanrel token bootstrap --data DIR [--force]   (run as the user hanrel serve runs as; prints a new admin token once)
+  hanrel dns set cloudflare --data DIR           (the same user; API token read from stdin, before or without a running serve)
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
@@ -85,6 +87,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	}
 	if len(args) > 1 && args[0] == "token" && args[1] == "bootstrap" {
 		return tokenBootstrapCmd(args[2:], out, errOut)
+	}
+	if len(args) > 1 && args[0] == "dns" && args[1] == "set" && slices.ContainsFunc(args, isDataFlag) {
+		return dnsSetLocalCmd(args[2:], in)
 	}
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)

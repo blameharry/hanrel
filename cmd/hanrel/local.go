@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/proxy"
@@ -61,4 +62,31 @@ func detectModeCmd(args []string, out, errOut io.Writer) error {
 	}
 	_, err = fmt.Fprintln(out, mode)
 	return err
+}
+
+// isDataFlag reports whether a is --data or --data=DIR (one dash works too).
+func isDataFlag(a string) bool {
+	name, _, _ := strings.Cut(a, "=")
+	return name == "--data" || name == "-data"
+}
+
+// dnsSetLocalCmd stores the DNS provider token straight in the database.
+func dnsSetLocalCmd(args []string, in io.Reader) error {
+	fs := newFlagSet("dns set")
+	data := fs.String("data", "", "")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("%w: hanrel dns set cloudflare --data DIR (token on stdin)", errUsage)
+	}
+	if err := checkDataDir(*data); err != nil {
+		return fmt.Errorf("%w: %v", errUsage, err)
+	}
+	b, err := io.ReadAll(io.LimitReader(in, 4096))
+	if err != nil {
+		return fmt.Errorf("read the token from stdin: %w", err)
+	}
+	return serve.SetDNS(*data, pos[0], strings.TrimSpace(string(b)))
 }

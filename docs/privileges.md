@@ -568,6 +568,10 @@ certificates by ACME DNS-01.
   is issued or renewed.
 - **At rest:** sealed with AES-256-GCM under `master.key` in the `settings`
   table, like env values. The CLI reads it from stdin, never argv.
+- **Set on the box:** `hanrel dns set cloudflare --data DIR` writes it to the
+  database directly, as the database's owner only, audited with actor
+  `local`. Internal mode needs this: without a token it has no certificate
+  for the API.
 - **Never shown:** the API never returns it, the audit entry
   (`settings:dns`) records only the provider, and errors from the DNS
   provider have it replaced with `[redacted]` before certmagic logs them.

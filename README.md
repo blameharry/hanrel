@@ -288,7 +288,7 @@ Previews are served from DNS-01 wildcard certificates, `*.<base-domain>` and, wi
 
 1. In Cloudflare, create an API token with **Zone, DNS, Edit** on the zone of the base domain (and the preview domain's zone, if that is a different zone). Nothing else.
 2. Point `*.<base-domain>` (and `*.<preview-domain>`) at the box with A/AAAA records.
-3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
+3. Give hanrel the token, on stdin so it never lands in argv or shell history: `hanrel dns set cloudflare`, or on the box itself `hanrel dns set cloudflare --data DIR` (`PUT /api/settings/dns`, body `{"provider": "cloudflare", "token": "..."}`, `settings:admin`, box owner only, audited as `settings:dns` without the token). It is stored sealed and never shown again.
 4. Restart `hanrel serve --tls`. The token is read at startup; changing it needs a restart.
 
 With a DNS provider, every name a wildcard covers (production `<project>.<base-domain>`, every preview host, `api.<base-domain>`) is served by the wildcard once it is issued. Preview hosts are never issued a certificate of their own. Production hosts and `api.<base-domain>` fall back to their own on demand HTTP-01 certificate while no wildcard is available (the first issuance after `dns set`, which can take minutes, a wrong token, or a Cloudflare outage), so turning DNS on never takes production HTTPS or the remote API down; a host that fell back keeps renewing its own certificate. Hosts outside the wildcards are custom domains (see [Custom domains](#custom-domains)). The token must be 20 to 256 printable characters; a wrong one shows up as wildcard issuance errors in serve's log. Without a DNS provider, production hosts keep their on demand certificates, preview hosts get none (serve logs a warning at startup) and do not work over HTTPS.
@@ -305,6 +305,16 @@ A box behind a firewall runs with `hanrel serve --tls --internal`. The differenc
 | Custom domains | HTTP-01 or DNS-01 | DNS-01, also for domains added with HTTP-01 before |
 | GitHub | webhooks (polling with `--github-poll`) | polling |
 | Needs | ports 80 and 443 open to the internet | a DNS provider (`hanrel dns set`); outbound access only |
+
+An internal box has no certificate at all, not even for its own API, until it has a DNS provider. So give it the token first, on the box, as the user `serve` runs as; the token is read from stdin:
+
+```sh
+sudo -u hanrel hanrel dns set cloudflare --data /var/lib/hanrel < token
+```
+
+This writes to the database directly, works before the first `serve` start, and is audited as `settings:dns`. Restart `serve` to apply it. It is also the way back in if the stored token stops working and the wildcard expires.
+
+A GitHub App created in internal mode has webhooks switched off. If you later run without `--internal`, turn them on in the App's settings on GitHub, or pushes wait for the reconcile every 10 minutes.
 
 `GET /api/network` (`projects:read`) reports the mode, the domains, whether TLS and a DNS provider are on, and `webhook` or `poll`.
 

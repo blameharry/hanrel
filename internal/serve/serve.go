@@ -199,7 +199,7 @@ func Run(ctx context.Context, o Options) error {
 		if dns != nil {
 			pc.Wildcards = wildcards(o.BaseDomain, previewDomain)
 		} else {
-			slog.Warn("no DNS provider: preview hosts get no certificate; run hanrel dns set cloudflare and restart hanrel serve", "internal", o.Internal)
+			slog.Warn(noDNSWarning(o))
 		}
 		if certs, err = proxy.NewCerts(router, pc); err != nil {
 			return err
@@ -323,6 +323,17 @@ func PreviewDomain(base, preview string) (string, error) {
 		return "", errors.New("--preview-domain may not be the API host api." + base)
 	}
 	return preview, nil
+}
+
+// noDNSWarning says what is missing without a DNS provider. The command it
+// names works on the database directly: in internal mode nothing, the API
+// included, has a certificate yet, so no API call could fix this.
+func noDNSWarning(o Options) string {
+	what := "preview hosts get no certificate"
+	if o.Internal {
+		what = "in internal mode no host gets a certificate, the API included, so no HTTPS works"
+	}
+	return "no DNS provider: " + what + "; as the user that runs serve, run hanrel dns set cloudflare --data " + o.DataDir + " and restart serve"
 }
 
 // network describes how o makes the box reachable.

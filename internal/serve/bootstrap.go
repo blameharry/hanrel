@@ -46,12 +46,42 @@ func BootstrapToken(dataDir string, force bool) (string, store.Token, error) {
 	return plain, saved, nil
 }
 
+// SetDNS stores the DNS provider token in the database under dataDir, which
+// it creates if needed. It needs no API: a box in internal mode serves no
+// HTTPS, its API included, until it has a provider, and again when a dead
+// token let the wildcard expire. serve reads it at its next start.
+func SetDNS(dataDir, provider, token string) error {
+	v, err := api.DNSSetting(provider, token)
+	if err != nil {
+		return err
+	}
+	st, err := openOwned(dataDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return err
+		}
+		st, err = store.Open(filepath.Join(dataDir, "hanrel.db"))
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }() // every write below has committed
+	key, err := loadKey(st, filepath.Join(dataDir, "master.key"))
+	if err != nil {
+		return err
+	}
+	if err := st.Audit(store.AuditEntry{TeamID: store.DefaultTeam, Actor: "local", Action: "settings:dns", Target: provider, IP: "local"}); err != nil {
+		return err
+	}
+	return st.SetSetting(key, store.SettingDNS, v)
+}
+
 // openOwned opens the existing database under dataDir, only as its owner.
 func openOwned(dataDir string) (*store.Store, error) {
 	path := filepath.Join(dataDir, "hanrel.db")
 	fi, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("no hanrel database at %s: start hanrel serve once first", path)
+		return nil, fmt.Errorf("no hanrel database at %s: start hanrel serve once first (%w)", path, os.ErrNotExist)
 	}
 	if err != nil {
 		return nil, err

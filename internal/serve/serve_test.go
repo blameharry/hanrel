@@ -298,3 +298,13 @@ func TestNetworkMode(t *testing.T) {
 		t.Fatalf("internal = %+v", in)
 	}
 }
+
+// The advice for a box without a provider must work on that box: an internal
+// one has no API to call.
+func TestNoDNSWarningNamesLocalCommand(t *testing.T) {
+	for _, internal := range []bool{true, false} {
+		if w := noDNSWarning(Options{DataDir: "/d", Internal: internal}); !strings.Contains(w, "dns set cloudflare --data /d") {
+			t.Errorf("internal=%v: %s", internal, w)
+		}
+	}
+}
