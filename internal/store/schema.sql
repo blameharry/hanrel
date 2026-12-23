@@ -112,9 +112,9 @@ CREATE TABLE IF NOT EXISTS env (
   PRIMARY KEY (service_id, environment, key)
 );
 
--- The values the production branch's hanrel.yaml sets. They win over env's while
--- the file has them, and never touch it: taking a line out of the file brings
--- the value set through the API back.
+-- The values the production branch's hanrel.yaml sets. They never touch env: a
+-- key someone set there is refused in the file, and a generated value is only
+-- covered while the file sets the key.
 CREATE TABLE IF NOT EXISTS blueprint_env (
   service_id  TEXT NOT NULL REFERENCES services(id),
   environment TEXT NOT NULL CHECK (environment IN ('production', 'preview')),

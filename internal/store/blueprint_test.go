@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/blameharry/hanrel/internal/validate"
@@ -15,7 +16,7 @@ func TestApplyBlueprint(t *testing.T) {
 	s, _ := open(t)
 	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "shop", RepoURL: "https://github.com/a/b"})
 	web, _ := s.PrimaryService(p.ID)
-	require(t, s.SetEnv(web.ID, EnvProduction, "KEEP", []byte("api")) == nil && s.SetEnv(web.ID, EnvProduction, "LEVEL", []byte("api")) == nil, "env")
+	require(t, s.SetEnv(web.ID, EnvProduction, "KEEP", []byte("api")) == nil, "env")
 
 	// The first public service takes over the primary, whatever its name.
 	got, err := s.ApplyBlueprint(p.ID, []Declared{
@@ -32,13 +33,13 @@ func TestApplyBlueprint(t *testing.T) {
 	require(t, errors.Is(s.SetEnv(site.ID, EnvProduction, "LEVEL", []byte("x")), ErrManaged), "a file value must be read only")
 	require(t, s.SetEnv(site.ID, EnvProduction, "GEN", []byte("mine")) == nil, "a generated value can be replaced")
 	own, _ := s.OwnEnv(site.ID, EnvProduction)
-	require(t, len(own) == 3 && string(own["LEVEL"]) == "api", "the API's value under the file's: %q", own)
+	require(t, len(own) == 2 && own["LEVEL"] == nil, "own env: %q", own)
 
 	// The next file drops docs and LEVEL, and keeps the generated value.
 	got, err = s.ApplyBlueprint(p.ID, []Declared{{Name: "site", Type: TypeStatic, Defaults: prodValue("GEN", "two")}, {Name: "jobs", Type: TypeWorker, Config: ServiceConfig{MemoryMB: 64}}}, nil)
 	require(t, err == nil && got[1].Config.MemoryMB == 64, "second apply: %+v %v", got, err)
 	env, _ = s.Env(site.ID, EnvProduction)
-	require(t, len(env) == 3 && string(env["GEN"]) == "mine" && string(env["LEVEL"]) == "api", "env after the second: %q", env)
+	require(t, len(env) == 2 && string(env["GEN"]) == "mine", "env after the second: %q", env)
 	docs, err := s.GetService(p.ID, "docs")
 	require(t, err == nil && docs.ManagedBy == "", "undeclared service: %+v %v", docs, err)
 
@@ -86,38 +87,51 @@ func TestPreviewServices(t *testing.T) {
 	require(t, errors.Is(err, ErrNotFound), "after the close: %v", err)
 }
 
-// A value in the file never touches the secret set through the API under the
-// same key: taking the line out brings it back, in both environments.
-func TestBlueprintKeepsAPIValues(t *testing.T) {
+// A key with a value in both the file and the API is refused, on the
+// production branch and in a preview, and the API's value is never touched.
+func TestBlueprintClash(t *testing.T) {
 	s, _ := open(t)
 	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "shop", RepoURL: "https://github.com/a/b"})
 	web, _ := s.PrimaryService(p.ID)
 	const key = "DATABASE_URL"
+	both := map[string]map[string][]byte{EnvProduction: {key: []byte("placeholder")}, EnvPreview: {key: []byte("placeholder")}}
+	file := []Declared{{Name: "web", Type: TypeWeb, Config: ServiceConfig{Port: 9000}, Values: both}}
 	for _, e := range []string{EnvProduction, EnvPreview} {
 		require(t, s.SetEnv(web.ID, e, key, []byte("real "+e)) == nil, "set")
 	}
-	check := func(when, prefix string) {
+	kept := func(when string) {
 		t.Helper()
 		for _, e := range []string{EnvProduction, EnvPreview} {
 			env, err := s.Env(web.ID, e)
-			require(t, err == nil && string(env[key]) == prefix+e, "%s, %s: %q %v", when, e, env, err)
+			require(t, err == nil && string(env[key]) == "real "+e, "%s, %s: %q %v", when, e, env, err)
 		}
 	}
-	vals := map[string]map[string][]byte{EnvProduction: {key: []byte("placeholder production")}, EnvPreview: {key: []byte("placeholder preview")}}
-	for range 2 { // applying it again changes nothing either
-		_, err := s.ApplyBlueprint(p.ID, []Declared{{Name: "web", Type: TypeWeb, Values: vals}}, nil)
-		require(t, err == nil, "apply: %v", err)
-		check("with the line", "placeholder ")
-	}
-	_, err := s.ApplyBlueprint(p.ID, []Declared{{Name: "web", Type: TypeWeb}}, nil)
-	require(t, err == nil, "apply: %v", err)
-	check("without the line", "real ")
+	_, err := s.ApplyBlueprint(p.ID, file, nil)
+	require(t, errors.Is(err, validate.ErrInvalid) && strings.Contains(err.Error(), "service web") && strings.Contains(err.Error(), key+" (production, preview)") && strings.Contains(err.Error(), "sync: false"), "clash: %v", err)
+	kept("after the refused file")
+	now, _ := s.PrimaryService(p.ID)
+	require(t, now.Config.Port == 3000 && now.ManagedBy == "", "a refused file was half applied: %+v", now)
+	_, err = s.PreviewServices(p.ID, file)
+	require(t, errors.Is(err, validate.ErrInvalid) && strings.Contains(err.Error(), key+" (preview)"), "preview clash: %v", err)
 
-	_, err = s.ApplyBlueprint(p.ID, []Declared{{Name: "web", Type: TypeWeb, Values: vals}}, nil)
+	// Without the line, and then without the file, everything is as before.
+	_, err = s.ApplyBlueprint(p.ID, []Declared{{Name: "web", Type: TypeWeb}}, nil)
 	require(t, err == nil, "apply: %v", err)
-	_, err = s.ApplyBlueprint(p.ID, nil, nil) // the whole file goes
+	kept("without the line")
+	_, err = s.ApplyBlueprint(p.ID, nil, nil)
 	require(t, err == nil, "apply nothing: %v", err)
-	check("without the file", "real ")
+	kept("without the file")
+
+	// A generated value nobody replaced is no clash, and is back afterwards.
+	gen := []Declared{{Name: "web", Type: TypeWeb, Defaults: prodValue("GEN", "random")}}
+	_, err = s.ApplyBlueprint(p.ID, gen, nil)
+	require(t, err == nil, "generate: %v", err)
+	_, err = s.ApplyBlueprint(p.ID, []Declared{{Name: "web", Type: TypeWeb, Values: prodValue("GEN", "fixed")}}, nil)
+	env, _ := s.Env(web.ID, EnvProduction)
+	require(t, err == nil && string(env["GEN"]) == "fixed", "value over a generated one: %q %v", env, err)
+	_, err = s.ApplyBlueprint(p.ID, gen, nil)
+	env, _ = s.Env(web.ID, EnvProduction)
+	require(t, err == nil && string(env["GEN"]) == "random", "generated again: %q %v", env, err)
 }
 
 // The audit entry and the change are one: neither lands without the other.

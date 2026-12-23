@@ -200,9 +200,6 @@ func TestBlueprintValuesNotRedacted(t *testing.T) {
 	if err := e.d.Store.SetEnv(web.ID, store.EnvProduction, "TOKEN", sealFor(t, e, "s3cret-token")); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.d.Store.SetEnv(web.ID, store.EnvProduction, "LEVEL", sealFor(t, e, "hidden-below")); err != nil {
-		t.Fatal(err)
-	}
 	e.b.SetFile("", `services: [{name: web, type: web, env: [{key: LEVEL, value: info}]}]`)
 	dep := e.release(t, strings.Repeat("a", 40))["web"]
 	pv := e.previewStack(t, "feat", "b")[0]
@@ -219,7 +216,7 @@ func TestBlueprintValuesNotRedacted(t *testing.T) {
 		}
 		return string(bytes.Join(vals, []byte(" ")))
 	}
-	if got := values(dep.ID); strings.Contains(got, "info") || !strings.Contains(got, "s3cret-token") || !strings.Contains(got, "hidden-below") {
+	if got := values(dep.ID); strings.Contains(got, "info") || !strings.Contains(got, "s3cret-token") {
 		t.Fatalf("production redacts %q", got)
 	}
 	if got := values(pv.ID); got != "" {
@@ -237,5 +234,28 @@ func TestPreviewHostTakenIsReported(t *testing.T) {
 	deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
 	if err != nil || len(deps) != 1 || deps[0].Status != "failed" || !strings.Contains(deps[0].Error, "service docs") {
 		t.Fatalf("deploys = %+v %v", deps, err)
+	}
+}
+
+// A key set in both places is one failed deploy that says what to do, and what
+// runs keeps running.
+func TestReleaseEnvClash(t *testing.T) {
+	e := setup(t)
+	e.setEnv(t, "DATABASE_URL", "real")
+	live := deployOK(t, e)
+	e.b.SetFile("", `services: [{name: web, type: web, env: [{key: DATABASE_URL, value: placeholder}]}]`)
+	dep := e.release(t, strings.Repeat("a", 40))["web"]
+	if dep.Status != "failed" || !strings.Contains(dep.Error, "DATABASE_URL (production)") || strings.Contains(dep.Error, "real") || strings.Contains(dep.Error, "placeholder") {
+		t.Fatalf("deploy = %+v", dep)
+	}
+	if served(t, e.d.Router, e.host) != containerName(live) {
+		t.Fatal("the live deploy went away")
+	}
+	e.b.SetFile("", `services: [{name: web, type: web, env: [{key: DATABASE_URL, sync: false}]}]`)
+	if dep = e.release(t, strings.Repeat("b", 40))["web"]; dep.Status != "live" {
+		t.Fatalf("with sync: false: %+v", dep)
+	}
+	if specs := e.r.Specs(); specs[len(specs)-1].Env["DATABASE_URL"] != "real" {
+		t.Fatalf("env = %v", specs[len(specs)-1].Env)
 	}
 }

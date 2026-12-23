@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -63,7 +64,8 @@ func match(rows []Service, decl []Declared) ([]*Service, error) {
 // ApplyBlueprint makes projectID's services what decl declares, in one
 // transaction, and returns the declared ones in order. Declared services
 // become read only in the API, with exactly the env values the file sets on
-// top of the ones set through the API, which stay stored. A service the file
+// top of the ones set through the API; a key with both is refused, and the
+// API's value is never touched. A service the file
 // no longer declares keeps running and becomes editable again, without the
 // file's values. entry, if not nil, is recorded in the same transaction.
 func (s *Store) ApplyBlueprint(projectID string, decl []Declared, entry *AuditEntry) ([]Service, error) {
@@ -125,6 +127,9 @@ func (s *Store) ApplyBlueprint(projectID string, decl []Declared, entry *AuditEn
 			}
 			out[i] = svc
 		}
+		if err := clash(tx, out[i].ID, d); err != nil {
+			return nil, err
+		}
 		if _, err := tx.Exec(`DELETE FROM blueprint_env WHERE service_id = ?`, out[i].ID); err != nil {
 			return nil, err
 		}
@@ -145,6 +150,32 @@ func (s *Store) ApplyBlueprint(projectID string, decl []Declared, entry *AuditEn
 		}
 	}
 	return out, tx.Commit()
+}
+
+// clash refuses a file that sets a key someone also set through the API: which
+// of the two is meant is for a person to say. The API's value stays as it is.
+// A generated value nobody replaced gives way.
+func clash(q querier, serviceID string, d Declared) error {
+	in := map[string][]string{} // environments by key
+	for _, environment := range []string{EnvProduction, EnvPreview} {
+		for k := range d.Values[environment] {
+			var set bool
+			if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM env WHERE service_id = ? AND environment = ? AND key = ? AND generated = 0)`, serviceID, environment, k).Scan(&set); err != nil {
+				return err
+			}
+			if set {
+				in[k] = append(in[k], environment)
+			}
+		}
+	}
+	if len(in) == 0 {
+		return nil
+	}
+	var keys []string
+	for _, k := range slices.Sorted(maps.Keys(in)) {
+		keys = append(keys, k+" ("+strings.Join(in[k], ", ")+")")
+	}
+	return fmt.Errorf("%w: service %s: the file sets a value for %s, which already has one set through the API; to keep that one, mark the key sync: false or take it out of the file", validate.ErrInvalid, d.Name, strings.Join(keys, ", "))
 }
 
 func setDefaults(q querier, serviceID string, defaults map[string]map[string][]byte) error {
@@ -198,6 +229,9 @@ func (s *Store) PreviewServices(projectID string, decl []Declared) ([]Service, e
 				return nil, fmt.Errorf("service %s: %w", d.Name, err)
 			}
 			out[i].Config = d.Config.withDefaults(d.Type)
+		}
+		if err := clash(tx, out[i].ID, Declared{Name: d.Name, Values: map[string]map[string][]byte{EnvPreview: d.Values[EnvPreview]}}); err != nil {
+			return nil, err
 		}
 		if err := setDefaults(tx, out[i].ID, map[string]map[string][]byte{EnvPreview: d.Defaults[EnvPreview]}); err != nil {
 			return nil, err

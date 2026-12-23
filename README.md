@@ -161,7 +161,7 @@ services:
 
 - Every setting has the name it has in the JSON column of the table above. Unknown keys, repeated keys and wrong types are errors: check a file with `hanrel blueprint check`, which needs no server.
 - `hanrel blueprint export NAME` (`GET /api/projects/{name}/blueprint`, `projects:read`) prints the file for the project as it is. It lists env keys as `sync: false`, never values.
-- **The file wins.** Services and env values it declares are read only through the API (409). A value in the file only covers the one set through the API: take the line out and that one is back. Env vars it does not mention, and `sync: false` and generated ones, are still set through the API. Services made through the API stay editable and deploy along with the declared ones.
+- **The file wins.** Services and env values it declares are read only through the API (409). A key that already has a value set through the API cannot also get one in the file: the deploy fails and names the key, and the API's value is never touched. Mark the key `sync: false` to use it. Env vars it does not mention, and `sync: false` and generated ones, are still set through the API. Services made through the API stay editable and deploy along with the declared ones.
 - The first `web` or `static` service takes the project's own host, unless another declared service already has the primary service's name.
 - Removing a service from the file does not delete it: it keeps running and becomes editable, and `hanrel service delete` removes it. Changing a type is refused, except between `web` and `static`.
 - A file that is wrong, or that cannot be read, changes nothing. It shows up as a failed deploy of the primary service, or as a failed check run on a branch.
