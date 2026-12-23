@@ -68,11 +68,11 @@ export function Dialog({ title, open, onClose, children }: { title: string; open
 }
 
 /** Asks before something that cannot be undone. */
-export function Confirm({ title, action, busy, onConfirm, onClose, children }: { title: string; action: string; busy?: boolean; onConfirm: () => void; onClose: () => void; children: ReactNode }) {
+export function Confirm({ title, action, kind = 'danger', busy, onConfirm, onClose, children }: { title: string; action: string; kind?: 'danger' | 'main'; busy?: boolean; onConfirm: () => void; onClose: () => void; children: ReactNode }) {
   return (
     <Dialog title={title} open onClose={onClose}>
       <div className="stack">{children}</div>
-      <div className="actions"><Button onClick={onClose}>Cancel</Button><Button kind="danger" busy={busy} onClick={onConfirm}>{action}</Button></div>
+      <div className="actions"><Button onClick={onClose}>Cancel</Button><Button kind={kind} busy={busy} onClick={onConfirm}>{action}</Button></div>
     </Dialog>
   )
 }

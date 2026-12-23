@@ -458,6 +458,10 @@ test('Deploy releases the whole project, and says what hanrel.yaml let go of', a
   routes['POST /projects/web/releases'] = { deploys: [deploy('n1', { status: 'building' }), deploy('n2', { status: 'failed' })], left: ['old-job'] }
   open('/projects/web')
   await userEvent.click(await screen.findByRole('button', { name: 'Deploy main' }))
+  await screen.findByText(/to all 2 services/)
+  await accessible()
+  expect(sent).toEqual([]) // nothing starts before the answer
+  await userEvent.click(screen.getByRole('button', { name: 'Deploy 2 Services' }))
   await screen.findByText(/Deploying 1 service, 1 could not start\. hanrel\.yaml no longer has old-job/)
   expect(location.pathname).toBe('/projects/web') // several deploys: the list shows them all
 })
@@ -467,21 +471,22 @@ test('a release of one service goes to its deploy', async () => {
   routes['GET /deploys/n1'] = deploy('n1', { status: 'building', builtAt: null, finishedAt: null })
   open('/projects/web')
   await userEvent.click(await screen.findByRole('button', { name: 'Deploy main' }))
+  await userEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Deploy' }))
   await waitFor(() => expect(location.pathname).toBe('/projects/web/deploys/n1'))
 })
 
 test.each([
-  ['Web service', { port: 0, healthPath: '', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, pids: 0, diskPath: '', drainSeconds: 0 }],
-  ['Worker', { command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, pids: 0, diskPath: '', drainSeconds: 0 }],
-  ['Cron job', { schedule: '0 6 * * *', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, pids: 0, diskPath: '', timeoutSeconds: 0, previews: false }],
-  ['Static site', { rootDir: '', publishPath: '', cpuMillis: 0, memoryMB: 0, pids: 0, drainSeconds: 0 }],
+  ['Web service', { port: 0, healthPath: '', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0 }],
+  ['Worker', { command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0 }],
+  ['Cron job', { schedule: '0 6 * * *', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', timeoutSeconds: 0, previews: false }],
+  ['Static site', { rootDir: '', publishPath: '', cpuMillis: 0, memoryMB: 0, drainSeconds: 0 }],
 ])('a new %s is sent only the settings it takes', async (kind, want) => {
   const bodies: { name: string; type: string; config: object }[] = []
   routes['POST /projects/web/services'] = (b: unknown) => { bodies.push(b as never); return service }
   open('/projects/web/new-service')
   await userEvent.click(await screen.findByRole('radio', { name: new RegExp(`^${kind}`) }))
   await userEvent.type(screen.getByLabelText('Name'), 'extra')
-  if (kind === 'Cron job') await userEvent.click(screen.getByRole('button', { name: 'Every day at 06:00' }))
+  if (kind === 'Cron job') await userEvent.click(screen.getByRole('button', { name: 'Every day at 06:00 UTC' }))
   await accessible()
   await userEvent.click(screen.getByRole('button', { name: 'Create Service' }))
   await waitFor(() => expect(bodies).toHaveLength(1))
@@ -499,11 +504,11 @@ test('editing sends only what changed, and leaves what someone else changed alon
   expect(screen.getByRole('button', { name: 'Save Settings' })).toHaveProperty('disabled', true)
   now = { ...now, config: { ...now.config, memoryMB: 2048 } } // a colleague, in another window
   await userEvent.type(command, " --name 'two words'")
-  await userEvent.click(screen.getByText('Limits'))
-  await userEvent.type(screen.getByLabelText('CPU'), '0.5')
+  await userEvent.click(screen.getByRole('button', { name: 'Custom' }))
+  await userEvent.type(screen.getByLabelText('CPU'), '0.333')
   await userEvent.click(screen.getByRole('button', { name: 'Save Settings' }))
   await screen.findByText('Saved. It applies at the next deploy.')
-  expect(patches).toEqual([{ command: ['node', 'server.js', '--name', 'two words'], cpuMillis: 500 }])
+  expect(patches).toEqual([{ command: ['node', 'server.js', '--name', 'two words'], cpuMillis: 333 }])
   await screen.findByText(/What is running still has its old settings/)
   expect(screen.getByLabelText('Memory')).toHaveProperty('value', '2048')
   await accessible()
@@ -551,6 +556,77 @@ test('deleting a service with a disk says so, even when only hanrel knows of the
   await userEvent.click(screen.getByRole('button', { name: 'Delete Service and Disk' }))
   await waitFor(() => expect(location.pathname).toBe('/projects/web'))
   expect(asked[1]).toContain('deleteDisk=true')
+})
+
+test.each([
+  ['Port', "Config: invalid input: port: must be 1 to 65535", 'Must be 1 to 65535.', false],
+  ['Health check path', 'config: invalid input: healthPath: must be an absolute path of [A-Za-z0-9._~/-], without a query', 'Must be an absolute path of [A-Za-z0-9._~/-], without a query.', false],
+  ['Directory', 'config: rootDir: invalid input: path: must be a relative path inside the repo, of [A-Za-z0-9._@/-]', 'Must be a relative path inside the repo, of [A-Za-z0-9._@/-].', true],
+  ['Disk', 'config: diskPath: invalid input: mount path: must not be under /proc', 'Must not be under /proc.', true],
+])('a refused %s is explained at its field, which gets the focus', async (label, error, words, folded) => {
+  routes['PATCH /projects/web/services/web'] = () => Response.json({ error }, { status: 400 })
+  open('/projects/web/services/web')
+  await userEvent.type(await screen.findByLabelText('Command'), 'x')
+  const field = screen.getByRole('textbox', { name: 'Command' }).closest('form')!.querySelector<HTMLInputElement>(`#${CSS.escape((screen.getByText(label, { selector: 'label' }) as HTMLLabelElement).htmlFor)}`)!
+  expect(!!field.closest('details:not([open])')).toBe(folded)
+  await userEvent.click(screen.getByRole('button', { name: 'Save Settings' }))
+  await screen.findByText(words)
+  expect(field.getAttribute('aria-invalid')).toBe('true')
+  expect(document.activeElement).toBe(field)
+  expect(field.closest('details:not([open])')).toBeNull()
+  expect(screen.queryByText(/invalid input/i)).toBeNull()
+  await accessible()
+  fireEvent.change(field, { target: { value: '7' } }) // working on it clears it
+  await waitFor(() => expect(screen.queryByText(words)).toBeNull())
+})
+
+test('a name that is taken is explained at the name; an error about no field stays below', async () => {
+  let error = 'name: the project already has a service with this name'
+  routes['POST /projects/web/services'] = () => Response.json({ error }, { status: 409 })
+  open('/projects/web/new-service')
+  const name = await screen.findByRole('textbox', { name: 'Name' })
+  await userEvent.type(name, 'api')
+  await userEvent.click(screen.getByRole('button', { name: 'Create Service' }))
+  await screen.findByText('The project already has a service with this name.')
+  expect(document.activeElement).toBe(name)
+  error = 'the disk is full'
+  await userEvent.type(name, '2')
+  await userEvent.click(screen.getByRole('button', { name: 'Create Service' }))
+  expect((await screen.findByText('The disk is full.')).closest('[role=alert]')).toBeTruthy()
+})
+
+test('a new or saved service shows at once, however slow the overview is', async () => {
+  const slow = () => new Promise<never>(() => {})
+  routes['POST /projects/web/services'] = { ...api, id: 's_new', name: 'fresh', type: 'web', host: 'web-fresh', managedBy: '', live: undefined, latest: undefined, config }
+  open('/projects/web/new-service')
+  await userEvent.type(await screen.findByRole('textbox', { name: 'Name' }), 'fresh')
+  const base = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => (url.includes('/overview') ? slow() : base(url, init)))
+  await userEvent.click(screen.getByRole('button', { name: 'Create Service' }))
+  await screen.findByRole('heading', { name: 'fresh' })
+  expect(screen.queryByText('No such service')).toBeNull()
+  routes['PATCH /projects/web/services/fresh'] = { id: 's_new', name: 'fresh', type: 'web', config: { ...config, port: 4100 } }
+  const port = screen.getByLabelText('Port')
+  fireEvent.change(port, { target: { value: '4100' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Save Settings' }))
+  await screen.findByText('Saved. It applies at the next deploy.')
+  expect(port).toHaveProperty('value', '4100')
+  expect(screen.getByRole('button', { name: 'Save Settings' })).toHaveProperty('disabled', true)
+})
+
+test('a section stays open while its field is emptied, and opens for a wrong value', async () => {
+  open('/projects/web/services/web')
+  await userEvent.click(await screen.findByText('Advanced'))
+  const drain = screen.getByLabelText('Time to finish')
+  await userEvent.type(drain, '5')
+  await userEvent.clear(drain)
+  expect(drain.closest('details')!.open).toBe(true)
+  await userEvent.type(drain, '9999')
+  await userEvent.click(screen.getByText('Advanced'))
+  expect(drain.closest('details')!.open).toBe(false)
+  await userEvent.click(screen.getByRole('button', { name: 'Save Settings' }))
+  expect(drain.closest('details')!.open).toBe(true)
+  expect(sent).toEqual([])
 })
 
 test('the primary service has no delete button', async () => {
