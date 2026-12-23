@@ -7,6 +7,8 @@
 # Nothing from a release runs before its checksum matches checksums.txt and
 # checksums.txt carries a signature made by hanrel's release workflow for
 # exactly that version. The verifier, cosign, is pinned by sha256 below.
+#
+# If it is interrupted, run it again.
 set -eu
 
 repo=https://github.com/blameharry/hanrel
@@ -191,7 +193,9 @@ install_cmd() {
 	[ -z "$trust_key" ] || [ -r "$trust_key" ] || die "cannot read $trust_key"
 
 	preflight
-	! systemctl is-enabled --quiet hanrel.service 2>/dev/null || die "hanrel is already installed here"
+	! systemctl is-enabled --quiet hanrel.service 2>/dev/null || die "hanrel is already installed here. Update it with: sudo hanrel update. Without an admin token yet: sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel"
+	# One that an interrupted install started would hold ports 80 and 443.
+	systemctl stop hanrel.service 2>/dev/null || :
 	resolve_version
 	get_release
 	read_dns_token

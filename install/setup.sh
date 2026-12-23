@@ -4,6 +4,9 @@
 # root by install.sh (install and update) and by CI. Safe to run again: it
 # restarts Docker only when something Docker reads has changed. It does not
 # start hanrel. docs/privileges.md explains every step.
+#
+# A run cut short at any point is finished by running it again: each step
+# checks what is there, or does the same thing twice.
 set -eu
 [ "$(id -u)" = 0 ] || { echo "setup.sh: run as root" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
@@ -23,8 +26,17 @@ if [ -n "$have" ] && [ "$have" != "$docker_version" ] && [ ! -e "$ours" ] && [ "
 fi
 install -d -o root -g root -m 0755 /etc/hanrel
 apt="apt-get -q -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=300"
+# Recorded before apt runs, so that a rerun after an interruption still knows
+# whose Docker this is: "fresh" is ours alone, "replaced" was here before.
+if [ -z "$have" ] && [ ! -e "$ours" ]; then
+	echo fresh >"$ours"
+elif [ "$have" != "$docker_version" ] && [ ! -e "$ours" ]; then
+	echo replaced >"$ours"
+fi
 say "installing packages"
+dpkg --configure -a # finishes what an interrupted run left
 $apt update
+$apt install -y --fix-broken
 $apt install -y --no-install-recommends ca-certificates curl gnupg git uidmap slirp4netns nftables iproute2 iptables kmod util-linux apparmor dbus-user-session
 if ! grep -rqs download.docker.com/linux/ubuntu /etc/apt/sources.list.d; then
 	# apt checks the repo's signature; the key is checked against Docker's
@@ -39,12 +51,11 @@ fi
 # Every version is named on reruns too: apt would upgrade an unnamed one.
 $apt install -y --no-install-recommends --allow-downgrades "docker-ce=$docker_version" "docker-ce-cli=$docker_version" \
 	"docker-ce-rootless-extras=$docker_version" "containerd.io=$containerd_version" "docker-buildx-plugin=$buildx_version"
-if [ -z "$have" ]; then
+if [ "$(cat "$ours" 2>/dev/null)" = fresh ]; then
 	# The package starts a rootful daemon, which hanrel never uses. One that
 	# was here before stays.
 	systemctl disable --now docker.service docker.socket containerd.service
 fi
-[ "$have" = "$docker_version" ] || touch "$ours"
 sh "$here/crun.sh"
 
 # Ubuntu 24.04 blocks unprivileged user namespaces; rootlesskit gets one.

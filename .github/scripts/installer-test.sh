@@ -41,6 +41,31 @@ refused "signature missing" "$d" "$version" "has no valid signature" --trust-key
 refused "signed by someone other than hanrel's release workflow" "$dist" "$version" "has no valid signature"
 refused "shell in an argument" "$dist" "$version" "must be a lowercase domain name" --trust-key "$key" --preview-domain 'a.com;id'
 
+# interrupted WHEN: runs the installer until its output matches WHEN, then
+# kills it with everything it started, as a power cut or a lost VM would.
+interrupted() {
+	local out=/run/interrupted.log i=0
+	: >"$out"
+	systemd-run --quiet --unit hanrel-interrupted -p StandardOutput="append:$out" -p StandardError="append:$out" \
+		sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" --trust-key "$key"
+	until grep -q "$1" "$out"; do
+		i=$((i + 1))
+		if [ "$i" -gt 6000 ] || ! systemctl is-active --quiet hanrel-interrupted; then
+			tail -n 30 "$out"
+			fail "the install ended before: $1"
+		fi
+		sleep 0.05
+	done
+	systemctl kill --signal=KILL hanrel-interrupted
+	while systemctl is-active --quiet hanrel-interrupted; do sleep 0.1; done
+	systemctl reset-failed hanrel-interrupted 2>/dev/null || true
+	if systemctl is-enabled --quiet hanrel 2>/dev/null; then fail "an interrupted install counts as installed"; fi
+	pass "killed at: $1"
+}
+interrupted 'Unpacking docker-ce '
+interrupted 'starting rootless Docker'
+interrupted 'hanrel: starting hanrel'
+
 log=$(mktemp)
 sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" --trust-key "$key" 2>&1 | tee "$log"
 token=$(tail -n 1 "$log")
@@ -51,7 +76,8 @@ systemctl is-enabled --quiet hanrel hanrel-egress || fail "units not enabled"
 journalctl --no-pager >"$log.journal"
 grep -q 'hanrel serving' "$log.journal" || fail "the journal was not read"
 if grep -q "$token" "$log.journal"; then fail "the admin token is in the journal"; fi
-pass "installed; token not in the journal"
+pass "installed after three interrupted runs; token not in the journal"
+if systemctl is-active --quiet docker.service || systemctl is-enabled --quiet docker.service; then fail "the rootful Docker daemon was left on"; fi
 if sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" --trust-key "$key" &>/dev/null; then fail "a second install ran"; fi
 
 pid=$(systemctl show -p MainPID --value hanrel)
