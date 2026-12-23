@@ -149,6 +149,10 @@ func migrate(db *sql.DB) error {
 		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
 		{"tokens", "name", "TEXT NOT NULL DEFAULT ''"},
 		{"tokens", "created_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "totp_secret", "BLOB"},
+		{"users", "totp_step", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "github_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "github_login", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		n, err := hasColumn(db, c.table, c.name)
 		if err != nil {
@@ -167,6 +171,7 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0;
+CREATE UNIQUE INDEX IF NOT EXISTS users_github ON users(github_id) WHERE github_id != 0;
 CREATE INDEX IF NOT EXISTS deploys_preview ON deploys(preview_id, created_at);`)
 	return err
 }
@@ -465,10 +470,10 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 }
 
 // HasSealedData reports whether any env value, deploy env snapshot, GitHub
-// App or setting is stored, so a missing master key would lose data.
+// App, setting or TOTP secret is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM users WHERE totp_secret IS NOT NULL)`).Scan(&n)
 	return n == 1, err
 }
 

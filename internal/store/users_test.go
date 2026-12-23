@@ -74,3 +74,45 @@ INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES ('default', 't
 		require(t, s.Close() == nil, "close")
 	}
 }
+
+// Two users cannot share a GitHub account, and a reset clears every factor.
+func TestFactorsStore(t *testing.T) {
+	s, _ := open(t)
+	u, err := s.CreateOwner("a@example.test", "A", "h")
+	require(t, err == nil, "owner: %v", err)
+	token, _, err := s.CreateInvite(Invite{TeamID: DefaultTeam, Email: "b@example.test", Role: RoleMember, CreatedBy: u.ID})
+	require(t, err == nil, "invite: %v", err)
+	b, _, err := s.AcceptInvite(token, "", "B", "h")
+	require(t, err == nil, "accept: %v", err)
+
+	require(t, s.SetGitHub(u.ID, 7, "a") == nil, "link")
+	require(t, errors.Is(s.SetGitHub(b.ID, 7, "a"), ErrExists), "one GitHub account, two users")
+	require(t, s.SetGitHub(b.ID, 0, "") == nil && s.SetGitHub(u.ID, 7, "a2") == nil, "unlinked users do not collide")
+	_, err = s.UserByGitHub(0)
+	require(t, errors.Is(err, ErrNotFound), "github id 0 matched a user: %v", err)
+
+	has, err := s.HasSealedData()
+	require(t, err == nil && !has, "sealed: %v %v", has, err)
+	require(t, s.SetTOTP(u.ID, []byte{1}, 10) == nil, "totp")
+	has, err = s.HasSealedData()
+	require(t, err == nil && has, "a TOTP secret is sealed data: %v %v", has, err)
+	for step, want := range map[int64]bool{10: false, 9: false} {
+		ok, err := s.UseTOTPStep(u.ID, step)
+		require(t, err == nil && ok == want, "step %d: %v %v", step, ok, err)
+	}
+	ok, err := s.UseTOTPStep(u.ID, 11)
+	require(t, err == nil && ok, "next step: %v %v", ok, err)
+
+	require(t, s.AddPasskey(u.ID, "k", []byte{1}, []byte("{}")) == nil, "passkey")
+	require(t, errors.Is(s.AddPasskey(b.ID, "k", []byte{1}, []byte("{}")), ErrExists), "one credential, two users")
+	ps, err := s.Passkeys(u.ID)
+	require(t, err == nil && len(ps) == 1, "passkeys: %v %v", ps, err)
+	require(t, errors.Is(s.DeletePasskey(b.ID, ps[0].ID), ErrNotFound), "deleted someone else's passkey")
+
+	reset, _, err := s.CreateReset(u.ID)
+	require(t, err == nil && s.UseReset(reset, "h2") == nil, "reset: %v", err)
+	u, err = s.UserByID(u.ID)
+	require(t, err == nil && !u.TOTP && u.GitHubLogin == "" && u.PasswordHash == "h2", "after reset: %+v %v", u, err)
+	ps, err = s.Passkeys(u.ID)
+	require(t, err == nil && len(ps) == 0, "passkeys after reset: %v %v", ps, err)
+}

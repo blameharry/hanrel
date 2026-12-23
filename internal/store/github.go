@@ -54,6 +54,19 @@ func (s *Store) GitHubApp(key []byte) (app github.App, webhookSecret []byte, slu
 	return app, webhookSecret, slug, nil
 }
 
+// GitHubOAuth opens the App's client id and secret, for signing users in.
+func (s *Store) GitHubOAuth(key []byte) (clientID, clientSecret string, err error) {
+	var sealed []byte
+	if err := s.db.QueryRow(`SELECT client_id, client_secret FROM github_app WHERE id = 1`).Scan(&clientID, &sealed); err != nil {
+		return "", "", notFound(err)
+	}
+	b, err := secrets.Open(key, sealed)
+	if err != nil {
+		return "", "", fmt.Errorf("open github client secret: %w", err)
+	}
+	return clientID, string(b), nil
+}
+
 // LinkRepo links project (id or name, inside teamID) to r. r's installation
 // must be bound to teamID (AssignInstallation); with bindUnbound (the box
 // owner linking) an unbound installation is bound to teamID in the same

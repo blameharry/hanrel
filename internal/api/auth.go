@@ -116,6 +116,7 @@ func (s *Server) authRoutes() {
 	s.account("POST /api/auth/reauth", s.reauth)
 	s.account("PUT /api/me/password", s.changePassword)
 	s.account("DELETE /api/me/sessions", s.endOtherSessions)
+	s.factorRoutes()
 	s.route("POST /api/setup", "settings:admin", owner(s.setupOwner))
 }
 
@@ -483,7 +484,12 @@ func (s *Server) authState(w http.ResponseWriter, _ *http.Request) {
 		internal(w, "auth state", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"setup": !has})
+	_, _, err = s.st.GitHubOAuth(s.d.Key)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		internal(w, "auth state", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"setup": !has, "github": err == nil && s.GitHub != nil})
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
@@ -500,7 +506,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if u, ok := s.checkPassword(w, r, email, in.Password); ok {
-		s.startSession(w, r, u, "password")
+		s.firstFactorDone(w, r, u, "password")
 	}
 }
 
@@ -533,7 +539,8 @@ func (s *Server) writeMe(w http.ResponseWriter, userID string) {
 	writeJSON(w, http.StatusOK, map[string]any{"user": u, "teams": ms})
 }
 
-// reauth confirms the signed in user's password. The session gets a new id,
+// reauth confirms the signed in user's password, and a TOTP code when that
+// is on. The session gets a new id,
 // so a stolen copy of the old one is signed out rather than elevated.
 func (s *Server) reauth(w http.ResponseWriter, r *http.Request, x session) {
 	if !s.takeLogin(w, remoteIP(r)) {
@@ -541,6 +548,7 @@ func (s *Server) reauth(w http.ResponseWriter, r *http.Request, x session) {
 	}
 	var in struct {
 		Password string `json:"password"`
+		Code     string `json:"code"`
 	}
 	if !decode(w, r, &in, false) {
 		return
@@ -550,9 +558,17 @@ func (s *Server) reauth(w http.ResponseWriter, r *http.Request, x session) {
 		internal(w, "reauth", err)
 		return
 	}
-	if _, ok := s.checkPassword(w, r, u.Email, in.Password); ok {
-		s.finishReauth(w, r, x, "password")
+	if _, ok := s.checkPassword(w, r, u.Email, in.Password); !ok {
+		return
 	}
+	how := "password"
+	if u.TOTP {
+		if !s.checkTOTP(w, r, u, in.Code) {
+			return
+		}
+		how += "+totp"
+	}
+	s.finishReauth(w, r, x, how)
 }
 
 func (s *Server) finishReauth(w http.ResponseWriter, r *http.Request, x session, how string) {

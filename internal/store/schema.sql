@@ -131,14 +131,34 @@ CREATE TABLE IF NOT EXISTS tokens (
   created_at INTEGER NOT NULL DEFAULT 0 -- 0 is unknown (made by an older release)
 );
 
--- password_hash is argon2id with its parameters.
+-- password_hash is argon2id with its parameters. totp_secret is sealed, NULL
+-- when TOTP is off; totp_step is the last 30 s step a code was accepted for,
+-- so no code works twice. github_id is the linked account's immutable id (0:
+-- none), unique by an index migrate creates.
 CREATE TABLE IF NOT EXISTS users (
   id            TEXT PRIMARY KEY,
   email         TEXT NOT NULL UNIQUE, -- lower case
   name          TEXT NOT NULL,
   password_hash TEXT NOT NULL,
-  created_at    INTEGER NOT NULL
+  created_at    INTEGER NOT NULL,
+  totp_secret   BLOB,
+  totp_step     INTEGER NOT NULL DEFAULT 0,
+  github_id     INTEGER NOT NULL DEFAULT 0,
+  github_login  TEXT NOT NULL DEFAULT ''
 );
+
+-- WebAuthn credentials: credential is the library's JSON record (public key,
+-- sign counter), credential_id its id in hex.
+CREATE TABLE IF NOT EXISTS passkeys (
+  id            TEXT PRIMARY KEY,
+  user_id       TEXT NOT NULL REFERENCES users(id),
+  credential_id TEXT NOT NULL UNIQUE,
+  name          TEXT NOT NULL,
+  credential    TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  used_at       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
 
 CREATE TABLE IF NOT EXISTS memberships (
   user_id    TEXT NOT NULL REFERENCES users(id),

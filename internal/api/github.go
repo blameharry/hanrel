@@ -71,6 +71,7 @@ func (s *Server) githubManifest(w http.ResponseWriter, r *http.Request, _ store.
 		"url":             api,
 		"hook_attributes": map[string]any{"url": api + "/api/github/webhook", "active": !s.GitHubPoll},
 		"redirect_url":    redirect,
+		"callback_urls":   []string{api + githubCallback}, // users signing in with GitHub
 		"public":          false,
 		"default_permissions": map[string]string{
 			"metadata": "read", "contents": "read", "pull_requests": "write", "checks": "write",

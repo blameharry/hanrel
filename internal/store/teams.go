@@ -243,11 +243,13 @@ func (s *Store) CreateReset(userID string) (string, time.Time, error) {
 
 // ResetByToken returns the user a reset link is for.
 func (s *Store) ResetByToken(plain string) (User, error) {
-	return scanUser(s.db.QueryRow(`SELECT u.id, u.email, u.name, u.password_hash, u.created_at FROM resets r JOIN users u ON u.id = r.user_id WHERE r.hash = ? AND r.expires_at > ?`, hashToken(plain), now()))
+	return scanUser(s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE id = (SELECT user_id FROM resets WHERE hash = ? AND expires_at > ?)`, hashToken(plain), now()))
 }
 
-// UseReset uses up a reset link: the user gets the new password and every
-// session ends.
+// UseReset uses up a reset link: the user gets the new password, every
+// session ends, and TOTP, passkeys and the GitHub link are removed. Whoever
+// is locked out may have lost those too, and if someone else got into the
+// account this puts them out.
 func (s *Store) UseReset(plain, passwordHash string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -258,7 +260,10 @@ func (s *Store) UseReset(plain, passwordHash string) error {
 	if err := tx.QueryRow(`DELETE FROM resets WHERE hash = ? AND expires_at > ? RETURNING user_id`, hashToken(plain), now()).Scan(&id); err != nil {
 		return notFound(err)
 	}
-	if _, err := tx.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, id); err != nil {
+	if _, err := tx.Exec(`UPDATE users SET password_hash = ?, totp_secret = NULL, github_id = 0, github_login = '' WHERE id = ?`, passwordHash, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM passkeys WHERE user_id = ?`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
