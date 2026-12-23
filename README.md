@@ -141,6 +141,12 @@ hanrel user reset you@example.com
 
 **Secrets.** Env values belong to one service and are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
 
+**What cannot be rotated yet.** hanrel has no way to replace these in place, so protect the box and its copies of `hanrel.db` and `master.key`:
+
+- **The password of a managed database.** Way out: make a new database from a backup, which gets a password of its own, link it to the services, deploy them, and delete the old one. What was written after the backup is not in it.
+- **The GitHub App's private key and webhook secret.** If the key leaked, revoke it in the App's settings on GitHub: that stops whoever has it, and hanrel's access to GitHub too, since hanrel cannot take a new key.
+- **`master.key`.** It seals every stored secret. If it leaked together with `hanrel.db`, replace the secrets themselves where they come from.
+
 Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in, or of the default team for a user in none. Failed logins to addresses without an account are recorded there too, without the address. `GET /api/audit?before=ID` pages back through it.
 
 ## CLI
