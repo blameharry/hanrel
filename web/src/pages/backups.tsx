@@ -172,7 +172,7 @@ export function OldVolumes({ project, db }: { project: Overview; db: Database })
       <p className="muted" style={{ marginBottom: 14 }}>Disk space that this database no longer uses. It is freed when the database is deleted, or here.</p>
       <ul className="ledger plain-rows">{data.map((v) => (
         <li key={v.name}>
-          <div><p>{reasons[v.reason]}</p><p className="muted"><code translate="no">{v.name}</code>, {size(v)}, from {when(v.createdAt)}</p></div>
+          <div><p>{reasons[v.reason]}</p><p className="muted"><code translate="no">{v.name}</code>, {size(v)}{/* Go's zero time: Docker does not know */ !v.createdAt.startsWith('0001') && `, from ${when(v.createdAt)}`}</p></div>
           <div className="end"><Button disabled={!owner} onClick={() => { remove.reset(); setDeleting(v) }} aria-label={`Delete the volume ${v.name}`}>Delete</Button></div>
         </li>
       ))}</ul>

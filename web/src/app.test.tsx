@@ -1046,10 +1046,11 @@ test('a member sees what only an owner may do, and may still back up', async () 
   asMember()
   routes['GET /projects/web/databases'] = [main]
   routes['GET /projects/web/backups'] = [backup({})]
-  routes['GET /projects/web/databases/main/volumes'] = [{ name: 'hanrel-db-1', reason: 'replaced', sizeBytes: 2048, createdAt: '2026-12-20T10:00:00Z' }]
+  routes['GET /projects/web/databases/main/volumes'] = [{ name: 'hanrel-db-1', reason: 'replaced', sizeBytes: 2048, createdAt: '2026-12-20T10:00:00Z' }, { name: 'hanrel-db-0', reason: 'data', sizeBytes: null, createdAt: '0001-01-01T00:00:00Z' }]
   open('/projects/web/databases/main')
   await screen.findByRole('button', { name: 'Delete the volume hanrel-db-1' })
   for (const name of [/^Restore the backup/, /^Delete the backup/, 'Copy Production', 'Delete the volume hanrel-db-1', 'Delete main']) expect(screen.getByRole('button', { name })).toHaveProperty('disabled', true)
+  expect(screen.getByText('hanrel-db-0').closest('p')!.textContent).toBe('hanrel-db-0, size unknown')
   expect(screen.getByRole('button', { name: 'Back Up Now' })).toHaveProperty('disabled', false)
   fireEvent.change(screen.getByLabelText('Nightly backups'), { target: { value: '3' } })
   expect(await screen.findByText(/keep fewer, because that deletes backups/)).toBeTruthy()
