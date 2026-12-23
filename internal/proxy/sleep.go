@@ -28,10 +28,6 @@ type nap struct {
 	left   map[string]chan struct{} // by host: closed when it stops sleeping
 }
 
-// target is the host whose route serves host. Everything about a request
-// (route, nap, use, open connections) goes by it. The caller holds mu.
-func (r *Router) target(host string) string { return normalize(host) }
-
 // endNap forgets that host sleeps and lets its held requests go on, without
 // waiting for the other hosts of its nap. The caller holds mu.
 func (r *Router) endNap(host string) {
