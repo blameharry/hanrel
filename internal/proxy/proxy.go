@@ -43,16 +43,16 @@ type Router struct {
 	retired  map[string]bool
 	used     map[string]time.Time    // by host: its last request, or Set
 	naps     map[string]*nap         // hosts whose route is asleepRoute
-	held     int                     // requests waiting for a wake
+	held     [2]int                  // requests waiting for a wake: production, previews
 	handlers map[string]http.Handler // hosts hanrel answers itself (the API and the dashboard)
 	aliases  map[string]string       // custom domain to the host whose route it serves
 	rp       *httputil.ReverseProxy
 
-	holdTimeout time.Duration
+	holdTimeout, leaveGrace time.Duration
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, used: map[string]time.Time{}, naps: map[string]*nap{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}, holdTimeout: holdTimeout}
+	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, used: map[string]time.Time{}, naps: map[string]*nap{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}, holdTimeout: holdTimeout, leaveGrace: leaveGrace}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
