@@ -116,14 +116,11 @@ func TestUnpack(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(dir, "a/up")); err != nil || string(b) != "x" {
 		t.Errorf("link: %q %v", b, err)
 	}
-	if err := Sweep(work); err != nil {
-		t.Fatal(err)
+	if n, err := SweepWorkDir(work); n != 1 || err != nil { // what serve does at start
+		t.Fatalf("swept %d, %v", n, err)
 	}
 	if es, _ := os.ReadDir(work); len(es) != 0 {
 		t.Errorf("a crash left %v", es)
-	}
-	if err := Sweep(filepath.Join(work, "missing")); err != nil {
-		t.Error(err)
 	}
 }
 

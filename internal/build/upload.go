@@ -28,7 +28,7 @@ var (
 )
 
 const (
-	tmpPrefix     = "hanrel-" // of every directory made under WorkDir
+	tmpPrefix     = "hanrel-" // of every directory made under WorkDir; SweepWorkDir goes by it
 	maxUploadPath = 1024
 	maxUploadDeep = 64  // directories in one path
 	maxUploadName = 255 // bytes of one part, what file systems take
@@ -294,23 +294,4 @@ func (c *cappedReader) Read(p []byte) (int, error) {
 		return 0, errTooBig
 	}
 	return n, err
-}
-
-// Sweep removes what builds and uploads left in workDir when hanrel was killed.
-// Call it before the first build.
-func Sweep(workDir string) error {
-	es, err := os.ReadDir(workDir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, e := range es {
-		if e.IsDir() && strings.HasPrefix(e.Name(), tmpPrefix) {
-			errs = append(errs, os.RemoveAll(filepath.Join(workDir, e.Name())))
-		}
-	}
-	return errors.Join(errs...)
 }

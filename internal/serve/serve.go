@@ -177,10 +177,6 @@ func Run(ctx context.Context, o Options) error {
 	if err := builders.Cleanup(ctx); err != nil {
 		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
-	// Checkouts and uploads a killed hanrel left, before anything can build.
-	if err := build.Sweep(filepath.Join(o.DataDir, "builds")); err != nil {
-		slog.Warn("remove leftover build directories", "err", err)
-	}
 	go builders.Run(ctx)
 	if err := auditServer(st, key, o.running()); err != nil {
 		return fmt.Errorf("audit log: %w", err)

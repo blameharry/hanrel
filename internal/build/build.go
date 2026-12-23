@@ -469,7 +469,7 @@ func SweepWorkDir(dir string) (removed int, err error) {
 	}
 	var errs []error
 	for _, e := range left {
-		if !strings.HasPrefix(e.Name(), "hanrel-") {
+		if !strings.HasPrefix(e.Name(), tmpPrefix) {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
