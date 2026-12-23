@@ -577,9 +577,14 @@ credentials.
   read` or `write`, `checks: write`, `metadata: read`), kept in memory only
   and refreshed 5 minutes before GitHub's 1 hour expiry. A token is only
   sent to the GitHub API base URL, or to git as described in Build
-  checkouts. Every call uses the installation the project's link stored,
-  never one named in a webhook payload. A suspended installation's tokens
-  are not used until it is unsuspended.
+  checkouts. Tokens are minted only for the installation stored on the
+  project's GitHub link. A signed repo event (webhook, or the same event
+  synthesized by polling) can move that link to the installation it names
+  only when that installation is assigned to the project's team (a repo
+  moved between installations, or renamed); the link then follows, but the
+  event is acted on only if the installation is not suspended. An event
+  naming any other installation leaves the link alone and is dropped. A
+  suspended installation's tokens are not used until it is unsuspended.
 - **Webhooks:** each delivery is authenticated before anything is parsed:
   `X-Hub-Signature-256` (HMAC-SHA256 with the webhook secret, compared with
   `hmac.Equal`), unsigned or SHA-1 only deliveries refused, the App id in
