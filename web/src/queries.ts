@@ -110,13 +110,16 @@ export function usePrefetchProject() {
 /**
  * A change: runs it, refreshes what it touched, and announces the result. A
  * cancelled re-auth is silent. Pass inline to show the error in a form instead.
+ * Calls while one is under way are ignored: isPending turns a button off only
+ * at the next render, and the second click of a double click comes before that.
  */
 export function useAction<A = void, R = unknown>(run: (arg: A) => Promise<R>, o: {
   done?: string | ((r: R, a: A) => string); refresh?: string[]; onDone?: (r: R, a: A) => void; inline?: boolean
 } = {}) {
   const qc = useQueryClient()
-  return useMutation<R, Error, A>({
-    mutationFn: run,
+  const busy = useRef(false)
+  const action = useMutation<R, Error, A>({
+    mutationFn: async (a) => { try { return await run(a) } finally { busy.current = false } },
     networkMode: 'always',
     // After a failure too: part of it may have happened.
     onSettled: () => {
@@ -128,6 +131,12 @@ export function useAction<A = void, R = unknown>(run: (arg: A) => Promise<R>, o:
     },
     onError: (e) => { if (!(e instanceof Cancelled) && !o.inline) toast(e.message, true) },
   })
+  const mutate = (a: A) => {
+    if (busy.current) return
+    busy.current = true
+    action.mutate(a)
+  }
+  return { ...action, mutate }
 }
 
 /** The message of a failed action, for a form. */

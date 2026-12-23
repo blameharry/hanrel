@@ -11,7 +11,8 @@ export function ago(iso: string, now = Date.now()) {
   return s > 0 ? relative.format(Math.ceil(s), 'second') : 'just now'
 }
 
-const full = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+// Names the zone, since schedules are in UTC. dateStyle and timeStyle do not allow that.
+const full = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })
 export const when = (iso: string) => full.format(new Date(iso))
 
 export function duration(ms: number) {

@@ -766,3 +766,20 @@ test('an internal box without a DNS token says so instead of offering a form tha
   await screen.findByText(/it has no Cloudflare token/)
   expect(screen.queryByRole('button', { name: 'Add Domain' })).toBeNull()
 })
+
+test('a double click sends an action once, and it can be sent again after it failed', async () => {
+  let answer = (_: Response) => {}
+  routes['GET /overview'] = [{ ...project, services: [service, api] }]
+  const base = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => (init.method === 'POST' ? (sent.push(url), new Promise<Response>((r) => { answer = r })) : base(url, init)))
+  open('/projects/web')
+  await userEvent.click(await screen.findByRole('button', { name: 'Deploy main' }))
+  const go = screen.getByRole('button', { name: 'Deploy 2 Services' })
+  act(() => { go.click(); go.click() }) // no render in between
+  await waitFor(() => expect(sent.length).toBeGreaterThan(0))
+  expect(sent).toHaveLength(1)
+  answer(Response.json({ error: 'the disk is full' }, { status: 500 }))
+  await screen.findByText('The disk is full.')
+  await userEvent.click(go)
+  await waitFor(() => expect(sent).toHaveLength(2))
+})
