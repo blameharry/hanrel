@@ -192,7 +192,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		if r.Dockerfile != "" {
 			dockerfile = filepath.Join(src, filepath.FromSlash(r.Dockerfile))
 		}
-	case KindNext, KindStatic:
+	case KindNext, KindStatic, KindFunctions:
 		// gen sits outside src: the generated files are never in the build context.
 		gen := filepath.Join(tmp, "gen")
 		if err := os.Mkdir(gen, 0o700); err != nil {

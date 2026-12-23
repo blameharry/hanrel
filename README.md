@@ -12,6 +12,8 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - Several services per project: web services with their own hosts, private services reachable only by name inside the project, background workers, cron jobs and static sites, each with its own deploys, env, command, limits and optional persistent disk (see [Services](#services)).
 - Zero downtime deploys: the new container must pass a health check before traffic moves; the old one finishes its open requests, then gets SIGTERM.
 - Rollback to any of the newest 10 images, without rebuilding.
+- Vercel style functions: files under `api/` in a repo that is not a Next.js app, served next to its static site (see [Functions](#functions)).
+- Scale to zero: previews, and production services that ask for it, are paused after 5 minutes without requests, stopped after 30, and wake on the next request (see [Sleep](#sleep)).
 - GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
 - Push to deploy and previews: the production branch deploys on push, every other branch and pull request gets a preview with a branch URL and per push URLs, a check run and a PR comment (see [Previews](#previews)). Fork pull requests build only after a maintainer approves the exact commit.
 - Custom domains with a DNS ownership check and automatic certificates (see [Custom domains](#custom-domains)).
@@ -116,7 +118,7 @@ Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or 
 
 - **Passwords** are at least 12 characters, hashed with argon2id (64 MiB, 3 passes).
 - **Sessions** live in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Only a hash is stored. A session ends after 24 hours without use, or 14 days after login, and gets a new id at every login and re-auth. Changing the password ends every other session.
-- **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them.
+- **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them. Reads without a token are refused too when the browser says another site or a sibling app made them (`Sec-Fetch-Site`), so an app cannot find out which project names exist.
 - **Re-auth**: revealing a secret, creating a token, changing the password, and anything about members, invites or teams needs the password again within the last 5 minutes. A login does not count.
 - **TOTP**: an authenticator app can be added as a second step after a password or GitHub login. Each code works once. The secret is sealed with the master key and shown once, at setup. 10 codes per 15 minutes per user.
 - **Passkeys** sign in on their own, with no password or code: they must verify the user (fingerprint, face or PIN). A passkey belongs to the host it was made on, and needs a host name: use `http://localhost:7070`, not `127.0.0.1`, without TLS.
@@ -209,6 +211,7 @@ hanrel service delete myapp api
 | `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build | the repo root |
 | `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
 | `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
+| `--sleep auto\|on\|off`, `sleep` (`""`, `"on"`, `"off"`) | when a web, static or private service [sleeps](#sleep): in previews only, in production too, or never | previews only |
 | `--disk-path`, `diskPath` | mounts the service's persistent disk there | no disk |
 | `--schedule`, `schedule` | cron only, required: minute, hour, day of month, month, day of week, in **UTC** | |
 | `--timeout-seconds`, `timeoutSeconds` | cron only: ends a run (1 to 86400) | 3600 |
@@ -218,6 +221,23 @@ hanrel service delete myapp api
 **Cron jobs.** Each run is a fresh container of the live deploy, with its env, settings and disk, on the project network. A schedule field is `*`, `n`, `a-b` or a list of these, each with an optional `/step`; names and `@daily` are not supported. A run still going when the next is due makes hanrel skip that one, and minutes missed while hanrel is down are not made up. At most 5 production runs go at a time on the box, and apart from them 2 of previews; the others wait, listed as running, and their timeout starts when they do. A run is not retried, and restarting hanrel ends it. `hanrel run NAME SERVICE` starts one now, `hanrel runs NAME SERVICE` lists them with exit codes, and `hanrel logs RUN_ID [-f]` shows the output, redacted. The newest 100 production runs of a service are kept, and apart from them the newest 100 of its previews (`hanrel runs NAME SERVICE --preview`, `?environment=preview`), with up to 10 MiB of output each. API: `POST` (`deploys:create`) and `GET` (`deploys:read`) `/api/projects/{name}/services/{service}/runs`, `GET /api/runs/{id}` and `GET /api/runs/{id}/logs?follow=1` (`logs:read`).
 
 **Static sites.** hanrel runs the `build` script of `package.json` if there is one, then serves the result as described in [Zero config builds](#zero-config-builds). Without one, set `publishPath`: hanrel serves `rootDir` itself only if it has an `index.html` and no `package.json`, `Dockerfile` or other language's files, and otherwise fails the deploy, so source code is never published by accident. Custom headers and redirects are not supported yet.
+
+### Sleep
+
+A service that sleeps is **paused** once none of its hosts has had a request for 5 minutes: it uses no CPU and keeps its memory. After 30 minutes it is **stopped**, which frees the memory. The next request wakes it and is held until it is up. Previews sleep unless a service says `--sleep off`; production sleeps only with `--sleep on`. Workers and cron jobs never sleep.
+
+- An open request keeps a service awake for as long as it lasts, WebSockets and streams included.
+- The services of one preview (or of one project's production) that sleep do so together, and wake together. Private services sleep with them only if *everything* there can sleep: a worker, a cron job or a service with `--sleep off` may call them at any time, so any of those keeps them awake.
+- **Only requests through the public host wake a service.** A worker that calls a sleeping web service at `http://web:3000` gets no answer. Set `--sleep off` on that web service, or move what the worker needs to a private one.
+- Background work in a web service (timers, queues, in-memory schedules) stops while it is paused. Put it in a worker or a cron job.
+- What a paused service holds in memory survives; what a stopped one holds does not. Its log, filesystem and disk do. Stopping sends SIGTERM and waits 5 seconds, whatever `drainSeconds` says.
+- A request waits at most 30 seconds (then `504`, while the wake goes on). If the service does not start, requests get `503` and hanrel tries again after 10 seconds. At most 100 requests wait for one wake, and 1000 on the box for production and 1000 for previews; more get `503` at once.
+- At most 8 stopped containers of production start at a time, and separately at most 8 of previews. One project gets at most 4 of either. So no preview, and no single project, can keep your production from waking. **Limit:** two projects together can: 4 hanging production services in each hold all 8, for up to a minute.
+- Nothing starts while less than a tenth of the box's memory is free. A preview first stops paused previews, the longest idle first, then answers `503`. **Production comes first:** to wake a production service hanrel stops previews, forks' included: paused ones, then awake ones, the least recently used first and those with an open request last, which cuts it. Only when no preview is left to stop, and no other production service is paused, does production get a `503`.
+- A preview stopped that way wakes on its next request. Its workers and `--sleep off` services stop too, and come back by themselves once a fifth of the memory is free. **Limit:** a preview that is being deployed, a build and a cron run are never stopped for memory. If they alone hold it, a production wake can still get a `503`.
+- A preview's wake is given up 5 seconds after the last client waiting for it has left, unless one was told by a `504` that it goes on. Production always finishes its wakes.
+- A preview's own Redis (when it has one) sleeps with the preview under the same rule as a private service, and is up before any service of the preview is. It is not persistent: paused it keeps its data, stopped after 30 minutes it **starts empty**. Production databases never sleep.
+- After hanrel or the box restarts, services that slept, or did not come back by themselves, wait for their next request.
 
 **Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
 
@@ -272,7 +292,7 @@ services:
 - **Removing a service from the file does not touch it.** It is not deployed or deleted by that commit: it runs on as it is, becomes editable, and keeps the file's last values as its own variables. The release lists it under `left`, and the service says which commit dropped it in `leftBlueprint`. Later pushes deploy it like any service made through the API; `hanrel service delete` removes it.
 - A file cannot give a service more than the box has room for: every CPU, three quarters of the memory, 8192 processes. A service that already has more, set through the API, keeps it.
 - A file that is wrong, or that cannot be read, changes nothing. It shows up as a failed deploy of the primary service, or as a failed check run on a branch.
-- **Previews** run the file of their own commit, and a branch's file reaches nothing but that branch's preview. Services it adds or gives another type exist only there and never get in production's way; they start without variables set through the API. Each preview gets its own generated values, the same on every push. CPU, memory, processes and cron timeouts are lowered to what the same service has in production, or to the defaults if it has none, and the build log says so. A preview has at most five services more than the project, or ten. A fork pull request's `hanrel.yaml` is not read: forks run the project's own services and settings.
+- **Previews** run the file of their own commit, and a branch's file reaches nothing but that branch's preview. Services it adds or gives another type exist only there and never get in production's way; they start without variables set through the API. Each preview gets its own generated values, the same on every push. CPU, memory, processes, cron timeouts and `drainSeconds` are lowered to what the same service has in production, or to the defaults if it has none, and the build log says so. A preview has at most five services more than the project, or ten. A fork pull request's `hanrel.yaml` is not read: forks run the project's own services and settings.
 - Services start side by side, in no set order. Make a service that needs another retry.
 
 ## Private network egress
@@ -338,9 +358,10 @@ A repo without a Dockerfile still deploys. hanrel picks the first path that fits
 
 1. A `Dockerfile` at the repo root: built as is.
 2. Next.js (`next` in `package.json`): hanrel's cached Next.js template.
-3. A static site or SPA: hanrel's static template.
-4. Railpack, for everything else it can plan.
-5. Otherwise the build fails with a message saying to add a Dockerfile.
+3. Files under `api/`, in a static site, an SPA or a repo with no server of its own: [functions](#functions).
+4. A static site or SPA: hanrel's static template.
+5. Railpack, for everything else it can plan.
+6. Otherwise the build fails with a message saying to add a Dockerfile.
 
 The package manager comes from `packageManager` in `package.json`, else the lockfile (pnpm, yarn, bun, npm), else npm. With the lockfile present the install is frozen (`npm ci`, `--frozen-lockfile`, `--immutable`); without it, a plain install. bun is hanrel's pinned version from its GitHub release, checked against a recorded sha256; pnpm and yarn come through Node's corepack, which checks the npm registry signatures.
 
@@ -368,16 +389,55 @@ Next keeps ISR pages, `fetch` and `unstable_cache` data and `use cache` entries 
 
 - `next build` never reuses `fetch` results of an earlier build: it could bring back what `revalidateTag` removed since.
 - The cache is bounded: 512 MB per service, what was not read for longest goes first. If the volume is full or broken the app renders without it.
+- **Visitors cannot use it against each other.** Only the app invalidates: a made up `x-prerender-revalidate` header is ignored. A new entry stays in a quarter of the room until it is asked for again a minute later, so a flood of made up paths or queries replaces itself, not what is in use. Pictures from `next/image` have 256 MB of their own in the container. A route handler of yours that revalidates whatever path it is given still needs its own check of who calls it.
+- A file of an older build stays downloadable until newer builds push it out. If a secret got into a browser file (`NEXT_PUBLIC_*`), replace the secret: a new deploy alone does not take the file away.
+- The server action key does not change by itself. To replace a leaked one, set `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` (`openssl rand -base64 32`) and deploy.
 - A preview has a cache of its own, deleted when it closes. Nothing is shared between production, previews or projects.
 - Setting the service's `command` to `node server.js` works, but skips the step that keeps older browser files. A disk mounted at `/hanrel-cache` takes the cache's place.
 
 Static site and SPA notes:
 
 - A repo is a static site when it is one of: Vite or Create React App (`vite` or `react-scripts` in `package.json`) with a `build` script; Next.js with `output: "export"` in `next.config.*`; or no `package.json` but an `index.html` at the root (and no marker of another language, such as `go.mod` or `requirements.txt`).
-- With a build, hanrel installs and runs `build` like the Next.js template (same per project caches, env only as BuildKit secrets, never seen by the install), then serves the first of `out`, `dist` or `build` that exists. If none exists the build fails. A plain `index.html` repo is served as is, with no build.
+- With a build, hanrel installs and runs `build` like the Next.js template (same per project caches, env only as BuildKit secrets, never seen by the install), then serves the first of `out`, `dist` or `build` that has an `index.html`. If none does, the build fails. A plain `index.html` repo is served as is, with no build.
 - The image is `nginx-unprivileged` running as a non-root user, listening on `$PORT`. A path that is not a file falls back to `/index.html`, so client side routes work.
 - Project env vars the bundler inlines end up in the public files: Vite inlines `VITE_*` and Create React App `REACT_APP_*` (and any value your build config copies in), so anyone who loads the site can read them. Never give a static project a secret under those names.
 - Dotfiles and dot directories (`.env`, `.git`, anything starting with `.`) are never served (404) and symlinks are never followed. `.git` is left out of the image unless your own `.dockerignore` re-adds it (`!.git`); even then nginx never serves it.
+
+### Functions
+
+A web service whose repo has function files under `api/` runs them, and serves the static site next to them, in one container per deploy. It [sleeps](#sleep) like any web service, so previews scale to zero by default and production does with `--sleep on`.
+
+| File | URL |
+|---|---|
+| `api/index.ts` | `/api` |
+| `api/users/me.ts` | `/api/users/me` |
+| `api/users/[id].ts` | `/api/users/42` |
+| `api/docs/[...path].ts` | `/api/docs/a/b` |
+
+```ts
+// api/users/[id].ts: a method per export, Request in, Response out
+export function GET(request: Request, { params }: { params: { id: string } }) {
+  return Response.json({ id: params.id });
+}
+
+// or Node's (req, res), with Vercel's helpers
+import type { VercelRequest, VercelResponse } from "@vercel/node";
+export default function handler(req: VercelRequest, res: VercelResponse) {
+  res.status(200).json({ id: req.query.id, body: req.body });
+}
+```
+
+- `export default { fetch(request) {} }` and `export const config = { runtime: "edge" }` work too; an edge function runs on Node like the others.
+- It applies when nothing else would serve `api/`. A `Dockerfile`, Next.js, another server framework, a `start` script, a root `index.js` or `server.js`, or another language's marker file all win over it. The service type must be `web`: a `static` service ignores `api/`.
+- Function files are `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.jsx` and `.tsx`. Files and directories starting with `_` or `.`, `*.d.ts`, `*.test.*` and `*.spec.*`, and symlinks are not functions. A literal path beats `[param]`, which beats `[...rest]`. Two files for one path fail the build.
+- **Only files under `api/` can run.** The routes are a table made while the image builds, and a request is only looked up in it. Code a function imports from elsewhere in the repo is part of that function, not a route.
+- The build installs dependencies, runs the `build` script if there is one, and bundles each function with esbuild (pinned and checked against a recorded sha256; packages stay in `node_modules`). Types are not checked.
+- The static part is the first of `out`, `dist` or `build` that has an `index.html` after a build, else `public`, without dotfiles. **The repo root is never published**, since it holds the functions' source: an `index.html` there fails the build and asks you to move the site to `public`, and so does a `build` script that makes none of these directories. A repo with functions only needs no site.
+- **Known difference from Vercel:** Vercel serves a plain site from the repo root next to `api/`. Here, move `index.html` and its assets to `public/`; `api/` stays where it is.
+- A path with a `..` segment, encoded or not, gets `400` before any function runs.
+- Env vars are in `process.env` at run time. The build step sees them as BuildKit secrets, as for static sites.
+- All functions of a deploy share one Node process: one that blocks the CPU slows the others, and an uncaught exception restarts them all. There is no time limit per request. A `(req, res)` function gets bodies up to 4.5 MB.
+- Not supported yet: `vercel.json` (rewrites, headers, crons, function settings) and functions in other languages.
 
 Railpack notes:
 
@@ -391,7 +451,7 @@ Railpack notes:
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
-node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper and cache (Node 24)
+node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper and cache, and the functions runtime (Node 24)
 (cd test/e2e && HANREL_NEXT=16 go test -tags integration,nextjs -run "^TestNext" -v .)   # the Next.js matrix: 14, 15 or 16
 ```
 
@@ -428,14 +488,24 @@ Warm numbers (2026-12-23, per-team builders, dev Mac):
 
 Before per-team builders (Docker's default builder, no `--load`) the rootless box's warm production deploy took 4.0 to 4.7 s, so the builders cost about 1 s per deploy, roughly the size of `load`.
 
+**Waking.** `TestWakeTimes` measures a request to a [sleeping](#sleep) service, from sending it through the proxy to the end of the answer. Medians of 10 samples, with the range (2026-12-23):
+
+| | From paused | From stopped | Target from stopped |
+|---|---|---|---|
+| Small Node app | 6.5 ms (3.8 to 15.1) | 144 ms (102 to 706) | under 1 s |
+| Function (cold start) | 5.6 ms (4.2 to 14.0) | 101 ms (90 to 125) | under 1 s |
+| Next.js app (`next-bench`) | 6.7 ms (5.5 to 10.7) | 289 ms (251 to 341) | 1 to 2 s |
+
+These are from a laptop, not the reference box: an Apple M3 (8 cores, 16 GB) under load from other work, with rootless Docker 28.0.4 and crun 1.31 on Ubuntu 24.04 in Docker Desktop's VM (8 CPUs, 8 GB). The test fails if a median from stopped misses its target, or one from paused takes over 1 s.
+
 On the reference box (8 vCPU, 32 GB, NVMe, Ubuntu 24.04, rootless Docker as user `hanrel`):
 
 ```sh
 go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
-cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'
+cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes'
 ```
 
-Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'` with a `GOOS=linux` binary. The CI `bench` job runs both benches (and `TestLoadTime`, the check of the `load` parser), on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes'` with a `GOOS=linux` binary. The CI `bench` job runs all three (and `TestLoadTime`, the check of the `load` parser), on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
 
 ## Build containers
 
@@ -504,7 +574,7 @@ Previews live under the preview domain, one DNS label per host:
 - Deploy: `<project>-dpl-<10 base32 characters of the deploy ID's SHA-256>`.
 - Another public service has the same hosts with `<project>-<service>` in place of `<project>`, such as `<project>-<service>-git-<branch>`.
 
-A branch URL always serves the newest deploy of that branch. A per-push (deploy) URL serves exactly that deploy and never other code: once a newer push to the same branch is live, the older per-push URL answers `410 Gone` with `This deploy was replaced. The branch URL serves the latest one.` The images of a preview's last 3 deploys are kept. A host, once handed to a branch, pull request or deploy, is never given to anything else: a branch whose label collides with another (or with a project's own name) gets no preview.
+A branch URL always serves the newest deploy of that branch. A per-push (deploy) URL serves exactly that deploy and never other code: after a newer push it goes on serving the older deploy for as long as that image is kept, which is the last 3 deploys of each service. Older ones answer `410 Gone` with `This deploy was replaced. The branch URL serves the latest one.`, and so do replaced deploys of a service with a disk, which two containers must never write. A replaced deploy [sleeps](#sleep) from the start: its first request starts it. At most 4 of them are awake or paused on the box; one more takes the place of the longest idle one, or gets `503` while all are in use. Its calls to private services reach the preview's current ones. A host, once handed to a branch, pull request or deploy, is never given to anything else: a branch whose label collides with another (or with a project's own name) gets no preview.
 
 Env has two environments. Production deploys get `production` (the default for `hanrel env set` and `PUT /api/projects/{name}/env/{key}`); previews get `preview` only (`hanrel env set NAME KEY --preview`, or `?environment=preview`), never a production value. Fork pull request previews get no env at all unless the project opts in with `hanrel project set NAME --fork-preview-env=true` (`PATCH /api/projects/{name}` `{"forkPreviewEnv": true}`, audited), which warns that code from forks will see the preview env vars. Each preview runs on its own network, `hanrel-<project>_pv_<id>`, and never gets private egress, even when the project has opted in.
 
@@ -544,7 +614,7 @@ This writes to the database directly, works before the first `serve` start, and 
 
 A GitHub App created in internal mode has webhooks switched off. If you later run without `--internal`, turn them on in the App's settings on GitHub, or pushes wait for the reconcile every 10 minutes.
 
-`GET /api/network` (`projects:read`) reports the mode, the domains, whether TLS and a DNS provider are on, and `webhook` or `poll`.
+`GET /api/network` (`projects:read`) reports the mode, the domains, whether TLS and a DNS provider are on, and `webhook` or `poll`. To a signed in user, not to a token, it also gives the installed version. The box owner sees both in the dashboard under Settings, Box, with the command that updates hanrel; the dashboard itself cannot update it.
 
 `hanrel detect-mode --base-domain D --email E` prints which one fits. It asks Let's Encrypt's staging CA for a throwaway certificate for `api.<D>` by TLS-ALPN-01, so an outside party has to connect to port 443 of this machine, the way GitHub would. Run it before `serve`, with DNS in place. Anything that keeps the CA out (a firewall, a missing record, a CDN in front) gives `internal`, which also works on a public box. If something else holds port 443 on the machine it fails instead, because then it cannot tell.
 

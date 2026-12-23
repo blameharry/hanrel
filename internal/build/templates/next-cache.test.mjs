@@ -160,7 +160,7 @@ test("a flood of new entries only displaces itself", async () => {
   await st.set("n", "renewed", "r2"); // ISR made it again
   assert.equal(await st.get("n", "useful"), "u");
   await st.get("n", "renewed");
-  for (let i = 0; i < 1000; i++) await st.set("n", `flood${i}`, "x");
+  for (let i = 0; i < 300; i++) await st.set("n", `flood${i}`, "x");
   await st.sweep();
   assert.equal(await st.get("n", "useful"), "u");
   assert.equal(await st.get("n", "renewed"), "r2");

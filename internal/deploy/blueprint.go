@@ -316,7 +316,7 @@ func (d *Deployer) previewSecret(previewID, service, key string) string {
 // has in production, or to the defaults if it has none there, and says so.
 // Raising them takes the API, or the file on the production branch.
 func capToProduction(c store.ServiceConfig, has store.ServiceConfig) (store.ServiceConfig, string) {
-	timeout, hasTimeout := int64(c.TimeoutSeconds), int64(has.TimeoutSeconds)
+	timeout, drain := int64(c.TimeoutSeconds), int64(c.DrainSeconds)
 	var notes []string
 	for _, l := range []struct {
 		name      string
@@ -326,7 +326,8 @@ func capToProduction(c store.ServiceConfig, has store.ServiceConfig) (store.Serv
 		{"cpuMillis", &c.CPUMillis, has.CPUMillis, runtime.DefaultLimits.NanoCPUs / 1e6},
 		{"memoryMB", &c.MemoryMB, has.MemoryMB, runtime.DefaultLimits.MemoryBytes >> 20},
 		{"pids", &c.PIDs, has.PIDs, runtime.DefaultLimits.PIDs},
-		{"timeoutSeconds", &timeout, hasTimeout, int64(defaultRunTimeout / time.Second)},
+		{"timeoutSeconds", &timeout, int64(has.TimeoutSeconds), int64(defaultRunTimeout / time.Second)},
+		{"drainSeconds", &drain, int64(has.DrainSeconds), int64(defaultDrain / time.Second)},
 	} {
 		limit, want := cmp.Or(l.has, l.dflt), cmp.Or(*l.want, l.dflt)
 		if want > limit {
@@ -334,7 +335,7 @@ func capToProduction(c store.ServiceConfig, has store.ServiceConfig) (store.Serv
 			notes = append(notes, fmt.Sprintf("%s %d", l.name, limit))
 		}
 	}
-	c.TimeoutSeconds = int(timeout)
+	c.TimeoutSeconds, c.DrainSeconds = int(timeout), int(drain)
 	if len(notes) == 0 {
 		return c, ""
 	}

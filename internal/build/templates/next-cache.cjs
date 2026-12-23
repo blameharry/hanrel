@@ -448,7 +448,8 @@ function open(root) {
       ({ tagsManifest: manifest } = require("next/dist/server/lib/incremental-cache/tags-manifest.external"));
     } catch {}
     const onChange = (tag, { stale, expired }) => manifest?.set(tag, { stale, expired });
-    return { store: new Store(root), tags: new Tags(path.join(root, "tags"), { onChange }), build: require("./build.cjs").id };
+    const mb = Number(process.env.HANREL_NEXT_CACHE_MB); // for tests, and a box short of disk
+    return { store: new Store(root, mb >= 1 ? { maxBytes: mb * MB } : {}), tags: new Tags(path.join(root, "tags"), { onChange }), build: require("./build.cjs").id };
   } catch (err) {
     warn("not usable, using Next's own cache", err);
     return null;

@@ -49,7 +49,18 @@ var bunSHA256 = map[string]string{
 	"arm64": "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84", // bun-linux-aarch64.zip
 }
 
-// alpineImage fetches and checks the bun binary (wget, unzip, sha256sum).
+// esbuildVersion bundles api/ functions, only while the image builds.
+const esbuildVersion = "0.28.2"
+
+// esbuildSHA256 is the sha256 of esbuild's npm tarballs for esbuildVersion, by
+// TARGETARCH, taken from files whose sha512 matched the registry's
+// dist.integrity. Bump with esbuildVersion.
+var esbuildSHA256 = map[string]string{
+	"amd64": "9573bb2233aab0f9ea7647d5cca9726113cc1768de61d66b17267f4db84488f6", // @esbuild/linux-x64
+	"arm64": "a96dbfa41d3ef5dbd1ef22b1c10d5187be9267e86093a870f06402a7ec931596", // @esbuild/linux-arm64
+}
+
+// alpineImage fetches and checks the bun and esbuild binaries (wget, unzip, sha256sum).
 const alpineImage = runtime.HelperImage
 
 // plannerDockerfile builds the image railpack prepare runs in.

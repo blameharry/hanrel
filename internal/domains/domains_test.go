@@ -72,18 +72,18 @@ func TestVerifyBeforeRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Verify(ctx, a, host); !errors.Is(err, ErrNotProven) || r.Has(host) {
+	if _, err := m.Verify(ctx, a, host, allowed); !errors.Is(err, ErrNotProven) || r.Has(host) {
 		t.Fatalf("no record: %v, routed %v", err, r.Has(host))
 	}
 	prove(txt, db)
-	if _, err := m.Verify(ctx, a, host); !errors.Is(err, ErrNotProven) || r.Has(host) {
+	if _, err := m.Verify(ctx, a, host, allowed); !errors.Is(err, ErrNotProven) || r.Has(host) {
 		t.Fatalf("another project's record: %v, routed %v", err, r.Has(host))
 	}
 	prove(txt, da) // next to b's record: both control the zone, first wins
-	if d, err := m.Verify(ctx, a, host); err != nil || d.VerifiedAt.IsZero() || !r.Has(host) {
+	if d, err := m.Verify(ctx, a, host, allowed); err != nil || d.VerifiedAt.IsZero() || !r.Has(host) {
 		t.Fatalf("proven: %+v %v", d, err)
 	}
-	if _, err := m.Verify(ctx, b, host); !errors.Is(err, store.ErrHostTaken) {
+	if _, err := m.Verify(ctx, b, host, allowed); !errors.Is(err, store.ErrHostTaken) {
 		t.Fatalf("takeover = %v", err)
 	}
 	// b dropping its worthless claim must not cut a's route.
@@ -125,7 +125,7 @@ func TestDNSChallengeAndLoad(t *testing.T) {
 			t.Fatalf("%s: certificate requested before verification", h)
 		}
 		prove(txt, d)
-		if _, err := m.Verify(context.Background(), a, h); err != nil {
+		if _, err := m.Verify(context.Background(), a, h, allowed); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -155,10 +155,13 @@ func TestVerifyHidesResolver(t *testing.T) {
 	m.LookupTXT = func(context.Context, string) ([]string, error) {
 		return nil, &net.DNSError{Err: "server misbehaving", Name: "_hanrel.www.shop.org", Server: "10.1.2.3:53"}
 	}
-	if _, err := m.Verify(context.Background(), a, "www.shop.org"); !errors.Is(err, ErrNotProven) || strings.Contains(err.Error(), "10.1.2.3") {
+	if _, err := m.Verify(context.Background(), a, "www.shop.org", allowed); !errors.Is(err, ErrNotProven) || strings.Contains(err.Error(), "10.1.2.3") {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// allowed is a caller who may still verify when the lookup is done.
+func allowed() error { return nil }
 
 // Internal mode uses DNS-01 for everything, domains added before the switch
 // included.
@@ -171,7 +174,7 @@ func TestInternalMode(t *testing.T) {
 		t.Fatalf("public default = %+v, %v", d, err)
 	}
 	prove(txt, d)
-	if _, err := m.Verify(context.Background(), a, d.Host); err != nil || len(certs.managed) != 0 {
+	if _, err := m.Verify(context.Background(), a, d.Host, allowed); err != nil || len(certs.managed) != 0 {
 		t.Fatalf("public: %v, managed %v", err, certs.managed)
 	}
 	m.Internal = true

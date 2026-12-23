@@ -27,7 +27,9 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md` ("Next.js fidelity on
 
 A page missing from the store falls back to the one prerendered in the image, unless one of its tags was invalidated after it was built.
 
-**Store:** one volume per service and per preview, mounted at `/hanrel-cache`, shared only by the containers of that slot. An entry is one file, written aside and renamed. Invalidations are appended to numbered log files, so two containers never rewrite each other's. Entries are bounded at 512 MB, least recently used first; invalidations at 8 files of 1 MB, and anything older than the oldest one kept counts as invalidated. Every error is a miss, never a failed request.
+**Store:** one volume per service and per preview, mounted at `/hanrel-cache`, shared only by the containers of that slot. An entry is one file, written aside and renamed. Invalidations are appended to numbered log files, so two containers never rewrite each other's; a new file starts with everything still known, so nothing is forgotten unless more than 1 MB of different tags is live. Entries are bounded at 512 MB. Every error is a miss, never a failed request.
+
+**Hostile visitors** (added after the first review). A visitor chooses paths, queries, headers and cookies. So: a request is `res.revalidate()` only with the build's own `previewModeId`, compared in constant time; tags hanrel makes from a path are hashed; a new entry is on probation in a quarter of the room and is kept only once it is asked for again a minute after it was made; pictures have a cap of their own, which Next 14 lacks. What is left: a flood that asks for every made up path twice, a minute apart, costs the app a render and two requests for each 4 KB it displaces, and displaces what nobody asked for in that time.
 
 ## Decisions and their cost if wrong
 
