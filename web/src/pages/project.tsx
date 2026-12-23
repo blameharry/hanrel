@@ -1,12 +1,13 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Link, useLocation } from 'wouter'
 import { call, enc } from '../api.ts'
-import { commitUrl, running, shortSha, spans } from '../format.ts'
+import { commitUrl, running, scheduleWords, shortSha, spans, when } from '../format.ts'
 import { useAction, useDeploys, useOnChange, useOverview, useProject } from '../queries.ts'
 import type { Deploy, Overview, Service } from '../types.ts'
-import { Ago, Button, Empty, External, Loaded, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
+import { Ago, Button, Confirm, Empty, External, Loaded, Ruler, Section, Status, Tabs, Tape, useNow, useTitle } from '../ui.tsx'
 import { PreviewsTab } from './previews.tsx'
 import { ProjectSettings } from './projectSettings.tsx'
+import { kinds, NewService, ServicePage } from './service.tsx'
 import { VariablesTab } from './variables.tsx'
 
 export function ProjectPage({ name, tab }: { name: string; tab: string }) {
@@ -17,7 +18,7 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
   return (
     <>
       <div className="head">
-        <div className="row"><h1 className="clip" translate="no">{name}</h1>{p && p.services.length === 1 && <DeployButton project={p} />}</div>
+        <div className="row"><h1 className="clip" translate="no">{name}</h1>{p && <ReleaseButton project={p} />}</div>
         <Tabs label="Project" items={[[base, 'Overview'], [`${base}/previews`, 'Previews'], [`${base}/variables`, 'Variables'], [`${base}/settings`, 'Settings']]} />
       </div>
       <Loaded q={{ ...q, data: p }}>{(project) => {
@@ -25,6 +26,7 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
           case '': return <OverviewTab project={project} />
           case 'previews': return <PreviewsTab project={project} />
           case 'variables': return <VariablesTab key={project.id} project={project} />
+          case 'new-service': return <NewService project={project} />
           case 'settings': return <ProjectSettings project={project} />
           default: return <Empty title="Nothing at this address" />
         }
@@ -33,51 +35,101 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
   )
 }
 
-/** Deploys the production branch: of one service, or of a project's only one. */
-function DeployButton({ project, service }: { project: Overview; service?: Service }) {
-  const [, go] = useLocation()
-  const path = `/projects/${enc(project.name)}${service ? `/services/${enc(service.name)}` : ''}/deploys`
-  const deploy = useAction(() => call<Deploy>('POST', path, {}), {
-    refresh: ['overview', 'deploys'], onDone: (d) => go(`/projects/${project.name}/deploys/${d.id}`),
-  })
-  return <Button kind={service ? 'plain' : 'main'} busy={deploy.isPending} onClick={() => deploy.mutate()} aria-label={service && `Deploy ${service.name}`}>{service ? 'Deploy' : `Deploy ${project.branch}`}</Button>
+/** One service of a project, at /projects/NAME/services/SERVICE. */
+export function ProjectService({ name, service }: { name: string; service: string }) {
+  const q = useOverview()
+  const { data: p } = useProject(name)
+  if (q.data && !p) return <Empty title="No such project"><Link className="button" href="/">Go to projects</Link></Empty>
+  return <Loaded q={{ ...q, data: p }}>{(project) => <ServicePage project={project} name={service} />}</Loaded>
 }
 
-const kinds: Record<string, string> = { web: 'Web service', private: 'Private service', worker: 'Worker', cron: 'Cron job', static: 'Static site' }
+/** Deploys the production branch of one service. */
+export function DeployButton({ project, service, main }: { project: Overview; service: Service; main?: boolean }) {
+  const [, go] = useLocation()
+  const deploy = useAction(() => call<Deploy>('POST', `/projects/${enc(project.name)}/services/${enc(service.name)}/deploys`, {}), {
+    refresh: ['overview', 'deploys'], onDone: (d) => go(`/projects/${project.name}/deploys/${d.id}`),
+  })
+  return <Button kind={main ? 'main' : 'plain'} busy={deploy.isPending} onClick={() => deploy.mutate()} aria-label={`Deploy ${service.name}`}>Deploy</Button>
+}
+
+const names = (list: string[]) => new Intl.ListFormat('en').format(list)
+
+/**
+ * What a push to the production branch does: applies hanrel.yaml, if the repo
+ * has one, and deploys every service.
+ */
+function ReleaseButton({ project }: { project: Overview }) {
+  const [, go] = useLocation()
+  const [asking, setAsking] = useState(false)
+  const release = useAction(() => call<{ deploys: Deploy[]; left: string[] }>('POST', `/projects/${enc(project.name)}/releases`, {}), {
+    refresh: ['overview', 'deploys'],
+    done: ({ deploys: ds, left }) => {
+      const failed = ds.filter((d) => d.status === 'failed').length
+      const words = failed === ds.length ? 'Nothing was deployed. The newest deploy says why.' : `Deploying ${ds.length - failed} ${ds.length - failed === 1 ? 'service' : 'services'}${failed ? `, ${failed} could not start` : ''}.`
+      return left.length ? `${words} hanrel.yaml no longer has ${left.join(', ')}: still running, and yours to change or delete.` : words
+    },
+    onDone: ({ deploys: ds }) => { setAsking(false); if (ds.length === 1) go(`/projects/${project.name}/deploys/${ds[0]!.id}`) },
+  })
+  const all = project.services
+  // Two copies must never write one disk, so these stop before they start.
+  const down = all.filter((s) => s.live && s.config.diskPath && s.type !== 'cron').map((s) => s.name)
+  return (
+    <>
+      <Button kind="main" onClick={() => setAsking(true)}>Deploy {project.branch}</Button>
+      {asking && <Confirm title={`Deploy ${project.branch}?`} action={all.length === 1 ? 'Deploy' : `Deploy ${all.length} Services`} kind="main" busy={release.isPending} onClose={() => setAsking(false)} onConfirm={() => release.mutate()}>
+        <p>This deploys the newest commit of <strong translate="no">{project.branch}</strong> to {all.length === 1 ? 'your service' : `all ${all.length} services`}: <span translate="no">{names(all.map((s) => s.name))}</span>. If the repo has a <code>hanrel.yaml</code>, it is applied first.</p>
+        {down.length > 0 && <p><strong translate="no">{names(down)}</strong> {down.length === 1 ? 'has a disk and is' : 'have a disk and are'} down for a few seconds. {down.length < all.length && 'The rest stay up.'}</p>}
+      </Confirm>}
+    </>
+  )
+}
 
 function OverviewTab({ project }: { project: Overview }) {
   useTitle(project.name)
   const many = project.services.length > 1
+  const add = <Link className="button" href={`/projects/${project.name}/new-service`}>Add Service</Link>
   return (
     <>
       {many
-        ? <Section title="Services"><ul className="ledger">{project.services.map((s) => <li key={s.id}><ServiceRow project={project} service={s} many /></li>)}</ul></Section>
-        : <section aria-label="Service">{project.services.map((s) => <ServiceRow key={s.id} project={project} service={s} />)}</section>}
+        ? <Section title="Services" side={add}><ul className="ledger">{project.services.map((s) => <li key={s.id}><ServiceRow project={project} service={s} many /></li>)}</ul></Section>
+        : <section aria-label="Service">{project.services.map((s) => <ServiceRow key={s.id} project={project} service={s} extra={add} />)}</section>}
       <Deploys project={project} />
     </>
   )
 }
 
-function ServiceRow({ project, service: s, many }: { project: Overview; service: Service; many?: boolean }) {
+/** What fires is the schedule of the live deploy, not one saved since. */
+function CronLine({ service: s }: { service: Service }) {
+  const schedule = s.live?.config.schedule || s.config.schedule
+  return <p className="muted">{scheduleWords(schedule) ?? 'On its schedule, in UTC'} <code>{schedule}</code>{s.nextRun ? <>. Next run {when(s.nextRun)}</> : ', once it is deployed'}</p>
+}
+
+function ServiceRow({ project, service: s, many, extra }: { project: Overview; service: Service; many?: boolean; extra?: ReactNode }) {
   const d = s.live
   const commit = d && commitUrl(project, d.commit)
   const host = s.url.replace(/^https?:\/\//, '')
+  const page = `/projects/${project.name}/services/${s.name}`
   return (
     <div className={many ? 'now many' : 'now'}>
       <div className="stack">
         <div className="row">
-          {many && <h3 translate="no">{s.name}</h3>}
+          {many && <h3 translate="no"><Link href={page}>{s.name}</Link></h3>}
           {d ? <Status status="live" /> : s.latest ? <Status status={s.latest.status} /> : <span className="muted">Never deployed</span>}
-          <span className="muted">{kinds[s.type] ?? s.type}</span>
+          <span className="muted">{kinds[s.type].name}</span>
           {s.managedBy && <span className="pill">From hanrel.yaml</span>}
         </div>
-        {!host ? <p className="muted">No public address</p> : d ? <p className="address"><External href={s.url}>{host}</External></p> : <p className="address muted">{host}</p>}
+        {host ? (d ? <p className="address"><External href={s.url}>{host}</External></p> : <p className="address muted">{host}</p>)
+          : s.type === 'private' ? <p className="muted">Other services reach it at <code translate="no">http://{s.name}:{s.config.port}</code></p>
+          : s.type === 'cron' ? <CronLine service={s} />
+          : <p className="muted">No address</p>}
         {d && <p className="muted">{d.ref}{d.commit && <> at {commit ? <External href={commit}><code>{shortSha(d.commit)}</code></External> : <code>{shortSha(d.commit)}</code>}</>}, went live <Ago at={d.finishedAt ?? d.createdAt} /></p>}
-        {s.latest && s.latest.id !== d?.id && s.latest.status === 'failed' && <p className="note bad">The newest deploy failed. {d ? 'This one keeps serving.' : ''}</p>}
+        {s.latest && s.latest.id !== d?.id && s.latest.status === 'failed' && <p className="note bad">The newest deploy failed. {d ? 'This one stays.' : ''}</p>}
       </div>
       <div className="end">
         {many && <DeployButton project={project} service={s} />}
-        {d && <Link className="button" href={`/projects/${project.name}/deploys/${d.id}`} aria-label={many ? `Logs of ${s.name}` : undefined}>Logs</Link>}
+        {d && s.type !== 'cron' && <Link className="button" href={`/projects/${project.name}/deploys/${d.id}`} aria-label={many ? `Logs of ${s.name}` : undefined}>Logs</Link>}
+        <Link className="button" href={page} aria-label={s.type === 'cron' ? `Runs and settings of ${s.name}` : `Settings of ${s.name}`}>{s.type === 'cron' ? 'Runs and Settings' : 'Settings'}</Link>
+        {extra}
       </div>
     </div>
   )

@@ -67,3 +67,35 @@ func TestParseRejects(t *testing.T) {
 		}
 	}
 }
+
+func TestNext(t *testing.T) {
+	const layout = "2006-01-02 15:04:05"
+	for _, tc := range []struct{ expr, after, want string }{
+		{"* * * * *", "2026-12-23 14:07:31", "2026-12-23 14:08:00"},
+		{"0 6 * * *", "2026-12-23 05:59:59", "2026-12-23 06:00:00"},
+		{"0 6 * * *", "2026-12-23 06:00:00", "2026-12-24 06:00:00"}, // this minute's run has started
+		{"*/15 9-17 * * 1-5", "2026-12-25 17:45:00", "2026-12-28 09:00:00"},
+		{"0 6 1 * *", "2026-12-23 14:07:00", "2027-01-01 06:00:00"},
+		{"0 0 31 * *", "2027-01-31 00:00:00", "2027-03-31 00:00:00"},
+		{"0 0 13 * 5", "2026-12-23 00:00:00", "2026-12-25 00:00:00"}, // either day field
+		{"0 0 29 2 *", "2096-03-01 00:00:00", "2104-02-29 00:00:00"}, // 2100 is no leap year
+		{"0 0 */31 2 1", "2026-12-23 00:00:00", "2027-02-01 00:00:00"},
+		{"0 0 */31 2 1", "2027-02-02 00:00:00", "2038-02-01 00:00:00"},
+	} {
+		s, err := Parse(tc.expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := time.Parse(layout, tc.after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := s.Next(after.In(time.FixedZone("IST", 19800)))
+		if got.Format(layout) != tc.want || !s.Matches(got) {
+			t.Errorf("%q after %s = %s, want %s", tc.expr, tc.after, got.Format(layout), tc.want)
+		}
+	}
+	if got := (Schedule{}).Next(time.Now()); !got.IsZero() {
+		t.Errorf("a schedule that never fires = %s", got)
+	}
+}

@@ -84,7 +84,8 @@ main > [role='alert']:empty { display: none; }
 input:not([type='checkbox'], [type='radio']), select, textarea { width: 100%; min-height: 38px; padding: 7px 11px; border: 1px solid var(--edge); border-radius: 7px; background: var(--raised); }
 input::placeholder, textarea::placeholder { color: var(--muted); }
 input[aria-invalid] { border-color: var(--bad); }
-textarea { font-family: var(--mono); font-size: 13px; resize: vertical; }
+textarea, input.mono { font-family: var(--mono); font-size: 13px; }
+textarea { resize: vertical; }
 input[type='checkbox'] { accent-color: var(--harry); width: 17px; height: 17px; margin: 0; flex: none; }
 .check { display: flex; gap: 10px; align-items: start; cursor: pointer; }
 .check input { margin-top: 3px; }
@@ -127,9 +128,9 @@ form { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 
 .status { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 14px; white-space: nowrap; }
 .status i { width: 9px; height: 9px; border-radius: 50%; border: 2px solid currentColor; flex: none; }
-.status.live { color: var(--good); } .status.live i { background: currentColor; }
+.status.live, .status.succeeded { color: var(--good); } .status.live i, .status.succeeded i { background: currentColor; }
 .status.failed { color: var(--bad); } .status.failed i { border-radius: 1px; background: currentColor; transform: rotate(45deg); }
-.status.building, .status.starting { color: var(--link); } .status.building i, .status.starting i { border-right-color: transparent; animation: spin 0.9s linear infinite; }
+.status.building, .status.starting, .status.running { color: var(--link); } .status.building i, .status.starting i, .status.running i { border-right-color: transparent; animation: spin 0.9s linear infinite; }
 .status.stale { color: var(--muted); font-weight: 500; }
 .status.superseded { color: var(--muted); font-weight: 500; }
 
@@ -162,6 +163,17 @@ form { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 .steps .active .dot { border-color: var(--harry); border-right-color: transparent; animation: spin 0.9s linear infinite; }
 .steps .broken .dot { background: var(--bad); border-color: var(--bad); border-radius: 1px; transform: rotate(45deg); }
 .steps .todo { color: var(--muted); }
+
+.notice { border: 1px dashed var(--harry); border-radius: 8px; padding: 10px 14px; margin-bottom: 18px; background: var(--raised); }
+.halves { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.types { gap: 14px; }
+input[type='radio'] { accent-color: var(--harry); width: 17px; height: 17px; margin: 0; flex: none; }
+summary { cursor: pointer; font-weight: 600; font-size: 14px; padding: 4px 0; }
+details > .stack { margin-top: 12px; padding-bottom: 4px; }
+.pill.pick { background: none; cursor: pointer; padding: 4px 11px; }
+.pill.pick:hover { color: var(--ink); border-color: var(--ink); }
+.pill.pick[aria-pressed='true'] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+.arg { background: var(--sunk); border-radius: 4px; padding: 1px 6px; margin-right: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* logs stay dark in both themes: a terminal, not a page */
 .log { border-radius: 10px; overflow: hidden; background: #15140f; color: #ece8dc; border: 1px solid var(--rule); color-scheme: dark; }
