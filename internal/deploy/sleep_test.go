@@ -751,3 +751,31 @@ func TestFailedDiskDeployStaysUp(t *testing.T) {
 		t.Fatalf("after that: %d %q", code, body)
 	}
 }
+
+// After a reboot, a request wakes a preview while its private service, which a
+// worker keeps awake, is being restored: it comes up once.
+func TestRestoreRacesWake(t *testing.T) {
+	for range 10 {
+		e := setup(t)
+		e.typed(t, "api", store.TypePrivate, store.ServiceConfig{})
+		e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+		deps := e.previewStack(t, "feat", "a")
+		branch := PreviewHost(must(PreviewLabel("app", "feat")), "example.test")
+		for _, x := range deps {
+			e.r.Kill(status(t, e, x.ID).ContainerID)
+		}
+		e.calls()
+		e.d = &Deployer{Store: e.d.Store, Builder: e.b, Runner: e.r, Router: proxy.NewRouter(), Key: e.d.Key, BaseDomain: "example.test", DataDir: e.dataDir}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if err := e.d.Restore(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		waitUntil(t, "the preview to be served", func() bool { return served(t, e.d.Router, branch) != "" })
+		wg.Wait()
+		if n := len(e.r.Running()); n != 3 {
+			t.Fatalf("%d containers, want 3: %s", n, e.calls())
+		}
+	}
+}

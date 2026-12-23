@@ -126,6 +126,13 @@ func (r *Runtime) dropScratch(ctx context.Context, name string, mounts []mount.M
 	}
 }
 
+// scratchAge is how old a scratch volume without a container must be to count as
+// left over. A new one has none yet: it is made right before its container,
+// maybe by a deploy running beside the sweep, and were it removed in between,
+// Docker would make it again without its label and writable only by root.
+// A var for tests.
+var scratchAge = time.Hour
+
 // Volumes returns the names of every volume hanrel made, and first removes the
 // scratch ones whose container is gone.
 func (r *Runtime) Volumes(ctx context.Context) ([]string, error) {
@@ -135,7 +142,8 @@ func (r *Runtime) Volumes(ctx context.Context) ([]string, error) {
 	}
 	var names []string
 	for _, v := range res.Items {
-		if c := v.Labels[scratchLabel]; c != "" {
+		made, err := time.Parse(time.RFC3339, v.CreatedAt)
+		if c := v.Labels[scratchLabel]; c != "" && err == nil && time.Since(made) >= scratchAge {
 			if _, err := r.cli.ContainerInspect(ctx, c, client.ContainerInspectOptions{}); cerrdefs.IsNotFound(err) {
 				if err := r.RemoveVolume(ctx, v.Name); err != nil {
 					slog.Warn("remove scratch volume", "volume", v.Name, "err", err)
