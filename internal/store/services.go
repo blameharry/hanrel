@@ -82,6 +82,9 @@ type ServiceConfig struct {
 	// (after its build, if it has one). "" is out, dist or build, or without a
 	// build RootDir itself.
 	PublishPath string `json:"publishPath"`
+	// Previews runs a cron service in previews too; every other type always
+	// runs there.
+	Previews bool `json:"previews"`
 }
 
 // Public reports whether services of type typ are served on a host.
@@ -118,8 +121,8 @@ func (c ServiceConfig) Validate(typ string) error {
 		if _, err := cron.Parse(c.Schedule); err != nil {
 			return err
 		}
-	case c.Schedule != "" || c.TimeoutSeconds != 0:
-		return bad("schedule", "only a cron service takes a schedule and timeoutSeconds")
+	case c.Schedule != "" || c.TimeoutSeconds != 0 || c.Previews:
+		return bad("schedule", "only a cron service takes a schedule, timeoutSeconds and previews")
 	}
 	if c.TimeoutSeconds < 0 || c.TimeoutSeconds > 24*60*60 {
 		return bad("timeoutSeconds", "must be 1 to 86400, or 0 for the default")

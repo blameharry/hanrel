@@ -56,6 +56,7 @@ type Builder interface {
 // Runner is satisfied by *runtime.Runtime.
 type Runner interface {
 	EnsureNetwork(ctx context.Context, name string) error
+	RemoveNetwork(ctx context.Context, name string) error
 	Run(ctx context.Context, s runtime.RunSpec) (runtime.Container, error)
 	RunJob(ctx context.Context, s runtime.RunSpec, log io.Writer) (exit int, err error)
 	Inspect(ctx context.Context, id string) (runtime.Container, bool, error)
@@ -93,9 +94,9 @@ type Deployer struct {
 
 	mu       sync.Mutex
 	locks    map[string]*sync.Mutex
-	builds   map[string]context.CancelFunc // by slot.trackKey: the deploy holding its slot
+	builds   map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
 	drains   sync.WaitGroup
-	jobs     map[string]*job // running cron runs by service ID
+	jobs     map[string]*job // running cron runs by slot.lockKey
 	cronRuns sync.WaitGroup  // runs RunCron started
 	closing  chan struct{}   // closed by WaitDrains; see closingLocked
 	closed   bool            // set by WaitDrains; later releases stop old containers at once
@@ -309,7 +310,7 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	defer d.lock(s.lockKey())()
 	// Registered before the state is read, so a stop, teardown or service
 	// delete either sees this deploy to cancel it or this deploy sees its state.
-	ctx, done := d.track(ctx, s.trackKey())
+	ctx, done := d.track(ctx, s)
 	defer done()
 	if err := d.active(s); err != nil {
 		return d.fail(dep, "deploy", err, nil)
@@ -499,9 +500,7 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 	// The name on the project network. Both containers of a deploy's overlap
 	// carry it: a connection to the one that is not listening is refused at
 	// once, and clients try the next address.
-	// ponytail: previews share one network, so they get no names until each
-	// preview has its own.
-	if s.pv.ID == "" && s.svc.Type != store.TypeWorker && s.svc.Type != store.TypeCron {
+	if s.svc.Type != store.TypeWorker && s.svc.Type != store.TypeCron {
 		spec.Aliases = []string{s.svc.Name}
 	}
 	if c.DiskPath != "" {
@@ -545,9 +544,9 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	if err := d.Store.UpdateDeploy(dep); err != nil {
 		return d.fail(dep, "record", err, vals)
 	}
-	if s.pv.ID != "" {
+	if s.pv.ID != "" && store.Public(s.svc.Type) {
 		// The per-push host is claimed for good before it is ever routed.
-		l, err := DeployLabel(p.Name, dep.ID)
+		l, err := DeployLabel(ServiceLabel(p, s.svc), dep.ID)
 		if err == nil {
 			err = d.Store.ClaimRoute(store.Route{Host: l, ProjectID: p.ID, PreviewID: s.pv.ID, DeployID: dep.ID})
 		}

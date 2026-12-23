@@ -28,8 +28,8 @@ var (
 	ErrAlreadyRunning = errors.New("the previous run is still going")
 )
 
-// job is a cron run in progress, keyed by its service: a service never has
-// two.
+// job is a cron run in progress, keyed by its slot (slot.lockKey): a service
+// never has two in production, or in one preview.
 type job struct {
 	ctx    context.Context // cancelled by stopRun
 	cancel context.CancelFunc
@@ -57,10 +57,17 @@ func (d *Deployer) PrepareRun(svc store.Service, trigger string) (store.Run, err
 	if err != nil {
 		return store.Run{}, err
 	}
+	return d.prepareRun(dep, trigger)
+}
+
+func runKey(serviceID, previewID string) string { return serviceID + "/" + previewID }
+
+func (d *Deployer) prepareRun(dep store.Deploy, trigger string) (store.Run, error) {
+	key := runKey(dep.ServiceID, dep.PreviewID)
 	j := &job{done: make(chan struct{})}
 	j.ctx, j.cancel = context.WithCancel(context.Background())
 	d.mu.Lock()
-	if d.jobs[svc.ID] != nil {
+	if d.jobs[key] != nil {
 		d.mu.Unlock()
 		j.cancel()
 		return store.Run{}, ErrAlreadyRunning
@@ -68,11 +75,17 @@ func (d *Deployer) PrepareRun(svc store.Service, trigger string) (store.Run, err
 	if d.jobs == nil {
 		d.jobs = map[string]*job{}
 	}
-	d.jobs[svc.ID] = j
+	d.jobs[key] = j
 	d.mu.Unlock()
+	// Read after the slot is taken: a teardown retires the deploy first and
+	// then stops the slot's run, so it either stops this one or this sees it.
+	if now, err := d.Store.GetDeploy(dep.ID); err != nil || now.Status != "live" {
+		d.endRun(key)
+		return store.Run{}, errors.Join(ErrNotDeployed, err)
+	}
 	run, err := d.Store.CreateRun(dep, trigger)
 	if err != nil {
-		d.endRun(svc.ID)
+		d.endRun(key)
 		return store.Run{}, err
 	}
 	if err := createLog(RunLogPath(d.DataDir, run.ID)); err != nil {
@@ -82,12 +95,12 @@ func (d *Deployer) PrepareRun(svc store.Service, trigger string) (store.Run, err
 	return run, nil
 }
 
-// endRun frees serviceID for its next run.
-func (d *Deployer) endRun(serviceID string) {
+// endRun frees the slot of key for its next run.
+func (d *Deployer) endRun(key string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if j := d.jobs[serviceID]; j != nil {
-		delete(d.jobs, serviceID)
+	if j := d.jobs[key]; j != nil {
+		delete(d.jobs, key)
 		j.cancel()
 		close(j.done)
 	}
@@ -95,7 +108,7 @@ func (d *Deployer) endRun(serviceID string) {
 
 // AbandonRun records a prepared run that never started as failed.
 func (d *Deployer) AbandonRun(run store.Run, why string) {
-	defer d.endRun(run.ServiceID)
+	defer d.endRun(runKey(run.ServiceID, run.PreviewID))
 	run.Status, run.Error = store.RunFailed, why
 	d.finishRun(run)
 }
@@ -112,9 +125,9 @@ func (d *Deployer) finishRun(run store.Run) store.Run {
 // deploy it names, with its output redacted into the run's log. A non zero
 // exit, a timeout, ctx ending and the service's deletion all record it failed.
 func (d *Deployer) ExecuteRun(ctx context.Context, run store.Run) store.Run {
-	defer d.endRun(run.ServiceID)
+	defer d.endRun(runKey(run.ServiceID, run.PreviewID))
 	d.mu.Lock()
-	j := d.jobs[run.ServiceID]
+	j := d.jobs[runKey(run.ServiceID, run.PreviewID)]
 	d.mu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -170,7 +183,7 @@ func (d *Deployer) runJob(ctx context.Context, run store.Run) (exit int, ran boo
 	cerr := errors.Join(w.Close(), f.Close())
 	switch {
 	case ctx.Err() != nil:
-		return 0, false, errors.New("cancelled: the service was deleted or hanrel is shutting down")
+		return 0, false, errors.New("cancelled: the service or its preview was removed, or hanrel is shutting down")
 	case jctx.Err() != nil:
 		return 0, false, fmt.Errorf("timed out after %v", timeout)
 	case err != nil:
@@ -206,10 +219,10 @@ func (d *Deployer) removeRunLog(runID string) {
 	}
 }
 
-// stopRun cancels serviceID's run, if it has one, and waits for its end.
-func (d *Deployer) stopRun(serviceID string) {
+// stopRun cancels the run of slot key, if it has one, and waits for its end.
+func (d *Deployer) stopRun(key string) {
 	d.mu.Lock()
-	j := d.jobs[serviceID]
+	j := d.jobs[key]
 	d.mu.Unlock()
 	if j != nil {
 		j.cancel()
@@ -273,13 +286,9 @@ func (d *Deployer) cronTick(ctx context.Context, at time.Time) {
 		if err != nil || !sched.Matches(at) {
 			continue // a stored schedule was validated; it cannot fail to parse
 		}
-		svc, err := d.Store.GetService(dep.ProjectID, dep.ServiceID)
+		run, err := d.prepareRun(dep, "schedule")
 		if err != nil {
-			continue // deleted since the query
-		}
-		run, err := d.PrepareRun(svc, "schedule")
-		if err != nil {
-			slog.Warn("cron run skipped", "service", svc.ID, "name", svc.Name, "err", err)
+			slog.Warn("cron run skipped", "service", dep.ServiceID, "deploy", dep.ID, "err", err)
 			continue
 		}
 		d.cronRuns.Go(func() { d.ExecuteRun(ctx, run) })

@@ -117,6 +117,18 @@ func (r *Runner) EnsureNetwork(_ context.Context, name string) error {
 	return nil
 }
 
+func (r *Runner) RemoveNetwork(_ context.Context, name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.containers {
+		if c.running && c.spec.Network == name {
+			return nil
+		}
+	}
+	r.networks = slices.DeleteFunc(r.networks, func(n string) bool { return n == name })
+	return nil
+}
+
 // Run starts a loopback server that answers with s.Name. Like Docker, a name
 // already in use (running or stopped) or an image passed to RemoveImage is
 // an error.

@@ -142,6 +142,28 @@ func (r *Runtime) EnsureNetwork(ctx context.Context, name string) error {
 	return nil
 }
 
+// RemoveNetwork removes a bridge network hanrel made once no container is on
+// it; one still in use, or missing, is left alone without an error.
+func (r *Runtime) RemoveNetwork(ctx context.Context, name string) error {
+	res, err := r.cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect network %s: %w", name, err)
+	}
+	if res.Network.Labels["hanrel"] != "1" {
+		return fmt.Errorf("refusing to remove network %s: it lacks the label hanrel=1", name)
+	}
+	if len(res.Network.Containers) > 0 {
+		return nil
+	}
+	if _, err := r.cli.NetworkRemove(ctx, name, client.NetworkRemoveOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
+		return fmt.Errorf("remove network %s: %w", name, err)
+	}
+	return nil
+}
+
 // BridgeName returns the host interface of a bridge network: br- and the
 // first 12 hex of its ID (hanrel never sets a custom bridge name). A missing
 // network returns Docker's not found error.

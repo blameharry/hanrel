@@ -253,7 +253,7 @@ func TestPreviewDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	deployOK(t, e)
-	dep, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	dep, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
 	if err == nil {
 		dep, err = e.d.Execute(context.Background(), dep)
 	}
@@ -262,7 +262,7 @@ func TestPreviewDisk(t *testing.T) {
 	}
 	specs := e.r.Specs()
 	prod, pv := specs[0].Volume.Name, specs[1].Volume.Name
-	if prod == pv || e.r.SharedDisk() || len(specs[1].Aliases) != 0 {
+	if prod == pv || e.r.SharedDisk() || !slices.Equal(specs[1].Aliases, []string{"web"}) {
 		t.Fatalf("volumes %s and %s, preview aliases %v", prod, pv, specs[1].Aliases)
 	}
 	if err := e.d.TeardownPreview(context.Background(), dep.PreviewID); err != nil {
@@ -323,5 +323,144 @@ func TestGracefulDrain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func (e env) previewStack(t *testing.T, branch, commit string) []store.Deploy {
+	t.Helper()
+	deps, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: branch}, SHA: strings.Repeat(commit, 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, dep := range deps {
+		if deps[i], err = e.d.Execute(context.Background(), dep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.d.SettlePreview(context.Background(), deps); err != nil {
+		t.Fatal(err)
+	}
+	return deps
+}
+
+// A preview runs every service but cron on its own network, with a host for
+// each public one, and goes away as a whole.
+func TestFullStackPreview(t *testing.T) {
+	e := setup(t)
+	docs := e.typed(t, "docs", store.TypeStatic, store.ServiceConfig{})
+	api := e.typed(t, "api", store.TypePrivate, store.ServiceConfig{})
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{DiskPath: "/data"})
+	e.typed(t, "nightly", store.TypeCron, store.ServiceConfig{Schedule: "* * * * *"})
+	digest := e.typed(t, "digest", store.TypeCron, store.ServiceConfig{Schedule: "* * * * *", Previews: true})
+	if err := e.d.Store.SetEnv(api.ID, store.EnvPreview, "ONLY", sealFor(t, e, "api")); err != nil {
+		t.Fatal(err)
+	}
+
+	a := e.previewStack(t, "feat", "a")
+	b := e.previewStack(t, "other", "b")
+	if len(a) != 5 || len(b) != 5 {
+		t.Fatalf("%d and %d deploys, want 5 each (no nightly)", len(a), len(b))
+	}
+	nets := map[string]int{}
+	for _, s := range e.r.Specs() {
+		nets[s.Network]++
+		if (s.Env["ONLY"] != "") != slices.Equal(s.Aliases, []string{"api"}) {
+			t.Errorf("env of %v: %v", s.Aliases, s.Env)
+		}
+	}
+	if len(nets) != 2 || nets[Network(e.p)] != 0 {
+		t.Fatalf("networks = %v, want one per preview", nets)
+	}
+	for host, dep := range map[string]store.Deploy{
+		"app-git-feat.example.test": a[0], "app-docs-git-feat.example.test": a[3], "app-docs-git-other.example.test": b[3],
+	} {
+		if dep.ServiceID != docs.ID && dep.ServiceID != a[0].ServiceID {
+			t.Fatalf("unexpected order: %+v", dep)
+		}
+		if got := served(t, e.d.Router, host); got != containerName(dep) {
+			t.Errorf("%s serves %q, want %q", host, got, containerName(dep))
+		}
+	}
+	for _, h := range []string{"app-api-git-feat.example.test", "app-jobs-git-feat.example.test"} {
+		if e.d.Router.Has(h) {
+			t.Errorf("%s is routed", h)
+		}
+	}
+
+	// Only the cron service that asked runs, once in each preview, at the
+	// same time.
+	e.r.JobBlock = make(chan struct{})
+	e.d.cronTick(context.Background(), time.Now())
+	waitUntil(t, "both runs", func() bool { return len(e.r.Jobs()) == 2 })
+	if j := e.r.Jobs(); j[0].Network == j[1].Network {
+		t.Fatalf("both runs on %s", j[0].Network)
+	}
+	if err := e.d.TeardownPreview(context.Background(), a[0].PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	rs := e.runs(t, digest)
+	ended := map[string]string{}
+	for _, r := range rs {
+		ended[r.PreviewID] = r.Status
+	}
+	if ended[a[0].PreviewID] != store.RunFailed || ended[b[0].PreviewID] != store.RunRunning {
+		t.Fatalf("runs after the teardown = %v", ended)
+	}
+	close(e.r.JobBlock)
+	e.d.cronRuns.Wait()
+	if served(t, e.d.Router, "app-docs-git-feat.example.test") != "" || served(t, e.d.Router, "app-docs-git-other.example.test") == "" || len(e.r.Running()) != 4 {
+		t.Fatalf("after the teardown %d containers run, want the other preview's 4", len(e.r.Running()))
+	}
+	if nets := e.r.Networks(); slices.ContainsFunc(nets, func(n string) bool { return strings.Contains(n, a[0].PreviewID) }) {
+		t.Fatalf("network left behind: %v", nets)
+	}
+
+	// Deleting a service removes it from the live preview as well.
+	if err := e.d.DeleteService(context.Background(), docs, false); err != nil {
+		t.Fatal(err)
+	}
+	if served(t, e.d.Router, "app-docs-git-other.example.test") != "" || len(e.r.Running()) != 3 {
+		t.Fatalf("%d containers run after deleting docs", len(e.r.Running()))
+	}
+}
+
+// A service a later push no longer has stops running in the preview.
+func TestSettlePreview(t *testing.T) {
+	e := setup(t)
+	jobs := e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	first := e.previewStack(t, "feat", "a")
+	only := []store.Deploy{first[0]}
+	if err := e.d.SettlePreview(context.Background(), only); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Store.LiveSlotDeploy(jobs.ID, first[0].PreviewID); !errors.Is(err, store.ErrNotFound) || len(e.r.Running()) != 1 {
+		t.Fatalf("%v, %d running", err, len(e.r.Running()))
+	}
+	if served(t, e.d.Router, "app-git-feat.example.test") != containerName(first[0]) {
+		t.Fatal("the kept service went too")
+	}
+}
+
+// Stopping a preview cancels every build in it.
+func TestStopPreviewCancelsAll(t *testing.T) {
+	e := setup(t)
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	e.b.Block = make(chan struct{})
+	deps, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	for _, dep := range deps {
+		go func() { _, err := e.d.Execute(context.Background(), dep); done <- err }()
+	}
+	waitUntil(t, "two builds", func() bool { return len(e.b.Requests()) == 2 })
+	if err := e.d.StopPreview(context.Background(), deps[0].PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	for range deps {
+		if err := <-done; err == nil || !strings.Contains(err.Error(), "preview stopped") {
+			t.Fatalf("build: %v", err)
+		}
 	}
 }

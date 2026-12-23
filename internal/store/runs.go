@@ -22,7 +22,7 @@ type Run struct {
 	ServiceID  string     `json:"serviceId"`
 	DeployID   string     `json:"deployId"`
 	PreviewID  string     `json:"previewId"` // "" is production
-	Trigger    string     `json:"trigger"` // "schedule" or "manual"
+	Trigger    string     `json:"trigger"`   // "schedule" or "manual"
 	Status     string     `json:"status"`
 	ExitCode   *int       `json:"exitCode"`
 	Error      string     `json:"error"`
@@ -106,8 +106,9 @@ func (s *Store) DeleteRun(id string) error {
 	return err
 }
 
-// LiveCronDeploys returns the live production deploy of every cron service,
-// across all teams, for the scheduler.
+// LiveCronDeploys returns the live deploy of every cron service, in
+// production and in each preview it runs in, across all teams, for the
+// scheduler.
 func (s *Store) LiveCronDeploys() ([]Deploy, error) {
-	return s.deploys(`WHERE status = 'live' AND preview_id = '' AND service_id IN (SELECT id FROM services WHERE type = 'cron') ORDER BY created_at`)
+	return s.deploys(`WHERE status = 'live' AND service_id IN (SELECT id FROM services WHERE type = 'cron') ORDER BY created_at`)
 }

@@ -61,12 +61,13 @@ type Controller struct {
 	after     func(time.Duration) <-chan time.Time // Poll's waits; time.After when nil (tests set a fake clock)
 }
 
-// job is one prepared deploy waiting for its slot (and a build slot, for
+// job is one push's prepared deploys (one service in production, every
+// service of a preview) waiting for their slot (and a build slot, for
 // previews). key is the service ID for production, the preview ID for a
 // preview.
 type job struct {
 	key, sha string
-	dep      store.Deploy
+	deps     []store.Deploy
 	p        store.Project
 	preview  bool
 	check    int64         // the preview build's check run, 0 if creating it failed
@@ -269,7 +270,7 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 		if err != nil {
 			return err
 		}
-		if len(deps) == 0 || deps[0].Commit != ev.SHA || deps[0].Status != "failed" {
+		if stackStatus(stackOf(deps, ev.SHA)) != "failed" {
 			return nil
 		}
 	case err != nil && !errors.Is(err, store.ErrNotFound):
@@ -278,12 +279,12 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 	if ok, err := isHead(ctx, gh, p, ev); !ok {
 		return err
 	}
-	dep, err := c.Deployer.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: ev.Branch}, SHA: ev.SHA})
+	deps, err := c.Deployer.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: ev.Branch}, SHA: ev.SHA})
 	if err != nil {
 		return err
 	}
-	j := &job{key: dep.PreviewID, sha: ev.SHA, dep: dep, p: p, preview: true}
-	if pv, err = c.Store.GetPreview(p.TeamID, p.ID, dep.PreviewID); err != nil {
+	j := &job{key: deps[0].PreviewID, sha: ev.SHA, deps: deps, p: p, preview: true}
+	if pv, err = c.Store.GetPreview(p.TeamID, p.ID, j.key); err != nil {
 		c.abandon(j, err)
 		return err
 	}
@@ -336,7 +337,7 @@ func (c *Controller) pushProduction(ctx context.Context, gh *github.Client, p st
 	for _, svc := range due { // one service that cannot start never holds back the others
 		dep, err := c.Deployer.PrepareService(svc, ev.SHA)
 		if err == nil {
-			err = c.start(ctx, &job{key: svc.ID, sha: ev.SHA, dep: dep, p: p})
+			err = c.start(ctx, &job{key: svc.ID, sha: ev.SHA, deps: []store.Deploy{dep}, p: p})
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("service %s: %w", svc.Name, err))
@@ -384,15 +385,19 @@ func (c *Controller) prOpen(ctx context.Context, p store.Project, ev github.Even
 }
 
 // ensureCheck creates the missing check run of pv's head from its newest
-// deploy's state.
+// deploys' state.
 func (c *Controller) ensureCheck(ctx context.Context, gh *github.Client, p store.Project, pv store.Preview) error {
 	deps, err := c.Store.ListSlotDeploys(p.ID, pv.ID)
-	if err != nil || len(deps) == 0 || deps[0].Commit != pv.HeadSHA {
+	if err != nil {
 		return err
 	}
+	stack := stackOf(deps, pv.HeadSHA)
+	if len(stack) == 0 {
+		return nil
+	}
 	cr := github.CheckRun{Name: checkName(p), HeadSHA: pv.HeadSHA, Status: "in_progress", Title: "Building preview", Summary: "Building " + pv.HeadSHA + "."}
-	if d := deps[0]; d.Status == "live" || d.Status == "failed" {
-		cr = c.checkRun(p, pv, d)
+	if st := stackStatus(stack); st == "live" || st == "failed" {
+		cr = c.checkRun(p, pv, stack)
 	}
 	if pv.CheckRunID, err = gh.CreateCheckRun(ctx, repoOf(p), cr); err != nil {
 		return err
@@ -473,19 +478,71 @@ func (c *Controller) run(ctx context.Context, j *job, lock chan struct{}) {
 		c.drop(ctx, j)
 		return
 	}
-	dep, err := c.Deployer.Execute(ctx, j.dep)
-	if err != nil {
-		slog.Warn("github deploy failed", "project", j.p.Name, "deploy", dep.ID, "err", err)
-	} else if j.preview {
+	deps := c.execute(ctx, j)
+	if !j.preview {
+		return
+	}
+	if err := c.Deployer.SettlePreview(ctx, deps); err != nil {
+		slog.Warn("stop services a preview no longer has", "project", j.p.Name, "err", err)
+	}
+	if slices.ContainsFunc(deps, func(d store.Deploy) bool { return d.Status == "live" }) {
 		if err := c.limit(ctx, j.p); err != nil {
 			slog.Warn("live preview limit", "project", j.p.Name, "err", err)
 		}
 	}
-	if j.preview {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportWithin)
-		defer cancel()
-		c.report(rctx, j, dep)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportWithin)
+	defer cancel()
+	c.report(rctx, j, deps)
+}
+
+// execute runs j's deploys side by side and returns how each ended.
+// ponytail: MaxBuilds counts previews, not services: a preview of ten
+// services builds ten images at once, in its project's one builder (2 CPUs).
+func (c *Controller) execute(ctx context.Context, j *job) []store.Deploy {
+	out := make([]store.Deploy, len(j.deps))
+	var wg sync.WaitGroup
+	for i, dep := range j.deps {
+		wg.Go(func() {
+			var err error
+			if out[i], err = c.Deployer.Execute(ctx, dep); err != nil {
+				slog.Warn("github deploy failed", "project", j.p.Name, "deploy", dep.ID, "err", err)
+			}
+		})
 	}
+	wg.Wait()
+	return out
+}
+
+// stackOf returns the newest deploy of commit sha of each service in deps (one
+// preview's deploys, newest first).
+func stackOf(deps []store.Deploy, sha string) []store.Deploy {
+	var out []store.Deploy
+	for _, d := range deps {
+		if d.Commit == sha && !slices.ContainsFunc(out, func(x store.Deploy) bool { return x.ServiceID == d.ServiceID }) {
+			out = append(out, d)
+		}
+	}
+	slices.Reverse(out) // the order they were prepared in, the primary first
+	return out
+}
+
+// stackStatus is "failed" if any deploy of a stack failed, "live" if all are
+// live, "" for no deploys, and "building" or "superseded" otherwise.
+func stackStatus(stack []store.Deploy) string {
+	status := ""
+	for _, d := range stack {
+		switch {
+		case d.Status == "failed":
+			return "failed"
+		case d.Status == "building" || d.Status == "starting":
+			status = "building"
+		case status != "building" && d.Status != "live":
+			status = d.Status
+		case status == "":
+			status = d.Status
+		}
+	}
+	return status
 }
 
 // drop records a job that never started as failed: superseded by a newer
@@ -516,15 +573,16 @@ func (c *Controller) drop(ctx context.Context, j *job) {
 		cr.Title = "Cancelled"
 	}
 	if err := gh.UpdateCheckRun(rctx, repoOf(j.p), cr); err != nil {
-		slog.Warn("github check run", "deploy", j.dep.ID, "err", err)
+		slog.Warn("github check run", "project", j.p.Name, "sha", j.sha, "err", err)
 	}
 }
 
-// abandon marks j's deploy failed with err, which never holds a secret.
+// abandon marks j's deploys failed with err, which never holds a secret.
 func (c *Controller) abandon(j *job, err error) {
-	dep := j.dep
-	dep.Status, dep.Error = "failed", err.Error()
-	if uerr := c.Store.UpdateDeploy(dep); uerr != nil {
-		slog.Warn("record dropped deploy", "deploy", dep.ID, "err", uerr)
+	for _, dep := range j.deps {
+		dep.Status, dep.Error = "failed", err.Error()
+		if uerr := c.Store.UpdateDeploy(dep); uerr != nil {
+			slog.Warn("record dropped deploy", "deploy", dep.ID, "err", uerr)
+		}
 	}
 }

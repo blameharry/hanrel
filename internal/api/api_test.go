@@ -747,10 +747,11 @@ func TestForkPreviewEnvToggle(t *testing.T) {
 
 func TestPreviewsListAuthz(t *testing.T) {
 	f := setup(t)
-	pv, err := f.d.PreparePreview(f.a.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	pvs, err := f.d.PreparePreview(f.a.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pv := pvs[0]
 	p, err := f.st.GetPreview(store.DefaultTeam, f.a.ID, pv.PreviewID)
 	if err != nil {
 		t.Fatal(err)

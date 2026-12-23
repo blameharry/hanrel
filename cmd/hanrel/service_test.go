@@ -33,6 +33,7 @@ func TestServiceCommands(t *testing.T) {
 		"runs shop digest":                       "GET /api/projects/shop/services/digest/runs",
 		"logs r_1 -f":                            "GET /api/runs/r_1/logs?follow=1",
 		"logs d_1":                               "GET /api/deploys/d_1/logs?type=runtime",
+		"service set shop digest --previews":     `PATCH /api/projects/shop/services/digest {"previews":true}`,
 		"service delete shop api":                "DELETE /api/projects/shop/services/api",
 		"deploy shop --service api":              "POST /api/projects/shop/services/api/deploys {}",
 		"deploy shop":                            "POST /api/projects/shop/deploys {}",

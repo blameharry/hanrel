@@ -39,7 +39,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]   (applies at the next deploy)
       settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N (0 is the default)
                 --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
-                --schedule "M H DOM MON DOW" (cron, UTC) --timeout-seconds N (cron) --publish-path DIR (static)
+                --schedule "M H DOM MON DOW" (cron, UTC) --timeout-seconds N --previews (cron) --publish-path DIR (static)
   hanrel service delete NAME SERVICE [--delete-disk]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
   hanrel deploys NAME [--service S]

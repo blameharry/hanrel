@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strconv"
 	"time"
 
@@ -253,18 +252,18 @@ func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, 
 		}
 		// A stopped or closed preview's last deploy is no longer running,
 		// whatever its status says: approving again rebuilds it.
-		if len(deps) > 0 && deps[0].Commit == sha && slices.Contains([]string{"building", "starting", "live"}, deps[0].Status) {
+		if st := stackStatus(stackOf(deps, sha)); st == "building" || st == "live" {
 			return sha, nil // approved and building or live already
 		}
 	}
 	if err := c.audit(ctx, p, pr, sha, by, ""); err != nil {
 		return "", err
 	}
-	dep, err := c.Deployer.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: pv, SHA: sha, FetchRef: "refs/pull/" + strconv.Itoa(pr) + "/head"})
+	deps, err := c.Deployer.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: pv, SHA: sha, FetchRef: "refs/pull/" + strconv.Itoa(pr) + "/head"})
 	if err != nil {
 		return "", err
 	}
-	j := &job{key: pv.ID, sha: sha, dep: dep, p: p, preview: true}
+	j := &job{key: pv.ID, sha: sha, deps: deps, p: p, preview: true}
 	j.check, err = gh.CreateCheckRun(ctx, repoOf(p), github.CheckRun{Name: checkName(p), HeadSHA: sha, Status: "in_progress", Title: "Building preview", Summary: "Building " + sha + ", approved by " + mdEscape(by) + "."})
 	if err != nil {
 		slog.Warn("github check run", "project", p.Name, "pr", pr, "err", err) // build anyway

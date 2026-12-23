@@ -77,10 +77,11 @@ func TestPreviewEndToEnd(t *testing.T) {
 	h.call(t, "PUT", "/api/projects/"+project+"/env/VERSION?environment=preview", map[string]string{"value": "pv"}, nil)
 
 	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]string{})
-	dep, err := d.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: head})
+	deps, err := d.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: head})
 	if err != nil {
 		t.Fatal(err)
 	}
+	dep := deps[0]
 	if dep, err = d.Execute(context.Background(), dep); err != nil {
 		bl, _ := os.ReadFile(deploy.BuildLogPath(dir, dep.ID))
 		t.Fatalf("preview deploy: %v\nbuild log:\n%s", err, bl)
