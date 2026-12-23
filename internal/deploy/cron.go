@@ -19,7 +19,8 @@ const (
 	keepRuns          = 100 // per service, with their logs
 	defaultRunTimeout = time.Hour
 	maxRunLog         = 10 << 20 // bytes of one run's output that are kept
-	maxJobs           = 5        // cron runs at a time on the box; the rest wait their turn
+	maxJobs           = 5        // production cron runs at a time on the box; the rest wait their turn
+	maxPreviewJobs    = 2        // the same for previews, apart, so branches never hold up production's
 )
 
 // Refusals of PrepareRun.
@@ -31,20 +32,21 @@ var (
 
 var errCancelled = errors.New("cancelled: the service or its preview was removed, or hanrel is shutting down")
 
-// takeJobSlot waits for one of the maxJobs places, so everything due on the
-// hour does not start at once; false if ctx ends first. Free it by receiving
-// from d.jobSlots.
-func (d *Deployer) takeJobSlot(ctx context.Context) bool {
+// takeJobSlot waits for one of the maxJobs places, or for a preview one of
+// the maxPreviewJobs, so everything due on the hour does not start at once.
+// free gives the place back; ok is false if ctx ends first.
+func (d *Deployer) takeJobSlot(ctx context.Context, preview bool) (free func(), ok bool) {
 	d.mu.Lock()
 	if d.jobSlots == nil {
-		d.jobSlots = make(chan struct{}, maxJobs)
+		d.jobSlots = map[bool]chan struct{}{false: make(chan struct{}, maxJobs), true: make(chan struct{}, maxPreviewJobs)}
 	}
+	slots := d.jobSlots[preview]
 	d.mu.Unlock()
 	select {
-	case d.jobSlots <- struct{}{}:
-		return true
+	case slots <- struct{}{}:
+		return func() { <-slots }, true
 	case <-ctx.Done():
-		return false
+		return nil, false
 	}
 }
 
@@ -144,7 +146,7 @@ func (d *Deployer) finishRun(run store.Run) store.Run {
 // ExecuteRun runs a prepared run to its end in a fresh container of the
 // deploy it names, with its output redacted into the run's log. A non zero
 // exit, a timeout, ctx ending and the service's deletion all record it failed.
-// It first waits for one of the box's maxJobs places; its timeout starts after.
+// It first waits for a place (takeJobSlot); its timeout starts after.
 func (d *Deployer) ExecuteRun(ctx context.Context, run store.Run) store.Run {
 	defer d.endRun(runKey(run.ServiceID, run.PreviewID))
 	d.mu.Lock()
@@ -155,9 +157,9 @@ func (d *Deployer) ExecuteRun(ctx context.Context, run store.Run) store.Run {
 	defer context.AfterFunc(j.ctx, cancel)()
 
 	exit, ran, err := 0, false, errCancelled
-	if d.takeJobSlot(ctx) {
+	if free, ok := d.takeJobSlot(ctx, run.PreviewID != ""); ok {
 		exit, ran, err = d.runJob(ctx, run)
-		<-d.jobSlots
+		free()
 	}
 	run.Status = store.RunSucceeded
 	if ran {
