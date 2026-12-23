@@ -41,6 +41,8 @@ func domainHost(s string) string { return strings.TrimSuffix(strings.ToLower(s),
 
 func (s *Server) domainErr(w http.ResponseWriter, what string, err error) {
 	switch {
+	case errors.Is(err, store.ErrActor):
+		accessChanged(w)
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "domain not found")
 	case errors.Is(err, validate.ErrInvalid):
@@ -125,7 +127,7 @@ func (s *Server) verifyDomain(w http.ResponseWriter, r *http.Request, tok store.
 		internal(w, "audit", err)
 		return
 	}
-	d, err := s.Domains.Verify(r.Context(), p, host)
+	d, err := s.Domains.Verify(r.Context(), p, host, func() error { return s.st.Allowed(actor(r, tok, store.RoleMember)) })
 	if err != nil {
 		s.domainErr(w, "verify domain", err)
 		return

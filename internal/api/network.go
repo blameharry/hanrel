@@ -19,6 +19,9 @@ type Network struct {
 	DNSProvider string `json:"dnsProvider"`
 	// GitHub is "webhook" or "poll".
 	GitHub string `json:"github"`
+	// Version is the running release, for signed in users only: it tells an
+	// attacker which known bugs apply.
+	Version string `json:"version,omitempty"`
 	// Egress is "enforced", "failing" (builds and deploys are refused;
 	// EgressError says what to do) or "off" (development and CI only).
 	Egress      string `json:"egress"`
@@ -26,9 +29,12 @@ type Network struct {
 }
 
 // network is box wide and holds nothing of any team, so every token with
-// projects:read may see it.
-func (s *Server) network(w http.ResponseWriter, _ *http.Request, _ store.Token) {
+// projects:read may see it. Only a session gets the version.
+func (s *Server) network(w http.ResponseWriter, r *http.Request, _ store.Token) {
 	n := s.Network
+	if _, ok := sessionOf(r); !ok {
+		n.Version = ""
+	}
 	n.Egress = "off"
 	if s.Egress != nil {
 		n.Egress, n.EgressError = s.Egress()

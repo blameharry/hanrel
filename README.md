@@ -116,7 +116,7 @@ Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or 
 
 - **Passwords** are at least 12 characters, hashed with argon2id (64 MiB, 3 passes).
 - **Sessions** live in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Only a hash is stored. A session ends after 24 hours without use, or 14 days after login, and gets a new id at every login and re-auth. Changing the password ends every other session.
-- **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them.
+- **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them. Reads without a token are refused too when the browser says another site or a sibling app made them (`Sec-Fetch-Site`), so an app cannot find out which project names exist.
 - **Re-auth**: revealing a secret, creating a token, changing the password, and anything about members, invites or teams needs the password again within the last 5 minutes. A login does not count.
 - **TOTP**: an authenticator app can be added as a second step after a password or GitHub login. Each code works once. The secret is sealed with the master key and shown once, at setup. 10 codes per 15 minutes per user.
 - **Passkeys** sign in on their own, with no password or code: they must verify the user (fingerprint, face or PIN). A passkey belongs to the host it was made on, and needs a host name: use `http://localhost:7070`, not `127.0.0.1`, without TLS.
@@ -524,7 +524,7 @@ This writes to the database directly, works before the first `serve` start, and 
 
 A GitHub App created in internal mode has webhooks switched off. If you later run without `--internal`, turn them on in the App's settings on GitHub, or pushes wait for the reconcile every 10 minutes.
 
-`GET /api/network` (`projects:read`) reports the mode, the domains, whether TLS and a DNS provider are on, and `webhook` or `poll`. `egress` is `enforced`, or `failing` when the egress policy of builds and containers is not in place: hanrel then refuses builds and deploys, keeps running apps running, and says in `egressError` how to repair it (docs/privileges.md, Egress policy).
+`GET /api/network` (`projects:read`) reports the mode, the domains, whether TLS and a DNS provider are on, and `webhook` or `poll`. To a signed in user, not to a token, it also gives the installed version. The box owner sees both in the dashboard under Settings, Box, with the command that updates hanrel; the dashboard itself cannot update it. `egress` is `enforced`, or `failing` when the egress policy of builds and containers is not in place: hanrel then refuses builds and deploys, keeps running apps running, and says in `egressError` how to repair it (docs/privileges.md, Egress policy).
 
 `hanrel detect-mode --base-domain D --email E` prints which one fits. It asks Let's Encrypt's staging CA for a throwaway certificate for `api.<D>` by TLS-ALPN-01, so an outside party has to connect to port 443 of this machine, the way GitHub would. Run it before `serve`, with DNS in place. Anything that keeps the CA out (a firewall, a missing record, a CDN in front) gives `internal`, which also works on a public box. If something else holds port 443 on the machine it fails instead, because then it cannot tell.
 

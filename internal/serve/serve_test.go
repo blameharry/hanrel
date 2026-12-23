@@ -289,8 +289,8 @@ func (canceledDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]li
 }
 
 func TestNetworkMode(t *testing.T) {
-	pub := network(Options{BaseDomain: "ex.com", TLS: true}, "prev.net", true)
-	if pub.Mode != "public" || pub.GitHub != "webhook" || pub.DNSProvider != "cloudflare" || !pub.TLS || pub.PreviewDomain != "prev.net" {
+	pub := network(Options{BaseDomain: "ex.com", TLS: true, Version: "v1.2.3"}, "prev.net", true)
+	if pub.Mode != "public" || pub.GitHub != "webhook" || pub.DNSProvider != "cloudflare" || !pub.TLS || pub.PreviewDomain != "prev.net" || pub.Version != "v1.2.3" {
 		t.Fatalf("public = %+v", pub)
 	}
 	// Run turns GitHubPoll on for Internal before this is called.
