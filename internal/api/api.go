@@ -22,6 +22,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/data"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/store"
@@ -40,6 +41,7 @@ var allActions = []string{
 	"deploys:create", "deploys:read", "deploys:rollback",
 	"env:write", "logs:read", "tokens:create", "audit:read",
 	"settings:admin", "previews:read", "previews:approve",
+	"databases:read", "databases:write", "databases:delete",
 }
 
 // AllActions returns every action a token can hold.
@@ -63,6 +65,8 @@ type Server struct {
 	// ForkPull reads a fork PR from GitHub (ghsync.Controller.ForkPull); nil
 	// answers 503 on the fork PR route.
 	ForkPull func(ctx context.Context, p store.Project, pr int) (github.Pull, error)
+	// Data runs the managed databases; nil answers 503 on routes that change one.
+	Data *data.Manager
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -111,6 +115,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("GET /api/projects/{name}/previews/{pr}", "previews:read", s.forkPull)
 	s.route("POST /api/projects/{name}/previews/{pr}/approve", "previews:approve", s.approvePreview)
 	s.serviceRoutes()
+	s.databaseRoutes()
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })

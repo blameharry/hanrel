@@ -481,7 +481,7 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 // App or setting is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM databases)`).Scan(&n)
 	return n == 1, err
 }
 

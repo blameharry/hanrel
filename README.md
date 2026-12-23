@@ -116,6 +116,26 @@ hanrel service delete myapp api
 - API: `GET` and `POST /api/projects/{name}/services`, `GET`, `PATCH` and `DELETE /api/projects/{name}/services/{service}`, and under the latter `deploys` (`GET`, `POST`) and `env/{key}` (`PUT`), with the same actions as the project's own routes. The body of `POST` is `{"name", "type", "config"}`, and of `PATCH` the settings to change. Changes are audited as `services:create`, `services:update` and `services:delete`.
 - Upgrading: each existing project becomes one primary service with the same port, host, env and deploys the first time the new version starts. Running containers are not restarted. The database cannot be opened by an older hanrel afterwards, so back it up first.
 
+## Databases
+
+```sh
+hanrel db create myapp main --engine postgres             # or redis; the web service gets DATABASE_URL or REDIS_URL
+hanrel deploy myapp                                       # links apply from the next deploy
+hanrel db link myapp main DATABASE_URL --service jobs     # give another service the URL too
+hanrel db set myapp main --memory-mb 2048                 # restarts the database
+hanrel db delete myapp main                               # asks for the name; deletes the data for good
+```
+
+- Postgres 16, 17 and 18 (default), Redis 7 and 8 (default), chosen with `--version` and fixed from then on. Images are pinned by digest; a hanrel release that moves a pin restarts the databases of that version once, on the new minor version.
+- A database is reachable only by containers on its project's network, under its own name, and publishes no port. Services and databases of a project share one set of names. The connection is plain TCP inside that network.
+- A service sees a database only through a link, which sets one env var to its `url` (the default), `host`, `port`, `user`, `password` or `database`. Creating a database links it to the primary service unless `--services` says otherwise. An env value you set by hand under the same key wins. Previews get no database yet.
+- Passwords are random, sealed like env values, never returned by the API, and redacted from logs. The Postgres role owns its database and is not a superuser; it can install the extensions Postgres marks as trusted (`pg_trgm`, `pgcrypto`, `hstore` and others).
+- Redis keeps an append only file. Its data may use half the memory limit; past that it evicts keys that have a TTL, never others.
+- Defaults are 1 CPU, 1024 MB and 512 processes (`--cpu-millis`, `--memory-mb`, `--pids`).
+- `status` is `creating`, `available`, `restoring`, `failed` (with `error`) or `deleting`. Changing a limit or restarting hanrel tries a failed one again.
+- **There are no backups yet.** Deleting a database cannot be undone.
+- API: `GET` and `POST /api/projects/{name}/databases`, `GET`, `PATCH` and `DELETE /api/projects/{name}/databases/{db}` (`DELETE` needs `?confirm=<name>`), `GET /api/projects/{name}/services/{service}/links`, and `PUT` (`{"database", "property"}`) and `DELETE` on `links/{key}`. Create, change and delete answer 202 and finish in the background. Audited as `databases:create`, `databases:update`, `databases:delete`, `databases:link` and `databases:unlink`.
+
 ## Private network egress
 
 By default a project's containers and every build reach the public internet only: private ranges (your VPC, other hosts on your LAN), cloud metadata and the host itself are refused. A project that needs a private database or service can opt in:
@@ -148,6 +168,9 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `settings:admin` | box settings such as the GitHub App (unscoped tokens of the default team only; anyone else gets 404) |
 | `previews:read` | list a project's previews |
 | `previews:approve` | approve a fork pull request's preview build |
+| `databases:read` | list databases and links (never credentials) |
+| `databases:write` | create databases, change their limits, link them to services |
+| `databases:delete` | delete databases with their data |
 
 - Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), revoke every token (`hanrel token revoke ID`) and restart `hanrel serve`: with no valid token left it prints a new admin token holding every action. A general way to extend existing admin tokens comes with the Phase 9 auth work.
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.

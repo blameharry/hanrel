@@ -1,0 +1,293 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/blameharry/hanrel/internal/data"
+	"github.com/blameharry/hanrel/internal/store"
+	"github.com/blameharry/hanrel/internal/validate"
+)
+
+func (s *Server) databaseRoutes() {
+	const base = "/api/projects/{name}"
+	s.route("GET "+base+"/databases", "databases:read", s.listDatabases)
+	s.route("POST "+base+"/databases", "databases:write", s.createDatabase)
+	s.route("GET "+base+"/databases/{db}", "databases:read", s.getDatabase)
+	s.route("PATCH "+base+"/databases/{db}", "databases:write", s.updateDatabase)
+	s.route("DELETE "+base+"/databases/{db}", "databases:delete", s.deleteDatabase)
+	s.route("GET "+base+"/services/{service}/links", "databases:read", s.listLinks)
+	s.route("PUT "+base+"/services/{service}/links/{key}", "databases:write", s.setLink)
+	s.route("DELETE "+base+"/services/{service}/links/{key}", "databases:write", s.deleteLink)
+}
+
+// database resolves the {db} path value (a name or ID) inside the project
+// {name} names. It writes a 404 (or 500) and returns false otherwise.
+func (s *Server) database(w http.ResponseWriter, r *http.Request, tok store.Token) (store.Project, store.Database, bool) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return store.Project{}, store.Database{}, false
+	}
+	db, ok := s.databaseByRef(w, p, r.PathValue("db"))
+	return p, db, ok
+}
+
+func (s *Server) databaseByRef(w http.ResponseWriter, p store.Project, ref string) (store.Database, bool) {
+	db, err := s.st.GetDatabase(p.ID, ref)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "database not found")
+		return store.Database{}, false
+	}
+	if err != nil {
+		internal(w, "get database", err)
+		return store.Database{}, false
+	}
+	return db, true
+}
+
+// manager answers 503 while the server runs without managed databases.
+func (s *Server) manager(w http.ResponseWriter) (*data.Manager, bool) {
+	if s.Data == nil {
+		writeErr(w, http.StatusServiceUnavailable, "managed databases are not available")
+	}
+	return s.Data, s.Data != nil
+}
+
+// databaseEditable refuses a change to a database hanrel.yaml declares, or one
+// that is going away.
+func databaseEditable(w http.ResponseWriter, db store.Database) bool {
+	switch {
+	case db.ManagedBy != "":
+		writeErr(w, http.StatusConflict, "this database is declared in hanrel.yaml; change it there")
+	case db.Status == store.DBDeleting:
+		writeErr(w, http.StatusConflict, store.ErrDeleting.Error())
+	default:
+		return true
+	}
+	return false
+}
+
+// writeFailed answers for a refused or failed store write. ErrNotFound is what
+// the write's own permission check reports: the token was revoked, or the
+// object went away, after the request began.
+func writeFailed(w http.ResponseWriter, what string, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "not found")
+	case errors.Is(err, validate.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, store.ErrExists):
+		writeErr(w, http.StatusConflict, "name: the project already has a service or database with this name")
+	default:
+		internal(w, what, err)
+	}
+}
+
+func (s *Server) listDatabases(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	dbs, err := s.st.ListDatabases(p.ID)
+	if err != nil {
+		internal(w, "list databases", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dbs)
+}
+
+func (s *Server) getDatabase(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	if _, db, ok := s.database(w, r, tok); ok {
+		writeJSON(w, http.StatusOK, db)
+	}
+}
+
+func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, ok := s.project(w, r, tok)
+	if !ok {
+		return
+	}
+	m, ok := s.manager(w)
+	if !ok {
+		return
+	}
+	var in struct {
+		Name    string               `json:"name"`
+		Engine  string               `json:"engine"`
+		Version string               `json:"version"`
+		Config  store.DatabaseConfig `json:"config"`
+		// Services get the database's URL in their env. Absent is the primary
+		// service, [] is none.
+		Services *[]string `json:"services"`
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if err := validate.ServiceName(in.Name); err != nil {
+		writeErr(w, http.StatusBadRequest, "name: must be a DNS label: 1 to 63 of [a-z0-9-], not starting or ending with '-', and not \"localhost\"")
+		return
+	}
+	version, err := data.Version(in.Engine, in.Version)
+	if err == nil {
+		err = in.Config.Validate()
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var ids []string
+	if in.Services == nil {
+		svc, err := s.st.PrimaryService(p.ID)
+		if err != nil {
+			internal(w, "primary service", err)
+			return
+		}
+		ids = []string{svc.ID}
+	} else {
+		for _, ref := range *in.Services {
+			svc, err := s.st.GetService(p.ID, ref)
+			if errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusBadRequest, "services: the project has no such service")
+				return
+			}
+			if err != nil {
+				internal(w, "get service", err)
+				return
+			}
+			ids = append(ids, svc.ID)
+		}
+	}
+	if err := s.audit(r, tok, "databases:create", p.Name+"/"+in.Name+" engine="+in.Engine+" version="+version); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	db, err := m.Create(tok, store.Database{ProjectID: p.ID, Name: in.Name, Engine: in.Engine, Version: version, Config: in.Config}, ids)
+	if err != nil {
+		writeFailed(w, "create database", err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, db)
+}
+
+// updateDatabase changes the limits the body names and keeps the rest. The
+// database restarts with them.
+func (s *Server) updateDatabase(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, db, ok := s.database(w, r, tok)
+	if !ok || !databaseEditable(w, db) {
+		return
+	}
+	m, ok := s.manager(w)
+	if !ok {
+		return
+	}
+	if !decode(w, r, &db.Config, false) { // into the current config: absent fields stay
+		return
+	}
+	if err := db.Config.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, "config: "+err.Error())
+		return
+	}
+	if err := s.audit(r, tok, "databases:update", p.Name+"/"+db.Name); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	if err := m.Configure(tok, db, db.Config); err != nil {
+		writeFailed(w, "update database", err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, db)
+}
+
+func (s *Server) deleteDatabase(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, db, ok := s.database(w, r, tok)
+	if !ok || !databaseEditable(w, db) {
+		return
+	}
+	m, ok := s.manager(w)
+	if !ok {
+		return
+	}
+	if r.URL.Query().Get("confirm") != db.Name {
+		writeErr(w, http.StatusBadRequest, "this deletes the database and all its data for good; repeat with confirm="+db.Name)
+		return
+	}
+	if err := s.audit(r, tok, "databases:delete", p.Name+"/"+db.Name); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	if err := m.Delete(tok, db); err != nil {
+		writeFailed(w, "delete database", err)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (s *Server) listLinks(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	_, svc, ok := s.service(w, r, tok)
+	if !ok {
+		return
+	}
+	links, err := s.st.ServiceLinks(svc.ID)
+	if err != nil {
+		internal(w, "list links", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, links)
+}
+
+// setLink applies at the service's next deploy, like an env var.
+func (s *Server) setLink(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, svc, ok := s.service(w, r, tok)
+	if !ok || !editable(w, svc) {
+		return
+	}
+	var in struct {
+		Database string `json:"database"`
+		Property string `json:"property"` // "" is url
+	}
+	if !decode(w, r, &in, false) {
+		return
+	}
+	if in.Property == "" {
+		in.Property = "url"
+	}
+	key := r.PathValue("key")
+	if err := validate.EnvKey(key); err != nil {
+		writeErr(w, http.StatusBadRequest, "key: "+err.Error())
+		return
+	}
+	db, ok := s.databaseByRef(w, p, in.Database)
+	if !ok {
+		return
+	}
+	if err := s.audit(r, tok, "databases:link", auditName(p, svc)+"/"+key+" database="+db.Name); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	if err := s.st.SetLink(tok, svc, db, key, in.Property); err != nil {
+		writeFailed(w, "link database", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) deleteLink(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	p, svc, ok := s.service(w, r, tok)
+	if !ok || !editable(w, svc) {
+		return
+	}
+	key := r.PathValue("key")
+	if err := validate.EnvKey(key); err != nil {
+		writeErr(w, http.StatusBadRequest, "key: "+err.Error())
+		return
+	}
+	if err := s.audit(r, tok, "databases:unlink", auditName(p, svc)+"/"+key); err != nil {
+		internal(w, "audit", err)
+		return
+	}
+	if err := s.st.DeleteLink(tok, svc, key); err != nil {
+		writeFailed(w, "unlink database", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

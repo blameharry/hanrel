@@ -176,6 +176,11 @@ func insertService(q querier, svc Service) (Service, error) {
 	if err != nil {
 		return Service{}, err
 	}
+	if taken, err := nameTaken(q, svc.ProjectID, svc.Name); err != nil {
+		return Service{}, err
+	} else if taken { // by a service, or by a database: they share the network's names
+		return Service{}, ErrExists
+	}
 	svc.ID, svc.CreatedAt = newID("s_"), time.Now()
 	_, err = q.Exec(`INSERT INTO services (id, project_id, name, type, host, is_primary, managed_by, config, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		svc.ID, svc.ProjectID, svc.Name, svc.Type, svc.Host, svc.Primary, svc.ManagedBy, string(cfg), svc.CreatedAt.UnixNano())
@@ -201,9 +206,6 @@ func (s *Store) CreateService(svc Service) (Service, error) {
 	if err != nil {
 		return Service{}, err
 	}
-	if _, err := s.GetService(p.ID, svc.Name); err == nil {
-		return Service{}, ErrExists // else a taken name reads as a taken host
-	}
 	svc.Primary, svc.Host = false, ""
 	if Public(svc.Type) {
 		svc.Host = p.Name + "-" + svc.Name
@@ -213,7 +215,15 @@ func (s *Store) CreateService(svc Service) (Service, error) {
 			return Service{}, fmt.Errorf("%w: service name: %s must be at most %d characters and not a reserved preview form", validate.ErrInvalid, svc.Host, maxServiceHost)
 		}
 	}
-	return insertService(s.db, svc)
+	tx, err := s.db.Begin() // holds the write lock, so no database can take the name meanwhile
+	if err != nil {
+		return Service{}, err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if svc, err = insertService(tx, svc); err != nil {
+		return Service{}, err
+	}
+	return svc, tx.Commit()
 }
 
 // GetService finds a service by ID or name inside projectID only.
@@ -274,6 +284,7 @@ func (s *Store) DeleteService(id string) error {
 	for _, q := range []string{
 		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
 		`DELETE FROM env WHERE service_id = ?`,
+		`DELETE FROM database_links WHERE service_id = ?`,
 		`DELETE FROM services WHERE id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {

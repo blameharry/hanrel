@@ -40,6 +40,15 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
       settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N (0 is the default)
                 --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
   hanrel service delete NAME SERVICE [--delete-disk]
+  hanrel db list NAME
+  hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [limits]
+      gives the services (default web) DATABASE_URL or REDIS_URL from their next deploy
+      limits: --cpu-millis N --memory-mb N --pids N (0 is the default)
+  hanrel db set NAME DB [limits]            (restarts the database)
+  hanrel db delete NAME DB [--confirm DB]   (deletes its data for good)
+  hanrel db links NAME [--service S]
+  hanrel db link NAME DB KEY [--service S] [--property url|host|port|user|password|database]
+  hanrel db unlink NAME KEY [--service S]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
   hanrel deploys NAME [--service S]
   hanrel rollback DEPLOY_ID
@@ -346,6 +355,8 @@ func (c *client) command(args []string) error {
 			_, _ = fmt.Fprintf(c.errOut, "warning: code from fork pull requests to %s (anyone on GitHub, once approved) will now see %s's preview env vars.\n", pos[0], pos[0])
 		}
 		return nil
+	case args[0] == "db" && len(args) > 1:
+		return c.dbCommand(args[1], args[2:])
 	case args[0] == "service" && len(args) > 1:
 		return c.serviceCommand(args[1], args[2:])
 	case args[0] == "deploy":

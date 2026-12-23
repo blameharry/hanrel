@@ -1,0 +1,203 @@
+package data
+
+import (
+	"context"
+	"errors"
+	"io"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/data/datatest"
+	"github.com/blameharry/hanrel/internal/secrets"
+	"github.com/blameharry/hanrel/internal/store"
+)
+
+type fixture struct {
+	m   *Manager
+	r   *datatest.Runner
+	st  *store.Store
+	p   store.Project
+	tok store.Token
+}
+
+func setup(t *testing.T) fixture {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "hanrel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	p, err := st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "shop", RepoURL: "https://github.com/a/b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := st.CreateToken(store.Token{TeamID: store.DefaultTeam})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &datatest.Runner{}
+	m := &Manager{Store: st, Runner: r, Key: make([]byte, 32), ReadyTimeout: 50 * time.Millisecond}
+	t.Cleanup(m.Wait)
+	return fixture{m: m, r: r, st: st, p: p, tok: tok}
+}
+
+func (f fixture) create(t *testing.T, name, engine string) store.Database {
+	t.Helper()
+	db, err := f.m.Create(f.tok, store.Database{ProjectID: f.p.ID, Name: name, Engine: engine}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	return f.get(t, db.ID)
+}
+
+func (f fixture) get(t *testing.T, id string) store.Database {
+	t.Helper()
+	db, err := f.st.GetDatabase(f.p.ID, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func TestCreate(t *testing.T) {
+	for _, engine := range []string{store.Postgres, store.Redis} {
+		f := setup(t)
+		db := f.create(t, "main", engine)
+		if db.Status != store.DBAvailable || db.Error != "" {
+			t.Fatalf("%s: %+v", engine, db)
+		}
+		raw, err := secrets.Open(f.m.Key, db.Password)
+		pw := string(raw)
+		if err != nil || len(pw) != 48 {
+			t.Fatalf("%s: password of %d characters, %v", engine, len(pw), err)
+		}
+		spec, ok := f.r.Running(Container(db.ID))
+		if !ok || spec.Network != "hanrel-shop" || spec.Alias != "main" || strings.HasPrefix(spec.User, "0") || !strings.Contains(spec.Image, "@sha256:") {
+			t.Fatalf("%s: %+v", engine, spec)
+		}
+		// The password is never in an argv.
+		for _, e := range f.r.Execs("") {
+			if strings.Contains(strings.Join(e.Cmd, " "), pw) {
+				t.Fatalf("%s: password in the argv of %v", engine, e.Cmd[0])
+			}
+		}
+		if strings.Contains(strings.Join(append(spec.Cmd, spec.Entrypoint...), " "), pw) {
+			t.Fatalf("%s: password in the container's argv", engine)
+		}
+	}
+}
+
+func TestCreateFails(t *testing.T) {
+	f := setup(t)
+	f.r.OnExec = func(e datatest.Exec, _ io.Writer) error {
+		if e.Cmd[0] == "psql" {
+			return errors.New("near " + e.Stdin)
+		}
+		return nil
+	}
+	db := f.create(t, "main", store.Postgres)
+	raw, _ := secrets.Open(f.m.Key, db.Password)
+	if db.Status != store.DBFailed || db.Error == "" || strings.Contains(db.Error, string(raw)) {
+		t.Fatalf("status %s, error %q", db.Status, db.Error)
+	}
+	// A change tries again.
+	f.r.OnExec = nil
+	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 512}); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	db = f.get(t, db.ID)
+	spec, _ := f.r.Running(Container(db.ID))
+	if db.Status != store.DBAvailable || db.Error != "" || spec.Limits.MemoryBytes != 512<<20 || !slices.Contains(spec.Cmd, "shared_buffers=128MB") {
+		t.Fatalf("after the change: %+v %+v", db, spec)
+	}
+
+	f.r.OnExec = func(datatest.Exec, io.Writer) error { return errors.New("refused") }
+	if db = f.create(t, "slow", store.Redis); db.Status != store.DBFailed || !strings.Contains(db.Error, "not ready") {
+		t.Fatalf("never ready: %+v", db)
+	}
+	f.m.Egress = func(context.Context) error { return errors.New("no table") }
+	db = f.create(t, "open", store.Redis)
+	if _, running := f.r.Running(Container(db.ID)); running || db.Status != store.DBFailed || !strings.Contains(db.Error, "egress") {
+		t.Fatalf("started without the egress policy: %+v", db)
+	}
+}
+
+func TestDelete(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	f.r.Fail("RemoveVolume", errors.New("volume is in use"))
+	if err := f.m.Delete(f.tok, db); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	if db = f.get(t, db.ID); db.Status != store.DBDeleting || !strings.Contains(db.Error, "in use") {
+		t.Fatalf("the leftover volume is not on record: %+v", db)
+	}
+	// A restart finishes the job, and never starts the database again.
+	f.r.Fail("RemoveVolume", nil)
+	done, err := f.m.Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if _, err := f.st.GetDatabase(f.p.ID, db.ID); !errors.Is(err, store.ErrNotFound) || len(f.r.Volumes()) != 0 {
+		t.Fatalf("row %v, volumes %v", err, f.r.Volumes())
+	}
+	if _, running := f.r.Running(Container(db.ID)); running {
+		t.Fatal("container left")
+	}
+}
+
+// A restart resumes what it cut off, and one broken database does not stop
+// the others.
+func TestRestore(t *testing.T) {
+	f := setup(t)
+	good, bad := f.create(t, "good", store.Redis), f.create(t, "bad", store.Redis)
+	if err := f.st.SetDatabaseStatus(good.ID, store.DBCreating, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.r.OnExec = func(e datatest.Exec, _ io.Writer) error {
+		if e.Container == Container(bad.ID) {
+			return errors.New("refused")
+		}
+		return nil
+	}
+	done, err := f.m.Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if g, b := f.get(t, good.ID), f.get(t, bad.ID); g.Status != store.DBAvailable || b.Status != store.DBFailed {
+		t.Fatalf("good %s, bad %s", g.Status, b.Status)
+	}
+	// After a shutdown nothing new starts, but the row waits for the next start.
+	if err := f.m.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if db := f.create(t, "late", store.Redis); db.Status != store.DBCreating {
+		t.Fatalf("late: %+v", db)
+	}
+}
+
+func TestVersion(t *testing.T) {
+	for engine, vs := range images {
+		if v, err := Version(engine, ""); err != nil || v != defaultVersion[engine] {
+			t.Errorf("%s default: %q %v", engine, v, err)
+		}
+		for v, i := range vs {
+			if _, digest, ok := strings.Cut(i.image, "@sha256:"); !ok || len(digest) != 64 {
+				t.Errorf("%s %s is not pinned: %s", engine, v, i.image)
+			}
+		}
+	}
+	for _, bad := range [][2]string{{"mysql", ""}, {store.Postgres, "9"}, {store.Redis, "latest"}} {
+		if _, err := Version(bad[0], bad[1]); err == nil {
+			t.Errorf("%v passed", bad)
+		}
+	}
+}

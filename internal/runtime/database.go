@@ -1,0 +1,235 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+)
+
+// DatabaseSpec describes a managed database container. Every field comes from
+// hanrel code (Alias is a validated database name), never a user's image or
+// command.
+type DatabaseSpec struct {
+	Name, Image string
+	// User is the image's own unprivileged "uid:gid": the container never
+	// runs as root and gets no capability.
+	User string
+	// Network is the project's bridge network, where the container answers to
+	// Alias. "" is no network at all.
+	Network, Alias string
+	Cmd            []string // replaces the entrypoint too when Entrypoint is set
+	Entrypoint     []string
+	Env            []string // K=V
+	Volume         Volume   // at the image's VOLUME path, so Docker makes no anonymous volume
+	Tmpfs          map[string]string
+	Limits         Limits
+	ShmBytes       int64
+	StopGrace      time.Duration
+}
+
+const specLabel = "hanrel.spec"
+
+// hash covers every field, so a changed limit or image pin recreates the
+// container. The env holds the password, but a hash of 24 random bytes says
+// nothing about them.
+func (s DatabaseSpec) hash() (string, error) {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// StartDatabase makes container s.Name run as s says. One that already does is
+// left alone; one with another spec is stopped (with its grace) and replaced,
+// so two containers never share the volume. It publishes no port.
+func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
+	if s.Limits.NanoCPUs <= 0 || s.Limits.MemoryBytes <= 0 || s.Limits.PIDs <= 0 {
+		return errors.New("limits must all be positive")
+	}
+	if uid, _, _ := strings.Cut(s.User, ":"); uid == "" || uid == "0" || uid == "root" {
+		return errors.New("a database never runs as root")
+	}
+	hash, err := s.hash()
+	if err != nil {
+		return err
+	}
+	res, err := r.cli.ContainerInspect(ctx, s.Name, client.ContainerInspectOptions{})
+	switch {
+	case cerrdefs.IsNotFound(err):
+	case err != nil:
+		return fmt.Errorf("inspect container: %w", err)
+	case res.Container.Config != nil && res.Container.Config.Labels["hanrel"] == "1" && res.Container.Config.Labels[specLabel] == hash &&
+		res.Container.State != nil && res.Container.State.Running && !res.Container.State.Restarting:
+		return nil
+	default:
+		if err := r.Stop(ctx, s.Name); err != nil { // refuses a container that is not hanrel's
+			return err
+		}
+	}
+	mode := container.NetworkMode("none")
+	var nc *network.NetworkingConfig
+	if s.Network != "" {
+		if err := r.checkBridge(ctx, s.Network); err != nil {
+			return fmt.Errorf("network: %w", err)
+		}
+		mode = container.NetworkMode(s.Network)
+		nc = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{s.Network: {Aliases: []string{s.Alias}}}}
+	}
+	if err := r.ensureImage(ctx, s.Image); err != nil {
+		return err
+	}
+	if err := r.ensureVolume(ctx, s.Volume.Name); err != nil {
+		return err
+	}
+	pids, grace := s.Limits.PIDs, int(s.StopGrace.Seconds())
+	created, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Name: s.Name,
+		Config: &container.Config{
+			Image: s.Image, User: s.User, Entrypoint: s.Entrypoint, Cmd: s.Cmd, Env: slices.Clone(s.Env), StopTimeout: &grace,
+			Labels: map[string]string{"hanrel": "1", "hanrel.role": "database", specLabel: hash},
+		},
+		HostConfig: &container.HostConfig{
+			NetworkMode:    mode,
+			RestartPolicy:  container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
+			CapDrop:        []string{"ALL"},
+			SecurityOpt:    []string{"no-new-privileges:true"}, // daemon default seccomp
+			ReadonlyRootfs: true,
+			Tmpfs:          s.Tmpfs,
+			ShmSize:        s.ShmBytes,
+			Runtime:        r.OCIRuntime(),
+			Mounts:         []mount.Mount{{Type: mount.TypeVolume, Source: s.Volume.Name, Target: s.Volume.Path, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}},
+			Resources:      container.Resources{NanoCPUs: s.Limits.NanoCPUs, Memory: s.Limits.MemoryBytes, MemorySwap: s.Limits.MemoryBytes, PidsLimit: &pids},
+		},
+		NetworkingConfig: nc,
+	})
+	if err != nil {
+		return fmt.Errorf("create container: %w", err)
+	}
+	if _, err := r.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+		r.discard(ctx, created.ID)
+		return fmt.Errorf("start container: %w", err)
+	}
+	return nil
+}
+
+// ExecSpec is a command hanrel runs in one of its database containers, as the
+// container's user. Secrets go in Env or Stdin, never in Cmd: an argv shows in
+// the host's process list.
+type ExecSpec struct {
+	Cmd    []string
+	Env    []string
+	Stdin  io.Reader // nil is an empty stdin
+	Stdout io.Writer // nil discards it
+}
+
+// ErrExec is a command that ran and failed. Its text ends in the last of the
+// command's stderr, which callers must redact.
+type ErrExec struct {
+	Code   int
+	Stderr string
+}
+
+func (e *ErrExec) Error() string {
+	return fmt.Sprintf("exit code %d: %s", e.Code, strings.TrimSpace(e.Stderr))
+}
+
+// Exec runs s in container name to its end. When ctx ends it returns at once,
+// closing the command's streams.
+// ponytail: Docker cannot kill an exec, so a command that never reads or writes
+// again outlives ctx until its container stops.
+func (r *Runtime) Exec(ctx context.Context, name string, s ExecSpec) error {
+	e, err := r.cli.ExecCreate(ctx, name, client.ExecCreateOptions{Cmd: s.Cmd, Env: s.Env, AttachStdin: true, AttachStdout: true, AttachStderr: true})
+	if err != nil {
+		return fmt.Errorf("exec: %w", err)
+	}
+	att, err := r.cli.ExecAttach(ctx, e.ID, client.ExecAttachOptions{})
+	if err != nil {
+		return fmt.Errorf("exec: %w", err)
+	}
+	defer att.Close()
+	defer context.AfterFunc(ctx, att.Close)()
+
+	sent := make(chan error, 1)
+	go func() {
+		var err error
+		if s.Stdin != nil {
+			_, err = io.Copy(att.Conn, s.Stdin)
+		}
+		sent <- errors.Join(err, att.CloseWrite())
+	}()
+	out := s.Stdout
+	if out == nil {
+		out = io.Discard
+	}
+	stderr := &tail{max: 4 << 10}
+	_, err = stdcopy.StdCopy(out, stderr, att.Reader)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("exec output: %w", err)
+	}
+	for {
+		res, err := r.cli.ExecInspect(ctx, e.ID, client.ExecInspectOptions{})
+		if err != nil {
+			return fmt.Errorf("exec: %w", err)
+		}
+		if res.Running { // the streams close a moment before the exit code is known
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(20 * time.Millisecond):
+			}
+			continue
+		}
+		if res.ExitCode != 0 {
+			return &ErrExec{Code: res.ExitCode, Stderr: stderr.String()}
+		}
+		break
+	}
+	// The command succeeded, but a stdin that failed to read was cut short,
+	// and the command may have taken that for the end.
+	if s.Stdin == nil {
+		return nil
+	}
+	select {
+	case err := <-sent:
+		if err != nil {
+			return fmt.Errorf("exec input: %w", err)
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return nil
+}
+
+// tail keeps the last max bytes written to it.
+type tail struct {
+	bytes.Buffer
+	max int
+}
+
+func (t *tail) Write(p []byte) (int, error) {
+	n, _ := t.Buffer.Write(p) // never fails
+	if over := t.Len() - t.max; over > 0 {
+		t.Next(over)
+	}
+	return n, nil
+}

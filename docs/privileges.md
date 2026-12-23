@@ -130,6 +130,32 @@ rootfs and limits of half a CPU, 64 MiB and 32 PIDs, get no env, and are
 removed as soon as they are done. The probe runs as uid 65534. Commands are
 argument lists, never a shell string.
 
+## Managed databases
+
+Each managed Postgres or Redis is one container, `hanrel-<database ID>`, with
+one named volume of the same name, labelled `hanrel=1`. **No capability is
+added back**: the official images need `CHOWN`, `SETUID` and the like only to
+start as root and step down, so hanrel starts them as the unprivileged user
+they step down to (Postgres 70:70, Redis 999:1000), on a volume that user can
+write. `runtime.StartDatabase` refuses a root user. Each container has:
+
+- `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a
+  read-only rootfs, tmpfs on `/tmp` (and on Postgres' socket directory), and
+  CPU, memory and PID limits. Postgres gets a quarter of its memory limit as
+  `/dev/shm`, counted inside that limit.
+- Its project's bridge network only. No port is published, not even on
+  loopback.
+- Its volume mounted where the image declares its `VOLUME`, without Docker's
+  copy-up. No host path is mounted.
+- An image pinned by digest (`internal/data/engines.go`).
+
+hanrel administers a database by running the image's own client inside the
+container through the Docker API. SQL and passwords travel on stdin or in the
+environment, never in an argument list, which every local user could read in
+`ps`. The Postgres superuser has no password, so it can log in only from inside
+its container. The password is in the container's environment, as every user
+env value is, readable by whoever holds the Docker socket: the `hanrel` user.
+
 ## Build checkouts
 
 Each build clones the project repo into a fresh 0700 temporary directory under

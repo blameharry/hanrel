@@ -195,6 +195,9 @@ func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
 			if !seen[v] {
 				seen[v] = true
 				vals = append(vals, []byte(v))
+				if pw := urlPassword(v); pw != "" {
+					vals = append(vals, []byte(pw))
+				}
 			}
 		}
 	}
@@ -237,6 +240,9 @@ func (d *Deployer) PrepareService(svc store.Service, ref string) (store.Deploy, 
 	snap, err := d.Store.Env(svc.ID, store.EnvProduction)
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
+	}
+	if err := d.addLinks(svc.ID, snap); err != nil {
+		return store.Deploy{}, err
 	}
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err

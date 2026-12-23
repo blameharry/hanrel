@@ -28,6 +28,7 @@ import (
 
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/data"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/egress"
 	"github.com/blameharry/hanrel/internal/ghsync"
@@ -214,6 +215,17 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	errc := make(chan error, 2)
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
+	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck}
+	if done, err := dbs.Restore(); err != nil {
+		slog.Warn("restore databases", "err", err)
+	} else {
+		select { // before the services that use them, but one broken database must not hold up every app
+		case <-done:
+		case <-ctx.Done():
+		case <-time.After(20 * time.Second):
+			slog.Warn("databases are still starting; restoring the services now")
+		}
+	}
 	if err := d.Restore(ctx); err != nil {
 		slog.Warn("restore", "err", err)
 	}
@@ -228,6 +240,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	}()
 	apiSrv := api.New(d, rt)
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull
+	apiSrv.Data = dbs
 	apiLn := o.APIListener
 	if apiLn == nil {
 		if apiLn, err = net.Listen("tcp", o.APIAddr); err != nil {
@@ -255,6 +268,9 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := apiSrv.Shutdown(sctx); err != nil {
+		slog.Warn("shutdown", "err", err)
+	}
+	if err := dbs.Shutdown(sctx); err != nil {
 		slog.Warn("shutdown", "err", err)
 	}
 	select { // the controller's builds, cancelled with ctx

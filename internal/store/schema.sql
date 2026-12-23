@@ -93,6 +93,34 @@ CREATE TABLE IF NOT EXISTS env (
   PRIMARY KEY (service_id, environment, key)
 );
 
+-- Managed Postgres and Redis servers. name is the host name on the project
+-- network, so it is unique among the project's services too (nameTaken).
+CREATE TABLE IF NOT EXISTS databases (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  name       TEXT NOT NULL,
+  engine     TEXT NOT NULL CHECK (engine IN ('postgres', 'redis')),
+  version    TEXT NOT NULL,              -- major version, fixed at creation
+  config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.DatabaseConfig
+  password   BLOB NOT NULL,              -- sealed
+  volume     TEXT NOT NULL,              -- the Docker volume that holds the data now
+  status     TEXT NOT NULL CHECK (status IN ('creating', 'available', 'restoring', 'failed', 'deleting')),
+  error      TEXT NOT NULL DEFAULT '',
+  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
+  created_at INTEGER NOT NULL,
+  UNIQUE (project_id, name)
+);
+
+-- Env var key of a service is property of a database, resolved at each deploy.
+CREATE TABLE IF NOT EXISTS database_links (
+  service_id  TEXT NOT NULL REFERENCES services(id),
+  key         TEXT NOT NULL,
+  database_id TEXT NOT NULL REFERENCES databases(id),
+  property    TEXT NOT NULL,
+  PRIMARY KEY (service_id, key)
+);
+CREATE INDEX IF NOT EXISTS database_links_database ON database_links(database_id);
+
 -- One preview per branch, or per pull request (fork = 1 for fork PRs).
 CREATE TABLE IF NOT EXISTS previews (
   id           TEXT PRIMARY KEY,
