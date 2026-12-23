@@ -15,8 +15,8 @@ import (
 
 func future() time.Time { return time.Now().Add(time.Hour) }
 
-func noWake(t *testing.T) func() {
-	return func() { t.Error("woken") }
+func noWake(t *testing.T) func(context.Context) {
+	return func(context.Context) { t.Error("woken") }
 }
 
 // eventually waits for something another goroutine is about to do.
@@ -32,7 +32,7 @@ func eventually(t *testing.T, what string, ok func() bool) {
 func (r *Router) waiting() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.held
+	return r.held[0] + r.held[1]
 }
 
 func TestSleepOnlyWhenIdle(t *testing.T) {
@@ -116,7 +116,7 @@ func TestOneWakeForManyRequests(t *testing.T) {
 	r.Set("b.test", addr(up))
 	var wakes atomic.Int32
 	release := make(chan struct{})
-	r.Sleep([]string{"a.test", "b.test"}, future(), func() {
+	r.Sleep([]string{"a.test", "b.test"}, future(), func(context.Context) {
 		wakes.Add(1)
 		<-release
 		r.Set("a.test", addr(up))
@@ -153,7 +153,7 @@ func TestOneWakeForManyRequests(t *testing.T) {
 func TestHoldBounds(t *testing.T) {
 	r := NewRouter()
 	release := make(chan struct{})
-	r.SetAsleep([]string{"a.test"}, func() { <-release })
+	r.SetAsleep([]string{"a.test"}, func(context.Context) { <-release })
 	var wg sync.WaitGroup
 	for range maxHeld {
 		wg.Go(func() { do(t, r, "a.test", nil) })
@@ -165,17 +165,17 @@ func TestHoldBounds(t *testing.T) {
 	close(release)
 	wg.Wait()
 
-	r.SetAsleep([]string{"b.test"}, func() {})
-	r.held = maxHeldTotal
+	r.SetAsleep([]string{"b.test"}, func(context.Context) {})
+	r.held[0] = maxHeldTotal
 	if w := do(t, r, "b.test", nil); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("past the box's queue: %d", w.Code)
 	}
-	r.held = 0
+	r.held[0] = 0
 
 	r.holdTimeout = time.Millisecond
 	forever := make(chan struct{})
 	defer close(forever)
-	r.SetAsleep([]string{"c.test"}, func() { <-forever })
+	r.SetAsleep([]string{"c.test"}, func(context.Context) { <-forever })
 	if w := do(t, r, "c.test", nil); w.Code != http.StatusGatewayTimeout {
 		t.Fatalf("a wake that never ends: %d", w.Code)
 	}
@@ -186,7 +186,7 @@ func TestFailedWake(t *testing.T) {
 	up := upstream(t, "up", nil)
 	r := NewRouter()
 	var wakes atomic.Int32
-	r.SetAsleep([]string{"good.test", "bad.test"}, func() {
+	r.SetAsleep([]string{"good.test", "bad.test"}, func(context.Context) {
 		wakes.Add(1)
 		r.Set("good.test", addr(up)) // one of two came up
 	})
@@ -251,7 +251,7 @@ func TestRequestsRaceSleep(t *testing.T) {
 			default:
 			}
 			mu.Lock()
-			if r.Sleep([]string{"a.test"}, future(), func() {
+			if r.Sleep([]string{"a.test"}, future(), func(context.Context) {
 				mu.Lock()
 				defer mu.Unlock()
 				asleep.Store(false)
@@ -295,7 +295,7 @@ func TestCustomDomainSleep(t *testing.T) {
 	r.SetAlias("www.shop.test", "shop.base.test")
 	var wakes atomic.Int32
 	sleep := func(before time.Time) bool {
-		return r.Sleep(hosts, before, func() {
+		return r.Sleep(hosts, before, func(context.Context) {
 			wakes.Add(1)
 			r.Set("shop.base.test", addr(srv))
 		})
@@ -327,12 +327,97 @@ func TestCustomDomainSleep(t *testing.T) {
 		t.Fatal("did not sleep after it")
 	}
 	// A service that cannot wake says so there too, and a removed domain is unknown.
-	r.SetAsleep(hosts, func() {})
+	r.SetAsleep(hosts, func(context.Context) {})
 	if w := do(t, r, "www.shop.test", nil); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("failed wake: %d", w.Code)
 	}
 	r.DeleteAlias("www.shop.test")
 	if w := do(t, r, "www.shop.test", nil); w.Code != http.StatusNotFound {
 		t.Fatalf("removed domain: %d", w.Code)
+	}
+}
+
+// When everybody who waited has left, the wake is told so after a moment, and
+// that is no failure. While somebody waits, or was told it goes on, it is not.
+func TestAbandonedWake(t *testing.T) {
+	r := NewRouter()
+	r.leaveGrace = 10 * time.Millisecond
+	started, ended := make(chan struct{}, 9), make(chan bool, 9)
+	sleep := func(host string, enough <-chan struct{}) {
+		r.SetAsleep([]string{host}, func(gone context.Context) {
+			started <- struct{}{}
+			select {
+			case <-gone.Done():
+				ended <- true
+			case <-enough:
+				ended <- false
+			}
+		})
+	}
+	visit := func(host string) (leave func()) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		n := r.waiting()
+		go func() {
+			defer close(done)
+			r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil).WithContext(ctx))
+		}()
+		eventually(t, "held", func() bool { return r.waiting() == n+1 })
+		return func() { cancel(); <-done }
+	}
+	sleep("a.test", nil)
+	leaveA, leaveB := visit("a.test"), visit("a.test")
+	<-started
+	leaveA()
+	select {
+	case <-ended:
+		t.Fatal("ended while a client waits")
+	case <-time.After(50 * time.Millisecond):
+	}
+	leaveB()
+	if !<-ended {
+		t.Fatal("went on")
+	}
+	eventually(t, "the wake to end", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.naps["a.test"].waking == nil
+	})
+	leave := visit("a.test") // tries at once: nothing failed
+	<-started
+	leave()
+	<-ended
+
+	// A client that got a 504 was told the wake goes on.
+	enough := make(chan struct{})
+	sleep("b.test", enough)
+	r.holdTimeout = 30 * time.Millisecond
+	leave = visit("b.test")
+	<-started
+	if w := do(t, r, "b.test", nil); w.Code != http.StatusGatewayTimeout {
+		t.Fatalf("%d", w.Code)
+	}
+	leave()
+	select {
+	case <-ended:
+		t.Fatal("ended after a promise")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(enough)
+	<-ended
+}
+
+// Requests to sleeping previews never use up production's places in the queue.
+func TestHeldPreviewsLeaveRoomForProduction(t *testing.T) {
+	up := upstream(t, "up", nil)
+	r := NewRouter()
+	r.held[1] = maxHeldTotal
+	r.SetAsleep([]string{"app-git-x.test"}, noWake(t))
+	if w := do(t, r, "app-git-x.test", nil); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("preview past the bound: %d", w.Code)
+	}
+	r.SetAsleep([]string{"app.test"}, func(context.Context) { r.Set("app.test", addr(up)) })
+	if w := do(t, r, "app.test", nil); w.Code != http.StatusOK {
+		t.Fatalf("production: %d", w.Code)
 	}
 }

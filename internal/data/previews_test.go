@@ -127,7 +127,7 @@ func TestPreviewServer(t *testing.T) {
 		t.Fatalf("detach: %v", err)
 	}
 	made = len(f.r.Execs("psql"))
-	_ = f.r.Halt(ctx, srv)
+	_ = f.r.Halt(ctx, srv, 0)
 	c := f.preview(t, f.p, "c", false)
 	if _, err := f.ready(c, db); err != nil || f.r.Connected(srv, "net-b") != "main" || f.r.Connected(srv, "net-a") != "" {
 		t.Fatalf("a recreated server is on net-b as %q, net-a as %q: %v", f.r.Connected(srv, "net-b"), f.r.Connected(srv, "net-a"), err)
@@ -218,6 +218,10 @@ func TestPreviewServerSleeps(t *testing.T) {
 	at(serverPauseAfter+time.Minute, "paused")
 	at(serverHaltAfter+time.Minute, "stopped")
 
+	if f.m.StopIdleServers(ctx) {
+		t.Fatal("stopped one that is stopped, so a wait for memory never ends")
+	}
+
 	cs, err := f.m.Companions(ctx, f.p.ID, a.ID)
 	if err != nil || len(cs) != 2 {
 		t.Fatalf("companions: %+v %v", cs, err)
@@ -229,7 +233,7 @@ func TestPreviewServerSleeps(t *testing.T) {
 		}
 		if c.Container != "" {
 			own++
-			_ = f.r.Halt(ctx, c.Container)
+			_ = f.r.Halt(ctx, c.Container, 0)
 		}
 		if err := c.Up(ctx); err != nil {
 			t.Fatal(err)
@@ -240,6 +244,15 @@ func TestPreviewServerSleeps(t *testing.T) {
 	}
 	if own != 1 || f.r.State(srv) != "running" || f.r.Connected(srv, "net-a") != "main" || f.r.Connected(srv, "net-b") != "main" {
 		t.Fatalf("after a wake: %s, net-a %q, net-b %q", f.r.State(srv), f.r.Connected(srv, "net-a"), f.r.Connected(srv, "net-b"))
+	}
+	// Memory is short: an idle one stops at once, one in use does not.
+	awake[a.ID] = true
+	if f.m.StopIdleServers(ctx) || f.r.State(srv) != "running" {
+		t.Fatal("stopped under an awake preview")
+	}
+	awake[a.ID] = false
+	if !f.m.StopIdleServers(ctx) || f.r.State(srv) != "stopped" {
+		t.Fatal("an idle server keeps its memory")
 	}
 	if cs, err := f.m.Companions(ctx, f.p.ID, ""); err != nil || len(cs) != 0 {
 		t.Fatal("production has companions")
@@ -293,7 +306,16 @@ func TestPreviewRedis(t *testing.T) {
 func TestPreviewCopy(t *testing.T) {
 	f := setup(t)
 	db := f.create(t, "main", store.Postgres)
-	db.Config.PreviewCopy = true
+	owner := f.tok
+	owner.Role = store.RoleOwner
+	turn := func(on bool) {
+		t.Helper()
+		if _, err := f.m.Configure(owner, db, func(c *store.DatabaseConfig) error { c.PreviewCopy = on; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		f.m.Wait()
+	}
+	turn(true)
 	a, fork := f.preview(t, f.p, "a", false), f.preview(t, f.p, "f", true)
 	if _, err := f.ready(fork, db); err != nil || len(f.r.Execs("--single-transaction")) != 0 {
 		t.Fatalf("a fork gets an empty database: %v", err)
@@ -320,5 +342,162 @@ func TestPreviewCopy(t *testing.T) {
 	}
 	if _, err := f.ready(a, db); err != nil || len(f.r.Execs("--single-transaction")) != 1 {
 		t.Fatalf("copied again: %v", err)
+	}
+
+	// A visitor's wake never copies; and once an owner has turned it off, a
+	// preview that starts over is empty.
+	if err := f.m.ResetPreview(a.ID); err != nil {
+		t.Fatal(err)
+	}
+	cs2, err := f.m.Companions(context.Background(), f.p.ID, a.ID)
+	if err != nil || len(cs2) != 1 {
+		t.Fatalf("%+v %v", cs2, err)
+	}
+	if err := cs2[0].Up(context.Background()); err == nil || len(f.r.Execs("--single-transaction")) != 1 {
+		t.Fatalf("a wake copied: %v", err)
+	}
+	turn(false)
+	if _, err := f.ready(a, db); err != nil || len(f.r.Execs("--single-transaction")) != 1 {
+		t.Fatalf("copied after it was turned off: %v", err)
+	}
+}
+
+// While one preview is filled, the others wake, and one that waits for it stops
+// waiting when its context ends.
+func TestCopyBlocksNoOther(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	owner := f.tok
+	owner.Role = store.RoleOwner
+	if _, err := f.m.Backup(f.tok, db); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	a, b := f.preview(t, f.p, "a", false), f.preview(t, f.p, "b", false)
+	if _, err := f.ready(b, db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Configure(owner, db, func(c *store.DatabaseConfig) error { c.PreviewCopy = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	copying, release := make(chan struct{}), make(chan struct{})
+	f.r.OnExec = func(e datatest.Exec, _ io.Writer) error {
+		if strings.Contains(strings.Join(e.Cmd, " "), "--single-transaction") {
+			close(copying)
+			<-release
+		}
+		return nil
+	}
+	done := make(chan error)
+	go func() { _, err := f.ready(a, db); done <- err }()
+	<-copying
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cs, err := f.m.Companions(ctx, f.p.ID, b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cs[0].Up(ctx); err != nil {
+		t.Errorf("another preview's wake during a copy: %v", err)
+	}
+	short, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer stop()
+	if _, err := f.m.ReadyPreview(short, a); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a second deploy of the same preview: %v", err)
+	}
+	// Turned off while it runs: the preview ends up empty.
+	made := len(f.r.Execs("psql"))
+	if _, err := f.st.ChangeDatabaseConfig(owner, db, func(c *store.DatabaseConfig) error { c.PreviewCopy = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil || len(f.r.Execs("psql")) != made+1 {
+		t.Errorf("turned off during the copy: %v, %d", err, len(f.r.Execs("psql"))-made)
+	}
+}
+
+// Over its cap, or with the box low on disk, the preview server is stopped with
+// the reason, and runs again once there is room. Production's never is.
+func TestPreviewDisk(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	db := f.create(t, "main", store.Postgres)
+	a, b := f.preview(t, f.p, "a", false), f.preview(t, f.p, "b", false)
+	for _, pv := range []store.Preview{a, b} {
+		if _, err := f.ready(pv, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := f.server(t)
+	for what, disk := range map[string][2]int64{"uses 11.0 GiB of the 10.0 GiB": {11 << 30, 50 << 30}, "the box has 4.0 GiB": {1 << 30, 4 << 30}} {
+		f.r.Disk = func() (int64, int64) { return disk[0], disk[1] }
+		f.m.CheckServers(ctx)
+		all, err := f.m.PreviewServers(f.p.ID)
+		if err != nil || len(all) != 1 || !strings.Contains(all[0].Error, what) || *all[0].SizeBytes != disk[0] || f.r.State(srv) != "stopped" {
+			t.Fatalf("%s: %+v %v, %s", what, all, err, f.r.State(srv))
+		}
+		if _, err := f.ready(a, db); err == nil || !strings.Contains(err.Error(), what) || f.r.State(srv) != "stopped" {
+			t.Fatalf("a deploy meanwhile: %v, %s", err, f.r.State(srv))
+		}
+		if f.r.State(Container(db.ID)) != "running" {
+			t.Fatal("production's database was stopped")
+		}
+		f.r.Disk = nil
+		if _, err := f.ready(a, db); err != nil || f.r.State(srv) != "running" {
+			t.Fatalf("with room again: %v, %s", err, f.r.State(srv))
+		}
+		if all, _ := f.m.PreviewServers(f.p.ID); all[0].Error != "" {
+			t.Fatalf("the error stays: %+v", all)
+		}
+	}
+	// Closing a preview works while it is over, or nothing would free the space.
+	f.r.Disk = func() (int64, int64) { return 11 << 30, 50 << 30 }
+	f.m.CheckServers(ctx)
+	if err := f.st.RetirePreview(a.ID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.DropPreview(ctx, a.ID); err != nil {
+		t.Fatalf("closing a preview while over the cap: %v", err)
+	}
+	if other, err := f.m.PreviewServers("p_other"); err != nil || len(other) != 0 {
+		t.Fatalf("another project's: %+v %v", other, err)
+	}
+}
+
+// A database that cannot be dropped goes with the server's volume once only
+// closed previews are left on it.
+func TestStuckDropGoesWithTheServer(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	db := f.create(t, "main", store.Postgres)
+	a, b := f.preview(t, f.p, "a", false), f.preview(t, f.p, "b", false)
+	for _, pv := range []store.Preview{a, b} {
+		if _, err := f.ready(pv, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := f.server(t)
+	f.r.OnExec = func(e datatest.Exec, _ io.Writer) error {
+		if strings.Contains(e.Stdin, "DROP DATABASE") {
+			return errors.New("refused")
+		}
+		return nil
+	}
+	if err := f.st.RetirePreview(a.ID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.DropPreview(ctx, a.ID); err == nil || f.r.Connected(srv, "net-a") != "" {
+		t.Fatalf("stuck: %v, still connected as %q", err, f.r.Connected(srv, "net-a"))
+	}
+	if err := f.st.RetirePreview(b.ID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.DropPreview(ctx, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	vols, _ := f.r.VolumeNames(ctx)
+	if pds, _ := f.st.PreviewDatabases(""); len(pds) != 0 || f.r.State(srv) != "gone" || strings.Contains(strings.Join(vols, " "), srv) {
+		t.Fatalf("left: %+v, %v", pds, vols)
 	}
 }

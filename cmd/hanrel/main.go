@@ -50,6 +50,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel service set NAME SERVICE --preview-seed -- COMMAND ARG...   (run once in each new preview that has a database)
   hanrel service delete NAME SERVICE [--delete-disk]
   hanrel db list NAME
+  hanrel db preview-servers NAME            (the Postgres the project's previews share: disk used, and why it is stopped)
   hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [--from-backup ID] [settings]
       gives the services (default web) DATABASE_URL or REDIS_URL from their next deploy
       settings: --cpu-millis N --memory-mb N --pids N --backups N (scheduled backups to keep; 0 is the default)
@@ -218,6 +219,7 @@ func serveCmd(args []string) error {
 	githubPoll := fs.Bool("github-poll", false, "poll GitHub instead of receiving webhooks (no public API needed)")
 	githubPollInterval := fs.Duration("github-poll-interval", 0, "with --github-poll, how often to poll (default 30s, minimum 10s)")
 	internal := fs.Bool("internal", false, "the internet cannot reach this box: certificates by DNS-01 only, and GitHub is polled")
+	previewDisk := fs.Int64("preview-postgres-gb", 10, "disk the Postgres a project's previews share may use, in GiB; over it that server is stopped")
 	previewDomain := fs.String("preview-domain", "", "previews are served at <label>.<preview-domain> (default: the base domain)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
@@ -229,6 +231,9 @@ func serveCmd(args []string) error {
 	}
 	if *baseDomain == "" {
 		return fmt.Errorf("%w: --base-domain is required", errUsage)
+	}
+	if *previewDisk < 1 || *previewDisk > 1<<20 {
+		return fmt.Errorf("%w: --preview-postgres-gb must be 1 to %d", errUsage, 1<<20)
 	}
 	if _, err := serve.PreviewDomain(*baseDomain, *previewDomain); err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
@@ -242,7 +247,8 @@ func serveCmd(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return serve.Run(ctx, serve.Options{
-		DataDir: *data, BaseDomain: *baseDomain,
+		PreviewPostgresGB: *previewDisk,
+		DataDir:           *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
 		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain, Internal: *internal,

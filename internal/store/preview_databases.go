@@ -14,6 +14,8 @@ type PreviewServer struct {
 	Password               []byte // sealed, of the superuser until the first setup removes it
 	// Ready means it has started once, so its volume holds the previews' data.
 	Ready bool
+	// Error is why hanrel stopped it, "" if it did not.
+	Error string
 }
 
 // PreviewDatabase is what one preview has for the database called Name: a
@@ -25,7 +27,9 @@ type PreviewDatabase struct {
 	ServerID            string
 	Password            []byte // sealed
 	Network             string // the preview's
-	// CopyFrom is the production database whose newest backup fills it, or "".
+	// CopyFrom is the production database it stands for, whose newest backup
+	// fills it if PreviewCopy is on at that moment; "" in a fork, and for one
+	// only the branch declares.
 	CopyFrom string
 	// Ready means it was made and, if asked for, filled.
 	Ready bool
@@ -148,18 +152,18 @@ func (s *Store) DeletePreviewDatabase(id string) error {
 
 func scanPreviewServer(row interface{ Scan(...any) error }) (PreviewServer, error) {
 	var p PreviewServer
-	err := row.Scan(&p.ID, &p.ProjectID, &p.Version, &p.Password, &p.Ready)
+	err := row.Scan(&p.ID, &p.ProjectID, &p.Version, &p.Password, &p.Ready, &p.Error)
 	return p, notFound(err)
 }
 
 // GetPreviewServer finds a project's preview server by ID.
 func (s *Store) GetPreviewServer(id string) (PreviewServer, error) {
-	return scanPreviewServer(s.db.QueryRow(`SELECT id, project_id, version, password, ready FROM preview_servers WHERE id = ?`, id))
+	return scanPreviewServer(s.db.QueryRow(`SELECT id, project_id, version, password, ready, error FROM preview_servers WHERE id = ?`, id))
 }
 
 // PreviewServers returns the preview servers of every project.
 func (s *Store) PreviewServers() ([]PreviewServer, error) {
-	rows, err := s.db.Query(`SELECT id, project_id, version, password, ready FROM preview_servers ORDER BY created_at`)
+	rows, err := s.db.Query(`SELECT id, project_id, version, password, ready, error FROM preview_servers ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +192,11 @@ func (s *Store) SetPreviewServerReady(id string, ready bool) error {
 		_, err := tx.Exec(`UPDATE preview_databases SET ready = 0 WHERE server_id = ?`, id)
 		return err
 	})
+}
+
+// SetPreviewServerError records why hanrel stopped a server, or clears it.
+func (s *Store) SetPreviewServerError(id, text string) error {
+	return mustAffect(s.db.Exec(`UPDATE preview_servers SET error = ? WHERE id = ?`, text, id))
 }
 
 // DeletePreviewServer removes the row of a server that is gone, unless a

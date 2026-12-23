@@ -297,7 +297,7 @@ func (s *Store) CreateDatabase(by Actor, d Database, services []string) (Databas
 // inProject is ErrNotFound unless serviceID is a service of projectID.
 func inProject(tx *sql.Tx, projectID, serviceID string) error {
 	var ok bool
-	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM services WHERE id = ? AND project_id = ?)`, serviceID, projectID).Scan(&ok)
+	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM services WHERE id = ? AND project_id = ? AND deleting = 0)`, serviceID, projectID).Scan(&ok)
 	if err == nil && !ok {
 		return ErrNotFound
 	}

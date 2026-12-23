@@ -71,7 +71,7 @@ type Runner interface {
 	Stop(ctx context.Context, id string) error
 	Pause(ctx context.Context, id string) error
 	Unpause(ctx context.Context, id string) (bool, error)
-	Halt(ctx context.Context, id string) error
+	Halt(ctx context.Context, id string, grace time.Duration) error
 	Start(ctx context.Context, id string) (runtime.Container, error)
 	RemoveImage(ctx context.Context, ref string) error
 }
@@ -101,26 +101,32 @@ type Deployer struct {
 	// Data runs the managed databases; nil is none, for previews too.
 	Data Data
 	// Memory returns the box's available and total memory in bytes; a wake
-	// starts nothing while under a tenth is free. nil skips the check.
+	// starts nothing while under a tenth is free (memory.go). nil skips the check.
 	Memory func() (avail, total uint64)
 	// Companions returns the containers of a preview that are not services of
 	// its project, such as its own Redis. They sleep and wake with it (see
 	// Companion). It is never called for production, whose databases never
 	// sleep. nil: there are none.
 	Companions func(ctx context.Context, projectID, previewID string) ([]Companion, error)
+	// StopIdle stops what previews share and none that is awake uses, when
+	// memory is short, and reports whether it stopped any. It never waits. nil:
+	// there is nothing.
+	StopIdle func(ctx context.Context) bool
 
-	mu        sync.Mutex
-	locks     map[string]*sync.Mutex
-	builds    map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
-	drains    sync.WaitGroup
-	jobs      map[string]*job        // running cron runs by slot.lockKey
-	jobSlots  map[bool]chan struct{} // places for cron runs, previews' under true; made on first use
-	cronRuns  sync.WaitGroup         // runs RunCron started
-	closing   chan struct{}          // closed by WaitDrains; see closingLocked
-	groups    map[groupKey]*group    // see sleep.go
-	starts    chan struct{}          // the wakeStarts turns
-	replacing sync.Mutex             // one replaced deploy makes way at a time
-	closed    bool                   // set by WaitDrains; later releases stop old containers at once
+	mu         sync.Mutex
+	locks      map[string]*sync.Mutex
+	builds     map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
+	drains     sync.WaitGroup
+	jobs       map[string]*job                 // running cron runs by slot.lockKey
+	jobSlots   map[bool]chan struct{}          // places for cron runs, previews' under true; made on first use
+	cronRuns   sync.WaitGroup                  // runs RunCron started
+	closing    chan struct{}                   // closed by WaitDrains; see closingLocked
+	groups     map[groupKey]*group             // see sleep.go
+	turns      map[string]chan struct{}        // places to start a waking container; see memory.go
+	wakes      map[groupKey]context.CancelFunc // running wakes of previews
+	reclaiming sync.Mutex                      // one production wake makes room at a time
+	replacing  sync.Mutex                      // one replaced deploy makes way at a time
+	closed     bool                            // set by WaitDrains; later releases stop old containers at once
 }
 
 // closingLocked returns the channel WaitDrains closes. d.mu must be held.
@@ -753,7 +759,7 @@ func (d *Deployer) switchTo(s slot, dep, prev store.Deploy) (store.Deploy, bool,
 	for _, h := range d.hosts(s, dep) {
 		d.Router.Set(h, dep.Addr)
 	}
-	g.asleep, g.halted = false, false
+	g.asleep, g.halted, g.parked = false, false, false
 	if prev.ID != "" {
 		// Its per-push URL goes on being served by its container, until
 		// stopReplaced; without one, from now on by the next request's wake.

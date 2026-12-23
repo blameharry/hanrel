@@ -4,15 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 )
-
-// haltGrace is how long Halt waits after SIGTERM, in seconds: nothing is in
-// flight in a container that sleeps, and a request may be waiting for it.
-const haltGrace = 5
 
 // Pause freezes container id; its memory stays. One that is paused, stopped
 // or gone is left as it is.
@@ -42,11 +39,11 @@ func (r *Runtime) Unpause(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
-// Halt stops container id, paused or not, and keeps it, with its log and
+// Halt stops container id, paused or not, killing it grace after SIGTERM, and keeps it, with its log and
 // filesystem, for Start. A missing one is not an error.
-func (r *Runtime) Halt(ctx context.Context, id string) error {
-	grace := haltGrace
-	_, err := r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &grace})
+func (r *Runtime) Halt(ctx context.Context, id string, grace time.Duration) error {
+	secs := int(grace.Seconds())
+	_, err := r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &secs})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
 	}

@@ -157,3 +157,27 @@ func setConfig(s *Store, by Actor, d Database, c DatabaseConfig) error {
 	_, err := s.ChangeDatabaseConfig(by, d, func(p *DatabaseConfig) error { *p = c; return nil })
 	return err
 }
+
+// Services and databases share one set of names, also when a file renames the
+// primary service; and nothing links a service that is going away, which would
+// keep it from ever being deleted.
+func TestDatabaseMeetsServices(t *testing.T) {
+	s, _ := open(t)
+	p, err := s.CreateProject(Project{TeamID: DefaultTeam, Name: "shop", RepoURL: "https://github.com/a/b"})
+	require(t, err == nil, "project: %v", err)
+	_, made, err := s.CreateToken(Token{TeamID: DefaultTeam})
+	require(t, err == nil, "token: %v", err)
+	by := Actor{TokenID: made.ID, TeamID: made.TeamID}
+	db, err := s.CreateDatabase(by, Database{ProjectID: p.ID, Name: "main", Engine: Postgres, Version: "18", Password: []byte("x")}, nil)
+	require(t, err == nil, "database: %v", err)
+	_, _, err = s.ApplyBlueprint(p.ID, "c1", []Declared{{Name: "main", Type: TypeWeb}}, nil)
+	require(t, errors.Is(err, ErrExists), "a file renamed the primary service to a database's name: %v", err)
+
+	svc, err := s.CreateService(Service{ProjectID: p.ID, Name: "api", Type: TypePrivate})
+	require(t, err == nil, "service: %v", err)
+	require(t, s.MarkServiceDeleting(svc.ID) == nil, "mark")
+	require(t, errors.Is(s.SetLink(by, svc, db, "DATABASE_URL", "url"), ErrNotFound), "linked a service that is being deleted")
+	_, err = s.CreateDatabase(by, Database{ProjectID: p.ID, Name: "other", Engine: Redis, Version: "8", Password: []byte("x")}, []string{svc.ID})
+	require(t, errors.Is(err, ErrNotFound), "a new database linked it: %v", err)
+	require(t, s.DeleteService(svc.ID) == nil, "it cannot be deleted any more")
+}

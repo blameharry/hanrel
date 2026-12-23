@@ -4,9 +4,11 @@ package data
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
@@ -75,9 +77,11 @@ func TestPreviewIsolation(t *testing.T) {
 				return cl.run(t, network, images[db.Engine][v].image, "psql", "-XAtqw", "-v", "ON_ERROR_STOP=1", c.URL(), "-c", q)
 			}
 			pvA, netA, as := f.livePreview(t, cl, "a", db)
-			copied := db
-			copied.Config.PreviewCopy = true
-			pvB, netB, bs := f.livePreview(t, cl, "b", copied)
+			if _, err := f.m.Configure(f.tok, db, func(c *store.DatabaseConfig) error { c.PreviewCopy = true; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			f.m.Wait()
+			pvB, netB, bs := f.livePreview(t, cl, "b", db)
 			a, b := as[0], bs[0]
 			srv := f.server(t)
 			if out, err := sql(netA, a, "CREATE TABLE t (v text); INSERT INTO t VALUES ('mine'); SELECT v FROM t"); err != nil || out != "mine" {
@@ -123,7 +127,7 @@ func TestPreviewIsolation(t *testing.T) {
 
 			// Asleep and awake again, then on a new container: the data stays, and
 			// b, which nobody woke, is still connected.
-			for _, sleep := range []func(context.Context, string) error{f.m.Runner.Pause, f.m.Runner.Halt} {
+			for _, sleep := range []func(context.Context, string) error{f.m.Runner.Pause, func(ctx context.Context, id string) error { return f.m.Runner.Halt(ctx, id, serverGrace) }} {
 				if err := sleep(ctx, srv); err != nil {
 					t.Fatal(err)
 				}
@@ -142,16 +146,92 @@ func TestPreviewIsolation(t *testing.T) {
 				}
 			}
 
+			// What a preview can do to keep its database or another's role: mark
+			// it as a template, let the other in, and leave the other an object.
+			pvC, netC, cs := f.livePreview(t, cl, "c", db)
+			c := cs[0]
+			for _, x := range []struct {
+				network string
+				conn    deploy.Conn
+				sql     string
+			}{
+				{netA, a, "ALTER DATABASE " + a.Database + " IS_TEMPLATE true"},
+				{netC, c, "GRANT CONNECT, CREATE ON DATABASE " + c.Database + " TO " + a.User + "; CREATE SCHEMA s; GRANT ALL ON SCHEMA s TO " + a.User},
+			} {
+				if out, err := sql(x.network, x.conn, x.sql); err != nil {
+					t.Fatalf("%s: %s", x.sql, out)
+				}
+			}
+			into := a
+			into.Database = c.Database
+			if out, err := sql(netA, into, "CREATE TABLE s.held (v text)"); err != nil {
+				t.Fatalf("an object of a's in c's database: %s", out)
+			}
+			// Someone sits on a connection, too.
+			if out, err := docker("exec", "-d", cl[netA], "psql", a.URL(), "-c", "SELECT pg_sleep(600)"); err != nil {
+				t.Fatal(out)
+			}
+
+			// Measured for real, and over a cap it stops with the reason.
+			f.m.CheckServers(ctx)
+			if all, err := f.m.PreviewServers(f.p.ID); err != nil || len(all) != 1 || all[0].Error != "" || all[0].SizeBytes == nil || *all[0].SizeBytes < 20<<20 || *all[0].SizeBytes > 1<<30 {
+				t.Fatalf("size: %+v %v", all, err)
+			}
+			f.m.PreviewDisk = 1 << 20
+			f.m.CheckServers(ctx)
+			if all, err := f.m.PreviewServers(f.p.ID); err != nil || !strings.Contains(all[0].Error, "is stopped: it uses") {
+				t.Fatalf("over the cap: %+v %v", all, err)
+			}
+			if out, _ := docker("inspect", "-f", "{{.State.Running}}", srv); out != "false" {
+				t.Fatalf("over the cap it runs on: %s", out)
+			}
+			f.m.PreviewDisk = 0
+
+			// Another preview takes every connection, without ever logging in.
+			for _, start := range []func() error{func() error { return f.m.startServer(ctx, strings.TrimPrefix(srv, "hanrel-")) }, func() error { return f.m.connectServer(ctx, strings.TrimPrefix(srv, "hanrel-"), pvB.ID) }} {
+				if err := start(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if out, err := docker("exec", srv, "cat", "/proc/sys/net/ipv4/ip_forward"); err != nil || out != "0" {
+				t.Errorf("the preview server forwards between its networks: %s", out)
+			}
+			hello := fmt.Sprintf(`\000\000\000\%03o\000\003\000\000user\000%s\000database\000%s\000\000`, 25+len(b.User)+len(b.Database), b.User, b.Database)
+			if out, err := docker("exec", "-d", cl[netB], "sh", "-c", "for i in $(seq 230); do (printf '"+hello+"'; sleep 30) | nc "+b.Host+" 5432 >/dev/null 2>&1 & done; wait"); err != nil {
+				t.Fatal(out)
+			}
+			full := false
+			for range 20 {
+				out, err := docker("exec", srv, "psql", "-XAtq", "-U", "postgres", "-c", "SELECT 1")
+				if full = err != nil && strings.Contains(out, "too many clients"); full {
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			if !full {
+				t.Error("the connections were not used up, so this proves nothing")
+			}
+
 			// A teardown leaves nothing of the preview, and the last one nothing.
+			if err := f.st.RetirePreview(pvA.ID, "closed"); err != nil {
+				t.Fatal(err)
+			}
 			for range 2 {
 				if err := f.m.DropPreview(ctx, pvA.ID); err != nil {
 					t.Fatal(err)
 				}
 			}
 			out, err := docker("exec", srv, "psql", "-XAtq", "-U", "postgres", "-c",
-				"SELECT count(*) FROM pg_database WHERE datname = '"+a.Database+"' UNION ALL SELECT count(*) FROM pg_roles WHERE rolname = '"+a.User+"'")
+				"SELECT count(*) FROM pg_database WHERE datname = '"+a.Database+"' UNION ALL SELECT count(*) FROM pg_roles WHERE rolname = '"+a.User+"' AND rolcanlogin")
 			if err != nil || out != "0\n0" {
 				t.Fatalf("left on the server: %s", out)
+			}
+			// The role itself was held by its table in c's database, and goes with that.
+			if err := f.m.DropPreview(ctx, pvC.ID); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := docker("exec", srv, "psql", "-XAtq", "-U", "postgres", "-c", "SELECT string_agg(rolname, ' ') FROM pg_roles WHERE rolname LIKE 'pd%'"); err != nil || out != b.User {
+				t.Fatalf("roles left: %s", out)
 			}
 			if err := f.m.DropPreview(ctx, pvB.ID); err != nil {
 				t.Fatal(err)

@@ -35,6 +35,7 @@ func databaseRoutesOf(p store.Project, db string) []route {
 		{"GET", base + "/databases", ""},
 		{"POST", base + "/databases", `{"name":"extra","engine":"redis"}`},
 		{"GET", base + "/databases/" + db, ""},
+		{"GET", base + "/preview-servers", ""},
 		{"PATCH", base + "/databases/" + db, `{"memoryMB":512}`},
 		{"GET", base + "/services/web/links", ""},
 		{"PUT", base + "/services/web/links/KEY", `{"database":"` + db + `"}`},
