@@ -7,6 +7,5 @@ export default {
       { protocol: "https", hostname: "raw.githubusercontent.com", pathname: "/nodejs/**" },
       { protocol: "http", hostname: "10.214.0.2" },
     ],
-    dangerouslyAllowLocalIP: true,
   },
 };
