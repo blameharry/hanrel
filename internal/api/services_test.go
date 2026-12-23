@@ -78,6 +78,33 @@ func TestServiceAuthz(t *testing.T) {
 	}
 }
 
+// A member uses services as they use projects, another team's owner not at
+// all, and rights lost while a request is held open are gone when it
+// finishes: on every service route.
+func TestServiceRoles(t *testing.T) {
+	f := setup(t)
+	f.setupOwner(t)
+	mine := mkService(t, f, f.a, "side")
+	m := f.user(t, "m@example.test", store.DefaultTeam, store.RoleMember)
+	other := f.user(t, "b@example.test", f.teamB, store.RoleOwner)
+	late := f.user(t, "late@example.test", store.DefaultTeam, store.RoleOwner)
+	for _, rt := range serviceRoutesOf(f.a, mine.ID) {
+		other.want(t, 404, rt.method, rt.path, rt.body)
+		if rt.body == "" {
+			continue
+		}
+		f.sql(t, `INSERT OR IGNORE INTO memberships (user_id, team_id, role, created_at) VALUES ('u_late@example.test', ?, 'owner', 1)`, store.DefaultTeam)
+		if c := late.late(t, rt.method, rt.path, rt.body, func() { f.sql(t, `DELETE FROM memberships WHERE user_id = 'u_late@example.test'`) }); c != 404 {
+			t.Errorf("removed during %s %s: %d", rt.method, rt.path, c)
+		}
+	}
+	for _, rt := range serviceRoutesOf(f.a, mine.ID) {
+		if w := m.do(t, rt.method, rt.path, rt.body); w.Code >= 300 {
+			t.Errorf("member: %s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
+		}
+	}
+}
+
 func TestServiceAPI(t *testing.T) {
 	f := setup(t)
 	runner := f.d.Runner.(*deploytest.Runner)
