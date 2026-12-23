@@ -26,6 +26,9 @@ export function DomainsTab({ project }: { project: Overview }) {
 /** hanrel's own name for the project's main service. */
 const address = (p: Overview) => p.url.replace(/^https?:\/\//, '').replace(/:\d+$/, '')
 
+/** A domain is served like the project's own address: http on a box without TLS, and on the same port. */
+const linkTo = (p: Overview, host: string) => p.url.replace(/^(https?:\/\/)[^:/]+/, `$1${host}`)
+
 /** What people paste is often an address, not a name. */
 const hostOf = (typed: string) => typed.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/:?#].*$/, '')
 
@@ -76,7 +79,7 @@ function DomainRow({ project, domain: d }: { project: Overview; domain: Domain }
     <div className="stack domain">
       <div className="row between">
         <div className="row">
-          <h3 className="clip" translate="no">{verified ? <External href={`https://${d.host}`}>{d.host}</External> : d.host}</h3>
+          <h3 className="clip" translate="no">{verified ? <External href={linkTo(project, d.host)}>{d.host}</External> : d.host}</h3>
           <span className={`status ${look}`} role="status"><i aria-hidden="true" />{word}</span>
         </div>
         <Button onClick={() => setAsking(true)} aria-label={`Remove ${d.host}`}>Remove</Button>
@@ -169,7 +172,7 @@ function Serving({ project, domain: d, status: s }: { project: Overview; domain:
           <div><dt>Certificate</dt><dd>
             {s.certificate === 'active' ? <>Valid until {when(s.expiresAt!)}. hanrel renews it by itself.</>
               : s.certificate === 'off' ? 'None: this box serves plain HTTP.'
-              : s.certificate === 'waiting' ? (byDNS ? 'On its way. Through DNS this takes a few minutes.' : s.address === 'elsewhere' ? 'hanrel gets it on the first visit, once the domain points here.' : <>hanrel gets it on the first visit, which takes a few seconds longer. <External href={`https://${d.host}`}>Open it now</External></>)
+              : s.certificate === 'waiting' ? (byDNS ? 'On its way. Through DNS this takes a few minutes.' : s.address === 'elsewhere' ? 'hanrel gets it on the first visit, once the domain points here.' : <>hanrel gets it on the first visit, which takes a few seconds longer. <External href={linkTo(project, d.host)}>Open it now</External></>)
               : null}
             {s.failure && <span className="bad">{s.certificate === 'active' && 'The last renewal failed. '}{advice(s, d.host, byDNS)}</span>}
           </dd></div>
