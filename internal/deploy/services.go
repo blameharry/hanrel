@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -85,6 +84,7 @@ func (d *Deployer) deleteSlot(ctx context.Context, s slot) error {
 	if errs := d.clean(ctx, s, deps, true, false); len(errs) > 0 {
 		return errors.Join(errs...)
 	}
+	d.removeBuildLogs(deps)
 	if s.pv.ID != "" && store.Public(s.svc.Type) {
 		l, err := BranchLabel(s.p, s.svc, s.pv)
 		if err == nil {
@@ -95,36 +95,6 @@ func (d *Deployer) deleteSlot(ctx context.Context, s slot) error {
 		}
 	}
 	return errors.Join(d.Runner.RemoveVolume(ctx, s.disk()), d.Runner.RemoveVolume(ctx, s.nextCache()))
-}
-
-// sweepDisks removes the disks and Next.js caches of closed previews that a failed teardown left.
-// Only a preview this database knows to be closed counts: the volume of an
-// unknown one may belong to another hanrel on the same daemon.
-func (d *Deployer) sweepDisks(ctx context.Context) error {
-	names, err := d.Runner.Volumes(ctx)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, name := range names {
-		rest, ok := strings.CutPrefix(name, diskPrefix)
-		if !ok {
-			rest, ok = strings.CutPrefix(name, nextCachePrefix)
-		}
-		_, previewID, inPreview := strings.Cut(rest, "-")
-		if !ok || !inPreview {
-			continue
-		}
-		pv, err := d.Store.PreviewByID(previewID)
-		if errors.Is(err, store.ErrNotFound) || (err == nil && pv.State != "closed") {
-			continue
-		}
-		if err == nil {
-			err = d.Runner.RemoveVolume(ctx, name)
-		}
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
 }
 
 // resumeDeletes finishes the deletions a crash or an error cut off.

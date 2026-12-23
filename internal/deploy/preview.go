@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/secrets"
@@ -30,6 +31,9 @@ type PreviewDeploy struct {
 	Preview       store.Preview
 	SHA, FetchRef string
 	NoEnv         bool
+	// Upload deploys a directory someone uploaded, in place of a commit: SHA,
+	// FetchRef and Preview.Branch are not used then.
+	Upload *Upload
 }
 
 // slot is where a deploy goes live: its service in production (pv zero) or
@@ -148,7 +152,11 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 	if err != nil {
 		return nil, err
 	}
-	if !shaRe.MatchString(pd.SHA) {
+	dir := ""
+	if pd.Upload != nil {
+		dir, pd.SHA, pd.FetchRef = pd.Upload.Dir, "", ""
+		pd.Preview = store.Preview{Branch: pd.Upload.branch()}
+	} else if !shaRe.MatchString(pd.SHA) {
 		return nil, fmt.Errorf("%w: preview commit: must be 40 lowercase hex chars", validate.ErrInvalid)
 	}
 	pv := pd.Preview
@@ -171,7 +179,9 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 	if ref == "" {
 		ref = pv.Branch
 	}
-	if err := validate.Ref(ref); err != nil {
+	if pd.Upload != nil {
+		ref = pd.Upload.ref()
+	} else if err := validate.Ref(ref); err != nil {
 		return nil, err
 	}
 	if pv, err = d.Store.EnsurePreview(pv); err != nil {
@@ -182,7 +192,13 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 			return nil, err
 		}
 	}
-	svcs, extra, refused, err := d.previewServices(ctx, p, pv, ref, pd.FetchRef, pd.SHA)
+	if pd.Upload != nil { // it counts as a push, for what stops old previews
+		pv.LastPushAt = time.Now()
+		if err := d.Store.UpdatePreview(pv); err != nil {
+			return nil, err
+		}
+	}
+	svcs, extra, refused, err := d.previewServices(ctx, p, pv, ref, pd.FetchRef, pd.SHA, dir)
 	if err != nil || refused != nil {
 		return refused, err
 	}
@@ -208,6 +224,7 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 			}
 			return nil, fmt.Errorf("service %s: %w", svc.Name, err)
 		}
+		d.setUpload(dep.ID, dir)
 		deps = append(deps, dep)
 	}
 	return deps, nil
@@ -437,7 +454,7 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 		errs = append(errs, func() error {
 			s := slot{p: p, svc: svc, pv: pv}
 			defer d.lock(s.lockKey())()
-			return d.shutdown(ctx, s)
+			return d.shutdown(ctx, s, true)
 		}())
 	}
 	if state == "closed" && errors.Join(errs...) == nil {
@@ -504,7 +521,9 @@ func (d *Deployer) cancelRetired(previewID string) error {
 // containers stopped and, when closed, its images and disk removed. A preview
 // a push made active again meanwhile keeps its live deploy and, if it has
 // one, its branch host (routed to it); only the retired deploys' leftovers go.
-func (d *Deployer) shutdown(ctx context.Context, s slot) error {
+// disks is whether a closed preview's disk goes: only when this process was told
+// to close it, never because its row says so at a start.
+func (d *Deployer) shutdown(ctx context.Context, s slot, disks bool) error {
 	// The state now, whatever s says: a push may have revived the preview.
 	state, err := d.Store.SettleRetired(s.pv.ID)
 	if err != nil {
@@ -523,8 +542,13 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 		d.stopRun(s.lockKey())
 	}
 	closed := state == "closed"
-	errs := d.clean(ctx, s, deps, closed, live)
-	if closed && len(errs) == 0 {
+	// Only a push brings a stopped preview back, and it builds, so its images go
+	// too: ten stopped previews would hold thirty.
+	errs := d.clean(ctx, s, deps, !revived, live)
+	if closed && disks {
+		d.removeBuildLogs(deps)
+	}
+	if closed && disks && len(errs) == 0 {
 		errs = append(errs, d.Runner.RemoveVolume(ctx, s.disk()), d.Runner.RemoveVolume(ctx, s.nextCache()))
 	}
 	if !revived {

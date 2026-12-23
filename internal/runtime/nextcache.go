@@ -32,7 +32,7 @@ func (r *Runtime) nextCache(ctx context.Context, s RunSpec) (*mount.Mount, error
 	if img.Config == nil || img.Config.Labels[NextCacheLabel] != "1" {
 		return nil, nil
 	}
-	if err := r.ensureVolume(ctx, s.CacheVolume, nil); err != nil {
+	if err := r.ensureVolume(ctx, s.CacheVolume, s.Project, nil); err != nil {
 		return nil, err
 	}
 	return &mount.Mount{Type: mount.TypeVolume, Source: s.CacheVolume, Target: NextCachePath, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}, nil

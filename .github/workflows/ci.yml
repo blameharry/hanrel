@@ -51,6 +51,12 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test -race ./...
+      - name: A preview fills a small disk; production and SQLite go on
+        run: |
+          sudo mkdir /mnt/hanrel-small
+          sudo mount -t tmpfs -o size=64m,mode=1777 tmpfs /mnt/hanrel-small
+          HANREL_SMALL_DISK=/mnt/hanrel-small go test -count=1 -v -run 'TestFullDisk$' ./internal/deploy | tee /tmp/disk.log
+          grep -q -- '--- PASS: TestFullDisk' /tmp/disk.log
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24

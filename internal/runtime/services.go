@@ -33,6 +33,10 @@ const HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444
 // helperImage is what helper runs; only a test changes it.
 var helperImage = HelperImage
 
+// PullHelper has HelperImage there before it is needed, when a pull would take
+// the time of a deploy.
+func (r *Runtime) PullHelper(ctx context.Context) error { return r.ensureImage(ctx, HelperImage) }
+
 // Capacity returns the daemon's CPUs in thousandths and its memory in MB.
 func (r *Runtime) Capacity() (cpuMillis, memoryMB int64) {
 	return int64(r.info.NCPU) * 1000, r.info.MemTotal >> 20
@@ -41,13 +45,25 @@ func (r *Runtime) Capacity() (cpuMillis, memoryMB int64) {
 // Volume is a named volume mounted read write at Path.
 type Volume struct{ Name, Path string }
 
-// ensureVolume creates volume name, with labels, if it is missing, and makes
+// volumeLabels are those of a new volume of project ("" if it has none).
+func (r *Runtime) volumeLabels(project string) map[string]string {
+	l := map[string]string{"hanrel": "1"}
+	if r.Install != "" {
+		l[InstallLabel] = r.Install
+	}
+	if project != "" {
+		l[projectLabel] = project
+	}
+	return l
+}
+
+// ensureVolume creates volume name of project, with labels, if it is missing, and makes
 // it writable. An existing one must carry hanrel=1.
-func (r *Runtime) ensureVolume(ctx context.Context, name string, labels map[string]string) error {
+func (r *Runtime) ensureVolume(ctx context.Context, name, project string, labels map[string]string) error {
 	v, err := r.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
 	switch {
 	case cerrdefs.IsNotFound(err):
-		all := map[string]string{"hanrel": "1"}
+		all := r.volumeLabels(project)
 		maps.Copy(all, labels)
 		if _, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: name, Labels: all}); err != nil {
 			return fmt.Errorf("create volume %s: %w", name, err)
@@ -91,7 +107,7 @@ const scratchLabel = "hanrel.scratch"
 // (set xattr system.posix_acl_default: invalid argument), so the container
 // would not start. These start empty, are writable by any user, and go with
 // the container.
-func (r *Runtime) scratchVolumes(ctx context.Context, name, image string, disk *Volume) ([]mount.Mount, error) {
+func (r *Runtime) scratchVolumes(ctx context.Context, name, image, project string, disk *Volume) ([]mount.Mount, error) {
 	img, err := r.cli.ImageInspect(ctx, image)
 	if err != nil {
 		return nil, fmt.Errorf("inspect image: %w", err)
@@ -118,7 +134,7 @@ func (r *Runtime) scratchVolumes(ctx context.Context, name, image string, disk *
 			return out, err
 		}
 		out = append(out, mount.Mount{Type: mount.TypeVolume, Source: vol, Target: p, VolumeOptions: &mount.VolumeOptions{NoCopy: true}})
-		if err := r.ensureVolume(ctx, vol, map[string]string{scratchLabel: name}); err != nil {
+		if err := r.ensureVolume(ctx, vol, project, map[string]string{scratchLabel: name}); err != nil {
 			return out, err
 		}
 	}
@@ -188,6 +204,11 @@ func (r *Runtime) sweepScratch(ctx context.Context, v volume.Volume, age time.Du
 	}
 	if _, err := r.cli.ContainerInspect(ctx, owner, client.ContainerInspectOptions{}); !cerrdefs.IsNotFound(err) {
 		return true, false
+	}
+	if r.Spent != nil {
+		if spent, err := r.Spent(owner); err != nil || !spent {
+			return true, false
+		}
 	}
 	if err := r.removeScratch(ctx, v.Name); err != nil { // Docker refuses one that is in use
 		slog.Warn("remove scratch volume", "volume", v.Name, "err", err)
@@ -302,7 +323,7 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 		if err == nil {
 			st, ns := res.Container.State, res.Container.NetworkSettings
 			if st == nil || !st.Running || st.Restarting || res.Container.RestartCount > 0 {
-				return errors.New("container exited before becoming healthy")
+				return errExited
 			}
 			if ns != nil && ns.Networks[network] != nil && ns.Networks[network].IPAddress.IsValid() {
 				addr := ns.Networks[network].IPAddress.String()
@@ -317,7 +338,7 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 				}
 			}
 		} else if cerrdefs.IsNotFound(err) {
-			return errors.New("container exited before becoming healthy")
+			return errExited
 		}
 		select {
 		case <-ctx.Done():
@@ -444,7 +465,7 @@ func (r *Runtime) RunJob(ctx context.Context, s RunSpec, log io.Writer) (exit in
 	defer cancel()
 	wait := r.cli.ContainerWait(bg, res.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
 	if _, err := r.cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
-		return 0, fmt.Errorf("start container: %w", err)
+		return 0, startError(err)
 	}
 	copied := make(chan error, 1)
 	go func() { copied <- r.Logs(bg, res.ID, true, log) }()

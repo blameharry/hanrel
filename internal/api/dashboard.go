@@ -63,6 +63,8 @@ type deployView struct {
 	// Served: a newer push replaced this preview deploy, and its URL still
 	// serves it.
 	Served bool `json:"served,omitempty"`
+	// RuntimeLog: it did not come up, and its last output was kept.
+	RuntimeLog bool `json:"runtimeLog,omitempty"`
 }
 
 // appURL is where a host is reached: https on the usual port unless serve
@@ -91,9 +93,16 @@ func (s *Server) viewDeploy(p store.Project, svc *store.Service, d store.Deploy)
 	}
 	if svc != nil {
 		v.CanRollback = d.Status == "superseded" && d.Image != ""
+		v.RuntimeLog = keepsOutput(d) && deploy.HasRuntimeLog(s.d.DataDir, d.ID)
 		v.Sleep, v.Served = s.d.Nap(p, *svc, d), s.d.Served(p, *svc, d)
 	}
 	return v
+}
+
+// keepsOutput reports whether the output of dep is what hanrel kept of a start
+// that failed: it has no container, being failed, or live but down.
+func keepsOutput(dep store.Deploy) bool {
+	return dep.Status == "failed" || (dep.Status == "live" && dep.ContainerID == "")
 }
 
 // lacks answers 403 and returns true if tok lacks one of actions, for routes

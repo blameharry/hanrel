@@ -158,10 +158,21 @@ func (c *Controller) checkRun(p store.Project, pv store.Preview, stack []store.D
 // deploy.SecretValues) and fenced. noLog leaves the log out: a fork build
 // that had env could print a value transformed past the redactor, and its
 // check run is public. Build log lines are dropped to stay within limit bytes.
+//
+// A deploy that failed after its build gets its error only, a sentence of
+// hanrel's own. What the app or its seed command printed is not for GitHub,
+// where anyone may read it: it can hold data no redactor knows.
 func (c *Controller) failureSummary(dep store.Deploy, noLog bool, limit int) string {
 	vals, err := c.Deployer.SecretValues(dep)
 	if err != nil {
 		return "The build failed; its log could not be redacted, so it is not shown here. Read it with hanrel logs " + dep.ID + " --build.\n"
+	}
+	if x, gerr := c.Store.GetDeploy(dep.ID); err == nil && (gerr != nil || x.BuiltAt != nil) {
+		where := "Read what the app printed with `hanrel logs " + dep.ID + "`"
+		if p, err := c.Store.ProjectByID(dep.ProjectID); err == nil && c.DashboardURL != "" {
+			where += " or [in hanrel](" + c.DashboardURL + "/projects/" + p.Name + "/deploys/" + dep.ID + ")"
+		}
+		return "Built, but it did not start:\n" + fence(redact(clip(dep.Error, maxError), vals)) + "\n" + where + ".\n"
 	}
 	if noLog {
 		return "Error:\n" + fence(redact(clip(dep.Error, maxError), vals)) + "\nThis fork build had the preview env, so its log is not shown here. Read it with hanrel logs " + dep.ID + " --build.\n"

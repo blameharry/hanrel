@@ -27,6 +27,13 @@ type Network struct {
 	// what to do about it, for the box owner.
 	Egress      string `json:"egress,omitempty"`
 	EgressError string `json:"egressError,omitempty"`
+	// Disk is "ok" or "low" (builds are refused and previews are stopped), for
+	// whoever sees Egress. The numbers, and DiskError, what to do about it, are
+	// for the box owner.
+	Disk           string  `json:"disk,omitempty"`
+	DiskFreeBytes  *uint64 `json:"diskFreeBytes,omitempty"`
+	DiskFloorBytes *uint64 `json:"diskFloorBytes,omitempty"`
+	DiskError      string  `json:"diskError,omitempty"`
 }
 
 // network is box wide and holds nothing of any team, so every token with
@@ -43,8 +50,19 @@ func (s *Server) network(w http.ResponseWriter, r *http.Request, tok store.Token
 		if s.Egress != nil {
 			n.Egress, n.EgressError = s.Egress()
 		}
+		if s.Disk != nil {
+			if x, ok := s.Disk(); ok {
+				n.Disk, n.DiskFreeBytes, n.DiskFloorBytes, n.DiskError = "ok", &x.Free, &x.Floor, x.Detail
+				if x.Low {
+					n.Disk = "low"
+				}
+				if x.Unknown {
+					n.DiskFreeBytes = nil
+				}
+			}
+		}
 		if !boxOwner(tok) {
-			n.EgressError = ""
+			n.EgressError, n.DiskError, n.DiskFreeBytes, n.DiskFloorBytes = "", "", nil, nil
 		}
 	}
 	writeJSON(w, http.StatusOK, n)

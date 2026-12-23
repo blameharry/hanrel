@@ -746,3 +746,69 @@ func TestStuckDropGoesWithTheServer(t *testing.T) {
 		t.Fatalf("left: %+v, %v", pds, vols)
 	}
 }
+
+// The server and the previews go by one state of the disk: stopped under the
+// floor, back only once previews may start too, whoever asks, and in between
+// one that runs is not stopped.
+func TestServerAndPreviewsAgreeOnTheDisk(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	a := f.preview(t, f.p, "a", false)
+	free := uint64(50 << 30)
+	f.m.Free = func(string) (uint64, error) { return free, nil }
+	d := &deploy.Deployer{DiskFree: f.m.FreeDisk}
+	f.m.DiskLow = d.DiskLow
+	if _, err := f.ready(a, db); err != nil {
+		t.Fatal(err)
+	}
+	srv, now := f.server(t), time.Now()
+	f.m.clock = func() time.Time { return now }
+	starts := func() int { return f.r.Starts() }
+	look := func(gb float64, want string) {
+		t.Helper()
+		free = uint64(gb * (1 << 30))
+		now = now.Add(5 * time.Hour) // past every wait
+		d.DiskLow()                  // the look every second
+		f.m.CheckServers()
+		f.m.Wait()
+		f.m.ReviveServers()
+		f.m.Wait()
+		if got := f.r.State(srv); got != want {
+			t.Fatalf("%.1f GiB free: %s, want %s", gb, got, want)
+		}
+	}
+	look(5.5, "running")
+	// It was never low, so previews start, and so does their server.
+	if err := f.r.Halt(context.Background(), srv, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ready(a, db); err != nil || f.r.State(srv) != "running" {
+		t.Fatalf("refused on a box that was never low: %v", err)
+	}
+	look(4.9, "stopped")
+	before := starts()
+	for _, gb := range []float64{5.1, 5.9, 4.8, 5.9} {
+		look(gb, "stopped")
+		if _, err := f.ready(a, db); err == nil || !strings.Contains(err.Error(), "disk") {
+			t.Fatalf("a push with %.1f GiB free: %v", gb, err)
+		}
+	}
+	if starts() != before {
+		t.Fatalf("%d starts while previews wait", starts()-before)
+	}
+	look(6.1, "running")
+	look(5.5, "running")
+
+	// Closing a preview starts it all the same: that is what frees the space.
+	look(4.9, "stopped")
+	before = starts()
+	if err := f.st.RetirePreview(a.ID, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.DropPreview(context.Background(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := f.st.PreviewServers(); len(left) != 0 {
+		t.Fatalf("left behind: %+v (%d starts)", left, starts()-before)
+	}
+}

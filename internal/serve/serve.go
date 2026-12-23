@@ -55,6 +55,9 @@ type Options struct {
 	// Internal is for a box the internet cannot reach: certificates by
 	// DNS-01 only, and GitHub is polled whatever GitHubPoll says.
 	Internal bool
+	// RemoveUnknown stops and removes every hanrel container the database does
+	// not know, even if it may be the wrong database (see evictOrphans).
+	RemoveUnknown bool
 	// Version is the release the dashboard shows.
 	Version string
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
@@ -144,6 +147,15 @@ func Run(ctx context.Context, o Options) error {
 	if warn != "" {
 		slog.Warn("INSECURE RUNTIME: " + warn)
 	}
+	if rt.Install, err = InstallID(key); err != nil {
+		return err
+	}
+	rt.Spent = st.Spent
+	// Before anything starts, is routed or gets on a network.
+	if err := evictOrphans(ctx, st, rt, orphanOptions{install: rt.Install, dataDir: o.DataDir, dedicated: goruntime.GOOS == "linux" && !o.AllowRootful, all: o.RemoveUnknown}); err != nil {
+		return err
+	}
+	listLeftovers := func(ctx context.Context) ([]api.Leftover, error) { return leftovers(ctx, st, rt, rt.Install) }
 	var egressCheck func(context.Context) error
 	egressNow := &egressState{status: "off"}
 	required, warn := egressMode(goruntime.GOOS, rt.Rootless(), o.AllowRootful)
@@ -178,6 +190,11 @@ func Run(ctx context.Context, o Options) error {
 		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
 	go builders.Run(ctx)
+	go func() {
+		if err := rt.PullHelper(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("pull the helper image; it is tried again when it is needed", "err", err)
+		}
+	}()
 	if err := auditServer(st, key, o.running()); err != nil {
 		return fmt.Errorf("audit log: %w", err)
 	}
@@ -208,6 +225,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 	// Builds of linked repos fetch with a token from the project's stored installation.
 	ctrl := &ghsync.Controller{Store: st, Deployer: d, GitHub: gh, PreviewDomain: d.PreviewDomainName(), MaxBuilds: 2, MaxLive: 10, IdleStop: 7 * 24 * time.Hour}
+	if o.TLS { // without it the dashboard is on loopback only
+		ctrl.DashboardURL = appURL(true, "", o.HTTPSAddr)("api." + o.BaseDomain)
+	}
 	d.Tokens = ctrl.Token
 
 	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA, Internal: o.Internal, APIHost: "api." + o.BaseDomain}
@@ -260,7 +280,9 @@ func Run(ctx context.Context, o Options) error {
 
 	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: d.CheckEgress, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
 	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
-	dbs.MemoryFree = d.MemoryFree
+	dbs.MemoryFree, dbs.Turn = d.MemoryFree, d.InTurn
+	d.DiskFree, dbs.DiskLow = dbs.FreeDisk, d.DiskLow
+	go d.RunDisk() // like RunSleep; from before anything is restored
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
 	if _, err := dbs.Restore(); err != nil {
@@ -280,7 +302,14 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 
+	leftoversDone := make(chan struct{})
+	go func() {
+		defer close(leftoversDone)
+		logLeftovers(ctx, listLeftovers)
+	}()
+
 	go d.RunSleep() // WaitDrains ends it and waits
+	go d.RunReconcile(previewsDone)
 	cronDone := make(chan struct{})
 	go func() {
 		d.RunCron(ctx)
@@ -296,6 +325,7 @@ func Run(ctx context.Context, o Options) error {
 	}()
 	dbs.StartSchedule()
 	apiSrv := api.New(d, rt)
+	apiSrv.Settle = ctrl.Settle
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
 	apiSrv.Data = dbs
 	apiSrv.ProjectGone, apiSrv.DropBuilder = ctrl.ProjectGone, builders.Remove
@@ -307,6 +337,8 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv.Domains = dom
 	apiSrv.Network = network(o, previewDomain, dns != nil)
 	apiSrv.Egress = egressNow.get
+	apiSrv.Disk = d.Disk
+	apiSrv.Leftovers = listLeftovers
 	if err := apiSrv.ResumeDeletes(); err != nil {
 		slog.Error("resume the deletion of projects", "err", err)
 	}
@@ -364,6 +396,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 	if !finished(bctx, ctrlDone, pollDone) {
 		slog.Warn("shutdown: GitHub builds still running")
+		settled = false
+	}
+	if !finished(bctx, leftoversDone) {
 		settled = false
 	}
 	if !finished(bctx, previewsDone) {

@@ -50,7 +50,10 @@ func (d *Deployer) inTurn(ctx context.Context, k groupKey, start func(context.Co
 		}
 	}
 	if err := d.CheckEgress(ctx); err != nil {
-		return fmt.Errorf("%w: egress: %w", errRefused, err)
+		return fmt.Errorf("%w: egress: %w", ErrRefused, err)
+	}
+	if err := d.diskFor(k.previewID); err != nil {
+		return fmt.Errorf("%w: %w", ErrRefused, err)
 	}
 	if err := d.room(ctx, k); err != nil {
 		return err
@@ -123,7 +126,7 @@ func (d *Deployer) room(ctx context.Context, k groupKey) error {
 			continue
 		}
 		if !d.haltOldest(ctx, production) && !d.free(10) { // what a failed stop did stop may be enough
-			return fmt.Errorf("%w: under a tenth of the box's memory is free", errRefused)
+			return fmt.Errorf("%w: under a tenth of the box's memory is free", ErrRefused)
 		}
 	}
 	return nil

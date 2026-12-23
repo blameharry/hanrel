@@ -53,6 +53,7 @@ func setup(t *testing.T) env {
 	b, r := &deploytest.Builder{}, &deploytest.Runner{}
 	t.Cleanup(r.Close)
 	d := &Deployer{Store: st, Builder: b, Runner: r, Router: proxy.NewRouter(), Key: make([]byte, 32), BaseDomain: "example.test", DataDir: dir}
+	noRouteOutlives(t, r, d)
 	// As in serve: it asks which previews are awake, whatever locks are held.
 	d.StopIdle = func(context.Context) bool {
 		keys, err := d.previewGroups()
@@ -65,6 +66,16 @@ func setup(t *testing.T) env {
 		return false
 	}
 	return env{d: d, b: b, r: r, p: p, host: Host(p, "example.test"), dataDir: dir}
+}
+
+// noRouteOutlives holds d to the rule, in every test: a route never outlives its
+// container, whose port another project's can get.
+func noRouteOutlives(t *testing.T, r *deploytest.Runner, d *Deployer) {
+	r.OnDown = func(name, addr string) {
+		if d.Router.Routes(addr) {
+			t.Errorf("%s goes down while a host is routed to it", name)
+		}
+	}
 }
 
 func (e env) setEnv(t *testing.T, k, v string) {
@@ -326,6 +337,50 @@ func TestRestore(t *testing.T) {
 	}
 }
 
+// On a new box, or under an older hanrel.db, the images are gone: a live deploy
+// says so instead of sleeping for ever, and nothing offers a rollback to one.
+func TestRestoreWithoutImages(t *testing.T) {
+	e := setup(t)
+	d1 := deployOK(t, e)
+	d2 := deployOK(t, e)
+	e.r.LoseImage(d1.Image)
+	if _, err := e.d.Rollback(context.Background(), d1.ID); !errors.Is(err, ErrImagePruned) {
+		t.Fatalf("rollback to a missing image: %v", err)
+	}
+	e.r.LoseImage(d2.Image)
+
+	// While its container is there it can run, so it stays live.
+	e.d.Router = proxy.NewRouter()
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(t, e, d2.ID); got.Status != "live" || served(t, e.d.Router, e.host) == "" {
+		t.Fatalf("with its container: %+v", got)
+	}
+	if got := status(t, e, d1.ID); got.Image != "" || got.Status != "superseded" {
+		t.Fatalf("replaced deploy: %+v", got)
+	}
+
+	if err := func() error { e.r.Kill(d2.ContainerID); return e.r.Stop(context.Background(), d2.ContainerID) }(); err != nil {
+		t.Fatal(err)
+	}
+	e.d.Router = proxy.NewRouter()
+	if err := e.d.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := status(t, e, d2.ID)
+	if got.Status != "failed" || got.Error != "its image is not on this server, deploy again" || got.Image != "" {
+		t.Fatalf("live deploy without an image: %+v", got)
+	}
+	if e.d.Router.Nap(e.host) != "" || served(t, e.d.Router, e.host) != "" {
+		t.Fatal("its host is asleep or served")
+	}
+	d3 := deployOK(t, e)
+	if served(t, e.d.Router, e.host) != containerName(d3) {
+		t.Fatal("deploying again does not bring it back")
+	}
+}
+
 func TestRestoreRoutesUnhealthyLive(t *testing.T) {
 	e := setup(t)
 	d := deployOK(t, e)
@@ -410,7 +465,7 @@ func TestPrepareThenRun(t *testing.T) {
 	}
 	deployOK(t, e)
 
-	rb, err := e.d.PrepareRollback(d1.ID)
+	rb, err := e.d.PrepareRollback(context.Background(), d1.ID)
 	if err != nil || rb.ID == d1.ID || rb.Status != "starting" || rb.Image != d1.Image || rb.ProjectID != e.p.ID {
 		t.Fatalf("prepare rollback = %+v, %v", rb, err)
 	}
@@ -819,7 +874,7 @@ func TestPruneKeepsQueuedRollbackImage(t *testing.T) {
 	for range 10 {
 		ds = append(ds, deployOK(t, e))
 	}
-	rb, err := e.d.PrepareRollback(ds[0].ID)
+	rb, err := e.d.PrepareRollback(context.Background(), ds[0].ID)
 	if err != nil {
 		t.Fatal(err)
 	}

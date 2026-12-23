@@ -42,9 +42,11 @@ type Controller struct {
 	// PreviewDomain is the domain of preview URLs in check runs and
 	// comments; it must equal Deployer.PreviewDomainName().
 	PreviewDomain string
-	MaxBuilds     int           // concurrent preview builds box wide; 0 means 2
-	MaxLive       int           // live previews per project; 0 means 10
-	IdleStop      time.Duration // previews with no push for this long are stopped; 0 means 7 days
+	// DashboardURL is where check runs link to; "" links nowhere.
+	DashboardURL string
+	MaxBuilds    int           // concurrent preview builds box wide; 0 means 2
+	MaxLive      int           // live previews per project; 0 means 10
+	IdleStop     time.Duration // previews with no push for this long are stopped; 0 means 7 days
 
 	initOnce sync.Once
 	queue    chan item
@@ -562,17 +564,24 @@ func (c *Controller) run(ctx context.Context, j *job, lock chan struct{}) {
 	if !j.preview {
 		return
 	}
-	if err := c.Deployer.SettlePreview(ctx, deps); err != nil {
-		slog.Warn("stop services a preview no longer has", "project", j.p.Name, "err", err)
-	}
-	if slices.ContainsFunc(deps, func(d store.Deploy) bool { return d.Status == "live" }) {
-		if err := c.limit(ctx, j.p); err != nil {
-			slog.Warn("live preview limit", "project", j.p.Name, "err", err)
-		}
-	}
+	c.Settle(ctx, j.p, deps)
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportWithin)
 	defer cancel()
 	c.report(rctx, j, deps)
+}
+
+// Settle ends a push to a preview of p, whose deploys deps are: services the
+// preview no longer has stop, and so does the project's oldest preview over the
+// limit.
+func (c *Controller) Settle(ctx context.Context, p store.Project, deps []store.Deploy) {
+	if err := c.Deployer.SettlePreview(ctx, deps); err != nil {
+		slog.Warn("stop services a preview no longer has", "project", p.Name, "err", err)
+	}
+	if slices.ContainsFunc(deps, func(d store.Deploy) bool { return d.Status == "live" }) {
+		if err := c.limit(ctx, p); err != nil {
+			slog.Warn("live preview limit", "project", p.Name, "err", err)
+		}
+	}
 }
 
 // execute runs j's deploys side by side and returns how each ended.

@@ -327,7 +327,10 @@ func TestRestoreAsleep(t *testing.T) {
 		"paused":  {func(e env, _ store.Deploy) { e.idle(6 * time.Minute) }, "unpause"},
 		"stopped": {func(e env, _ store.Deploy) { e.idle(time.Hour); e.idle(time.Hour) }, "start"},
 		"reboot":  {func(e env, dep store.Deploy) { e.r.Kill(dep.ContainerID) }, "start"},
-		"gone":    {func(e env, dep store.Deploy) { _ = e.r.Stop(context.Background(), dep.ContainerID) }, "run"},
+		"gone": {func(e env, dep store.Deploy) {
+			e.r.Kill(dep.ContainerID)
+			_ = e.r.Stop(context.Background(), dep.ContainerID)
+		}, "run"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := setup(t)
@@ -473,9 +476,7 @@ func TestCompanionSleepsWithPreview(t *testing.T) {
 		}
 		deployOK(t, e)
 		e.idle(time.Hour) // production alone: nothing sleeps
-		if err := e.r.Stop(context.Background(), status(t, e, deployIDs(t, e)[0]).ContainerID); err != nil {
-			t.Fatal(err)
-		}
+		e.remove(t, status(t, e, deployIDs(t, e)[0]).ContainerID)
 		deps := e.previewStack(t, "feat", "a")
 		branch := PreviewHost(must(PreviewLabel("app", "feat")), "example.test")
 		web := deps[0]

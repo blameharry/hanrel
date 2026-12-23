@@ -169,7 +169,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic. The
   certificates and keys of a deleted project's hosts are deleted with it
-- `logs/` (0700): build and cron run logs (0600), with known secret values redacted
+- `logs/` (0700): build and cron run logs, and the last output of apps that did not
+  come up (0600), with known secret values redacted
 - `backups/` (0700): database backups (0600). Not encrypted, so that they restore
   without the master key; they hold whatever the apps store
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
@@ -238,11 +239,28 @@ mode. It is removed with its container, or by a sweep
 when `serve` starts once it is an hour old and its container is gone. The
 sweep also takes ones that lost their label, which it knows by the random ID
 of the container in their name; no other unlabelled volume is ever removed.
+Nor is one whose deploy or run is not in the database, or was cut off by a
+restart.
 
-hanrel runs two short lived helper containers of its own, from an alpine image
+Every container and volume carries `hanrel.install`, an ID derived from the
+master key (HKDF-SHA256, info `hanrel install id v1`), which says nothing about
+the key. By it a restored `hanrel.db` still knows its own containers. When
+`serve` starts, before anything else does, it removes those whose owner is not
+in the database, but never a volume. It refuses to start instead if the
+database never had a project (the audit log knows), or knows none of the
+containers and they are not its own, unless it is told to with
+`--remove-unknown-containers`. A volume is removed only for a decision of the
+running process, for a deletion that has begun, which nothing takes back, or for
+what the volume or its server says itself, never because a row says so at a
+start: `hanrel.db` can be older than the volumes.
+
+hanrel runs three short lived helper containers of its own, from an alpine image
 pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
-network), and one checks the health of a private service from inside the
-project network, so its port is never published on the host. Both have
+network), one checks the health of a private service from inside the
+project network, so its port is never published on the host, and one joins the
+network namespace of a container that failed its health check, to read from
+`/proc/net/tcp` which ports it listens on. That one sees no process, file or
+variable of the app. All have
 `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a read-only
 rootfs and limits of half a CPU, 64 MiB and 32 PIDs, get no env, and are
 removed as soon as they are done. The probe runs as uid 65534. Commands are
@@ -251,6 +269,18 @@ argument lists, never a shell string.
 A cron run is a user container like any other (same hardening, limits,
 network and egress policy), except that Docker never restarts it. Its output
 is redacted before it is written to `logs/<run ID>.run.log` (0600).
+
+## Disk space
+
+There is no size limit per container, volume or build, and hanrel does not
+pretend there is one. `docker run --storage-opt size=` works only with the
+`overlay2` driver on XFS mounted with `pquota`. hanrel needs the containerd image
+store (Railpack's merged layers), whose `overlayfs` snapshotter accepts the
+option and ignores it (tried: 60 MB written under `size=20m`). Project quotas
+also need root, which hanrel does not have. A file system per container, or a
+root helper that sets quotas, would be a new privilege. Instead hanrel watches
+the free space and stops previews and builds, which needs none (README, Disk
+space).
 
 ## Managed databases
 
@@ -389,6 +419,17 @@ CPU, three quarters of the memory, 8192 processes per service), on any other
 branch by what the same service has in production, or the defaults. A
 branch's file is applied to that branch's preview only and writes nothing
 production reads.
+
+An uploaded directory (`hanrel deploy --dir`) is streamed into a fresh 0700
+directory there too, and deleted when the last of its builds ends, on every
+error, and at the next start if hanrel was killed; that sweep also removes what
+such a start finds of git checkouts. The archive is untrusted: files,
+directories and symlinks only, relative names without `..`, no symlink that
+could lead out and nothing written through one, no sparse file, no setuid bit,
+at most 200 MB compressed, 50,000 entries, 64 directories deep, and 1 GB counted
+by what is written to the disk. Sending and unpacking share one limit of 15
+minutes. The box holds 4 uploads at a time, a team 2. All writes go through Go's
+`os.Root`, which holds even if a check misses something.
 
 **Secrets in plain text on the disk.** Every secret in `hanrel.db` is sealed or
 hashed. These are not, each readable by `hanrel` and root only:

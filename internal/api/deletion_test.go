@@ -36,6 +36,13 @@ func full(t *testing.T, f fixture, p store.Project) store.Database {
 	do(201, "POST", base+"/domains", `{"host":"www.`+p.Name+`.org"}`)
 	do(202, "POST", base+"/deploys", `{}`)
 	do(202, "POST", base+"/services/jobs/deploys", `{}`)
+	r := f.d.Runner.(*deploytest.Runner) // one that did not come up, whose last output is kept
+	r.SetHealthErr(errors.New("not healthy"))
+	failed, err := f.d.Deploy(t.Context(), p.ID, "main")
+	r.SetHealthErr(nil)
+	if err == nil || !deploy.HasRuntimeLog(f.d.DataDir, failed.ID) {
+		t.Fatalf("a failed start kept no output: %v", err)
+	}
 	deps, err := f.d.PreparePreview(t.Context(), p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feature"}, SHA: strings.Repeat("a", 40)})
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +100,7 @@ func pairs(t *testing.T, f fixture, query string, args ...any) map[string][]stri
 
 func raw(t *testing.T, f fixture) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(f.d.DataDir, "hanrel.db"))
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(f.d.DataDir, "hanrel.db")+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,6 +394,37 @@ func TestDeleteProjectBackupFails(t *testing.T) {
 	}
 	if p = del("&skipFinalBackup=true"); p.ID != "" {
 		t.Fatalf("without backups: %+v", p)
+	}
+	if got := mentions(t, f, mine); len(got) != 0 {
+		t.Errorf("rows left: %v", got)
+	}
+}
+
+// The Postgres that several previews share does not start any more: that holds
+// up no deletion of the project, which one DELETE finishes.
+func TestDeleteProjectWithDeadPreviewServer(t *testing.T) {
+	f, _, dr := deletable(t)
+	db := full(t, f, f.a)
+	for _, b := range []string{"second", "third"} {
+		pv, err := f.st.EnsurePreview(store.Preview{ProjectID: f.a.ID, Branch: b, Label: "alpha-git-" + b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Data.PreviewConn(db, pv, "net-"+b); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Data.ReadyPreview(context.Background(), pv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine := ids(t, f, f.a)
+	dr.Fail("StartDatabase", errors.New("no space left on device"))
+	if w := f.req(t, "DELETE", "/api/projects/alpha?confirm=alpha&skipFinalBackup=true", f.tokA, ""); w.Code != 202 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	if p, err := f.st.ProjectByID(f.a.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("one DELETE did not do: %q %v", p.DeleteError, err)
 	}
 	if got := mentions(t, f, mine); len(got) != 0 {
 		t.Errorf("rows left: %v", got)

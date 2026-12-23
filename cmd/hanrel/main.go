@@ -75,6 +75,8 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel db link NAME DB KEY [--service S] [--property url|host|port|user|password|database]
   hanrel db unlink NAME KEY [--service S]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
+  hanrel deploy NAME --dir DIR [--wait]          (upload a local directory to a preview of your own)
+  hanrel deploy NAME --dir DIR --prod [--service S] [--wait]
   hanrel deploy NAME --all [--ref R] [--wait]    (apply hanrel.yaml at that ref and deploy every service)
   hanrel blueprint export NAME                   (print the project's services as a hanrel.yaml)
   hanrel blueprint check [FILE]                  (check ./hanrel.yaml, or FILE; needs no server)
@@ -91,6 +93,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel token list
   hanrel token revoke ID
   hanrel audit
+  hanrel leftovers                          (box owner: volumes no project has, as after hanrel.db was restored)
   hanrel owner create EMAIL [--name NAME]   (admin token: the box's first user; password read from stdin)
   hanrel user reset EMAIL                   (admin token: print a one-time link to set a new password)
   hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
@@ -225,6 +228,7 @@ func serveCmd(args []string) error {
 	githubPollInterval := fs.Duration("github-poll-interval", 0, "with --github-poll, how often to poll (default 30s, minimum 10s)")
 	internal := fs.Bool("internal", false, "the internet cannot reach this box: certificates by DNS-01 only, and GitHub is polled")
 	previewDisk := fs.Int64("preview-postgres-gb", 10, "disk the Postgres a project's previews share may use, in GiB; over it that server is stopped")
+	removeUnknown := fs.Bool("remove-unknown-containers", false, "stop and remove every hanrel container the database in --data does not know, and keep their volumes; for one start")
 	previewDomain := fs.String("preview-domain", "", "previews are served at <label>.<preview-domain> (default: the base domain)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
@@ -253,6 +257,7 @@ func serveCmd(args []string) error {
 	defer stop()
 	return serve.Run(ctx, serve.Options{
 		PreviewPostgresGB: *previewDisk,
+		RemoveUnknown:     *removeUnknown,
 		DataDir:           *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
@@ -304,21 +309,25 @@ func newClient(in io.Reader, out, errOut io.Writer) (*client, error) {
 }
 
 func (c *client) request(method, path string, in any) (*http.Response, error) {
-	var body io.Reader
-	if in != nil {
-		b, err := json.Marshal(in)
-		if err != nil {
-			return nil, err
-		}
-		body = bytes.NewReader(b)
+	if in == nil {
+		return c.send(method, path, "", nil)
 	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
+	return c.send(method, path, "application/json", bytes.NewReader(b))
+}
+
+// send makes one API request; an answer of 300 or more is an error.
+func (c *client) send(method, path, contentType string, body io.Reader) (*http.Response, error) {
 	req, err := http.NewRequest(method, c.base+path, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := c.hc.Do(req) //nolint:gosec // G704: the URL is the operator's own HANREL_URL, checked by checkClientURL
 	if err != nil {
@@ -469,6 +478,8 @@ func (c *client) command(args []string) error {
 		ref := fs.String("ref", "", "")
 		wait := fs.Bool("wait", false, "")
 		all := fs.Bool("all", false, "")
+		dir := fs.String("dir", "", "")
+		prod := fs.Bool("prod", false, "")
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
 			return err
@@ -476,8 +487,17 @@ func (c *client) command(args []string) error {
 		if *all && *service != "" {
 			return fmt.Errorf("%w: --all and --service exclude each other", errUsage)
 		}
-		if err := need(1, pos, "deploy NAME [--service S] [--ref R] [--wait]"); err != nil {
+		if err := need(1, pos, "deploy NAME [--service S] [--ref R] [--wait], or deploy NAME --dir DIR [--prod [--service S]] [--wait]"); err != nil {
 			return err
+		}
+		if *dir != "" {
+			if *ref != "" || *all || (*service != "" && !*prod) {
+				return fmt.Errorf("%w: --dir takes no --ref or --all, and --service only with --prod", errUsage)
+			}
+			return c.deployDir(pos[0], *dir, *service, *prod, *wait)
+		}
+		if *prod {
+			return fmt.Errorf("%w: --prod goes with --dir; a deploy of a ref is always to production", errUsage)
 		}
 		in := map[string]string{}
 		if *ref != "" {
@@ -653,6 +673,8 @@ func (c *client) command(args []string) error {
 		}
 		pw := strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
 		return c.show("POST", "/api/setup", map[string]string{"email": pos[0], "name": *fullName, "password": pw})
+	case args[0] == "leftovers":
+		return c.show("GET", "/api/leftovers", nil)
 	case args[0] == "audit":
 		return c.show("GET", "/api/audit", nil)
 	case args[0] == "github" && len(args) > 1:
@@ -770,15 +792,21 @@ func (c *client) envValue(arg string) (key, value string, err error) {
 // wait polls a deploy every 500 ms until it is live or failed.
 func (c *client) wait(id string) error {
 	for {
-		var dep store.Deploy
+		var dep struct {
+			store.Deploy
+			RuntimeLog bool
+		}
 		if err := c.call("GET", "/api/deploys/"+esc(id), nil, &dep); err != nil {
 			return err
 		}
 		switch dep.Status {
 		case "live":
-			return c.print(dep)
+			return c.print(dep.Deploy)
 		case "failed":
-			_ = c.print(dep) // the error below is what matters
+			_ = c.print(dep.Deploy) // the error below is what matters
+			if dep.RuntimeLog {
+				return fmt.Errorf("deploy %s failed: %s\nwhat the app printed: hanrel logs %s", dep.ID, dep.Error, dep.ID)
+			}
 			return fmt.Errorf("deploy %s failed: %s", dep.ID, dep.Error)
 		}
 		time.Sleep(500 * time.Millisecond)

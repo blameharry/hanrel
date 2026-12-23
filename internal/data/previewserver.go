@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -24,9 +25,6 @@ import (
 const (
 	// DefaultPreviewDisk is how much disk a preview server may use.
 	DefaultPreviewDisk = 10 << 30
-	// previewDiskFloor is what preview servers leave free on the box: filling it
-	// would stop production. It is more than one can write between two checks.
-	previewDiskFloor = 5 << 30
 
 	diskEvery        = 10 * time.Second
 	diskTimeout      = 5 * time.Second  // of one try, on a server that may be busy
@@ -35,7 +33,6 @@ const (
 	serverGrace      = 10 * time.Second // to write a checkpoint
 	reviveAfter      = 5 * time.Minute  // a server stopped for the disk stays down at least this long,
 	reviveMost       = 4 * time.Hour    // and twice as long after each comeback that failed, up to this
-	reviveRoom       = 1 << 30          // and until this much is free beyond the floor
 )
 
 // diskScript prints what a directory uses, in KiB. Files may vanish while it
@@ -88,7 +85,7 @@ func (m *Manager) checkDisk(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if why := m.lowDisk(0); why != "" {
+	if why := m.lowDisk(false); why != "" {
 		return m.stopServer(ctx, ps, why)
 	}
 	// It runs in the server's container, where a preview can be in its way.
@@ -114,22 +111,54 @@ func (m *Manager) checkDisk(ctx context.Context, id string) error {
 	return nil
 }
 
-// lowDisk says why no preview server may run now, "" if there is more left than
-// the floor and extra. It asks the file system and no container, so no preview can delay it.
-func (m *Manager) lowDisk(extra uint64) string {
-	path := cmp.Or(m.VolumesDir, m.DataDir)
-	free, err := m.free(path)
-	// A rootful Docker's directory is closed to others, and Docker Desktop's is
-	// on another machine: what holds it is the best there is.
-	for (errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist)) && path != filepath.Dir(path) {
-		path = filepath.Dir(path)
-		free, err = m.free(path)
+// FreeDisk is what is free where Docker keeps volumes and where hanrel keeps its
+// own data: the lesser of each.
+func (m *Manager) FreeDisk() (deploy.DiskSpace, error) {
+	var least deploy.DiskSpace
+	for i, path := range []string{cmp.Or(m.VolumesDir, m.DataDir), m.DataDir} {
+		left, err := m.space(path)
+		// A rootful Docker's directory is closed to others, and Docker Desktop's is
+		// on another machine: what holds it is the best there is.
+		for (errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist)) && path != filepath.Dir(path) {
+			path = filepath.Dir(path)
+			left, err = m.space(path)
+		}
+		if err != nil {
+			return deploy.DiskSpace{}, err
+		}
+		if i == 0 {
+			least = left
+			continue
+		}
+		least.Free = min(least.Free, left.Free)
+		if left.InodesTotal > 0 && (least.InodesTotal == 0 || left.Inodes*(least.InodesTotal/100) < least.Inodes*(left.InodesTotal/100)) {
+			least.Inodes, least.InodesTotal = left.Inodes, left.InodesTotal
+		}
 	}
+	return least, nil
+}
+
+func (m *Manager) space(path string) (deploy.DiskSpace, error) {
+	if m.Free != nil {
+		n, err := m.Free(path)
+		return deploy.DiskSpace{Free: n}, err
+	}
+	return freeSpace(path)
+}
+
+// lowDisk says why no preview server may run now, "" if there is enough disk
+// left. It asks the file system and no container, so no preview can delay it.
+// One that runs stops under the floor. Whether one may start is what decides for
+// previews themselves (DiskLow), so that the two never disagree.
+func (m *Manager) lowDisk(start bool) string {
+	left, err := m.FreeDisk()
 	switch {
 	case err != nil:
 		return "the Postgres this project's previews share is stopped: how much disk the box has left could not be read: " + err.Error()
-	case free < previewDiskFloor+extra:
-		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box has %.1f GiB of disk left, and previews leave %.0f GiB for production", float64(free)/(1<<30), gib(previewDiskFloor))
+	case left.Low(deploy.DiskFloor, false):
+		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box has %s left, and previews leave %.0f GiB and a tenth of its inodes for production", left, gib(deploy.DiskFloor))
+	case start && m.DiskLow != nil && m.DiskLow(), start && m.DiskLow == nil && left.Low(deploy.DiskFloor, true):
+		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box was low on disk, and previews wait until %.0f GiB are free", gib(deploy.DiskEnough))
 	}
 	return ""
 }
@@ -220,6 +249,7 @@ func (m *Manager) runServers(ctx context.Context) {
 		case now := <-t.C:
 			m.CheckServers()
 			if i%6 == 0 {
+				m.once("reconcile", func(ctx context.Context) { m.Reconcile(ctx, now) })
 				m.once("sleep preview servers", func(ctx context.Context) { m.SleepServers(ctx, now) })
 				m.ReviveServers()
 			}
@@ -256,7 +286,7 @@ func (m *Manager) checkServer(ctx context.Context, ps store.PreviewServer) error
 	if err != nil || !running || !ps.Ready {
 		return err
 	}
-	if why := m.lowDisk(0); why != "" {
+	if why := m.lowDisk(false); why != "" {
 		return m.stopServer(ctx, ps, why) // whatever is at work on it: production comes first
 	}
 	unlock, ok := m.tryLock(ps.ID)
@@ -299,7 +329,7 @@ func (m *Manager) reviveServer(ctx context.Context, ps store.PreviewServer) (tri
 	m.mu.Lock()
 	next, size := m.backs[ps.ID].next, m.sizes[ps.ID] // zero since hanrel started: worth a try
 	m.mu.Unlock()
-	if m.now().Before(next) || size > m.previewDisk() || m.lowDisk(reviveRoom) != "" || (m.MemoryFree != nil && !m.MemoryFree()) {
+	if m.now().Before(next) || size > m.previewDisk() || m.lowDisk(true) != "" || (m.MemoryFree != nil && !m.MemoryFree()) {
 		return false, nil
 	}
 	if needed, err := m.needed(ps); err != nil || !needed {

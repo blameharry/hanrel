@@ -41,7 +41,7 @@ const maxBody = 1 << 20
 
 var allActions = []string{
 	"projects:create", "projects:read", "projects:update", "projects:delete", "projects:branch",
-	"deploys:create", "deploys:read", "deploys:rollback",
+	"deploys:create", "deploys:upload", "deploys:read", "deploys:rollback",
 	"env:read", "env:write", "logs:read", "tokens:create", "audit:read",
 	"settings:admin", "previews:read", "previews:approve",
 	"databases:read", "databases:write", "databases:delete", "backups:target",
@@ -75,6 +75,9 @@ type Server struct {
 	// ForkPull reads a fork PR from GitHub (ghsync.Controller.ForkPull); nil
 	// answers 503 on the fork PR route.
 	ForkPull func(ctx context.Context, p store.Project, pr int) (github.Pull, error)
+	// Settle ends a push to a preview (ghsync.Controller.Settle); nil only stops
+	// the services the preview no longer has.
+	Settle func(ctx context.Context, p store.Project, deps []store.Deploy)
 	// Data runs the managed databases; nil answers 503 on routes that change one.
 	Data *data.Manager
 
@@ -87,6 +90,11 @@ type Server struct {
 	// Egress is the last egress check's result for GET /api/network; nil is
 	// "off".
 	Egress func() (status, detail string)
+	// Disk is the free disk space for GET /api/network; nil or not ok leaves it
+	// out.
+	Disk func() (s deploy.DiskStatus, ok bool)
+	// Leftovers lists the volumes no row has, for GET /api/leftovers; nil is none.
+	Leftovers func(context.Context) ([]Leftover, error)
 	// ProjectGone tells GitHub that a project's previews are gone
 	// (ghsync.Controller.ProjectGone), as far as it can; nil tells nobody.
 	ProjectGone func(ctx context.Context, p store.Project)
@@ -100,6 +108,7 @@ type Server struct {
 
 	ctx        context.Context
 	cancel     context.CancelFunc
+	uploads    map[string]int // uploads on the box by team, under mu
 	d          *deploy.Deployer
 	st         *store.Store
 	logs       LogSource
@@ -143,6 +152,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("DELETE /api/projects/{name}", "projects:delete", fresh(s.deleteProject))
 	s.route("POST /api/projects/{name}/deploys", "deploys:create", s.createDeploy)
 	s.route("GET /api/projects/{name}/deploys", "deploys:read", s.listDeploys)
+	s.route(uploadRoute, uploadAction, s.createUpload)
 	s.route("GET /api/deploys/{id}", "deploys:read", s.getDeploy)
 	s.route("GET /api/deploys/{id}/functions", "deploys:read", s.listFunctions)
 	s.route("POST /api/deploys/{id}/rollback", "deploys:rollback", s.rollback)
@@ -165,6 +175,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("GET /api/projects/{name}/domains/{host}/status", "projects:read", s.domainStatus)
 	s.route("DELETE /api/domains/{host}", "settings:admin", owner(s.releaseDomain))
 	s.route("DELETE /api/projects/{name}/domains/{host}", "projects:update", s.removeDomain)
+	s.route("GET /api/leftovers", "settings:admin", owner(s.leftovers))
 	s.route("GET /api/network", "projects:read", s.network)
 	s.authRoutes()
 	s.teamRoutes()
@@ -251,6 +262,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Here, before either mux, so no route can miss it.
 	if r.Header.Get("Authorization") == "" && foreignPage(r) {
 		writeErr(w, http.StatusForbidden, crossOrigin)
+		return
+	}
+	if isUpload(r) { // far over maxBody, and read only once it is authorized
+		s.upload(w, r)
 		return
 	}
 	if r.ContentLength > maxBody {

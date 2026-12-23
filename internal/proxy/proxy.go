@@ -136,6 +136,30 @@ func (r *Router) WaitIdle(ctx context.Context, upstreamAddr string) error {
 // and the address may already belong to another one.
 func (r *Router) SetDown(host string) { r.Set(host, "") }
 
+// Routes reports whether any host is routed to addr.
+func (r *Router) Routes(addr string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, a := range r.routes {
+		if a == addr && addr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Vacate makes every host that is routed to addr answer 503 until the next Set.
+// Call it before a container starts there: what had the address is gone.
+func (r *Router) Vacate(addr string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for h, a := range r.routes {
+		if a == addr && addr != "" {
+			r.routes[h] = ""
+		}
+	}
+}
+
 // normalize lowercases host and strips any port.
 func normalize(host string) string {
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -257,7 +281,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if up, end, ok = r.begin(req.Host); up == asleepRoute {
-			wakeFailed(w)
+			wakeFailed(w, r.why(req.Host))
 			return
 		}
 	}

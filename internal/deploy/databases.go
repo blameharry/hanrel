@@ -190,7 +190,7 @@ func (d *Deployer) previewData(ctx context.Context, s slot, dep store.Deploy, va
 	if err != nil {
 		return err
 	}
-	w := secrets.Redactor(f, vals)
+	w := secrets.Redactor(&cappedWriter{w: f, left: maxBuildLog}, vals)
 	_, _ = io.WriteString(w, "\nhanrel: running previewSeed\n") // the log is best effort; the exit code decides
 	sctx, cancel := context.WithTimeout(ctx, seedTimeout)
 	defer cancel()

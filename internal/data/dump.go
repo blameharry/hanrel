@@ -234,6 +234,7 @@ func (m *Manager) loadRedis(ctx context.Context, r store.Restore, db store.Datab
 	}
 	spec.Name, spec.Alias, spec.Env, spec.StopGrace, spec.NewVolume = loaderContainer(db.ID), "", nil, 0, true
 	spec.Entrypoint = []string{"sleep", "86400"}
+	spec.Project = m.projectName(db.ProjectID)
 	wctx, p, stop := m.watch(ctx, restoreTimeout)
 	defer stop()
 	if err = m.Runner.Stop(ctx, spec.Name); err == nil { // of a restore a crash cut off
@@ -270,7 +271,7 @@ func (m *Manager) loadRedis(ctx context.Context, r store.Restore, db store.Datab
 		}
 		return m.goBack(ctx, r, db, err)
 	}
-	m.setAside(ctx, old, db)
+	m.setAside(ctx, old, db, true)
 	return nil
 }
 
@@ -291,14 +292,16 @@ func (m *Manager) goBack(ctx context.Context, r store.Restore, db store.Database
 	if err := m.start(ctx, db); err != nil {
 		return errors.Join(why, fmt.Errorf("go back to the old data: %w", err))
 	}
-	m.setAside(ctx, unused, db)
+	m.setAside(ctx, unused, db, false)
 	return errUnchanged{why}
 }
 
-// setAside marks volume, which a restore moved db away from, as replaced, and
-// removes those that earlier restores left. What fails is only a leftover, which
-// the next restore, or the deletion of the database, removes.
-func (m *Manager) setAside(ctx context.Context, volume string, db store.Database) {
+// setAside marks volume, which a restore moved db away from, as replaced. With
+// sweep, right after a restore that worked, it removes those that earlier ones
+// left; never when a restart settles an old one, whose row may be out of date.
+// What fails is only a leftover, which the next restore, or the deletion of the
+// database, removes.
+func (m *Manager) setAside(ctx context.Context, volume string, db store.Database, sweep bool) {
 	if volume == "" || volume == db.Volume {
 		return
 	}
@@ -308,7 +311,7 @@ func (m *Manager) setAside(ctx context.Context, volume string, db store.Database
 			return nil
 		case name == volume:
 			return m.Runner.RetireVolume(ctx, name)
-		case state == runtime.VolumeReplaced:
+		case sweep && state == runtime.VolumeReplaced:
 			return m.Runner.RemoveVolume(ctx, name)
 		}
 		return nil

@@ -156,11 +156,19 @@ func (d *Deployer) ExecuteRun(ctx context.Context, run store.Run) store.Run {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(j.ctx, cancel)()
+	if run.PreviewID != "" {
+		var release func()
+		ctx, release = d.Writes(ctx, true)
+		defer release()
+	}
 
 	exit, ran, err := 0, false, errCancelled
 	if free, ok := d.takeJobSlot(ctx, run.PreviewID != ""); ok {
 		exit, ran, err = d.runJob(ctx, run)
 		free()
+	}
+	if err != nil && CutOff(ctx) {
+		err = ErrDiskLow
 	}
 	run.Status = store.RunSucceeded
 	if ran {
@@ -171,6 +179,12 @@ func (d *Deployer) ExecuteRun(ctx context.Context, run store.Run) store.Run {
 		run.Status, run.Error = store.RunFailed, err.Error()
 	case exit != 0:
 		run.Status, run.Error = store.RunFailed, fmt.Sprintf("exit code %d", exit)
+		switch exit {
+		case 126:
+			run.Error += ": the command could not be run"
+		case 127:
+			run.Error += ": command not found"
+		}
 	}
 	run = d.finishRun(run)
 	environment := store.EnvProduction
@@ -220,7 +234,7 @@ func (d *Deployer) runJob(ctx context.Context, run store.Run) (exit int, ran boo
 	case jctx.Err() != nil:
 		return 0, false, fmt.Errorf("timed out after %v", timeout)
 	case err != nil:
-		return 0, false, errors.New(redact(err.Error(), vals))
+		return 0, false, errors.New(redact(loopbackRe.ReplaceAllString(err.Error(), "the container"), vals))
 	case cerr != nil:
 		return exit, true, fmt.Errorf("run log: %w", cerr)
 	}

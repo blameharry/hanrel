@@ -779,6 +779,14 @@ test('an internal box without a DNS token says so instead of offering a form tha
   expect(screen.queryByRole('button', { name: 'Add Domain' })).toBeNull()
 })
 
+test('a deploy that did not come up opens at what the app printed', async () => {
+  routes['GET /deploys/d3'] = deploy('d3', { status: 'failed', error: 'the app exited with code 1 after 0.8 s, before it answered on port 3000', runtimeLog: true })
+  open('/projects/web/deploys/d3')
+  await screen.findByText(/exited with code 1 after 0.8 s/)
+  expect(screen.getByRole('button', { name: 'Runtime' }).getAttribute('aria-pressed')).toBe('true')
+  routes['GET /deploys/d3'] = deploy('d3', { status: 'failed', error: 'build failed', builtAt: null })
+})
+
 test('a double click sends an action once, and it can be sent again after it failed', async () => {
   let answer = (_: Response) => {}
   routes['GET /overview'] = [{ ...project, services: [service, api] }]
@@ -815,6 +823,34 @@ test.each([
     expect(document.body.textContent).not.toContain('systemctl')
   }
   await accessible()
+})
+
+const left = 'This server has 1.0 GiB of disk space left, and hanrel keeps 5.0 GiB free for production. Make the disk larger, or remove what you do not need.'
+test.each([
+  ['its owner, with what is left and where to look', true, 'ok', 1],
+  ['everyone else, with whom to ask', false, 'ok', 0],
+  ['its owner, next to missing network protection', true, 'failing', 2],
+])('a server that is low on disk space says so to %s', async (_, boxOwner, egress, commands) => {
+  routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress, disk: 'low', ...(boxOwner && { egressError: floor, diskFreeBytes: 0, diskFloorBytes: 5, diskError: left }) }
+  routes['GET /box'] = { ...(routes['GET /box'] as object), boxOwner }
+  if (!boxOwner) routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], role: 'member' }] }
+  open('/projects/web')
+  if (boxOwner) {
+    expect(await screen.findByText(new RegExp(left))).toBeTruthy()
+    expect(screen.getByText('hanrel leftovers')).toBeTruthy()
+  } else {
+    expect(await screen.findByText(/because this server is low on disk space\. Ask the server owner to free some\./)).toBeTruthy()
+    expect(document.body.textContent).not.toContain('leftovers')
+  }
+  expect(screen.queryAllByRole('button', { name: 'Copy command' })).toHaveLength(commands)
+  await accessible()
+})
+
+test.each(['ok', undefined])('nothing about the disk while it is %s', async (disk) => {
+  routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress: 'enforced', disk, diskFreeBytes: 0 }
+  open('/settings/box')
+  await screen.findByText('Webhooks')
+  expect(document.body.textContent).not.toMatch(/paused|disk space/)
 })
 
 test.each(['enforced', 'off', undefined])('no banner while the network protection is %s', async (egress) => {

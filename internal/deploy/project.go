@@ -73,9 +73,13 @@ func (d *Deployer) RemoveRest(ctx context.Context, p store.Project) error {
 	return errors.Join(errs...)
 }
 
+// removeBuildLog removes the logs hanrel keeps of a deploy: its build's, and the
+// last output of an app that did not come up.
 func (d *Deployer) removeBuildLog(deployID string) {
-	if err := os.Remove(BuildLogPath(d.DataDir, deployID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("remove build log", "deploy", deployID, "err", err)
+	for _, p := range []string{BuildLogPath(d.DataDir, deployID), RuntimeLogPath(d.DataDir, deployID)} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("remove the logs of a deploy", "deploy", deployID, "err", err)
+		}
 	}
 }
 

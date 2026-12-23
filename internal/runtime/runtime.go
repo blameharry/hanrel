@@ -61,6 +61,13 @@ type RunSpec struct {
 	// CacheVolume is the service's Next.js cache volume, created and mounted
 	// only if the image asks for one (NextCacheLabel).
 	CacheVolume string
+	// Project labels the volumes this makes, so that they can be told apart
+	// even when no database knows them (see internal/serve/orphans.go).
+	Project string
+	// Routed reports whether a host is still routed to a loopback address: then
+	// no new container gets it, or it would answer for the one that had it. nil
+	// is never.
+	Routed func(addr string) bool
 }
 
 // Container is a started container. Addr is "127.0.0.1:<host port>", or ""
@@ -72,6 +79,13 @@ var allowedCaps = []string{"CHOWN", "SETUID", "SETGID", "FOWNER", "DAC_OVERRIDE"
 
 // Runtime wraps a Docker client.
 type Runtime struct {
+	// Install labels every container and volume hanrel makes with the hanrel
+	// they belong to; "" leaves the label out. Spent reports whether the scratch
+	// volumes a container called name left may go; nil is always. Set both
+	// before use.
+	Install string
+	Spent   func(name string) (bool, error)
+
 	cli  *client.Client
 	info system.Info
 
@@ -232,7 +246,7 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 		if err := r.volumeFree(ctx, s.Volume.Name); err != nil {
 			return nil, nil, nil, err
 		}
-		if err := r.ensureVolume(ctx, s.Volume.Name, nil); err != nil {
+		if err := r.ensureVolume(ctx, s.Volume.Name, s.Project, nil); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -240,7 +254,7 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	scratch, err := r.scratchVolumes(ctx, s.Name, s.Image, s.Volume)
+	scratch, err := r.scratchVolumes(ctx, s.Name, s.Image, s.Project, s.Volume)
 	if err != nil {
 		r.dropScratch(ctx, s.Name, scratch)
 		return nil, nil, nil, err
@@ -295,9 +309,9 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 	return cfg, hc, nc, nil
 }
 
-// Run creates and starts a hardened container. If the container dies before
-// its port can be read, Run removes it and returns an error. Run never leaves
-// a container behind on any error path.
+// Run creates and starts a hardened container. One that has died already by
+// the time Run returns is no error: its health check fails. Run never leaves a
+// container behind on any error path.
 func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 	cfg, hc, nc, err := r.userContainer(ctx, s)
 	if err != nil {
@@ -326,6 +340,9 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 	for attempt := 1; ; attempt++ {
 		if s.Port > 0 {
 			hp, err := freePort()
+			for tries := 0; err == nil && tries < 100 && s.Routed != nil && s.Routed("127.0.0.1:"+strconv.Itoa(hp)); tries++ {
+				hp, err = freePort()
+			}
 			if err != nil {
 				return Container{}, err
 			}
@@ -341,20 +358,22 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 		}
 		r.discard(ctx, id)
 		if s.Port == 0 || attempt == 5 || !portClash(err) {
-			return Container{}, fmt.Errorf("start container: %w", err)
+			return Container{}, startError(err)
 		}
 	}
 	if s.Port == 0 {
 		return Container{ID: id}, nil
 	}
-	got, _, ierr := r.Inspect(ctx, id)
-	if err = ierr; err == nil && got.Addr == "" {
-		err = errors.New("container exited before its port was published")
-	}
+	got, _, err := r.Inspect(ctx, id)
 	if err != nil {
-		// No log tail in the error: logs are unredacted here and errors get logged.
 		r.discard(ctx, id)
 		return Container{}, err
+	}
+	if got.Addr == "" {
+		// It exited already. The caller's health check says so, while the
+		// container and its output are still there to tell why.
+		b := hc.PortBindings[port][0]
+		got.Addr = net.JoinHostPort(b.HostIP.String(), b.HostPort)
 	}
 	r.mu.Lock()
 	r.addrs[got.Addr] = id
@@ -378,6 +397,9 @@ func IsUnpackRace(msg string) bool { return unpackRace.MatchString(msg) }
 
 // create is ContainerCreate, tried once more after an unpack race.
 func (r *Runtime) create(ctx context.Context, o client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+	if r.Install != "" {
+		o.Config.Labels[InstallLabel] = r.Install // every caller sets hanrel=1, so there is a map
+	}
 	return onceMore(func() (client.ContainerCreateResult, error) { return r.cli.ContainerCreate(ctx, o) },
 		func() { r.dropCreated(ctx, o.Name) })
 }
@@ -497,6 +519,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 	}
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
+	status := 0
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
 		if err != nil {
@@ -505,16 +528,19 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 		resp, err := hc.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
-			if resp.StatusCode < limit {
+			if status = resp.StatusCode; status < limit {
 				return nil
 			}
 		}
 		if r.exited(ctx, addr) {
-			return fmt.Errorf("container at %s exited before becoming healthy", addr)
+			return errExited
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("container at %s not healthy after %v", addr, timeout)
+			if status != 0 {
+				return &UnhealthyError{Status: status}
+			}
+			return fmt.Errorf("not healthy after %v", timeout)
 		case <-tick.C:
 		}
 	}
@@ -523,7 +549,10 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 // Stop sends SIGTERM, waits up to the container's StopGrace (10 s by default),
 // then removes the container and its anonymous volumes. A missing container is not an error; a container without
 // the label hanrel=1 is refused and left alone.
-func (r *Runtime) Stop(ctx context.Context, id string) error {
+func (r *Runtime) Stop(ctx context.Context, id string) error { return r.stop(ctx, id, true) }
+
+func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
+	var grace *int // nil is the container's own, else Docker's 10 s
 	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("inspect container: %w", err)
@@ -534,6 +563,9 @@ func (r *Runtime) Stop(ctx context.Context, id string) error {
 			return fmt.Errorf("refusing to stop container %s: it lacks the label hanrel=1", id)
 		}
 		id = res.Container.ID
+		if !volumes && res.Container.Config.Labels["hanrel.role"] != "database" {
+			grace = new(evictGrace) // every site waits for this at a start; an app's own can be minutes
+		}
 	}
 	r.mu.Lock()
 	for a, cid := range r.addrs {
@@ -545,13 +577,16 @@ func (r *Runtime) Stop(ctx context.Context, id string) error {
 	if err != nil { // not found: nothing to stop
 		return nil
 	}
-	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{}) // the container's own StopTimeout, else Docker's 10 s
+	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: grace})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
 	}
-	_, err = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+	_, err = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: volumes})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("remove container: %w", err)
+	}
+	if !volumes {
+		return nil
 	}
 	var mounts []mount.Mount
 	for _, m := range res.Container.Mounts {
@@ -704,6 +739,32 @@ func (r *Runtime) ImageID(ctx context.Context, ref string) (string, error) {
 		return "", fmt.Errorf("inspect image %s: unexpected ID %q", ref, res.ID)
 	}
 	return res.ID, nil
+}
+
+// ContainerSizes returns how much each of hanrel's containers has written to its
+// own file system, by ID. Volumes do not count.
+func (r *Runtime) ContainerSizes(ctx context.Context) (map[string]int64, error) {
+	res, err := r.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Size: true, Filters: client.Filters{}.Add("label", "hanrel=1")})
+	if err != nil {
+		return nil, fmt.Errorf("size of containers: %w", err)
+	}
+	out := make(map[string]int64, len(res.Items))
+	for _, c := range res.Items {
+		out[c.ID] = c.SizeRw
+	}
+	return out, nil
+}
+
+// ImageExists reports whether the image ref is on this server.
+func (r *Runtime) ImageExists(ctx context.Context, ref string) (bool, error) {
+	_, err := r.cli.ImageInspect(ctx, ref)
+	if cerrdefs.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect image: %w", err)
+	}
+	return true, nil
 }
 
 // ImageLabel returns a label of the image ref names now, "" if the image or

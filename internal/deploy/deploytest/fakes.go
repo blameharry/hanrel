@@ -133,27 +133,36 @@ type Runner struct {
 	// JobExit and JobBlock drive RunJob; set them before it is called.
 	JobExit  int
 	JobBlock chan struct{}
+	// OnDown, set before use, is called right before a running container is
+	// stopped, halted or removed, with its address.
+	OnDown func(name, addr string)
 
-	labels     map[string]string // by image
-	jobs       []runtime.RunSpec
-	mu         sync.Mutex
-	n          int
-	containers map[string]*container
-	specs      []runtime.RunSpec
-	networks   []string
-	removed    []string
-	healthErr  error
-	health     func(ctx context.Context, name string) error
-	runErr     error
-	volumes    map[string]bool
-	stopErr    error
-	stopSkip   int // with stopOnce: stops that still work before the failing one
-	stopOnce   bool
-	calls      []string // Pause, Unpause, Halt, Start and Run, with the container name
-	startErr   error
-	halt       func(name string, grace time.Duration) error
-	pausedHits atomic.Int32
-	shared     bool // two running containers had the same volume
+	labels      map[string]string // by image
+	output      string
+	postmortem  runtime.Postmortem
+	outputErr   error
+	jobs        []runtime.RunSpec
+	mu          sync.Mutex
+	n           int
+	containers  map[string]*container
+	specs       []runtime.RunSpec
+	networks    []string
+	removed     []string
+	lost        map[string]bool
+	sizes       map[string]int64
+	volumeSizes map[string]int64
+	healthErr   error
+	health      func(ctx context.Context, name string) error
+	runErr      error
+	volumes     map[string]bool
+	stopErr     error
+	stopSkip    int // with stopOnce: stops that still work before the failing one
+	stopOnce    bool
+	calls       []string // Pause, Unpause, Halt, Start and Run, with the container name
+	startErr    error
+	halt        func(name string, grace time.Duration) error
+	pausedHits  atomic.Int32
+	shared      bool // two running containers had the same volume
 
 	healthDelay           time.Duration
 	inHealth, maxInHealth int
@@ -268,6 +277,7 @@ func (r *Runner) Unpause(_ context.Context, id string) (bool, error) {
 
 // Halt stops a container and keeps it for Start.
 func (r *Runner) Halt(_ context.Context, id string, grace time.Duration) error {
+	r.goesDown(id)
 	r.mu.Lock()
 	if c, ok := r.containers[r.byName(id)]; ok {
 		if r.halt != nil {
@@ -428,6 +438,31 @@ func (r *Runner) WaitPort(_ context.Context, id, _ string, _ int, _ string, _ ti
 	return r.up(id)
 }
 
+// SetOutput sets what a container that fails has printed, and how it ended.
+func (r *Runner) SetOutput(text string, p runtime.Postmortem) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.output, r.postmortem = text, p
+}
+
+// SetOutputErr makes reading that output fail, after what SetOutput set.
+func (r *Runner) SetOutputErr(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.outputErr = err
+}
+
+// Postmortem answers what SetOutput set. The container must still be there.
+func (r *Runner) Postmortem(_ context.Context, id string, _ int, log io.Writer) (runtime.Postmortem, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.containers[id]; !ok {
+		return runtime.Postmortem{}, errors.New("no such container")
+	}
+	_, err := io.WriteString(log, r.output)
+	return r.postmortem, errors.Join(err, r.outputErr)
+}
+
 // WaitUp is healthy at once if the container runs and no health error is set.
 func (r *Runner) WaitUp(_ context.Context, id string, _ time.Duration) error {
 	r.mu.Lock()
@@ -492,6 +527,7 @@ func (r *Runner) SetStopErrOnce(err error, skip int) {
 // Stop removes the container, found by ID or, like Docker, by name. A
 // missing container is not an error.
 func (r *Runner) Stop(_ context.Context, id string) error {
+	r.goesDown(id)
 	r.mu.Lock()
 	for cid, c := range r.containers {
 		if c.spec.Name == id {
@@ -534,11 +570,89 @@ func (r *Runner) SetImageLabel(ref, value string) {
 	r.labels[ref] = value
 }
 
+// Containers returns every container, killed and halted ones as exited.
+func (r *Runner) Containers(context.Context) ([]runtime.Found, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []runtime.Found
+	for id, c := range r.containers {
+		f := runtime.Found{ID: id, Name: c.spec.Name, Labels: c.spec.Labels, State: "exited"}
+		if c.paused.Load() {
+			f.State = "paused"
+		} else if c.running {
+			f.State = "running"
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// VolumeInfos returns what SetVolumeSizes set, 0 for other volumes.
+func (r *Runner) VolumeInfos(context.Context) (map[string]runtime.VolumeInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]runtime.VolumeInfo{}
+	for name := range r.volumes {
+		out[name] = runtime.VolumeInfo{Size: r.volumeSizes[name]}
+	}
+	return out, nil
+}
+
+func (r *Runner) SetVolumeSizes(byName map[string]int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.volumeSizes = byName
+}
+
+// ContainerSizes returns what SetSizes set, by container name, 0 for others.
+func (r *Runner) ContainerSizes(context.Context) (map[string]int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]int64{}
+	for id, c := range r.containers {
+		out[id] = r.sizes[c.spec.Name]
+	}
+	return out, nil
+}
+
+func (r *Runner) SetSizes(byName map[string]int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sizes = byName
+}
+
+// ImageExists is true for every image that was not removed (RemoveImage, LoseImage).
+func (r *Runner) ImageExists(_ context.Context, ref string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.lost[ref] && !slices.Contains(r.removed, ref), nil
+}
+
+// LoseImage makes an image missing without a RemoveImage, as on another box.
+func (r *Runner) LoseImage(ref string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lost == nil {
+		r.lost = map[string]bool{}
+	}
+	r.lost[ref] = true
+}
+
 func (r *Runner) RemoveImage(_ context.Context, ref string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.removed = append(r.removed, ref)
 	return nil
+}
+
+func (r *Runner) goesDown(id string) {
+	r.mu.Lock()
+	c, ok := r.containers[r.byName(id)]
+	ok = ok && c.running
+	r.mu.Unlock()
+	if ok && r.OnDown != nil {
+		r.OnDown(c.spec.Name, c.addr())
+	}
 }
 
 // Kill stops a container but keeps it, like a crash or a daemon restart.

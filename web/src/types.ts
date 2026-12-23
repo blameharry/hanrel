@@ -10,6 +10,8 @@ export interface Network {
   mode: 'public' | 'internal'; tls: boolean; dnsProvider: string; github: 'webhook' | 'poll'; version?: string
   /** 'failing' while hanrel refuses builds and deploys; egressError says what to do on the server. */
   egress?: 'enforced' | 'failing' | 'off'; egressError?: string
+  /** 'low' while hanrel refuses builds and stops previews. diskError, for the box owner, has the numbers: a free space of 0 can also mean that it could not be read. */
+  disk?: 'ok' | 'low'; diskError?: string
 }
 /** Of something that sleeps while nobody requests it. failed: the last request could not wake it. parked: stopped to free memory. */
 export type Sleep = 'asleep' | 'waking' | 'failed' | 'parked'
@@ -17,7 +19,7 @@ export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'supers
 export interface Deploy {
   id: string; projectId: string; serviceId: string; ref: string; commit: string; status: DeployStatus; error: string
   createdAt: string; builtAt: string | null; finishedAt: string | null
-  previewId: string; url: string; canRollback: boolean; config: ServiceConfig
+  previewId: string; url: string; canRollback: boolean; runtimeLog?: boolean; config: ServiceConfig
   sleep?: Sleep
   /** A replaced preview deploy that its own address still serves. */
   served?: boolean

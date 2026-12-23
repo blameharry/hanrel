@@ -194,7 +194,7 @@ var executorDirs = []string{"runc-overlayfs/executor", "runc-fuse-overlayfs/exec
 // executorDirs anew, without what steps left there before they were tmpfs.
 // Each is a one shot container (stateHelper).
 func (r *Runtime) prepareState(ctx context.Context, volume, image string) error {
-	v, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: map[string]string{"hanrel": "1"}})
+	v, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: r.volumeLabels("")})
 	if err != nil {
 		return err
 	}

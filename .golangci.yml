@@ -19,5 +19,6 @@ run:
     - rootless
     - bench
     - acme
+    - nextjs
     - browser
     - languages

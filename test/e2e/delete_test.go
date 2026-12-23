@@ -15,6 +15,8 @@ import (
 
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/runtime"
+	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -197,6 +199,27 @@ func TestDeleteProject(t *testing.T) {
 	h.deleted(t, "/api/projects/"+keeper)
 	if left := things(t, slices.Concat(marks, keeperMarks, teamMark)); len(left) != 0 || len(logs()) != 0 {
 		t.Errorf("left of the last project: %v, logs %v", left, logs())
+	}
+
+	// No project is left, and that is not an empty hanrel.db: with something of
+	// a deleted one still there, serve starts, and removes it.
+	if err := stopServe(); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	key, err := os.ReadFile(filepath.Join(dir, "master.key")) //nolint:gosec // G304: the test's own directory
+	if err != nil {
+		t.Fatal(err)
+	}
+	install, err := serve.InstallID(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("docker", "run", "-d", "--name", "hanrel-bkp-"+p.ID, "--label", "hanrel=1", "--label", "hanrel.builder=preview", "--label", "hanrel.install="+install, runtime.HelperImage, "sleep", "300").CombinedOutput(); err != nil { //nolint:gosec // G204: fixed binary, IDs hanrel made
+		t.Fatalf("docker run: %v: %s", err, out)
+	}
+	_, stopServe = startServe(t, dir)
+	if left := things(t, marks); len(left) != 0 {
+		t.Errorf("left after the start: %v", left)
 	}
 }
 
