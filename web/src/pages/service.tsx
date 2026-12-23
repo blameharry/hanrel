@@ -6,6 +6,7 @@ import { fieldProblem, problem, useAction, usePutService } from '../queries.ts'
 import type { Overview, Service, ServiceConfig, ServiceType } from '../types.ts'
 import { Button, Dialog, Empty, External, Field, Problem, Section, Status, useTitle } from '../ui.tsx'
 import { DeployButton } from './project.tsx'
+import { FunctionList, Napping } from './sleep.tsx'
 import { Runs } from './run.tsx'
 
 export const kinds: Record<ServiceType, { name: string; what: string }> = {
@@ -34,12 +35,14 @@ export function ServicePage({ project, name }: { project: Overview; name: string
           </div>
         </div>
         <div className="row facts">
-          {s.live ? <Status status="live" /> : s.latest ? <Status status={s.latest.status} /> : <span className="muted">Never deployed</span>}
+          {s.live ? <Status status="live" sleep={s.live.sleep} /> : s.latest ? <Status status={s.latest.status} /> : <span className="muted">Never deployed</span>}
           <span className="muted">{kinds[s.type].name}</span>
           {s.url && <External href={s.url}>{s.url.replace(/^https?:\/\//, '')}</External>}
           {s.type === 'private' && <code translate="no">http://{s.name}:{s.config.port}</code>}
         </div>
+        <Napping deploy={s.live} type={s.type} />
       </div>
+      {s.type === 'web' && s.live && <FunctionList deploy={s.live} logs={`/projects/${project.name}/deploys/${s.live.id}`} />}
       {s.type === 'cron' && <Runs key={`${s.id} runs`} project={project} service={s} />}
       {s.managedBy
         ? <Section title="Settings"><p className="muted" style={{ marginBottom: 14 }}>These come from <code>hanrel.yaml</code>. Change them there: the next push to {project.branch} applies them.</p><ReadOnly service={s} /></Section>
@@ -65,17 +68,17 @@ function ReadOnly({ service: s }: { service: Service }) {
 type FieldName = Exclude<keyof ServiceConfig, 'pids'>
 const labels: Record<FieldName, string> = {
   schedule: 'Schedule', port: 'Port', healthPath: 'Health check path', command: 'Command', rootDir: 'Directory', dockerfile: 'Dockerfile', publishPath: 'Publish',
-  cpuMillis: 'CPU', memoryMB: 'Memory', diskPath: 'Disk', drainSeconds: 'Time to finish', timeoutSeconds: 'Time limit', previews: 'Runs in previews',
+  cpuMillis: 'CPU', memoryMB: 'Memory', diskPath: 'Disk', drainSeconds: 'Time to finish', timeoutSeconds: 'Time limit', previews: 'Runs in previews', sleep: 'Sleep',
 }
 const running: FieldName[] = ['cpuMillis', 'memoryMB', 'diskPath', 'drainSeconds']
 const building: FieldName[] = ['command', 'rootDir', 'dockerfile']
 /** The settings each type takes, in the order they are shown. */
 export function fieldsOf(type: ServiceType): FieldName[] {
   switch (type) {
-    case 'web': case 'private': return ['port', 'healthPath', ...building, ...running]
+    case 'web': case 'private': return ['port', 'healthPath', ...building, ...running, 'sleep']
     case 'worker': return [...building, ...running]
     case 'cron': return ['schedule', ...building, 'cpuMillis', 'memoryMB', 'diskPath', 'timeoutSeconds', 'previews']
-    case 'static': return ['rootDir', 'publishPath', 'cpuMillis', 'memoryMB', 'drainSeconds']
+    case 'static': return ['rootDir', 'publishPath', 'cpuMillis', 'memoryMB', 'drainSeconds', 'sleep']
   }
 }
 
@@ -88,6 +91,7 @@ function shown(c: ServiceConfig, f: FieldName): ReactNode {
     case 'timeoutSeconds': return c.timeoutSeconds && c.timeoutSeconds !== 3600 ? seconds(c.timeoutSeconds) : null
     case 'command': return c.command.length ? <code translate="no">{joinArgv(c.command)}</code> : null
     case 'previews': return c.previews ? 'Yes' : null
+    case 'sleep': return c.sleep ? naps[c.sleep] : null
     case 'port': return c.port && c.port !== 3000 ? <code>{c.port}</code> : null
     case 'schedule': return <>{scheduleWords(c.schedule)} <code>{c.schedule}</code></>
     default: return c[f] ? <code translate="no">{c[f]}</code> : null
@@ -97,13 +101,13 @@ function shown(c: ServiceConfig, f: FieldName): ReactNode {
 // ---- the form ----
 
 /** What is typed. Empty means the default. */
-export type Draft = Record<Exclude<FieldName, 'previews'>, string> & { previews: boolean }
+export type Draft = Record<Exclude<FieldName, 'previews' | 'sleep'>, string> & Pick<ServiceConfig, 'previews' | 'sleep'>
 const num = (n: number) => (n ? String(n) : '')
 export function draftOf(c?: ServiceConfig): Draft {
   return {
     port: num(c?.port ?? 0), healthPath: c?.healthPath ?? '', command: joinArgv(c?.command ?? []), rootDir: c?.rootDir ?? '', dockerfile: c?.dockerfile ?? '', publishPath: c?.publishPath ?? '',
     cpuMillis: c?.cpuMillis ? String(c.cpuMillis / 1000) : '', memoryMB: num(c?.memoryMB ?? 0), diskPath: c?.diskPath ?? '', drainSeconds: num(c?.drainSeconds ?? 0),
-    schedule: c?.schedule ?? '', timeoutSeconds: num(c?.timeoutSeconds ?? 0), previews: c?.previews ?? false,
+    schedule: c?.schedule ?? '', timeoutSeconds: num(c?.timeoutSeconds ?? 0), previews: c?.previews ?? false, sleep: c?.sleep ?? '',
   }
 }
 
@@ -114,7 +118,7 @@ export function configOf(type: ServiceType, d: Draft): Partial<ServiceConfig> | 
   const all: Omit<ServiceConfig, 'pids'> = {
     port: Number(d.port), healthPath: d.healthPath.trim(), command, rootDir: d.rootDir.trim(), dockerfile: d.dockerfile.trim(), publishPath: d.publishPath.trim(),
     cpuMillis: Math.round(Number(d.cpuMillis) * 1000), memoryMB: Number(d.memoryMB), diskPath: d.diskPath.trim(), drainSeconds: Number(d.drainSeconds),
-    schedule: d.schedule.trim().replace(/\s+/g, ' '), timeoutSeconds: Number(d.timeoutSeconds), previews: d.previews,
+    schedule: d.schedule.trim().replace(/\s+/g, ' '), timeoutSeconds: Number(d.timeoutSeconds), previews: d.previews, sleep: d.sleep,
   }
   return Object.fromEntries(fieldsOf(type).map((f) => [f, all[f]]))
 }
@@ -146,7 +150,7 @@ function Fold({ title, start, children }: { title: string; start: boolean; child
 function Fields({ type, draft: d, set, hadDisk, refusal }: { type: ServiceType; draft: Draft; set: (d: Draft) => void; hadDisk?: boolean; refusal: Refusal }) {
   const wrong = (f: FieldName) => (refusal?.field === f ? refusal.text : undefined)
   const has = new Set(fieldsOf(type))
-  const text = (f: Exclude<FieldName, 'previews'>, hint: ReactNode, more: object = {}) => has.has(f) &&
+  const text = (f: Exclude<FieldName, 'previews' | 'sleep'>, hint: ReactNode, more: object = {}) => has.has(f) &&
     <Field label={labels[f]} name={f} autoComplete="off" spellCheck={false} value={d[f]} onChange={(e) => set({ ...d, [f]: e.target.value })} hint={hint} error={wrong(f)} {...more} />
   const whole = (min: number, max: number, placeholder: string) => ({ type: 'number', inputMode: 'numeric', min, max, step: 1, placeholder })
   return (
@@ -156,6 +160,7 @@ function Fields({ type, draft: d, set, hadDisk, refusal }: { type: ServiceType; 
       {text('port', <>What the app listens on. hanrel also sets <code>PORT</code> to it.</>, whole(1, 65535, '3000'))}
       {text('healthPath', type === 'private' ? 'Must answer with success before a deploy goes live. Empty: accepting a connection is enough.' : 'Must answer under 400 before a deploy goes live. Empty: any answer under 500 on / is enough.', { placeholder: '/healthz', pattern: '/.*', title: 'Starts with /' })}
       <SizeField draft={d} set={set} text={text} />
+      {has.has('sleep') && <SleepField type={type} value={d.sleep} onChange={(sleep) => set({ ...d, sleep })} />}
       <Fold title="Build" start={!!(d.rootDir || d.dockerfile || d.publishPath)}>
         {text('rootDir', 'The folder of the repo to build. Nothing outside it is included. Empty: the whole repo.', { placeholder: 'apps/api' })}
         {text('dockerfile', 'Inside that folder. Empty: hanrel works out how to build it.', { placeholder: 'Dockerfile' })}
@@ -174,6 +179,21 @@ function Fields({ type, draft: d, set, hadDisk, refusal }: { type: ServiceType; 
       </Fold>
       {has.has('previews') && <label className="check"><input type="checkbox" checked={d.previews} onChange={(e) => set({ ...d, previews: e.target.checked })} /><span>Run it in previews too<br /><span className="muted">Every open preview then runs it on the same schedule.</span></span></label>}
     </>
+  )
+}
+
+const naps: Record<ServiceConfig['sleep'], string> = { '': 'In previews only', on: 'In production too', off: 'Never' }
+function SleepField({ type, value, onChange }: { type: ServiceType; value: ServiceConfig['sleep']; onChange: (v: ServiceConfig['sleep']) => void }) {
+  return (
+    <div className="stack">
+      <fieldset aria-describedby="sleep-note"><legend>Sleep when nobody visits</legend>
+        <div className="row">{(['', 'on', 'off'] as const).map((v) => <button key={v} type="button" className="pill pick" aria-pressed={value === v} onClick={() => onChange(v)}>{naps[v]}</button>)}</div>
+      </fieldset>
+      <p id="sleep-note" className="note">{value === 'off' ? 'It keeps its memory and CPU all the time, in every preview too.'
+        : type === 'private' ? 'It sleeps and wakes together with the web services of this project, but stays awake if a worker, a cron job or a service that never sleeps could call it.'
+        : 'After 5 minutes without a visit it pauses, and after 30 it stops and frees its memory. Waking up rarely takes more than a second.'}</p>
+      {value === 'on' && type === 'web' && <p className="note">Timers and queues inside it stop while it sleeps, and only a visit to its public address wakes it, not a call from another service.</p>}
+    </div>
   )
 }
 

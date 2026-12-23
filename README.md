@@ -100,7 +100,7 @@ Apps are then reachable through the proxy by Host header, for example `curl -H '
 
 The API address also serves the dashboard: `https://api.<base-domain>`, or `http://localhost:7070` without TLS (use Chrome or Firefox there: Safari can refuse `Secure` cookies on plain http). The first visit asks for the admin token and creates the owner.
 
-It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, services (web, private, worker, cron and static, with limits and disks), cron runs with their logs and Run Now, previews, variables, custom domains, team, tokens, audit log and account security. **Deploy** on a project is a full release, like `hanrel deploy NAME --all`: it applies `hanrel.yaml` if the repo has one. What that file declares is read only here. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
+It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, services (web, private, worker, cron and static, with limits and disks), cron runs with their logs and Run Now, sleep, functions, previews, variables, custom domains, team, tokens, audit log and account security. **Deploy** on a project is a full release, like `hanrel deploy NAME --all`: it applies `hanrel.yaml` if the repo has one. What that file declares is read only here. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
 
 The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
 
@@ -237,6 +237,7 @@ A service that sleeps is **paused** once none of its hosts has had a request for
 - A preview stopped that way wakes on its next request. Its workers and `--sleep off` services stop too, and come back by themselves once a fifth of the memory is free. **Limit:** a preview that is being deployed, a build and a cron run are never stopped for memory. If they alone hold it, a production wake can still get a `503`.
 - A preview's wake is given up 5 seconds after the last client waiting for it has left, unless one was told by a `504` that it goes on. Production always finishes its wakes.
 - A preview's own Redis (when it has one) sleeps with the preview under the same rule as a private service, and is up before any service of the preview is. It is not persistent: paused it keeps its data, stopped after 30 minutes it **starts empty**. Production databases never sleep.
+- The API and the dashboard say so: a deploy in `GET /api/overview`, `GET /api/deploys/{id}` and the deploy list, and a preview in the preview list, has `sleep`: `asleep`, `waking` or `failed` (the last request could not wake it), and nothing while awake. `served` marks a replaced preview deploy that its own URL still serves.
 - After hanrel or the box restarts, services that slept, or did not come back by themselves, wait for their next request.
 
 **Deploys that overlap.** The new container starts, becomes healthy and takes over before the old one stops. For a private service both answer to the same name for that moment: a connection to the one that is not listening is refused at once and clients try the next address, but a client that never retries another address can see one failed connection. Two copies of a worker run side by side until the old one exits.
@@ -415,6 +416,7 @@ export default function handler(req: VercelRequest, res: VercelResponse) {
 - A path with a `..` segment, encoded or not, gets `400` before any function runs.
 - Env vars are in `process.env` at run time. The build step sees them as BuildKit secrets, as for static sites.
 - All functions of a deploy share one Node process: one that blocks the CPU slows the others, and an uncaught exception restarts them all. There is no time limit per request. A `(req, res)` function gets bodies up to 4.5 MB.
+- `GET /api/deploys/{id}/functions` (`deploys:read`) lists the functions of a deploy and their paths, as the dashboard shows them. The list comes from a label the build puts on the image, `hanrel.functions`; images built before this release have none until the next build.
 - Not supported yet: `vercel.json` (rewrites, headers, crons, function settings) and functions in other languages.
 
 Railpack notes:

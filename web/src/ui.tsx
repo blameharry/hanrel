@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type ButtonHT
 import { Link, useLocation } from 'wouter'
 import { ago, duration, running, spans, when } from './format.ts'
 import { useReachable } from './reach.ts'
-import type { Deploy, DeployStatus, RunStatus } from './types.ts'
+import type { Deploy, DeployStatus, RunStatus, Sleep } from './types.ts'
 
 /** The h with eyes. look moves the pupils: it watches builds and looks away from errors. */
 export function Mark({ size = 28, look = 'ahead' }: { size?: number; look?: 'ahead' | 'down' | 'up' }) {
@@ -89,13 +89,16 @@ export function Menu({ label, name, children }: { label: ReactNode; name: string
   )
 }
 
+const naps: Record<Sleep, [look: string, word: string]> = { asleep: ['asleep', 'Asleep'], waking: ['starting', 'Waking up'], failed: ['failed', 'Could not wake up'] }
 const words: Record<DeployStatus | RunStatus, string> = { running: 'Running', succeeded: 'Succeeded', building: 'Building', starting: 'Starting', live: 'Live', failed: 'Failed', superseded: 'Replaced' }
 /**
  * Shape and word as well as color, so status never depends on color alone.
- * Without a connection it says what the status was, not what it is.
+ * Without a connection it says what the status was, not what it is. sleep is
+ * the state of a live one that nobody requests.
  */
-export function Status({ status }: { status: DeployStatus | RunStatus }) {
+export function Status({ status, sleep }: { status: DeployStatus | RunStatus; sleep?: Sleep }) {
   const { down } = useReachable()
+  if (sleep && status === 'live' && !down) return <span className={`status ${naps[sleep][0]}`}><i aria-hidden="true" />{naps[sleep][1]}</span>
   if (down && status !== 'failed' && status !== 'superseded' && status !== 'succeeded') return <span className="status stale"><i aria-hidden="true" />Was {words[status].toLowerCase()}</span>
   return <span className={`status ${status}`}><i aria-hidden="true" />{words[status]}</span>
 }

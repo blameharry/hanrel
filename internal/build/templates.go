@@ -166,5 +166,9 @@ func writeGenerated(work, src string, d Detected, r Request) (dockerfile string,
 	if err := os.WriteFile(dockerfile+".dockerignore", ignore, 0o600); err != nil {
 		return "", nil, err
 	}
-	return dockerfile, []string{"--build-context", "hanrel=" + ctxDir, "--build-arg", "HANREL_SECRETS_HASH=" + r.SecretsHash}, nil
+	extra = []string{"--build-context", "hanrel=" + ctxDir, "--build-arg", "HANREL_SECRETS_HASH=" + r.SecretsHash}
+	if d.Kind == KindFunctions {
+		extra = append(extra, "--label", functionsLabel(filepath.Join(src, "api")))
+	}
+	return dockerfile, extra, nil
 }

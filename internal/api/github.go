@@ -568,6 +568,7 @@ type previewView struct {
 	HeadSHA    string    `json:"headSha"`
 	Approved   bool      `json:"approved"` // a fork's current head was approved to build
 	LastPushAt time.Time `json:"lastPushAt"`
+	Sleep      string    `json:"sleep,omitempty"` // as in deployView, of the main service
 }
 
 // listPreviews lists a project's previews, newest push first.
@@ -595,7 +596,7 @@ func (s *Server) listPreviews(w http.ResponseWriter, r *http.Request, tok store.
 			}
 		}
 		host := deploy.PreviewHost(v.Label, s.d.PreviewDomainName())
-		out = append(out, previewView{v.ID, v.Branch, v.Label, host, s.appURL(host), v.State, v.PR, open, v.Fork, v.HeadSHA, v.HeadSHA != "" && v.ApprovedSHA == v.HeadSHA, v.LastPushAt})
+		out = append(out, previewView{v.ID, v.Branch, v.Label, host, s.appURL(host), v.State, v.PR, open, v.Fork, v.HeadSHA, v.HeadSHA != "" && v.ApprovedSHA == v.HeadSHA, v.LastPushAt, s.d.Router.Nap(host)})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

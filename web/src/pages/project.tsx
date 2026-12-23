@@ -116,7 +116,7 @@ function ServiceRow({ project, service: s, many, extra }: { project: Overview; s
       <div className="stack">
         <div className="row">
           {many && <h3 translate="no"><Link href={page}>{s.name}</Link></h3>}
-          {d ? <Status status="live" /> : s.latest ? <Status status={s.latest.status} /> : <span className="muted">Never deployed</span>}
+          {d ? <Status status="live" sleep={d.sleep} /> : s.latest ? <Status status={s.latest.status} /> : <span className="muted">Never deployed</span>}
           <span className="muted">{kinds[s.type].name}</span>
           {s.managedBy && <span className="pill">From hanrel.yaml</span>}
         </div>

@@ -2,7 +2,7 @@ import { QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } fro
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AuditEntry, Box, Deploy, Domain, DomainStatus, EnvKey, Environment, Invite, Me, Member, Network, Overview, Passkey, Preview, Repo, Run, Service, Token } from './types.ts'
+import type { AuditEntry, Box, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, Repo, Run, Service, Token } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -26,7 +26,7 @@ export const useNetwork = () => useQuery({ queryKey: key('network'), queryFn: ge
 const overview = () => ({ queryKey: key('overview'), queryFn: get<Overview[]>('/overview') })
 export const useOverview = () => useQuery({
   ...overview(),
-  refetchInterval: (q) => (q.state.data?.some((p) => p.services.some((s) => s.latest && running(s.latest))) ? 2_000 : 20_000),
+  refetchInterval: (q) => (q.state.data?.some((p) => p.services.some((s) => (s.latest && running(s.latest)) || s.live?.sleep === 'waking')) ? 2_000 : 20_000),
 })
 export function useProject(name: string) {
   const q = useOverview()
@@ -42,7 +42,7 @@ export const useDeploy = (id: string, name: string) => {
   return useQuery({
     queryKey: key('deploy', id), queryFn: get<Deploy>(`/deploys/${enc(id)}`),
     placeholderData: () => qc.getQueryData<Deploy[]>(key('deploys', name))?.find((d) => d.id === id),
-    refetchInterval: (q) => (q.state.data && running(q.state.data) ? 1_000 : false),
+    refetchInterval: (q) => (q.state.data && (running(q.state.data) || q.state.data.sleep === 'waking') ? 1_000 : q.state.data?.status === 'live' || q.state.data?.served ? 15_000 : false),
   })
 }
 export const useRuns = (name: string, service: string, env: Environment) => useQuery({
@@ -58,6 +58,7 @@ export const useDomainStatus = (name: string, host: string, enabled: boolean) =>
   queryKey: key('domain', name, host), queryFn: get<DomainStatus>(`/projects/${enc(name)}/domains/${enc(host)}/status`), enabled,
   refetchInterval: (q) => (q.state.data?.address === 'here' && ['active', 'off'].includes(q.state.data.certificate ?? '') ? 300_000 : 10_000),
 })
+export const useFunctions = (deploy: string, enabled: boolean) => useQuery({ queryKey: key('functions', deploy), queryFn: get<Functions>(`/deploys/${enc(deploy)}/functions`), enabled, staleTime: Infinity })
 export const usePreviews = (name: string) => useQuery({ queryKey: key('previews', name), queryFn: get<Preview[]>(`/projects/${enc(name)}/previews`), refetchInterval: 15_000 })
 export const useEnv = (name: string, service: string) => useQuery({ queryKey: key('env', name, service), queryFn: get<EnvKey[]>(`/projects/${enc(name)}/services/${enc(service)}/env`) })
 export const useRepos = (enabled: boolean) => useQuery({ queryKey: key('repos'), queryFn: get<Repo[]>('/github/repos'), enabled, refetchOnWindowFocus: 'always' })

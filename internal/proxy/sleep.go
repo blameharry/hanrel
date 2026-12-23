@@ -103,6 +103,29 @@ func (r *Router) Asleep(host string) bool {
 	return r.naps[normalize(host)] != nil
 }
 
+// The states of a host whose service sleeps.
+const (
+	NapAsleep = "asleep"
+	NapWaking = "waking"
+	NapFailed = "failed" // asleep, and the last wake did not work
+)
+
+// Nap returns the state of a sleeping host, "" for any other.
+func (r *Router) Nap(host string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	n := r.naps[normalize(host)]
+	switch {
+	case n == nil:
+		return ""
+	case n.waking != nil:
+		return NapWaking
+	case !n.failed.IsZero():
+		return NapFailed
+	}
+	return NapAsleep
+}
+
 // InUse reports whether a request to any of hosts is in flight.
 func (r *Router) InUse(hosts []string) bool {
 	r.mu.RLock()
