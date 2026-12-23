@@ -370,7 +370,8 @@ func (d *Deployer) Awake(projectID, previewID string) bool {
 	// While its public services sleep, a worker or cron job does not, unless
 	// all of it was stopped for memory. If one of those stops failed, it may
 	// still run.
-	return len(all) > 0 && (!g.asleep || (!(g.parked && g.halted) && len(sleepers(all)) != len(all)))
+	asleep := g.asleep && ((g.parked && g.halted) || len(sleepers(all)) == len(all))
+	return len(all) > 0 && !asleep
 }
 
 // waker is the wake function of k's sleeping hosts.
