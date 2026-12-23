@@ -969,6 +969,41 @@ func TestForkBuilderRemoved(t *testing.T) {
 		t.Fatalf("after release: %v left", left)
 	}
 
+	// The services of one push share it: the last release removes it, and only
+	// that one. Everything at once, as a preview starts them.
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	keep := make(chan struct{})
+	var used sync.WaitGroup
+	used.Add(len(errs) - 1)
+	for i := range errs {
+		wg.Go(func() {
+			_, release, err := bk.Acquire(t.Context(), s, io.Discard)
+			if errs[i] = err; err != nil {
+				used.Done()
+				return
+			}
+			if i == 0 {
+				<-keep
+			} else {
+				defer used.Done()
+			}
+			release()
+		})
+	}
+	used.Wait()
+	if left := builderLeft(t, bk, name); len(left) != 3 {
+		t.Errorf("while one build still holds it: %v", left)
+	}
+	close(keep)
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+	if left := builderLeft(t, bk, name); len(left) != 0 {
+		t.Fatalf("after the last release: %v left", left)
+	}
+
 	// A build whose ctx is cancelled mid step removes it too.
 	dir, _ := repo(t, map[string][]byte{"Dockerfile": []byte("FROM alpine:3\nRUN sleep 60\n")})
 	ctx, cancel := context.WithCancel(t.Context())

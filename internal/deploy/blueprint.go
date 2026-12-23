@@ -2,26 +2,31 @@ package deploy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
+	"io"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/blueprint"
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
 // readTimeout bounds reading hanrel.yaml from the repo.
-const readTimeout = time.Minute
+const readTimeout = 30 * time.Second
 
 // readError is a failure to read or accept a commit's hanrel.yaml, with git's
 // redacted output.
@@ -76,7 +81,13 @@ func (d *Deployer) declared(f *blueprint.File) ([]store.Declared, error) {
 	}
 	var out []store.Declared
 	for _, s := range f.Services {
-		x := store.Declared{Name: s.Name, Type: s.Type, Config: s.ServiceConfig, Values: map[string]map[string][]byte{}, Defaults: map[string]map[string][]byte{}}
+		var syncKeys []string
+		for _, e := range s.Env {
+			if e.Sync != nil {
+				syncKeys = append(syncKeys, e.Key)
+			}
+		}
+		x := store.Declared{Sync: syncKeys, Name: s.Name, Type: s.Type, Config: s.ServiceConfig, Values: map[string]map[string][]byte{}, Defaults: map[string]map[string][]byte{}}
 		for _, environment := range []string{store.EnvProduction, store.EnvPreview} {
 			random := map[string]string{}
 			for _, e := range s.Env {
@@ -111,7 +122,7 @@ func (d *Deployer) refused(svc store.Service, previewID, ref, commit string, why
 	}
 	var re *readError
 	if errors.As(why, &re) && re.log != "" {
-		if err := os.WriteFile(BuildLogPath(d.DataDir, dep.ID), []byte(re.log), 0o600); err != nil { // exists already with 0600
+		if err := appendLog(BuildLogPath(d.DataDir, dep.ID), re.log); err != nil {
 			return nil, err
 		}
 	}
@@ -132,11 +143,9 @@ func (d *Deployer) others(projectID string) ([]store.Service, error) {
 			continue
 		}
 		if svc.Primary {
-			deps, err := d.Store.ListServiceDeploys(svc.ID, "")
-			if err != nil {
+			if used, err := d.Store.EverDeployed(svc.ID); err != nil {
 				return nil, err
-			}
-			if len(deps) == 0 {
+			} else if !used {
 				continue
 			}
 		}
@@ -145,76 +154,116 @@ func (d *Deployer) others(projectID string) ([]store.Service, error) {
 	return out, nil
 }
 
+// Release is what one commit does to a project's production.
+type Release struct {
+	Deploys []store.Deploy
+	// Left are the services the commit's hanrel.yaml stopped declaring. They
+	// are not deployed: they run on as they are, editable from now on.
+	Left []string
+}
+
+// maxPIDs is the most processes a hanrel.yaml can allow one service.
+const maxPIDs = 8192
+
+// overBox names the limit of c no hanrel.yaml may set on this box, "" for none:
+// more than every CPU, three quarters of the memory, or maxPIDs. What the
+// service already has, set through the API, is always allowed.
+func (d *Deployer) overBox(c, has store.ServiceConfig) string {
+	cpu, mem := d.Runner.Capacity()
+	for _, l := range []struct {
+		name           string
+		want, has, box int64
+	}{{"cpuMillis", c.CPUMillis, has.CPUMillis, cpu}, {"memoryMB", c.MemoryMB, has.MemoryMB, mem * 3 / 4}, {"pids", c.PIDs, has.PIDs, maxPIDs}} {
+		if l.want > l.box && l.want > l.has {
+			return fmt.Sprintf("%s: %d is more than this box allows (%d)", l.name, l.want, l.box)
+		}
+	}
+	return ""
+}
+
 // PrepareRelease applies hanrel.yaml, if ref has one, to projectID's services
 // and records a building production deploy of ref for each of them that due
 // accepts (nil accepts all). commit, when known, must be what ref is. The
 // caller passes every deploy to Execute. A file that cannot be read or
 // applied changes nothing and yields one failed deploy, of the primary
 // service.
-func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit string, due func(store.Service) (bool, error)) ([]store.Deploy, error) {
+func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit string, due func(store.Service) (bool, error)) (Release, error) {
+	var out Release
 	if err := validate.Ref(ref); err != nil {
-		return nil, err
+		return out, err
 	}
 	p, err := d.Store.ProjectByID(projectID)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	// Two releases of a project never interleave their files.
 	defer d.lock("release/" + p.ID)()
 	primary, err := d.Store.PrimaryService(p.ID)
 	if err != nil {
-		return nil, err
+		return out, err
+	}
+	refuse := func(commit string, why error) (Release, error) {
+		deps, err := d.refused(primary, "", ref, commit, why)
+		return Release{Deploys: deps}, err
 	}
 	f, got, err := d.readBlueprint(ctx, p, ref, "", commit)
 	if err != nil {
-		return d.refused(primary, "", ref, commit, err)
+		return refuse(commit, err)
 	}
 	if p.GitHubRepoID != 0 {
 		ref = got // GitHub serves any commit, so a branch that moves on cannot fail the builds
 	}
+	before, err := d.Store.ListServices(p.ID)
+	if err != nil {
+		return out, err
+	}
 	var svcs []store.Service
-	need := map[string][]string{} // by service ID, the sync: false keys
+	need := map[string][]string{} // by service ID, the sync: false keys production must have
+	entry := store.AuditEntry{TeamID: p.TeamID, Actor: "hanrel", Action: "blueprint:apply", Target: p.Name + " commit=" + got}
 	if f == nil {
-		all, err := d.Store.ListServices(p.ID)
-		if err != nil {
-			return nil, err
-		}
-		if slices.ContainsFunc(all, func(s store.Service) bool { return s.ManagedBy == store.ManagedBlueprint }) {
-			// The file is gone: its services stay, editable again.
-			if _, err := d.Store.ApplyBlueprint(p.ID, nil); err != nil {
-				return nil, err
+		if slices.ContainsFunc(before, func(s store.Service) bool { return s.ManagedBy == store.ManagedBlueprint }) {
+			if _, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, nil, &entry); err != nil {
+				return out, err
 			}
-			if all, err = d.Store.ListServices(p.ID); err != nil {
-				return nil, err
+			if before, err = d.Store.ListServices(p.ID); err != nil {
+				return out, err
 			}
 		}
-		svcs = slices.DeleteFunc(all, func(s store.Service) bool { return s.ManagedBy == store.ManagedPreview })
+		svcs = before
 	} else {
+		for _, s := range f.Services {
+			var has store.ServiceConfig
+			if i := slices.IndexFunc(before, func(b store.Service) bool { return b.Name == s.Name && b.Type == s.Type }); i >= 0 {
+				has = before[i].Config
+			}
+			if why := d.overBox(s.ServiceConfig, has); why != "" {
+				return refuse(got, fmt.Errorf("%s: service %s: %s", blueprint.Name, s.Name, why))
+			}
+		}
 		decl, err := d.declared(f)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
-		if svcs, err = d.Store.ApplyBlueprint(p.ID, decl); err != nil {
-			return d.refused(primary, "", ref, got, fmt.Errorf("%s: %w", blueprint.Name, err))
-		}
-		if err := d.Store.Audit(store.AuditEntry{TeamID: p.TeamID, Actor: "hanrel", Action: "blueprint:apply", Target: p.Name + " commit=" + got}); err != nil {
-			return nil, err
+		if svcs, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, decl, &entry); err != nil {
+			return refuse(got, fmt.Errorf("%s: %w", blueprint.Name, err))
 		}
 		for i, s := range f.Services {
 			for _, e := range s.Env {
-				if e.Sync != nil {
+				if e.Sync != nil && !e.PreviewOnly {
 					need[svcs[i].ID] = append(need[svcs[i].ID], e.Key)
 				}
 			}
 		}
 		rest, err := d.others(p.ID)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		svcs = append(svcs, rest...)
 	}
-	var out []store.Deploy
 	for _, svc := range svcs {
+		if svc.LeftBlueprint == got {
+			continue // this commit is the one that let go of it
+		}
 		if due != nil {
 			if ok, err := due(svc); err != nil {
 				return out, err
@@ -226,7 +275,7 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 		if err != nil {
 			return out, fmt.Errorf("service %s: %w", svc.Name, err)
 		}
-		out = append(out, deps...)
+		out.Deploys = append(out.Deploys, deps...)
 	}
 	return out, nil
 }
@@ -246,12 +295,63 @@ func (d *Deployer) prepareNeeding(svc store.Service, ref, commit string, keys []
 	return []store.Deploy{dep}, err
 }
 
-// previewServices returns the services pv runs at commit, with the values
-// the commit's hanrel.yaml sets by service ID. A fork's file is not read: its
+// previewExtra is what a branch's hanrel.yaml adds to one service of its
+// preview.
+type previewExtra struct {
+	values   map[string][]byte // sealed, in the repo
+	generate []string          // keys to make up a value for
+	note     string            // for the build log
+}
+
+// previewSecret is the generated value of key for a service of one preview:
+// the same on every push, different in every preview, and stored nowhere, so a
+// branch leaves nothing behind.
+func (d *Deployer) previewSecret(previewID, service, key string) string {
+	m := hmac.New(sha256.New, subkey(d.Key, "hanrel preview generated env v1"))
+	_, _ = io.WriteString(m, previewID+"\x00"+service+"\x00"+key) // hash writes never fail
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// capToProduction lowers the limits a branch asks for to what the same service
+// has in production, or to the defaults if it has none there, and says so.
+// Raising them takes the API, or the file on the production branch.
+func capToProduction(c store.ServiceConfig, has store.ServiceConfig) (store.ServiceConfig, string) {
+	timeout, hasTimeout := int64(c.TimeoutSeconds), int64(has.TimeoutSeconds)
+	var notes []string
+	for _, l := range []struct {
+		name      string
+		want      *int64
+		has, dflt int64
+	}{
+		{"cpuMillis", &c.CPUMillis, has.CPUMillis, runtime.DefaultLimits.NanoCPUs / 1e6},
+		{"memoryMB", &c.MemoryMB, has.MemoryMB, runtime.DefaultLimits.MemoryBytes >> 20},
+		{"pids", &c.PIDs, has.PIDs, runtime.DefaultLimits.PIDs},
+		{"timeoutSeconds", &timeout, hasTimeout, int64(defaultRunTimeout / time.Second)},
+	} {
+		limit, want := cmp.Or(l.has, l.dflt), cmp.Or(*l.want, l.dflt)
+		if want > limit {
+			*l.want = limit
+			notes = append(notes, fmt.Sprintf("%s %d", l.name, limit))
+		}
+	}
+	c.TimeoutSeconds = int(timeout)
+	if len(notes) == 0 {
+		return c, ""
+	}
+	return c, "hanrel: a preview gets at most production's limits: " + strings.Join(notes, ", ") + "\n"
+}
+
+// maxPreviewServices is how many services a branch's file may declare: as many
+// as the project has and five more, and at least ten.
+func maxPreviewServices(own int) int { return max(10, own+5) }
+
+// previewServices returns the services pv runs at commit, with what the
+// commit's hanrel.yaml adds to each, by service ID. The file is this preview's
+// alone: nothing of it reaches production. A fork's file is not read: its
 // author does not get to add services or raise limits. A nil service list
 // comes with a refused deploy to report instead.
-func (d *Deployer) previewServices(ctx context.Context, p store.Project, pv store.Preview, ref, fetchRef, commit string) ([]store.Service, map[string]map[string][]byte, []store.Deploy, error) {
-	refuse := func(why error) ([]store.Service, map[string]map[string][]byte, []store.Deploy, error) {
+func (d *Deployer) previewServices(ctx context.Context, p store.Project, pv store.Preview, ref, fetchRef, commit string) ([]store.Service, map[string]*previewExtra, []store.Deploy, error) {
+	refuse := func(why error) ([]store.Service, map[string]*previewExtra, []store.Deploy, error) {
 		primary, err := d.Store.PrimaryService(p.ID)
 		if err != nil {
 			return nil, nil, nil, err
@@ -259,37 +359,49 @@ func (d *Deployer) previewServices(ctx context.Context, p store.Project, pv stor
 		deps, err := d.refused(primary, pv.ID, ref, commit, why)
 		return nil, nil, deps, err
 	}
+	own, err := d.Store.ListServices(p.ID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	var f *blueprint.File
 	if !pv.Fork {
-		var err error
 		if f, _, err = d.readBlueprint(ctx, p, ref, fetchRef, commit); err != nil {
 			return refuse(err)
 		}
 	}
 	if f == nil {
-		svcs, err := d.Store.ListServices(p.ID)
-		return slices.DeleteFunc(svcs, func(s store.Service) bool { return s.ManagedBy == store.ManagedPreview }), nil, nil, err
+		return own, nil, nil, nil
+	}
+	if n := maxPreviewServices(len(own)); len(f.Services) > n {
+		return refuse(fmt.Errorf("%s: a preview of this project has at most %d services", blueprint.Name, n))
 	}
 	decl, err := d.declared(f)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	svcs, err := d.Store.PreviewServices(p.ID, decl)
+	svcs, err := d.Store.PreviewServices(pv, decl)
 	if err != nil {
 		return refuse(fmt.Errorf("%s: %w", blueprint.Name, err))
 	}
-	values := map[string]map[string][]byte{}
+	extra := map[string]*previewExtra{}
 	for i, svc := range svcs {
-		values[svc.ID] = decl[i].Values[store.EnvPreview]
+		x := &previewExtra{values: decl[i].Values[store.EnvPreview], generate: slices.Sorted(maps.Keys(decl[i].Defaults[store.EnvPreview]))}
+		var has store.ServiceConfig
+		if j := slices.IndexFunc(own, func(o store.Service) bool { return o.ID == svc.ID }); j >= 0 {
+			has = own[j].Config
+		}
+		svcs[i].Config, x.note = capToProduction(svc.Config, has)
+		extra[svc.ID] = x
 	}
 	rest, err := d.others(p.ID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	for _, svc := range rest {
-		if !slices.ContainsFunc(svcs, func(s store.Service) bool { return s.ID == svc.ID }) {
+		// One the file declares as something else is not in this preview.
+		if !slices.ContainsFunc(svcs, func(s store.Service) bool { return s.ID == svc.ID || s.Name == svc.Name }) {
 			svcs = append(svcs, svc)
 		}
 	}
-	return svcs, values, nil, nil
+	return svcs, extra, nil, nil
 }

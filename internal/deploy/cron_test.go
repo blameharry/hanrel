@@ -254,3 +254,32 @@ func TestCronRunsQueue(t *testing.T) {
 		t.Fatalf("%d jobs ran, want %d", n, maxJobs+2)
 	}
 }
+
+// However many cron runs branches start, production's own always get a place.
+func TestPreviewCronNeverBlocksProduction(t *testing.T) {
+	e := setup(t)
+	every := store.ServiceConfig{Schedule: "* * * * *", Previews: true}
+	for i := range maxJobs + 1 {
+		e.typed(t, "job"+string(rune('a'+i)), store.TypeCron, every)
+	}
+	e.previewStack(t, "feat", "a")
+	e.previewStack(t, "other", "b")
+	e.r.JobBlock = make(chan struct{})
+	t.Cleanup(e.d.cronRuns.Wait)
+	t.Cleanup(func() { close(e.r.JobBlock) })
+	e.d.cronTick(context.Background(), time.Now())
+	waitUntil(t, "the previews' runs", func() bool { return len(e.r.Jobs()) == maxPreviewJobs })
+	time.Sleep(30 * time.Millisecond)
+	if n := len(e.r.Jobs()); n != maxPreviewJobs {
+		t.Fatalf("%d preview runs at once", n)
+	}
+	svc, err := e.d.Store.GetService(e.p.ID, "joba")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.deployService(t, svc)
+	e.d.cronTick(context.Background(), time.Now())
+	waitUntil(t, "production's run", func() bool {
+		return slices.ContainsFunc(e.r.Jobs(), func(s runtime.RunSpec) bool { return s.Network == Network(e.p) })
+	})
+}

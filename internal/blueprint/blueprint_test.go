@@ -82,6 +82,8 @@ func TestParseRejects(t *testing.T) {
 		"env no value":      {svc("    env: [{key: A}]"), "exactly one"},
 		"env two ways":      {svc("    env: [{key: A, value: x, sync: false}]"), "exactly one"},
 		"env sync true":     {svc("    env: [{key: A, sync: true}]"), "sync can only be false"},
+		"previewOnly value": {svc("    env: [{key: A, value: x, previewOnly: true}]"), "previewOnly"},
+		"env as a map":      {svc("    env: {A: x}"), "a list of entries with a key and a value"},
 		"env preview only":  {svc("    env: [{key: A, sync: false, previewValue: x}]"), "previewValue"},
 		"not a mapping":     {"- a\n- b", "line"},
 		"too large":         {"# " + strings.Repeat("x", MaxSize), "larger than"},
@@ -109,7 +111,7 @@ func TestExportRoundTrip(t *testing.T) {
 	for _, s := range f.Services {
 		svcs = append(svcs, store.Service{ID: "s_" + s.Name, Name: s.Name, Type: s.Type, Config: s.ServiceConfig})
 	}
-	out, err := Export(svcs, map[string][]string{"s_site": {"B", "A", "B"}})
+	out, err := Export(svcs, map[string]map[string][]string{"s_site": {store.EnvProduction: {"B", "A"}, store.EnvPreview: {"B", "C"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +124,7 @@ func TestExportRoundTrip(t *testing.T) {
 			t.Errorf("service %d = %+v, want %+v", i, s, svcs[i])
 		}
 	}
-	if env := back.Services[0].Env; len(env) != 2 || env[0].Key != "A" || env[0].Sync == nil || *env[0].Sync || env[0].Value != nil {
+	if env := back.Services[0].Env; len(env) != 3 || env[1].PreviewOnly || !env[2].PreviewOnly || env[2].Key != "C" || env[0].Key != "A" || env[0].Sync == nil || *env[0].Sync || env[0].Value != nil {
 		t.Errorf("env = %+v", env)
 	}
 	if strings.Contains(string(out), "cpuMillis: 0") || strings.Contains(string(out), `""`) {

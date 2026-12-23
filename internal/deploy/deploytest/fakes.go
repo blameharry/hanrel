@@ -300,6 +300,9 @@ func (r *Runner) up(id string) error {
 	return nil
 }
 
+// Capacity is the reference box: 8 CPUs and 32 GB.
+func (r *Runner) Capacity() (cpuMillis, memoryMB int64) { return 8000, 32 << 10 }
+
 func (r *Runner) VolumeExists(_ context.Context, name string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

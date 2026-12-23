@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -25,6 +26,9 @@ const (
 // ServiceTypes are all of them.
 var ServiceTypes = []string{TypeWeb, TypePrivate, TypeWorker, TypeCron, TypeStatic}
 
+// MaxServices is the most services a project, or its hanrel.yaml, has.
+const MaxServices = 50
+
 // PrimaryName is the name of the service every project is created with.
 const PrimaryName = "web"
 
@@ -41,15 +45,19 @@ var ErrPrimary = errors.New("the primary service cannot be deleted")
 // host, "" when it has none. Exactly one service per project is Primary: its
 // host is the project's name.
 type Service struct {
-	ID        string        `json:"id"`
-	ProjectID string        `json:"projectId"`
-	Name      string        `json:"name"`
-	Type      string        `json:"type"`
-	Host      string        `json:"host"`
-	Primary   bool          `json:"primary"`
-	ManagedBy string        `json:"managedBy"` // "", ManagedBlueprint or ManagedPreview
-	Config    ServiceConfig `json:"config"`
-	CreatedAt time.Time     `json:"createdAt"`
+	ID        string `json:"id"`
+	ProjectID string `json:"projectId"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Host      string `json:"host"`
+	Primary   bool   `json:"primary"`
+	ManagedBy string `json:"managedBy"` // "" or ManagedBlueprint; ManagedPreview only in a preview
+	// LeftBlueprint is the commit whose hanrel.yaml stopped declaring the
+	// service: it runs on as it was, editable, and deploys again with a later
+	// commit. "" once a file declares it, or if none ever did.
+	LeftBlueprint string        `json:"leftBlueprint"`
+	Config        ServiceConfig `json:"config"`
+	CreatedAt     time.Time     `json:"createdAt"`
 }
 
 // ServiceConfig is how a service runs. A deploy keeps the copy it was made
@@ -181,13 +189,13 @@ func (c ServiceConfig) normalize() ServiceConfig {
 	return c
 }
 
-const serviceCols = `id, project_id, name, type, host, is_primary, managed_by, config, created_at`
+const serviceCols = `id, project_id, name, type, host, is_primary, managed_by, left_commit, config, created_at`
 
 func scanService(row interface{ Scan(...any) error }) (Service, error) {
 	var s Service
 	var cfg string
 	var at int64
-	if err := row.Scan(&s.ID, &s.ProjectID, &s.Name, &s.Type, &s.Host, &s.Primary, &s.ManagedBy, &cfg, &at); err != nil {
+	if err := row.Scan(&s.ID, &s.ProjectID, &s.Name, &s.Type, &s.Host, &s.Primary, &s.ManagedBy, &s.LeftBlueprint, &cfg, &at); err != nil {
 		return s, notFound(err)
 	}
 	s.CreatedAt = time.Unix(0, at)
@@ -212,6 +220,13 @@ func insertService(q querier, svc Service) (Service, error) {
 		return Service{}, err
 	} else if taken { // by a service, or by a database: they share the network's names
 		return Service{}, ErrExists
+	}
+	var n int
+	if err := q.QueryRow(`SELECT COUNT(*) FROM services WHERE project_id = ?`, svc.ProjectID).Scan(&n); err != nil {
+		return Service{}, err
+	}
+	if n >= MaxServices {
+		return Service{}, fmt.Errorf("%w: a project has at most %d services", validate.ErrInvalid, MaxServices)
 	}
 	svc.ID, svc.CreatedAt = newID("s_"), time.Now()
 	_, err = q.Exec(`INSERT INTO services (id, project_id, name, type, host, is_primary, managed_by, config, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -363,6 +378,7 @@ func (s *Store) DeleteService(id string) error {
 	for _, q := range []string{
 		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
 		`DELETE FROM env WHERE service_id = ? AND service_id IN (SELECT id FROM services WHERE deleting = 1)`,
+		`DELETE FROM blueprint_env WHERE service_id = ? AND service_id IN (SELECT id FROM services WHERE deleting = 1)`,
 		`DELETE FROM cron_runs WHERE service_id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
@@ -373,6 +389,42 @@ func (s *Store) DeleteService(id string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// ErrServiceChanged means a service is not what the caller read any more.
+var ErrServiceChanged = errors.New("the service changed meanwhile")
+
+// CreateServiceDeploy is CreateDeploy for svc as the caller read it. If its
+// name, type or config changed since (a hanrel.yaml took it over), nothing is
+// recorded and it fails with ErrServiceChanged; a service that is gone is
+// ErrNotFound. ApplyBlueprint decides whether a service ever deployed in one
+// write transaction, so of the two one always sees the other.
+func (s *Store) CreateServiceDeploy(svc Service, d Deploy) (Deploy, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Deploy{}, err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	now, err := scanService(tx.QueryRow(`SELECT `+serviceCols+` FROM services WHERE id = ? AND deleting = 0`, svc.ID))
+	if err != nil {
+		return Deploy{}, err
+	}
+	if now.Name != svc.Name || now.Type != svc.Type || !reflect.DeepEqual(now.Config, svc.Config) {
+		return Deploy{}, ErrServiceChanged
+	}
+	d.ProjectID, d.ServiceID, d.Config = svc.ProjectID, svc.ID, svc.Config
+	if d, err = insertDeploy(tx, d); err != nil {
+		return Deploy{}, err
+	}
+	return d, tx.Commit()
+}
+
+const everDeployed = `EXISTS (SELECT 1 FROM deploys WHERE service_id = ? AND preview_id = '' AND (status != 'failed' OR image != ''))`
+
+// EverDeployed reports whether a production deploy of the service ever got as
+// far as an image, or may be on its way there.
+func (s *Store) EverDeployed(serviceID string) (yes bool, err error) {
+	return yes, s.db.QueryRow(`SELECT `+everDeployed, serviceID).Scan(&yes)
 }
 
 // ListServiceDeploys returns every deploy of one service in one preview, or
@@ -421,7 +473,7 @@ ALTER TABLE projects DROP COLUMN port;`); err != nil {
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
-  managed     INTEGER NOT NULL DEFAULT 0,
+  generated   INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (service_id, environment, key)
 );
 INSERT INTO env_new (service_id, environment, key, sealed)

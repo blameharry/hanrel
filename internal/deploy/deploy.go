@@ -64,6 +64,7 @@ type Runner interface {
 	WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error
 	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
 	WaitUp(ctx context.Context, id string, d time.Duration) error
+	Capacity() (cpuMillis, memoryMB int64)
 	VolumeExists(ctx context.Context, name string) (bool, error)
 	Volumes(ctx context.Context) ([]string, error)
 	RemoveVolume(ctx context.Context, name string) error
@@ -98,11 +99,11 @@ type Deployer struct {
 	locks    map[string]*sync.Mutex
 	builds   map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
 	drains   sync.WaitGroup
-	jobs     map[string]*job // running cron runs by slot.lockKey
-	jobSlots chan struct{}   // maxJobs places, made on first use
-	cronRuns sync.WaitGroup  // runs RunCron started
-	closing  chan struct{}   // closed by WaitDrains; see closingLocked
-	closed   bool            // set by WaitDrains; later releases stop old containers at once
+	jobs     map[string]*job        // running cron runs by slot.lockKey
+	jobSlots map[bool]chan struct{} // places for cron runs, previews' under true; made on first use
+	cronRuns sync.WaitGroup         // runs RunCron started
+	closing  chan struct{}          // closed by WaitDrains; see closingLocked
+	closed   bool                   // set by WaitDrains; later releases stop old containers at once
 }
 
 // closingLocked returns the channel WaitDrains closes. d.mu must be held.
@@ -179,17 +180,21 @@ func (d *Deployer) open(sealed map[string][]byte) (map[string]string, error) {
 // preview code that prints a guessed production secret must not learn from
 // a "[redacted]" in its check run that the guess was right.
 func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
-	envs := []map[string][]byte{dep.Env}
+	// Values hanrel.yaml sets are in the repo. Redacting them would only blank
+	// every "info" in the log of a service with LOG_LEVEL: info.
+	snap := maps.Clone(dep.Env)
+	for _, k := range dep.PlainEnv {
+		delete(snap, k)
+	}
+	envs := []map[string][]byte{snap}
 	if dep.PreviewID == "" {
-		prod, err := d.Store.Env(dep.ServiceID, store.EnvProduction)
-		if err != nil {
-			return nil, fmt.Errorf("read env: %w", err)
+		for _, environment := range []string{store.EnvProduction, store.EnvPreview} {
+			own, err := d.Store.OwnEnv(dep.ServiceID, environment)
+			if err != nil {
+				return nil, fmt.Errorf("read env: %w", err)
+			}
+			envs = append(envs, own)
 		}
-		pv, err := d.Store.Env(dep.ServiceID, store.EnvPreview)
-		if err != nil {
-			return nil, fmt.Errorf("read env: %w", err)
-		}
-		envs = append(envs, prod, pv)
 	}
 	var vals [][]byte
 	seen := map[string]bool{}
@@ -245,8 +250,22 @@ func (d *Deployer) PrepareService(svc store.Service, ref string) (store.Deploy, 
 	return d.prepare(svc, ref, "")
 }
 
-// prepare is PrepareService of exactly commit, unless that is "".
+// prepare is PrepareService of exactly commit, unless that is "". If a
+// hanrel.yaml changes svc at the same moment, the deploy is of what svc is
+// after it.
 func (d *Deployer) prepare(svc store.Service, ref, commit string) (store.Deploy, error) {
+	for {
+		dep, err := d.prepareAs(svc, ref, commit)
+		if !errors.Is(err, store.ErrServiceChanged) {
+			return dep, err
+		}
+		if svc, err = d.Store.GetService(svc.ProjectID, svc.ID); err != nil {
+			return store.Deploy{}, err
+		}
+	}
+}
+
+func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deploy, error) {
 	// The sealed env is snapshotted (ciphertext only): a deploy is immutable,
 	// so later env and config changes only affect later deploys.
 	snap, err := d.Store.Env(svc.ID, store.EnvProduction)
@@ -256,10 +275,14 @@ func (d *Deployer) prepare(svc store.Service, ref, commit string) (store.Deploy,
 	if err := d.addLinks(svc.ID, snap); err != nil {
 		return store.Deploy{}, err
 	}
+	file, err := d.Store.BlueprintEnv(svc.ID, store.EnvProduction)
+	if err != nil {
+		return store.Deploy{}, fmt.Errorf("read env: %w", err)
+	}
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: svc.ProjectID, ServiceID: svc.ID, Config: svc.Config, Ref: ref, Commit: commit, Status: "building", Env: snap})
+	dep, err := d.Store.CreateServiceDeploy(svc, store.Deploy{Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: slices.Sorted(maps.Keys(file))})
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -292,6 +315,16 @@ func createLog(path string) error {
 	return f.Close()
 }
 
+// appendLog adds text to a log createLog made.
+func appendLog(path, text string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0) //nolint:gosec // path is DataDir plus a store generated ID
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(f, text)
+	return errors.Join(err, f.Close())
+}
+
 // PrepareRollback records a starting deploy that reuses the image of deployID.
 func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	target, err := d.Store.GetDeploy(deployID)
@@ -301,7 +334,7 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	if target.Image == "" {
 		return store.Deploy{}, ErrImagePruned
 	}
-	if _, err := d.Store.GetService(target.ProjectID, target.ServiceID); errors.Is(err, store.ErrNotFound) {
+	if _, err := d.Store.DeployService(target); errors.Is(err, store.ErrNotFound) {
 		return store.Deploy{}, ErrServiceDeleted
 	} else if err != nil {
 		return store.Deploy{}, err
@@ -310,7 +343,7 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	// remove the image; Execute then fails the deploy at container start.
 	// Once inserted, the starting row keeps its image safe from prune.
 	// The target's env and config snapshots come along: a rollback restores the whole deploy.
-	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, ServiceID: target.ServiceID, Config: target.Config, PreviewID: target.PreviewID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
+	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, ServiceID: target.ServiceID, Config: target.Config, PreviewID: target.PreviewID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env, PlainEnv: target.PlainEnv})
 }
 
 // Execute runs a deploy from Prepare or PreparePreview (build, then release)

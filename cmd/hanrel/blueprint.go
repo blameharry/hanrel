@@ -39,9 +39,15 @@ func checkBlueprint(args []string, out io.Writer) error {
 // release applies hanrel.yaml and deploys every service of a project. It
 // fails if any deploy has failed by the time it returns.
 func (c *client) release(project string, in map[string]string, wait bool) error {
-	var res struct{ Deploys []store.Deploy }
+	var res struct {
+		Deploys []store.Deploy
+		Left    []string
+	}
 	if err := c.call("POST", projectPath(project, "")+"/releases", in, &res); err != nil {
 		return err
+	}
+	for _, name := range res.Left {
+		_, _ = fmt.Fprintf(c.errOut, "%s is not in hanrel.yaml any more: it runs on as it is and can be edited; hanrel service delete removes it\n", name)
 	}
 	if !wait {
 		if err := c.print(res.Deploys); err != nil {

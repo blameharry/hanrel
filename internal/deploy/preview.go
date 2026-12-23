@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -44,7 +45,7 @@ func (d *Deployer) slotOf(dep store.Deploy) (slot, error) {
 	if err != nil {
 		return slot{}, err
 	}
-	svc, err := d.Store.GetService(p.ID, dep.ServiceID)
+	svc, err := d.Store.DeployService(dep)
 	if errors.Is(err, store.ErrNotFound) {
 		return slot{}, ErrServiceDeleted
 	}
@@ -76,14 +77,17 @@ func (s slot) disk() string {
 }
 
 // scope is the builder of dep: the team's for production, the project's
-// preview builder for previews, a throwaway one per fork deploy. Never the
+// preview builder for previews, a throwaway one per push of a fork. Never the
 // team's for a preview.
 func (s slot) scope(dep store.Deploy) build.Scope {
 	switch {
 	case s.pv.ID == "":
 		return build.Scope{Kind: build.ScopeTeam, ID: s.p.TeamID}
 	case s.pv.Fork:
-		return build.Scope{Kind: build.ScopeFork, ID: dep.ID}
+		// One builder per push: its services build the same approved commit, so
+		// they share nothing they could not see anyway, and ten services do not
+		// take ten builders' CPU and memory.
+		return build.Scope{Kind: build.ScopeFork, ID: s.pv.ID + "_" + dep.Commit[:12]}
 	}
 	return build.Scope{Kind: build.ScopePreview, ID: s.p.ID}
 }
@@ -178,7 +182,7 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 			return nil, err
 		}
 	}
-	svcs, values, refused, err := d.previewServices(ctx, p, pv, ref, pd.FetchRef, pd.SHA)
+	svcs, extra, refused, err := d.previewServices(ctx, p, pv, ref, pd.FetchRef, pd.SHA)
 	if err != nil || refused != nil {
 		return refused, err
 	}
@@ -192,12 +196,12 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 			err = d.Store.ClaimRoute(store.Route{Host: l, ProjectID: p.ID, PreviewID: pv.ID})
 		}
 		if err != nil {
-			return nil, fmt.Errorf("service %s: %w", svc.Name, err)
+			return d.refused(svc, pv.ID, ref, pd.SHA, fmt.Errorf("service %s: %w", svc.Name, err)) // for the check run
 		}
 	}
 	var deps []store.Deploy
 	for _, svc := range svcs {
-		dep, err := d.preparePreviewService(p, svc, pv, ref, pd, values[svc.ID])
+		dep, err := d.preparePreviewService(p, svc, pv, ref, pd, extra[svc.ID])
 		if err != nil {
 			for _, x := range deps {
 				_, _ = d.fail(x, "deploy", errors.New("another service of this preview could not be prepared"), nil)
@@ -210,29 +214,46 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 }
 
 // preparePreviewService records svc's deploy. Its env is what the API set for
-// previews plus values, what the commit's hanrel.yaml sets.
-func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv store.Preview, ref string, pd PreviewDeploy, values map[string][]byte) (store.Deploy, error) {
-	snap := map[string][]byte{}
+// previews plus extra, what the commit's hanrel.yaml says; nil without one.
+func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv store.Preview, ref string, pd PreviewDeploy, extra *previewExtra) (store.Deploy, error) {
+	snap, plain := map[string][]byte{}, []string(nil)
 	if !pd.NoEnv && (!pv.Fork || p.ForkPreviewEnv) {
 		var err error
-		read := d.Store.Env
-		if values != nil {
-			read = d.Store.OwnEnv // production's file may set values this commit's does not
-		}
-		if snap, err = read(svc.ID, store.EnvPreview); err != nil {
+		var values map[string][]byte
+		if extra != nil {
+			values = extra.values
+		} else if values, err = d.Store.BlueprintEnv(svc.ID, store.EnvPreview); err != nil { // no file at this commit, so production's applies
 			return store.Deploy{}, fmt.Errorf("read env: %w", err)
 		}
+		if snap, err = d.Store.OwnEnv(svc.ID, store.EnvPreview); err != nil {
+			return store.Deploy{}, fmt.Errorf("read env: %w", err)
+		}
+		if extra != nil {
+			for _, k := range extra.generate {
+				if _, ok := snap[k]; !ok {
+					if snap[k], err = secrets.Seal(d.Key, []byte(d.previewSecret(pv.ID, svc.Name, k))); err != nil {
+						return store.Deploy{}, err
+					}
+				}
+			}
+		}
 		maps.Copy(snap, values)
+		plain = slices.Sorted(maps.Keys(values))
 		if _, err := d.open(snap); err != nil {
 			return store.Deploy{}, err
 		}
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, ServiceID: svc.ID, Config: svc.Config, PreviewID: pv.ID, Ref: ref, Commit: pd.SHA, Status: "building", Env: snap})
+	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, ServiceID: svc.ID, Config: svc.Config, PreviewID: pv.ID, Ref: ref, Commit: pd.SHA, Status: "building", Env: snap, PlainEnv: plain})
 	if err != nil {
 		return store.Deploy{}, err
 	}
 	if err := createBuildLog(d.DataDir, dep.ID); err != nil {
 		return d.fail(dep, "build log", err, nil)
+	}
+	if extra != nil && extra.note != "" {
+		if err := appendLog(BuildLogPath(d.DataDir, dep.ID), extra.note); err != nil {
+			return d.fail(dep, "build log", err, nil)
+		}
 	}
 	return dep, nil
 }
@@ -248,20 +269,38 @@ func (d *Deployer) SettlePreview(ctx context.Context, deps []store.Deploy) error
 	if err != nil {
 		return err
 	}
+	kept := map[string]bool{} // branch hosts deps serve
+	for _, y := range deps {
+		s, err := d.slotOf(y)
+		if err != nil {
+			return err
+		}
+		if hs := d.hosts(s, y); len(hs) > 0 {
+			kept[hs[0]] = true
+		}
+	}
 	var errs []error
 	for _, x := range all {
 		if x.Status != "live" || slices.ContainsFunc(deps, func(y store.Deploy) bool { return y.ServiceID == x.ServiceID }) {
 			continue
 		}
-		s, err := d.slotOf(x)
-		if err == nil {
-			unlock := d.lock(s.lockKey())
-			if err = d.Store.SupersedeSlot(s.svc.ID, s.pv.ID); err == nil {
-				err = d.shutdown(ctx, s)
+		errs = append(errs, func() error {
+			s, err := d.slotOf(x)
+			if err != nil {
+				return err
 			}
-			unlock()
-		}
-		errs = append(errs, err)
+			defer d.lock(s.lockKey())()
+			if err := d.Store.SupersedeSlot(s.svc.ID, s.pv.ID); err != nil {
+				return err
+			}
+			d.stopRun(s.lockKey())
+			old, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
+			if err != nil {
+				return err
+			}
+			hs := d.hosts(s, x)
+			return errors.Join(d.clean(ctx, s, old, false, len(hs) > 0 && kept[hs[0]])...)
+		}())
 	}
 	return errors.Join(errs...)
 }
@@ -309,7 +348,7 @@ func (d *Deployer) cancelLocked(key string) {
 // deploy never makes a stopped or closed preview live (a push activates it
 // first, PreparePreview).
 func (d *Deployer) active(s slot) error {
-	if _, err := d.Store.GetService(s.p.ID, s.svc.ID); errors.Is(err, store.ErrNotFound) {
+	if _, err := d.Store.DeployService(store.Deploy{ProjectID: s.p.ID, ServiceID: s.svc.ID, PreviewID: s.pv.ID}); errors.Is(err, store.ErrNotFound) {
 		return ErrServiceDeleted
 	} else if err != nil {
 		return err
@@ -364,21 +403,52 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 	if err != nil {
 		return err
 	}
+	own, err := d.Store.OwnPreviewServices(pv.ID)
+	if err != nil {
+		return err
+	}
 	var errs []error
-	for _, svc := range svcs { // DeleteService cleaned up those that are gone
+	for _, svc := range append(svcs, own...) { // DeleteService cleaned up those that are gone
 		errs = append(errs, func() error {
 			s := slot{p: p, svc: svc, pv: pv}
 			defer d.lock(s.lockKey())()
-			if s.pv, err = d.Store.PreviewByID(pv.ID); err != nil {
-				return err
-			}
 			return d.shutdown(ctx, s)
 		}())
 	}
-	if state == "closed" {
-		errs = append(errs, d.Store.DropPreviewServices(p.ID))
+	if state == "closed" && errors.Join(errs...) == nil {
+		for _, svc := range own {
+			errs = append(errs, d.dropOwn(p, svc, pv))
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// dropOwn forgets a service only pv had, once nothing of it is left, and frees
+// its preview hosts: its label is no service's of the project, so another
+// project may take it. A push that revived pv keeps it.
+func (d *Deployer) dropOwn(p store.Project, svc store.Service, pv store.Preview) error {
+	defer d.lock(slot{p: p, svc: svc, pv: pv}.lockKey())()
+	now, err := d.Store.PreviewByID(pv.ID)
+	if err != nil || now.State != "closed" {
+		return err
+	}
+	if store.Public(svc.Type) && !svc.Primary {
+		l, err := BranchLabel(p, svc, pv)
+		if err != nil {
+			return err
+		}
+		if err := d.Store.DropServiceRoutes(svc.ID, pv.ID, l); err != nil {
+			return err
+		}
+	}
+	runs, err := d.Store.ListRuns(svc.ID, -1)
+	if err != nil {
+		return err
+	}
+	for _, r := range runs {
+		d.removeRunLog(r.ID)
+	}
+	return d.Store.DropPreviewService(svc.ID)
 }
 
 // cancelRetired cancels the deploys running in previewID unless a push
@@ -402,19 +472,19 @@ func (d *Deployer) cancelRetired(previewID string) error {
 }
 
 // shutdown cleans up s, one service of a preview, after a state change; the
-// caller holds the slot lock. A stopped or closed preview is retired in the
-// store again (a deploy that passed its state check before the change has
-// gone live by now), the service's hosts are unrouted, its cron run and
+// caller holds the slot lock. What went live in a stopped or closed preview
+// since it was retired (a deploy that passed its state check before the
+// change) is retired as well, the service's hosts are unrouted, its cron run and
 // containers stopped and, when closed, its images and disk removed. A preview
 // a push made active again meanwhile keeps its live deploy and, if it has
 // one, its branch host (routed to it); only the retired deploys' leftovers go.
 func (d *Deployer) shutdown(ctx context.Context, s slot) error {
-	revived := s.pv.State == "active"
-	if !revived {
-		if err := d.Store.RetirePreview(s.pv.ID, s.pv.State); err != nil {
-			return err
-		}
+	// The state now, whatever s says: a push may have revived the preview.
+	state, err := d.Store.SettleRetired(s.pv.ID)
+	if err != nil {
+		return err
 	}
+	revived := state == "active"
 	deps, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
 	if err != nil {
 		return err
@@ -425,7 +495,7 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 	if !live {
 		d.stopRun(s.lockKey())
 	}
-	closed := s.pv.State == "closed"
+	closed := state == "closed"
 	errs := d.clean(ctx, s, deps, closed, live)
 	if closed && len(errs) == 0 {
 		errs = append(errs, d.Runner.RemoveVolume(ctx, s.disk()))
