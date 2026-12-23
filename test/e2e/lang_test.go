@@ -20,7 +20,12 @@ import (
 var languages = []string{
 	"node", "python", "go", "ruby", "php", "rust", "java",
 	"vite", "astro", "remix", "sveltekit", "nuxt", "static",
+	failing,
 }
+
+// failing prints a reason and exits, which must reach the user through whatever
+// Railpack starts an app with (TestStartFailures has Dockerfile apps only).
+const failing = "failing"
 
 // TestLanguages deploys an app of every promised language and framework and
 // asks for its page. Building one is not enough: it has to start as hanrel runs
@@ -56,10 +61,27 @@ func TestLanguages(t *testing.T) {
 			start := time.Now()
 			var dep store.Deploy
 			h.call(t, "POST", "/api/projects/"+app+"/deploys", map[string]any{}, &dep)
-			for deadline := start.Add(15 * time.Minute); dep.Status != "live"; time.Sleep(500 * time.Millisecond) {
-				if h.call(t, "GET", "/api/deploys/"+dep.ID, nil, &dep); dep.Status == "failed" || time.Now().After(deadline) {
-					t.Fatalf("%s: %s\nbuild log:\n%s\nits own log:\n%s", dep.Status, dep.Error, last(h.text(t, "/api/deploys/"+dep.ID+"/logs?type=build")), last(h.text(t, "/api/deploys/"+dep.ID+"/logs")))
+			for deadline := start.Add(15 * time.Minute); dep.Status != "live" && dep.Status != "failed" && time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+				h.call(t, "GET", "/api/deploys/"+dep.ID, nil, &dep)
+			}
+			want := "live"
+			if name == failing {
+				want = "failed"
+			}
+			if dep.Status != want {
+				t.Fatalf("%s: %s\nbuild log:\n%s\nits own log:\n%s", dep.Status, dep.Error, last(h.text(t, "/api/deploys/"+dep.ID+"/logs?type=build")), last(h.text(t, "/api/deploys/"+dep.ID+"/logs")))
+			}
+			if name == failing {
+				log := h.text(t, "/api/deploys/"+dep.ID+"/logs")
+				if !strings.HasPrefix(dep.Error, "the app exited with code 1 after ") {
+					t.Errorf("error = %q", dep.Error)
 				}
+				for _, s := range []string{"reading the settings", "DATABASE_URL is not set", "hanrel: " + dep.Error} {
+					if !strings.Contains(log, s) {
+						t.Errorf("no %q in its own log:\n%s", s, log)
+					}
+				}
+				return
 			}
 			code, body := h.getHost(t, app+".localtest")
 			if code != http.StatusOK || !strings.Contains(body, "hello "+name) {
