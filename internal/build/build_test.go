@@ -364,7 +364,7 @@ func buildNext(t *testing.T, fixture string) {
 	if err := json.Unmarshal([]byte(run(t, "", "docker", "image", "inspect", img)), &cfg); err != nil || len(cfg) != 1 {
 		t.Fatalf("inspect: %v", err)
 	}
-	if c := cfg[0].Config; c.User != "node" || strings.Join(c.Cmd, " ") != "node server.js" {
+	if c := cfg[0].Config; c.User != "node" || strings.Join(c.Cmd, " ") != "node .hanrel/next-start.cjs" {
 		t.Fatalf("image config user %q cmd %q", c.User, c.Cmd)
 	}
 	rt, err := runtime.New(t.Context())
