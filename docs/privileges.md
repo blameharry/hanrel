@@ -109,6 +109,14 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
   (0644, no secrets) and buildx's builder list
 
+Whoever can write this directory is the box's admin: `hanrel token bootstrap
+--data DIR` creates an admin token in the database directly, for the first
+login and for when every token has expired. It needs no privilege beyond
+owning the database (it refuses any other user, root included, whose WAL files
+would lock serve out), writes only the token's hash and an audit entry, and
+prints the token to its own stdout. `hanrel serve` never prints one, because
+its output goes to journald.
+
 ## Build checkouts
 
 Each build clones the project repo into a fresh 0700 temporary directory under
