@@ -13,6 +13,7 @@ import (
 	"github.com/blameharry/hanrel/internal/runtime"
 )
 
+// raceError is from a real run (CI, docker 28), as buildx ends with it.
 const raceError = `failed to prepare extraction snapshot "extract-660212292-Ixk0 sha256:81e850765017901c142c058a958dd3946ea8231fb82d50ae37699235e53d631d": parent snapshot sha256:0340c7f2eb2b2aed372a46d0635e93befa27741bce6c261d6f489b92c4d7f868 does not exist: not found`
 
 // cutToTail makes the id in raceError so long that the kept end of the output

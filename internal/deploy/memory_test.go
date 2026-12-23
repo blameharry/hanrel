@@ -430,6 +430,42 @@ func TestReclaimGrace(t *testing.T) {
 	}
 }
 
+// A paused preview that stops only in part may still give enough: an awake one
+// is not stopped for nothing.
+func TestReclaimCountsAPartialStop(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	prod := deployOK(t, e)
+	other := e.project(t, "other")
+	awake := previewOK(t, other, PreviewDeploy{Preview: store.Preview{Branch: "awake"}, SHA: sha("b")})
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	partial := e.previewStack(t, "feat", "a")
+	k := groupKey{projectID: e.p.ID, previewID: partial[0].PreviewID}
+	if err := e.d.sleepGroup(context.Background(), k, time.Now().Add(6*time.Minute)); err != nil { // paused, its worker runs
+		t.Fatal(err)
+	}
+	e.asleepProduction(t)
+	web := ""
+	for _, x := range partial {
+		if s, err := e.d.slotOf(x); err == nil && s.svc.Primary {
+			web = containerName(x)
+		}
+	}
+	e.r.SetHalt(func(name string, _ time.Duration) error {
+		if name == web {
+			return errors.New("daemon busy")
+		}
+		return nil
+	})
+	e.memory(7) // and three containers of previews: one must go
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	if got := e.calls(); strings.Contains(got, awake.ID) {
+		t.Fatalf("the awake preview was stopped for nothing: %q", got)
+	}
+}
+
 // A paused preview whose stop keeps failing does not shield the awake ones.
 func TestReclaimGoesPastAFailingPreview(t *testing.T) {
 	e := setup(t)

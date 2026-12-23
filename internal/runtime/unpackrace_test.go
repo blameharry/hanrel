@@ -19,10 +19,13 @@ func TestOnceMore(t *testing.T) {
 		"race, then no": {[]error{race, other}, 2, other},
 		"another error": {[]error{other, nil}, 1, other},
 	} {
-		calls := 0
-		_, err := onceMore(func() (int, error) { calls++; return calls, tc.errs[calls-1] })
+		calls, cleaned := 0, 0
+		_, err := onceMore(func() (int, error) { calls++; return calls, tc.errs[calls-1] }, func() { cleaned = calls })
 		if calls != tc.calls || !errors.Is(err, tc.want) || (tc.want != ErrUnpackRace && errors.Is(err, ErrUnpackRace)) {
 			t.Errorf("%s: %d calls, %v", name, calls, err)
+		}
+		if want := tc.calls - 1; cleaned != want { // between the two tries, and only then
+			t.Errorf("%s: cleaned up after call %d, want %d", name, cleaned, want)
 		}
 	}
 }

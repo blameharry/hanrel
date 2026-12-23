@@ -366,13 +366,32 @@ func IsUnpackRace(msg string) bool { return unpackRace.MatchString(msg) }
 
 // create is ContainerCreate, tried once more after an unpack race.
 func (r *Runtime) create(ctx context.Context, o client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
-	return onceMore(func() (client.ContainerCreateResult, error) { return r.cli.ContainerCreate(ctx, o) })
+	return onceMore(func() (client.ContainerCreateResult, error) { return r.cli.ContainerCreate(ctx, o) },
+		func() { r.dropCreated(ctx, o.Name) })
 }
 
-func onceMore[T any](f func() (T, error)) (T, error) {
+// dropCreated removes the container a failed create may have left under name,
+// so that the name is free. One that ever ran, or is not hanrel's, stays.
+func (r *Runtime) dropCreated(ctx context.Context, name string) {
+	if name == "" {
+		return
+	}
+	res, err := r.cli.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+	if err != nil {
+		return // there is none: dockerd cleaned up itself
+	}
+	c := res.Container
+	if c.Config != nil && c.Config.Labels["hanrel"] == "1" && c.State != nil && c.State.Status == container.StateCreated {
+		r.discard(ctx, c.ID)
+	}
+}
+
+// onceMore calls f, and after an unpack race between and then f again.
+func onceMore[T any](f func() (T, error), between func()) (T, error) {
 	v, err := f()
 	if err != nil && IsUnpackRace(err.Error()) {
 		slog.Warn("unpack race: a layer was removed while an image was unpacked, trying again", "for", "container create", "err", err)
+		between()
 		if v, err = f(); err != nil && IsUnpackRace(err.Error()) {
 			err = fmt.Errorf("%w (%w)", ErrUnpackRace, err)
 		}
