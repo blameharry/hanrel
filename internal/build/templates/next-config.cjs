@@ -14,8 +14,11 @@ function imageOptions() {
 }
 
 module.exports = function hanrelConfig(cfg, major = Number(require("next/package.json").version.split(".")[0])) {
-  // The image's layout depends on both.
+  // The image's layout depends on these three.
   const out = { ...cfg, output: "standalone", distDir: ".next" };
+  const { root } = require("./build.cjs");
+  if (major >= 15) out.outputFileTracingRoot = root;
+  else out.experimental = { ...out.experimental, outputFileTracingRoot: root };
   if (!out.cacheHandler && !out.experimental?.incrementalCacheHandlerPath) {
     out.cacheHandler = path.join(__dirname, "next-isr.cjs");
   }
@@ -27,7 +30,12 @@ module.exports = function hanrelConfig(cfg, major = Number(require("next/package
   // Next bounds its stored pictures by half of the free disk, and any visitor
   // can ask for new ones. An option it does not know would fail the build.
   const images = { ...out.images };
-  if ("maximumDiskCacheSize" in imageOptions()) images.maximumDiskCacheSize ??= 256 << 20;
+  const known = imageOptions();
+  if ("maximumDiskCacheSize" in known) images.maximumDiskCacheSize ??= 256 << 20;
+  // remotePatterns holds for the first address only. Next 16 checks each
+  // redirect for private addresses, unless the app turned that off: then an
+  // allowed host could lead the optimizer to the project's private services.
+  if ("maximumRedirects" in known && images.dangerouslyAllowLocalIP) images.maximumRedirects ??= 0;
   if (Object.keys(images).length > 0) out.images = images;
   const file = path.join(__dirname, "next-use-cache.cjs");
   const ours = { default: file, remote: file };

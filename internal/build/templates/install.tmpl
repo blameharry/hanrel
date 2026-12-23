@@ -2,7 +2,12 @@
 {{- /* Shared by every node template. The install sees no secrets: dependency
 postinstall scripts never get the app's env. Only package manager files are
 copied, so a source edit keeps this layer cached. */ -}}
+{{if .App -}}
+# Every package.json and lockfile of the workspace, gathered by hanrel.
+COPY --from=hanrel manifests/ ./
+{{- else -}}
 COPY package.json package-lock.json* npm-shrinkwrap.json* pnpm-lock.yaml* pnpm-workspace.yaml* yarn.lock* bun.lock* bun.lockb* .npmrc* .yarnrc* ./
+{{- end}}
 {{- if .Bun}}
 COPY --from=bun /bun /usr/local/bin/bun
 {{- end}}
