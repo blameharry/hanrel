@@ -157,4 +157,18 @@ func TestNetworkAPI(t *testing.T) {
 	if w := f.req(t, "GET", "/api/network", "", ""); w.Code != 401 {
 		t.Fatalf("without a token: %d", w.Code)
 	}
+	// Any signed in user sees the version. A token never does.
+	f.s.Network.Version = "v1.2.3"
+	f.setupOwner(t)
+	for _, role := range []string{store.RoleOwner, store.RoleMember} {
+		b := f.user(t, "net-"+role+"@example.test", f.teamB, role)
+		if w := b.want(t, 200, "GET", "/api/network", ""); !strings.Contains(w.Body.String(), `"version":"v1.2.3"`) {
+			t.Errorf("%s: %s", role, w.Body)
+		}
+	}
+	for _, tok := range []string{f.tokA, f.tokB, none, ""} {
+		if w := f.req(t, "GET", "/api/network", tok, ""); strings.Contains(w.Body.String(), "v1.2.3") {
+			t.Errorf("a token or nobody sees the version: %s", w.Body)
+		}
+	}
 }

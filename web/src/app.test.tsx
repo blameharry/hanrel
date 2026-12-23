@@ -25,6 +25,7 @@ beforeEach(() => {
   routes = {
     'GET /auth/state': { setup: false, github: true }, 'GET /me': me, 'GET /overview': [project], 'GET /me/passkeys': [],
     'GET /box': { baseDomain: 'acme.dev', previewDomain: 'acme.dev', boxOwner: true, githubPoll: false, dns: false, github: { slug: 'h', installUrl: 'https://github.com/apps/h/installations/new' } },
+    'GET /network': { mode: 'internal', tls: true, dnsProvider: 'cloudflare', github: 'poll', version: 'v1.2.3' },
     'GET /projects/web/deploys': [live, deploy('d2', {}), deploy('d3', { status: 'failed', error: 'build failed', builtAt: null, canRollback: false }), deploy('d4', { status: 'live', previewId: 'pv', ref: 'redesign', canRollback: false })],
     'GET /projects/web/services/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
     'GET /projects/web/previews': [{ id: 'pv', branch: 'redesign', url: 'https://web-git-redesign.acme.dev', state: 'active', pr: 0, openPrs: [12], fork: false, approved: false, headSha: 'abc', lastPushAt: '2026-12-23T10:00:00Z' }],
@@ -448,4 +449,13 @@ test('a live preview deploy without an address links nowhere', async () => {
   open('/projects/web/deploys/d8')
   await screen.findByRole('link', { name: 'All deploys of web' })
   expect(screen.queryByRole('link', { name: /Visit/ })).toBeNull()
+})
+
+test('box settings show the version, the update command and the network mode, and offer no update button', async () => {
+  open('/settings/box')
+  expect(await screen.findByText('v1.2.3')).toBeTruthy()
+  expect(screen.getByText('sudo hanrel update')).toBeTruthy()
+  expect(screen.getByText('Internal')).toBeTruthy()
+  expect(screen.getByText('Polling')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /update/i })).toBeNull()
 })
