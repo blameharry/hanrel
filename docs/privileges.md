@@ -156,7 +156,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   it is group or world accessible. It never goes in the database or the repo.
   It is created only while the database holds no sealed values; if it goes
   missing later, `serve` refuses to start until it is restored from backup.
-- `certs/` (0700): ACME account and TLS certificates managed by certmagic
+- `certs/` (0700): ACME account and TLS certificates managed by certmagic. The
+  certificates and keys of a deleted project's hosts are deleted with it
 - `logs/` (0700): build and cron run logs (0600), with known secret values redacted
 - `backups/` (0700): database backups (0600). Not encrypted, so that they restore
   without the master key; they hold whatever the apps store

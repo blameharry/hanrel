@@ -17,6 +17,7 @@ const (
 	defaultIdleStop = 7 * 24 * time.Hour
 	idleEvery       = time.Hour
 	removedComment  = "Preview removed (PR closed)."
+	goneComment     = "Preview removed (project deleted)."
 )
 
 // branchDeleted tears down the branch's preview once GitHub confirms the
@@ -105,12 +106,41 @@ func (c *Controller) prClosed(ctx context.Context, p store.Project, ev github.Ev
 	if err := c.teardown(ctx, p, pv, fmt.Sprintf("pr %d closed", ev.PR)); err != nil {
 		return err
 	}
-	return c.markRemoved(ctx, p, pv.ID, ev.PR)
+	return c.markRemoved(ctx, p, pv.ID, ev.PR, removedComment)
+}
+
+// ProjectGone edits hanrel's comment on every open PR of a project being
+// deleted, as far as GitHub lets it: that must not hold up the deletion.
+func (c *Controller) ProjectGone(ctx context.Context, p store.Project) {
+	if ok, err := c.linked(p); err != nil || !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	pvs, err := c.Store.ListPreviews(p.ID)
+	if err != nil {
+		slog.Warn("tell GitHub a project is gone", "project", p.Name, "err", err)
+		return
+	}
+	for _, pv := range pvs {
+		prs, err := c.Store.PreviewPRs(pv.ID)
+		for _, x := range prs {
+			if err == nil && x.Open {
+				err = c.markRemoved(ctx, p, pv.ID, x.PR, goneComment)
+			}
+		}
+		if err != nil {
+			slog.Warn("tell GitHub a project is gone", "project", p.Name, "err", err)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+	}
 }
 
 // markRemoved edits hanrel's comment on PR pr, if it has one, to say the
-// preview is gone.
-func (c *Controller) markRemoved(ctx context.Context, p store.Project, previewID string, pr int) error {
+// preview is gone, with text.
+func (c *Controller) markRemoved(ctx context.Context, p store.Project, previewID string, pr int, text string) error {
 	gh, err := c.client()
 	if err != nil {
 		return err
@@ -123,7 +153,7 @@ func (c *Controller) markRemoved(ctx context.Context, p store.Project, previewID
 	}
 	for _, x := range prs {
 		if x.PR == pr && x.CommentID != 0 {
-			return gh.UpdateComment(ctx, repoOf(p), x.CommentID, removedComment)
+			return gh.UpdateComment(ctx, repoOf(p), x.CommentID, text)
 		}
 	}
 	return nil

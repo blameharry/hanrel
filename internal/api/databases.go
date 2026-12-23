@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/blameharry/hanrel/internal/data"
 	"github.com/blameharry/hanrel/internal/store"
@@ -95,6 +96,8 @@ func writeFailed(w http.ResponseWriter, what string, err error) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, store.ErrManaged):
 		writeErr(w, http.StatusConflict, "hanrel.yaml sets this; change it there")
+	case strings.Contains(err.Error(), store.ErrProjectDeleting.Error()): // a trigger's error is only text
+		writeErr(w, http.StatusConflict, store.ErrProjectDeleting.Error())
 	case errors.Is(err, store.ErrBusy):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrTooManyDatabases):

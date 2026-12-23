@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -146,4 +148,33 @@ func TestCertificateStatus(t *testing.T) {
 	fail(errors.New("x"))
 	certs.Forget("www.shop.org")
 	want("", true)
+}
+
+// Erase deletes one host's certificates, from every issuer, and nothing else.
+func TestEraseCertificate(t *testing.T) {
+	dir := t.TempDir()
+	m, err := NewCerts(NewRouter(), Config{DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Stop)
+	at := func(issuer, host string) string { return filepath.Join(dir, "certs", "certificates", issuer, host) }
+	for _, d := range []string{at("a", "www.shop.org"), at("b", "www.shop.org"), at("a", "shop.org"), at("a", "wildcard_.shop.org")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Erase("WWW.shop.org"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "*", "..", "a/b"} {
+		_ = m.Erase(bad) // whatever it says, it may not reach further
+	}
+	left, err := filepath.Glob(filepath.Join(dir, "certs", "certificates", "*", "*"))
+	if err != nil || !slices.Equal(left, []string{at("a", "shop.org"), at("a", "wildcard_.shop.org")}) {
+		t.Fatalf("left: %v %v", left, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "certs")); err != nil {
+		t.Fatal(err)
+	}
 }
