@@ -54,3 +54,28 @@ A page missing from the store falls back to the one prerendered in the image, un
 
 - Workspace packages that need their own build step before the app (say so in the README; the app's `build` script can run it).
 - Sharing optimized images between deploys.
+
+# Addendum: `hanrel deploy --dir`
+
+The design's "deploy a local directory". `hanrel deploy myapp --dir .` uploads the directory and deploys it as a preview, with `--prod` to production. Nothing goes through git.
+
+**CLI.** `git ls-files` (tracked and untracked, `--exclude-standard`) names the files, so `.gitignore` means exactly what it means to git, in a directory that is no repo too. The root's `.dockerignore` is applied on top, except to Dockerfiles, `.dockerignore` files and `hanrel.yaml`, which the build itself needs. `.git`, `node_modules`, `.env` and `.env.*` never go, even when tracked. The files are streamed as tar and gzip, never held in memory or on disk.
+
+**API.** `POST /api/projects/{name}/uploads[?environment=production][&service=S]`, answered with the deploys it made. It is authorized before the body is read, and again after it, like every request.
+
+**Unpacking** the untrusted archive, streamed into a fresh 0700 directory under `<data dir>/builds`:
+- 200 MB compressed, 1 GB unpacked, 50,000 entries, 15 minutes, and 4 uploads on the box at a time, building ones included.
+- Regular files, directories and symlinks only. No hard links, devices or anything else; no absolute path, `..`, repeated name, `.git`, `node_modules` or `.env`. A symlink must be relative, with `..` only at its start, and stay in the tree; nothing is written through one. Anything else refuses the whole upload.
+- Removed when the last of its builds ends, on every error, and at the next start after a crash. That sweep covers the leftovers of git builds too, which nothing removed until now.
+
+**Building.** `build.Request` gets a directory in place of a git ref; everything after the fetch is the same code: `hanrel.yaml`, `rootDir`, detection, builders, env, health check. A preview deploys every service of the directory, like a pushed branch; production deploys one service, like `hanrel deploy`.
+
+**Record.** The deploy has no commit, and its ref reads `from a local directory by <who>`, so every list shows it as it is. Rollback reuses the image, as for any deploy. Each person has one such preview per project, on a branch name git cannot have (`.local/...`), so no push can take it over.
+
+| Decision | Cost if wrong |
+|---|---|
+| **A new action, `deploys:upload`,** and not `deploys:create`. Today a token that can only deploy cannot read secrets, because it runs only what is in the repo. An upload runs any code with the service's env. Members and admin tokens have the action; tokens made before do not gain it. | One more action to give a CI token |
+| Refuse a bad archive instead of skipping the bad entry | A tar made by hand needs more care |
+| `.env` files never go, although a git deploy has the tracked ones | An app that needs a tracked `.env.production` must set those values in hanrel |
+
+**Tests:** hostile archives one by one, the limits, cleanup after an error, a refusal and a crash, rights (action, project, team, revoked while uploading), the CLI's choice of files, and one deploy of a directory end to end with a rollback.
