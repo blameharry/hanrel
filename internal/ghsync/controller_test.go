@@ -83,7 +83,7 @@ func (f fixture) setEnv(t *testing.T, environment, k, v string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.c.Store.SetEnv(f.p.ID, environment, k, sealed); err != nil {
+	if err := f.c.Store.SetEnv(primary(t, f.c.Store, f.p.ID), environment, k, sealed); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -124,7 +124,7 @@ func TestPushMainDeploysProduction(t *testing.T) {
 		t.Fatalf("token not from the fake: %v %v", resp, err)
 	}
 	_ = resp.Body.Close()
-	live, err := f.c.Store.LiveDeploy(f.p.ID)
+	live, err := f.c.Store.LiveDeploy(primary(t, f.c.Store, f.p.ID))
 	if err != nil || live.Ref != sha("a") {
 		t.Fatalf("live = %+v %v", live, err)
 	}
@@ -383,5 +383,45 @@ func TestStartLifecycle(t *testing.T) {
 	f.c.wg.Wait()
 	if n := len(f.b.Requests()); n != 0 {
 		t.Fatalf("%d builds after shutdown", n)
+	}
+}
+
+// primary is the ID of a project's primary service.
+func primary(t *testing.T, st *store.Store, projectID string) string {
+	t.Helper()
+	svc, err := st.PrimaryService(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc.ID
+}
+
+// A push to the production branch deploys every service, once each.
+func TestPushMainDeploysEveryService(t *testing.T) {
+	f := setup(t)
+	api, err := f.c.Store.CreateService(store.Service{ProjectID: f.p.ID, Name: "api", Type: store.TypeWeb})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.push(t, "main", sha("a"))
+	f.c.wg.Wait()
+	for _, id := range []string{primary(t, f.c.Store, f.p.ID), api.ID} {
+		if live, err := f.c.Store.LiveDeploy(id); err != nil || live.Ref != sha("a") {
+			t.Fatalf("service %s: %+v %v", id, live, err)
+		}
+	}
+	f.push(t, "main", sha("a"))
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 2 {
+		t.Fatalf("%d builds after a repeated push, want 2", n)
+	}
+	// A service added later catches up on the next event for the same commit.
+	if _, err := f.c.Store.CreateService(store.Service{ProjectID: f.p.ID, Name: "docs", Type: store.TypeWeb}); err != nil {
+		t.Fatal(err)
+	}
+	f.push(t, "main", sha("a"))
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 3 {
+		t.Fatalf("%d builds, want 3", n)
 	}
 }
