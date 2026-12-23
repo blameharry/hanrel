@@ -82,6 +82,8 @@ type Token struct {
 	// token), Role that user's current role in the team, set by AuthToken.
 	UserID string `json:"userId"`
 	Role   string `json:"-"`
+	// Admin is an admin token (AdminAction) of no user, set by the API.
+	Admin bool `json:"-"`
 }
 
 type AuditEntry struct {

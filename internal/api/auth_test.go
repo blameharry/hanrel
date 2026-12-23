@@ -143,6 +143,14 @@ func TestSetupOwnerOnce(t *testing.T) {
 			t.Errorf("%s: %d", bad, w.Code)
 		}
 	}
+	// A token with a list of actions, even all of them, cannot become an owner.
+	list, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: allActions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "POST", "/api/setup", list, body); w.Code != 403 {
+		t.Fatalf("listed actions: %d", w.Code)
+	}
 	own := f.setupOwner(t)
 	if w := f.req(t, "POST", "/api/setup", f.tokA, body); w.Code != 409 {
 		t.Fatalf("second setup: %d", w.Code)

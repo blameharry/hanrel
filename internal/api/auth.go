@@ -296,6 +296,7 @@ func (s *Server) bearer(r *http.Request) (store.Token, error) {
 		return store.Token{}, store.ErrNotFound
 	}
 	tok, err := s.st.AuthToken(plain)
+	tok.Admin = tok.UserID == "" && slices.Contains(tok.Actions, store.AdminAction)
 	tok.Actions = effectiveActions(tok)
 	return tok, err
 }
@@ -608,9 +609,13 @@ func (s *Server) endOtherSessions(w http.ResponseWriter, r *http.Request, x sess
 }
 
 // setupOwner creates the box's first user, owner of the default team, and
-// signs it in. It takes a box owner's credentials, which before any user
-// exists means the admin token, and works once.
+// signs it in. It works once, and only with an admin token: an owner can do
+// everything, so a token with a list of actions would grant itself more.
 func (s *Server) setupOwner(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	if _, signedIn := sessionOf(r); !tok.Admin && !signedIn { // a signed in owner gets the 409 below
+		writeErr(w, http.StatusForbidden, "needs an admin token (the one hanrel serve hands over)")
+		return
+	}
 	var in struct {
 		Email    string `json:"email"`
 		Name     string `json:"name"`
