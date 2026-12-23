@@ -23,7 +23,7 @@ type fixture struct {
 	r    *datatest.Runner
 	st   *store.Store
 	p    store.Project
-	tok  store.Token
+	tok  store.Actor
 }
 
 func setup(t *testing.T) fixture {
@@ -45,7 +45,7 @@ func setup(t *testing.T) fixture {
 	r := &datatest.Runner{}
 	m := &Manager{Store: st, Runner: r, Key: make([]byte, 32), ReadyTimeout: 50 * time.Millisecond, DataDir: t.TempDir()}
 	t.Cleanup(m.Wait)
-	return fixture{file: file, m: m, r: r, st: st, p: p, tok: tok}
+	return fixture{file: file, m: m, r: r, st: st, p: p, tok: store.Actor{TokenID: tok.ID, TeamID: tok.TeamID}}
 }
 
 func (f fixture) create(t *testing.T, name, engine string) store.Database {

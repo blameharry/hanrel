@@ -7,11 +7,12 @@ import (
 )
 
 const serviceUsage = `service list NAME
-  hanrel service create NAME SERVICE [--type web|private|worker] [settings] [-- COMMAND ARG...]
+  hanrel service create NAME SERVICE [--type web|private|worker|cron|static] [settings] [-- COMMAND ARG...]
   hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]
   hanrel service delete NAME SERVICE [--delete-disk]
 settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N
-          --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH`
+          --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
+          --schedule "M H DOM MON DOW" --timeout-seconds N --previews (cron)   --publish-path DIR (static)`
 
 // serviceCommand runs hanrel service <verb>. Everything after "--" is the
 // command, one argument each; a bare "--" goes back to the image's own.
@@ -32,6 +33,10 @@ func (c *client) serviceCommand(verb string, args []string) error {
 	dockerfile := fs.String("dockerfile", "", "")
 	drain := fs.Int("drain-seconds", 0, "")
 	disk := fs.String("disk-path", "", "")
+	schedule := fs.String("schedule", "", "")
+	timeout := fs.Int("timeout-seconds", 0, "")
+	publish := fs.String("publish-path", "", "")
+	previews := fs.Bool("previews", false, "")
 	typ, deleteDisk := "web", false
 	if verb == "create" {
 		fs.StringVar(&typ, "type", typ, "")
@@ -47,7 +52,8 @@ func (c *client) serviceCommand(verb string, args []string) error {
 		field string
 		value any
 	}{"port": {"port", *port}, "health-path": {"healthPath", *health}, "cpu-millis": {"cpuMillis", *cpu}, "memory-mb": {"memoryMB", *memory}, "pids": {"pids", *pids},
-		"root-dir": {"rootDir", *root}, "dockerfile": {"dockerfile", *dockerfile}, "drain-seconds": {"drainSeconds", *drain}, "disk-path": {"diskPath", *disk}}
+		"root-dir": {"rootDir", *root}, "dockerfile": {"dockerfile", *dockerfile}, "drain-seconds": {"drainSeconds", *drain}, "disk-path": {"diskPath", *disk},
+		"schedule": {"schedule", *schedule}, "timeout-seconds": {"timeoutSeconds", *timeout}, "publish-path": {"publishPath", *publish}, "previews": {"previews", *previews}}
 	// Only flags that were given: 0 is a value (back to the default).
 	fs.Visit(func(f *flag.Flag) {
 		if v, ok := values[f.Name]; ok {

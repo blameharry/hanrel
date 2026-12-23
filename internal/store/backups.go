@@ -78,7 +78,7 @@ func (s *Store) CreateBackup(d Database, kind string) (Backup, error) {
 
 // RequestBackup records a running manual backup asked for by a token, unless
 // the database is not available or has one running (ErrBusy).
-func (s *Store) RequestBackup(by Token, d Database) (Backup, error) {
+func (s *Store) RequestBackup(by Actor, d Database) (Backup, error) {
 	var b Backup
 	err := s.write(by, d.ProjectID, func(tx *sql.Tx) error {
 		var ok bool
@@ -153,7 +153,7 @@ func (s *Store) DeleteBackup(id string) error {
 // more, unless it is running or a restore waits for it (ErrBusy). It does so in
 // one transaction, after a recheck of by unless hanrel itself deletes it (nil).
 // Its files go next, and its row last.
-func (s *Store) ClaimBackupDeletion(by *Token, b Backup) error {
+func (s *Store) ClaimBackupDeletion(by *Actor, b Backup) error {
 	claim := func(tx *sql.Tx) error {
 		err := mustAffect(tx.Exec(`UPDATE backups SET status = 'failed', error = 'being deleted' WHERE id = ? AND project_id = ? AND status != 'running'
   AND NOT EXISTS (SELECT 1 FROM restores WHERE backup_id = backups.id AND restores.status IN ('pending', 'running'))`, b.ID, b.ProjectID))
@@ -189,7 +189,7 @@ type BackupTarget struct {
 }
 
 // SetBackupTarget stores a project's target, sealing secret under key.
-func (s *Store) SetBackupTarget(by Token, key []byte, t BackupTarget, secret string) error {
+func (s *Store) SetBackupTarget(by Actor, key []byte, t BackupTarget, secret string) error {
 	sealed, err := secrets.Seal(key, []byte(secret))
 	if err != nil {
 		return fmt.Errorf("seal: %w", err)
@@ -211,7 +211,7 @@ func (s *Store) GetBackupTarget(projectID string) (BackupTarget, error) {
 }
 
 // DeleteBackupTarget forgets a project's target; copies already made stay.
-func (s *Store) DeleteBackupTarget(by Token, projectID string) error {
+func (s *Store) DeleteBackupTarget(by Actor, projectID string) error {
 	return s.write(by, projectID, func(tx *sql.Tx) error {
 		return mustAffect(tx.Exec(`DELETE FROM backup_targets WHERE project_id = ?`, projectID))
 	})

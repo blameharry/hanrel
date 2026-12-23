@@ -64,7 +64,7 @@ SELECT ?, project_id, ?, id, ?, ?, ? FROM backups WHERE id = ? AND project_id = 
 
 // BeginRestore marks an available or failed database restoring and records
 // the restore, in one transaction. ErrBusy if it is in any other state.
-func (s *Store) BeginRestore(by Token, d Database, backupID string) (Restore, error) {
+func (s *Store) BeginRestore(by Actor, d Database, backupID string) (Restore, error) {
 	var r Restore
 	err := s.write(by, d.ProjectID, func(tx *sql.Tx) error {
 		err := mustAffect(tx.Exec(`UPDATE databases SET status = 'restoring', error = '' WHERE id = ? AND project_id = ? AND status IN ('available', 'failed')

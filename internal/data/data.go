@@ -150,7 +150,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 // Create records a database with a new random password, linked to services,
 // and starts it in the background, with the contents of the backup
 // db.RestoreFrom if that is set.
-func (m *Manager) Create(by store.Token, db store.Database, services []string) (store.Database, error) {
+func (m *Manager) Create(by store.Actor, db store.Database, services []string) (store.Database, error) {
 	v, err := Version(db.Engine, db.Version)
 	if err != nil {
 		return store.Database{}, err
@@ -186,7 +186,7 @@ func (m *Manager) Create(by store.Token, db store.Database, services []string) (
 
 // Configure changes a database's limits and restarts it with them in the
 // background.
-func (m *Manager) Configure(by store.Token, db store.Database, c store.DatabaseConfig) error {
+func (m *Manager) Configure(by store.Actor, db store.Database, c store.DatabaseConfig) error {
 	if err := m.Store.SetDatabaseConfig(by, db, c); err != nil {
 		return err
 	}
@@ -198,7 +198,7 @@ func (m *Manager) Configure(by store.Token, db store.Database, c store.DatabaseC
 // marked: from then on no deploy is given its credentials. A final backup is
 // taken first unless skipFinal, and nothing is deleted if that fails: Delete
 // can then be called again, with or without skipFinal. Its backups stay.
-func (m *Manager) Delete(by store.Token, db store.Database, skipFinal bool) error {
+func (m *Manager) Delete(by store.Actor, db store.Database, skipFinal bool) error {
 	if err := m.Store.BeginDeleteDatabase(by, db, skipFinal); err != nil {
 		return err
 	}

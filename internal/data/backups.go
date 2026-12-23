@@ -42,7 +42,7 @@ func (m *Manager) backupPath(id string) string  { return filepath.Join(m.backupD
 func (m *Manager) partialPath(id string) string { return m.backupPath(id) + ".partial" }
 
 // Backup records a manual backup and takes it in the background.
-func (m *Manager) Backup(by store.Token, db store.Database) (store.Backup, error) {
+func (m *Manager) Backup(by store.Actor, db store.Database) (store.Backup, error) {
 	b, err := m.Store.RequestBackup(by, db)
 	if err != nil {
 		return store.Backup{}, err
@@ -223,7 +223,7 @@ func (m *Manager) upload(ctx context.Context, c s3.Client, url string, b store.B
 
 // SetTarget checks that the bucket takes and gives up an object, then stores
 // it as the project's backup target.
-func (m *Manager) SetTarget(ctx context.Context, by store.Token, projectID string, t s3.Target) error {
+func (m *Manager) SetTarget(ctx context.Context, by store.Actor, projectID string, t s3.Target) error {
 	if err := t.Validate(); err != nil {
 		return err
 	}
@@ -338,7 +338,7 @@ func restorable(b store.Backup, engine, version string) error {
 }
 
 // DeleteBackup deletes a backup's file, its copy in the bucket and its row.
-func (m *Manager) DeleteBackup(ctx context.Context, by store.Token, b store.Backup) error {
+func (m *Manager) DeleteBackup(ctx context.Context, by store.Actor, b store.Backup) error {
 	if err := m.Store.ClaimBackupDeletion(&by, b); err != nil {
 		return err
 	}

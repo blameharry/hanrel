@@ -31,7 +31,7 @@ func unfilled(all []store.Restore) string {
 // RestoreBackup replaces the contents of db with those of b, in the
 // background, as a job that is on record and runs once. What it replaces is
 // backed up first. If anything fails the database keeps its contents.
-func (m *Manager) RestoreBackup(by store.Token, db store.Database, b store.Backup) (store.Restore, error) {
+func (m *Manager) RestoreBackup(by store.Actor, db store.Database, b store.Backup) (store.Restore, error) {
 	if b.Status != store.BackupDone {
 		return store.Restore{}, store.ErrBusy
 	}

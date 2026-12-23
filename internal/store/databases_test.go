@@ -9,11 +9,11 @@ import (
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
-func mkToken(t *testing.T, s *Store, team, project string) Token {
+func mkToken(t *testing.T, s *Store, team, project string) Actor {
 	t.Helper()
 	_, tok, err := s.CreateToken(Token{TeamID: team, ProjectID: project, Actions: []string{"databases:write"}})
 	require(t, err == nil, "token: %v", err)
-	return tok
+	return Actor{TokenID: tok.ID, TeamID: team, Role: RoleMember}
 }
 
 // A database made before databases existed (phase 4's schema) opens, keeps its
@@ -114,7 +114,7 @@ func TestDatabaseCap(t *testing.T) {
 	p, _ := s.CreateProject(Project{TeamID: DefaultTeam, Name: "shop", RepoURL: "https://github.com/a/b"})
 	for i := range maxDatabases + 1 {
 		_, err := s.CreateDatabase(tok, Database{ProjectID: p.ID, Name: "db" + string(rune('a'+i)), Engine: Redis, Version: "8", Password: []byte("x")}, nil)
-		require(t, (i < maxDatabases && err == nil) || (i == maxDatabases && errors.Is(err, ErrTooMany)), "database %d: %v", i+1, err)
+		require(t, (i < maxDatabases && err == nil) || (i == maxDatabases && errors.Is(err, ErrTooManyDatabases)), "database %d: %v", i+1, err)
 	}
 }
 
@@ -132,11 +132,11 @@ func TestDatabaseWritesRecheckToken(t *testing.T) {
 	require(t, s.SetLink(good, web, db, "K", "url") == nil, "link")
 
 	revoked, expired := mkToken(t, s, DefaultTeam, ""), mkToken(t, s, DefaultTeam, "")
-	require(t, s.RevokeToken(DefaultTeam, "", revoked.ID) == nil, "revoke")
-	_, err = s.db.Exec(`UPDATE tokens SET expires_at = 1 WHERE id = ?`, expired.ID)
+	require(t, s.RevokeToken(DefaultTeam, "", revoked.TokenID) == nil, "revoke")
+	_, err = s.db.Exec(`UPDATE tokens SET expires_at = 1 WHERE id = ?`, expired.TokenID)
 	require(t, err == nil, "expire: %v", err)
-	for who, tok := range map[string]Token{
-		"revoked": revoked, "expired": expired, "unknown": {ID: "t_x", TeamID: DefaultTeam},
+	for who, tok := range map[string]Actor{
+		"revoked": revoked, "expired": expired, "unknown": {TokenID: "t_x", TeamID: DefaultTeam},
 		"another team": mkToken(t, s, teamB, ""), "another project": mkToken(t, s, DefaultTeam, q.ID),
 	} {
 		_, err := s.CreateDatabase(tok, Database{ProjectID: p.ID, Name: "x", Engine: Redis, Version: "8", Password: []byte("x")}, nil)
@@ -144,7 +144,7 @@ func TestDatabaseWritesRecheckToken(t *testing.T) {
 			"create": err, "config": s.SetDatabaseConfig(tok, db, DatabaseConfig{PIDs: 200}), "delete": s.BeginDeleteDatabase(tok, db, false),
 			"link": s.SetLink(tok, web, db, "K", "host"), "unlink": s.DeleteLink(tok, web, "K"),
 		} {
-			require(t, errors.Is(err, ErrNotFound), "%s token, %s: %v", who, what, err)
+			require(t, errors.Is(err, ErrNotFound) || errors.Is(err, ErrActor), "%s token, %s: %v", who, what, err)
 		}
 	}
 	got, err := s.GetDatabase(p.ID, "main")

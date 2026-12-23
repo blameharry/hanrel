@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -101,7 +104,7 @@ func TestDatabaseAuthz(t *testing.T) {
 			need = "backups:target" // whoever sets it receives all data
 		}
 		var others []string
-		for _, a := range AllActions() {
+		for _, a := range allActions {
 			if a != need {
 				others = append(others, a)
 			}
@@ -274,7 +277,7 @@ func TestDatabaseTokenRevokedDuringBody(t *testing.T) {
 			}
 		}}
 		f.s.Data.HTTP = &http.Client{Transport: okTransport{}}
-		if code := f.reqBody(t, rt.method, rt.path, plain, body); code != 404 {
+		if code := f.reqBody(t, rt.method, rt.path, plain, body); code != 401 { // authorized again once the body is in
 			t.Errorf("%s %s: %d", rt.method, rt.path, code)
 		}
 	}
@@ -362,4 +365,83 @@ func TestBackupAPI(t *testing.T) {
 func volumes(r *datatest.Runner) []string {
 	names, _ := r.VolumeNames(context.Background()) // the fake never fails
 	return names
+}
+
+// Signed in users: a member manages databases but never deletes one, and an
+// owner has to have confirmed it is them. Who is demoted or removed while a
+// request's body is on its way changes nothing any more.
+func TestDatabaseSessions(t *testing.T) {
+	f := setup(t)
+	withData(t, f)
+	db := mkDatabase(t, f, f.a)
+	const base = "/api/projects/alpha/databases"
+	owner := f.setupOwner(t)
+	member := f.user(t, "member@example.test", store.DefaultTeam, store.RoleMember)
+	member.want(t, 200, "GET", base, "")
+	member.want(t, 202, "PATCH", base+"/main", `{"memoryMB":512}`)
+	f.s.Data.Wait()
+	member.want(t, 403, "DELETE", base+"/main?confirm=main", "")
+
+	if _, err := rawExec(f, `UPDATE sessions SET reauth_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	const p = "/api/projects/alpha"
+	target := `{"endpoint":"https://s3.example.com","region":"r","bucket":"bucket","accessKey":"AK","secretKey":"not-a-secret"}`
+	for _, rt := range []route{
+		{"DELETE", base + "/main?confirm=main", ""},
+		{"POST", base + "/main/restore", `{"backup":"bk_x","confirm":"main"}`},
+		{"DELETE", p + "/backups/bk_x", ""},
+		{"PUT", p + "/backup-target", target},
+		{"DELETE", p + "/backup-target", ""},
+	} {
+		member.want(t, 403, rt.method, rt.path, rt.body)
+		if w := owner.want(t, 403, rt.method, rt.path, rt.body); !strings.Contains(w.Body.String(), "reauth") {
+			t.Fatalf("%s %s: not asked to confirm: %s", rt.method, rt.path, w.Body)
+		}
+	}
+	if got, err := f.st.GetDatabase(f.a.ID, "main"); err != nil || got.Status == store.DBDeleting {
+		t.Fatalf("%+v %v", got, err)
+	}
+
+	members, err := f.st.Members(store.DefaultTeam)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := ""
+	for _, m := range members {
+		if m.Email == "member@example.test" {
+			id = m.ID
+		}
+	}
+	write := func(a store.Actor) error { return f.st.SetDatabaseConfig(a, db, store.DatabaseConfig{MemoryMB: 1024}) }
+	a := store.Actor{Session: member.cookie, UserID: id, TeamID: store.DefaultTeam, Role: store.RoleMember}
+	if err := write(a); err != nil {
+		t.Fatalf("a member's session: %v", err)
+	}
+	other := a
+	other.TeamID = f.teamB
+	asOwner := a
+	asOwner.Role = store.RoleOwner
+	for what, x := range map[string]store.Actor{"in another team": other, "as an owner": asOwner} {
+		if err := write(x); !errors.Is(err, store.ErrActor) {
+			t.Errorf("a member wrote %s: %v", what, err)
+		}
+	}
+	member.want(t, 204, "POST", "/api/auth/logout", "")
+	if err := write(a); !errors.Is(err, store.ErrActor) {
+		t.Errorf("wrote after signing out: %v", err)
+	}
+
+	owner.reauth(t)
+	owner.want(t, 202, "DELETE", base+"/main?confirm=main", "")
+	f.s.Data.Wait()
+}
+
+func rawExec(f fixture, query string) (sql.Result, error) {
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(f.d.DataDir, "hanrel.db"))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = raw.Close() }()
+	return raw.Exec(query)
 }

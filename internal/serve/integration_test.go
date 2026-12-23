@@ -129,4 +129,14 @@ func TestProxyServesDuringRestore(t *testing.T) {
 	if apiCode, err := get(apiURL, "api.localtest"); err != nil || apiCode != http.StatusUnauthorized {
 		t.Fatalf("API after Restore = %d %v", apiCode, err)
 	}
+	// The same address serves the dashboard, or says it was not built in,
+	// under its own policy either way.
+	resp, err := http.Get(strings.TrimSuffix(apiURL, "api/projects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") {
+		t.Fatalf("dashboard: %d, policy %q", resp.StatusCode, csp)
+	}
 }
