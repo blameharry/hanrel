@@ -22,7 +22,7 @@ type Run struct {
 	ServiceID  string     `json:"serviceId"`
 	DeployID   string     `json:"deployId"`
 	PreviewID  string     `json:"previewId"` // "" is production
-	Trigger    string     `json:"trigger"` // "schedule" or "manual"
+	Trigger    string     `json:"trigger"`   // "schedule" or "manual"
 	Status     string     `json:"status"`
 	ExitCode   *int       `json:"exitCode"`
 	Error      string     `json:"error"`

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS services (
   is_primary INTEGER NOT NULL DEFAULT 0,
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.ServiceConfig
   managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
+  deleting   INTEGER NOT NULL DEFAULT 0, -- being deleted: hidden, but still holding its name and host
   created_at INTEGER NOT NULL,
   UNIQUE (project_id, name)
 );

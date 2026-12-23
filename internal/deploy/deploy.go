@@ -63,6 +63,7 @@ type Runner interface {
 	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
 	WaitUp(ctx context.Context, id string, d time.Duration) error
 	VolumeExists(ctx context.Context, name string) (bool, error)
+	Volumes(ctx context.Context) ([]string, error)
 	RemoveVolume(ctx context.Context, name string) error
 	Stop(ctx context.Context, id string) error
 	RemoveImage(ctx context.Context, ref string) error
@@ -96,6 +97,7 @@ type Deployer struct {
 	builds   map[string]context.CancelFunc // by slot.trackKey: the deploy holding its slot
 	drains   sync.WaitGroup
 	jobs     map[string]*job // running cron runs by service ID
+	jobSlots chan struct{}   // maxJobs places, made on first use
 	cronRuns sync.WaitGroup  // runs RunCron started
 	closing  chan struct{}   // closed by WaitDrains; see closingLocked
 	closed   bool            // set by WaitDrains; later releases stop old containers at once
@@ -829,6 +831,9 @@ func (d *Deployer) Restore(ctx context.Context) error {
 	if err := d.restoreRuns(ctx); err != nil {
 		errs = append(errs, err)
 	}
+	if err := d.resumeDeletes(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	// Superseded and failed deploys whose stop never ran (a crash during the
 	// drain delay, a failed stop). Stop tolerates containers already gone.
 	retired, err := d.Store.RetiredWithContainer()
@@ -844,6 +849,9 @@ func (d *Deployer) Restore(ctx context.Context) error {
 		if err := d.Store.UpdateDeploy(x); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if err := d.sweepDisks(ctx); err != nil {
+		errs = append(errs, err)
 	}
 	// Per-push hosts of replaced preview deploys answer the retired page again.
 	routes, err := d.Store.DeployRoutes()

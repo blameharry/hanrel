@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -254,6 +255,12 @@ func (r *Runner) VolumeExists(_ context.Context, name string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.volumes[name], nil
+}
+
+func (r *Runner) Volumes(context.Context) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Sorted(maps.Keys(r.volumes)), nil
 }
 
 func (r *Runner) RemoveVolume(_ context.Context, name string) error {

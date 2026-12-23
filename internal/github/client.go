@@ -266,6 +266,40 @@ func (c *Client) RepoInstallation(ctx context.Context, owner, name string) (Repo
 	return Repo{ID: out.ID, Owner: out.Owner.Login, Name: out.Name, DefaultBranch: out.DefaultBranch, Installation: inst.ID}, nil
 }
 
+// RepoFullName returns the current owner/name of the repo with id r.ID, which
+// a rename or transfer changes. It asks by id, through a token narrowed to
+// that one repo, never by the stored name: someone may have taken that since.
+func (c *Client) RepoFullName(ctx context.Context, r Repo) (string, error) {
+	tok, err := c.InstallationToken(ctx, r.Installation, r.ID, permMeta)
+	if err != nil {
+		return "", err
+	}
+	rep, err := c.send(ctx, http.MethodGet, c.BaseURL+"/installation/repositories", tok.Value, nil, "")
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Repositories []struct {
+			ID       int64  `json:"id"`
+			FullName string `json:"full_name"`
+		} `json:"repositories"`
+	}
+	if err := decode(rep, &out); err != nil {
+		return "", err
+	}
+	for _, x := range out.Repositories {
+		if x.ID != r.ID {
+			continue
+		}
+		owner, name, _ := strings.Cut(x.FullName, "/")
+		if _, err := repoPath(owner, name); err != nil {
+			return "", err
+		}
+		return x.FullName, nil
+	}
+	return "", fmt.Errorf("github: repo %d is not in its installation", r.ID)
+}
+
 // Installations lists the App's installations.
 func (c *Client) Installations(ctx context.Context) ([]Installation, error) {
 	fetch := func(u, _ string) (reply, error) {
@@ -669,8 +703,14 @@ var ErrNotFound = errors.New("github: not found")
 // missing permission) does not match.
 var ErrRateLimited = errors.New("github: rate limited")
 
+// ErrTemporary matches (errors.Is) a failure that may pass: no answer, or a
+// 408 or 5xx one. A rate limit is ErrRateLimited instead.
+var ErrTemporary = errors.New("temporary failure")
+
 func (e *statusError) Is(target error) bool {
 	switch target {
+	case ErrTemporary:
+		return e.status >= 500 || e.status == http.StatusRequestTimeout
 	case ErrNotFound:
 		return e.status == http.StatusNotFound
 	case ErrRateLimited:
@@ -750,12 +790,12 @@ func (c *Client) sendAs(ctx context.Context, method, u, path, auth string, in an
 		if ctx.Err() != nil {
 			return reply{}, fmt.Errorf("github: %s %s: %w", method, path, ctx.Err())
 		}
-		return reply{}, fmt.Errorf("github: %s %s: request failed", method, path)
+		return reply{}, fmt.Errorf("github: %s %s: request failed: %w", method, path, ErrTemporary)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return reply{}, fmt.Errorf("github: %s %s: reading response failed", method, path)
+		return reply{}, fmt.Errorf("github: %s %s: reading response failed: %w", method, path, ErrTemporary)
 	}
 	if len(b) > maxBody {
 		return reply{}, fmt.Errorf("github: %s %s: response over %d bytes", method, path, maxBody)
