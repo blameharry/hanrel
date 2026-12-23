@@ -8,13 +8,22 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
-type fakeCerts struct{ managed []string }
+type fakeCerts struct {
+	managed []string
+	expires time.Time
+	failed  string
+}
+
+func (f *fakeCerts) Certificate(context.Context, string) (time.Time, string) {
+	return f.expires, f.failed
+}
 
 func (f *fakeCerts) ManageDNS(_ context.Context, h string) error {
 	f.managed = append(f.managed, h)
@@ -186,5 +195,87 @@ func TestInternalMode(t *testing.T) {
 	}
 	if d, err := m.Add(a, "new.shop.org", ""); err != nil || d.Challenge != store.ChallengeDNS {
 		t.Fatalf("internal default = %+v, %v", d, err)
+	}
+}
+
+func TestCheck(t *testing.T) {
+	m, _, txt, a, b := fixture(t)
+	ctx, missing := context.Background(), &net.DNSError{IsNotFound: true}
+	hosts, looked := map[string][]string{"alpha.ex.com.": {"203.0.113.7", "2001:db8::7"}}, []string{}
+	m.LookupHost = func(_ context.Context, h string) ([]string, error) {
+		looked = append(looked, h)
+		if v := hosts[h]; v != nil {
+			return v, nil
+		}
+		return nil, missing
+	}
+	fails := m.LookupTXT // any other error than "not found"
+	m.LookupTXT = func(ctx context.Context, n string) ([]string, error) {
+		if v := txt[n]; v != nil {
+			return v, nil
+		}
+		return nil, missing
+	}
+	d, err := m.Add(a, "www.shop.org", store.ChallengeHTTP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() Status {
+		t.Helper()
+		s, err := m.Check(ctx, a, d.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	name, _ := Record(d)
+	if s := check(); s.Record != "missing" || s.Address != "" || s.Certificate != "" {
+		t.Fatalf("pending: %+v", s)
+	}
+	txt[name+"."] = []string{"hanrel-verify=other"}
+	if s := check(); s.Record != "different" {
+		t.Fatalf("another value: %+v", s)
+	}
+	prove(txt, d)
+	if s := check(); s.Record != "found" {
+		t.Fatalf("proven: %+v", s)
+	}
+	if now, _ := m.Store.GetDomain(a.ID, d.Host); !now.VerifiedAt.IsZero() {
+		t.Fatal("a check verified the domain")
+	}
+	if len(looked) != 0 {
+		t.Fatal("looked up where a host points before its owner was proven")
+	}
+	ok := m.LookupTXT
+	delete(txt, name+".")
+	m.LookupTXT = fails
+	if s := check(); s.Record != "unknown" {
+		t.Fatalf("failed lookup: %+v", s)
+	}
+	m.LookupTXT = ok
+	prove(txt, d)
+	if _, err := m.Check(ctx, b, d.Host); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("another project: %v", err)
+	}
+	if _, err := m.Verify(ctx, a, d.Host, allowed); err != nil {
+		t.Fatal(err)
+	}
+
+	for want, at := range map[string][]string{"missing": nil, "elsewhere": {"198.51.100.1"}, "here": {"198.51.100.1", "2001:db8::7"}} {
+		hosts["www.shop.org."] = at
+		if s := check(); s.Address != want || s.Record != "" || s.Certificate != "off" || !slices.Equal(s.Addresses, hosts["alpha.ex.com."]) {
+			t.Errorf("points to %v: %+v", at, s)
+		}
+	}
+	certs, later := &fakeCerts{}, time.Now().Add(time.Hour)
+	m.Certs = certs
+	for _, c := range []struct {
+		expires      time.Time
+		failed, want string
+	}{{time.Time{}, "", "waiting"}, {time.Time{}, "dns", "failed"}, {later, "", "active"}, {later, "caa", "active"}} {
+		certs.expires, certs.failed = c.expires, c.failed
+		if s := check(); s.Certificate != c.want || s.Failure != c.failed || (s.ExpiresAt != nil) != !c.expires.IsZero() {
+			t.Errorf("%+v: %+v", c, s)
+		}
 	}
 }
