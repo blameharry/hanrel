@@ -225,9 +225,9 @@ func (d *Deployer) evict(ctx context.Context, k groupKey, g *group) bool {
 		return false
 	}
 	g.asleep = true
-	_, ids, err := d.sleeping(ctx, k)
+	ms, ids, err := d.sleeping(ctx, k)
 	if err == nil {
-		err = d.halt(ctx, g, ids)
+		err = d.halt(ctx, g, ms, ids)
 	}
 	if err != nil {
 		slog.Warn("stop a replaced deploy", "deploy", k.deployID, "err", err)
