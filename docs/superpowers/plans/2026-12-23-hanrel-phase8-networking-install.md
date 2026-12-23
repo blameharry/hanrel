@@ -8,8 +8,8 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md` (Networking, Security
 2. **Custom domains.** `domains` table, add / verify / list / remove (API and CLI), TXT ownership proof, router aliases, HTTP-01 or DNS-01 per domain.
 3. **Internal mode.** `serve --internal` (DNS-01 only, GitHub polling), the API served on `api.<base-domain>` through the proxy, `GET /api/network`, `hanrel detect-mode` for the installer.
 4. **Installer.** `scripts/build-release.sh`, `install/install.sh` (download and verify), `install/setup.sh` (configure the box), the systemd unit, a CI job on clean amd64 and arm64 runners.
-5. **Release workflow.** Tag driven, keyless cosign, checksums, SBOMs. Manual runs build and verify everything and publish nothing.
-6. **Self-update.** `sudo hanrel update`: verify, snapshot, switch, health check, revert. CI proves a failing update reverts.
+5. **Self-update.** `sudo hanrel update`: verify, snapshot, switch, health check, revert. CI proves a failing update reverts.
+6. **Release workflow.** Tag driven, keyless cosign, checksums, SBOMs. Manual runs build and verify everything and publish nothing.
 
 ## Decisions (and the cost if wrong)
 
@@ -19,7 +19,8 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md` (Networking, Security
 - **Names at or under the base and preview domains cannot be custom domains.** They are hanrel's own namespace. Cost: no app on the bare base domain yet.
 - **A custom host is a router alias of the project's production host,** so deploys, rollbacks and restarts need no change, and Phase 4 can point an alias at a service host.
 - **HTTP-01 certificates are issued on the first request** (which shows the name points here); DNS-01 ones right after verification. DNS-01 for a custom domain needs the box's DNS token to cover its zone; no CNAME delegation yet.
-- **Reachability is detected with a Let's Encrypt staging HTTP-01 order** for `api.<base-domain>`: an outside party must fetch a file from port 80, which is the question being asked, and no third service learns about the box. Cost: needs DNS in place at install; otherwise the answer is internal, and `--mode` overrides it.
+- **Reachability is detected with a Let's Encrypt staging order** for `api.<base-domain>` by TLS-ALPN-01: an outside party must connect to port 443, the path a webhook takes, and no other service learns about the box. Cost: needs DNS in place at install; otherwise the answer is internal, and `--mode` overrides it.
+- **With `--tls` the API is served on `api.<base-domain>:443`.** Webhooks were already configured to go there but nothing answered. Cost: the API is exposed wherever 443 is; it is token authenticated, rate limited and HTTPS only.
 - **Self-update runs as root, by an admin (`sudo hanrel update`), never triggered by `hanrel serve`.** A one-click update from the dashboard would let the unprivileged daemon start a root process, a new privilege that needs Harshit's yes.
 - **cosign keyless, run as a pinned binary** rather than linking sigstore into hanrel. Keyless needs no repository secret, and the certificate names the exact workflow and tag, so an old release cannot pose as a new one. Cost: the box keeps a cosign binary.
 - **systemd `Type=notify` is the health check.** `serve` reports ready only after its own checks (runtime, egress, restored apps, API and proxy answering), so `systemctl restart` fails exactly when the new version is unhealthy.
