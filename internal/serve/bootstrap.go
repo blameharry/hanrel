@@ -80,6 +80,16 @@ func SetDNS(dataDir, provider, token string) error {
 	return st.SetSetting(key, store.SettingDNS, v)
 }
 
+// Snapshot copies the database under dataDir to the new file path, for
+// hanrel update. See store.Snapshot.
+func Snapshot(dataDir, path string) error {
+	st, err := openOwned(dataDir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(st.Snapshot(path), st.Close())
+}
+
 // openOwned opens the existing database under dataDir, only as its owner.
 func openOwned(dataDir string) (*store.Store, error) {
 	path := filepath.Join(dataDir, "hanrel.db")

@@ -53,10 +53,10 @@ sudo hanrel update                    # the latest release
 sudo hanrel update --version v1.3.0   # or a particular newer one
 ```
 
-The new release is verified like a first install, before hanrel is touched. Then hanrel stops, its database is copied, and the new version starts. It must report ready (runtime and egress checks passed, live apps restored, proxy and API answering) within 5 minutes and still be running 10 seconds later. If not, the old version and the database copy go back and the command fails.
+The new release is verified like a first install, before hanrel is touched. Then hanrel stops, its database is copied, and the new version starts. It must report ready (runtime and egress checks passed, live apps restored, proxy and API answering) within 15 minutes (waiting for apps that do not answer takes most of that) and still be running 10 seconds later. If not, the old version and the database copy go back and the command fails. Going back needs no network and no disk space; an update that has too little free space for the copy is refused before anything changes.
 
 - Apps keep running, but nothing is served while hanrel restarts. If a release changes the Docker setup, Docker restarts too, and the apps with it.
-- After a revert, the failed version's database stays as `/var/lib/hanrel/hanrel.db.failed-<version>`; the copy from before an update is `hanrel.db.before-<version>`. Old releases stay in `/usr/local/lib/hanrel/`. Remove them by hand when you need the space.
+- After a revert, the failed version's database stays as `/var/lib/hanrel/hanrel.db.failed-<version>.<time>`. After a good update, the copy from before it stays as `hanrel.db.before-<version>.<time>`. Old releases stay in `/usr/local/lib/hanrel/`. Remove them by hand when you need the space.
 - hanrel does not downgrade, because an older version may not read a newer database.
 - A power cut in the middle of the switch is not reverted: the new version starts at boot.
 

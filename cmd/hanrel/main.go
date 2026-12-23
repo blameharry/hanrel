@@ -33,6 +33,7 @@ const usage = `usage:
   hanrel detect-mode --base-domain D --email E   (prints public or internal; needs port 443 free)
   hanrel token bootstrap --data DIR [--force]   (run as the user hanrel serve runs as; prints a new admin token once)
   hanrel dns set cloudflare --data DIR           (the same user; API token read from stdin, before or without a running serve)
+  hanrel snapshot --data DIR FILE                (the same user: copy the database to a new file, also while serve runs; master.key is not in it)
   hanrel version
   hanrel update [--version vX.Y.Z]               (as root: verify and switch to a newer release; reverts by itself if it is not healthy)
 
@@ -86,6 +87,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	}
 	if args[0] == "serve" {
 		return serveCmd(args[1:])
+	}
+	if args[0] == "snapshot" {
+		return snapshotCmd(args[1:])
 	}
 	if args[0] == "update" {
 		return updateCmd(args[1:], out, errOut)
