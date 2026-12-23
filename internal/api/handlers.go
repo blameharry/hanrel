@@ -461,8 +461,20 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 	defer stop()
 	switch kind {
 	case "runtime":
-		if dep.ContainerID == "" {
-			writeErr(w, http.StatusNotFound, "deploy has no container")
+		if dep.Status == "failed" {
+			f, err := os.Open(deploy.RuntimeLogPath(s.d.DataDir, dep.ID))
+			if err == nil {
+				defer func() { _ = f.Close() }() // read only
+				src = func(out io.Writer) error { _, err := io.Copy(out, f); return err }
+				break
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				internal(w, "open runtime log", err)
+				return
+			}
+		}
+		if dep.ContainerID == "" || dep.Status == "failed" {
+			writeErr(w, http.StatusNotFound, "this deploy never ran, or it was replaced: its app's output is gone")
 			return
 		}
 		src = func(out io.Writer) error { return s.logs.Logs(ctx, dep.ContainerID, follow, out) }

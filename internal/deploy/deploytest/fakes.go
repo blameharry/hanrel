@@ -135,6 +135,8 @@ type Runner struct {
 	JobBlock chan struct{}
 
 	labels     map[string]string // by image
+	output     string
+	postmortem runtime.Postmortem
 	jobs       []runtime.RunSpec
 	mu         sync.Mutex
 	n          int
@@ -426,6 +428,24 @@ func (r *Runner) WaitPort(_ context.Context, id, _ string, _ int, _ string, _ ti
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.up(id)
+}
+
+// SetOutput sets what a container that fails has printed, and how it ended.
+func (r *Runner) SetOutput(text string, p runtime.Postmortem) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.output, r.postmortem = text, p
+}
+
+// Postmortem answers what SetOutput set. The container must still be there.
+func (r *Runner) Postmortem(_ context.Context, id string, _ int, log io.Writer) (runtime.Postmortem, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.containers[id]; !ok {
+		return runtime.Postmortem{}, errors.New("no such container")
+	}
+	_, err := io.WriteString(log, r.output)
+	return r.postmortem, err
 }
 
 // WaitUp is healthy at once if the container runs and no health error is set.

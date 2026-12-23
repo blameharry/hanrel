@@ -302,7 +302,7 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 		if err == nil {
 			st, ns := res.Container.State, res.Container.NetworkSettings
 			if st == nil || !st.Running || st.Restarting || res.Container.RestartCount > 0 {
-				return errors.New("container exited before becoming healthy")
+				return errExited
 			}
 			if ns != nil && ns.Networks[network] != nil && ns.Networks[network].IPAddress.IsValid() {
 				addr := ns.Networks[network].IPAddress.String()
@@ -317,7 +317,7 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 				}
 			}
 		} else if cerrdefs.IsNotFound(err) {
-			return errors.New("container exited before becoming healthy")
+			return errExited
 		}
 		select {
 		case <-ctx.Done():
@@ -444,7 +444,7 @@ func (r *Runtime) RunJob(ctx context.Context, s RunSpec, log io.Writer) (exit in
 	defer cancel()
 	wait := r.cli.ContainerWait(bg, res.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
 	if _, err := r.cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
-		return 0, fmt.Errorf("start container: %w", err)
+		return 0, startError(err)
 	}
 	copied := make(chan error, 1)
 	go func() { copied <- r.Logs(bg, res.ID, true, log) }()

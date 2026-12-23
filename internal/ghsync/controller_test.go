@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/proxy"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -301,6 +303,41 @@ func TestPausedDeployOnGitHub(t *testing.T) {
 		if strings.Contains(public, "egress") || strings.Contains(public, "systemctl") {
 			t.Errorf("public text gives the details away: %s", public)
 		}
+	}
+}
+
+// What an app prints is not for GitHub, where anyone may read it: an app that
+// does not come up shows there as a sentence and the way to its output.
+func TestFailedStartOnGitHub(t *testing.T) {
+	f := setup(t)
+	f.c.DashboardURL = "https://api.example.test"
+	r := f.c.Deployer.Runner.(*deploytest.Runner)
+	r.SetOutput("customer jane@example.org paid 42\n", runtime.Postmortem{Exited: true, Code: 1, After: time.Second})
+	r.SetHealthErr(errors.New("container exited before becoming healthy"))
+	f.b.Output = "BUILD OUTPUT\nhanrel: running previewSeed\nseeded jane@example.org\n"
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, Branch: "main", HeadRef: "feat", SHA: sha("a")})
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	cr, comments := f.run(t, sha("a")), f.gh.Comments(f.repo, 5)
+	if cr.Conclusion != "failure" || len(comments) != 1 {
+		t.Fatalf("check run %+v, comments %q", cr, comments)
+	}
+	for _, public := range []string{cr.Title, cr.Summary, comments[0]} {
+		if strings.Contains(public, "jane") || strings.Contains(public, "BUILD OUTPUT") || strings.Contains(public, "127.0.0.1") {
+			t.Errorf("the app's output is on GitHub: %s", public)
+		}
+	}
+	ds, err := f.c.Store.ListDeploys(f.p.ID, "", 1)
+	if err != nil || len(ds) != 1 {
+		t.Fatal(ds, err)
+	}
+	for _, want := range []string{"the app exited with code 1 after 1.0 s, before it answered on port ", "hanrel logs " + ds[0].ID, "https://api.example.test/projects/" + f.p.Name + "/deploys/" + ds[0].ID} {
+		if !strings.Contains(cr.Summary, want) {
+			t.Errorf("no %q in:\n%s", want, cr.Summary)
+		}
+	}
+	if log, err := os.ReadFile(deploy.RuntimeLogPath(f.c.Deployer.DataDir, ds[0].ID)); err != nil || !strings.Contains(string(log), "jane@example.org paid 42") {
+		t.Errorf("hanrel's own log: %q %v", log, err)
 	}
 }
 

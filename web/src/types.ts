@@ -17,7 +17,7 @@ export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'supers
 export interface Deploy {
   id: string; projectId: string; serviceId: string; ref: string; commit: string; status: DeployStatus; error: string
   createdAt: string; builtAt: string | null; finishedAt: string | null
-  previewId: string; url: string; canRollback: boolean; config: ServiceConfig
+  previewId: string; url: string; canRollback: boolean; runtimeLog?: boolean; config: ServiceConfig
   sleep?: Sleep
   /** A replaced preview deploy that its own address still serves. */
   served?: boolean

@@ -747,15 +747,21 @@ func (c *client) envValue(arg string) (key, value string, err error) {
 // wait polls a deploy every 500 ms until it is live or failed.
 func (c *client) wait(id string) error {
 	for {
-		var dep store.Deploy
+		var dep struct {
+			store.Deploy
+			RuntimeLog bool
+		}
 		if err := c.call("GET", "/api/deploys/"+esc(id), nil, &dep); err != nil {
 			return err
 		}
 		switch dep.Status {
 		case "live":
-			return c.print(dep)
+			return c.print(dep.Deploy)
 		case "failed":
-			_ = c.print(dep) // the error below is what matters
+			_ = c.print(dep.Deploy) // the error below is what matters
+			if dep.RuntimeLog {
+				return fmt.Errorf("deploy %s failed: %s\nwhat the app printed: hanrel logs %s", dep.ID, dep.Error, dep.ID)
+			}
 			return fmt.Errorf("deploy %s failed: %s", dep.ID, dep.Error)
 		}
 		time.Sleep(500 * time.Millisecond)
