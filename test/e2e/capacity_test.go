@@ -79,7 +79,13 @@ func noise(alone, awake, stopped usage) (left usage, quiet bool) {
 	return left, max(left.mem, -left.mem) <= max(grew.mem/5, 100<<20) && max(left.cpu, -left.cpu) <= 0.25
 }
 
+// cpuBound is whether the box had no CPU to spare.
+func cpuBound(all usage, cpus int) bool { return all.cpu > .8*float64(cpus) }
+
 func TestCapacityModel(t *testing.T) {
+	if cpuBound(usage{cpu: 3.1}, 4) || !cpuBound(usage{cpu: 3.3}, 4) {
+		t.Error("the CPU limit is not at 80%")
+	}
 	if _, quiet := noise(usage{2 << 30, .2}, usage{6 << 30, 1}, usage{2<<30 + 200<<20, .3}); !quiet {
 		t.Error("a box that went back to where it was is noisy")
 	}
@@ -384,8 +390,8 @@ func TestCapacity(t *testing.T) {
 		}
 		used, _, _ := system(t)
 		t.Logf("%d awake: %d of %d MiB in use", n, used>>20, total>>20)
-		if total-used-(used-last) < total/8 && n > 1 { // hanrel starts none below a tenth
-			why = "the next one would leave less than a tenth of the memory free"
+		if total-used-(used-last) < total/8 && n > 1 { // before hanrel's own limit, a tenth
+			why = "the memory: the next one would leave less than an eighth of it free, a little above the tenth where hanrel itself starts none"
 			break
 		}
 		last = used
@@ -528,6 +534,9 @@ func capacityReport(n int, why string, before, total int64, cpus int, window tim
 
 	p("## Preview capacity\n\n### Measured\n")
 	p("%d awake previews of one project beside its production, on %d CPUs and %.1f GiB; stopped adding at %d because of %s. Every app got a request each 2 s. Windows of %v. Memory is without file cache nobody used lately; CPU is in cores.\n", n, cpus, float64(total)/(1<<30), n, why, window)
+	if cpuBound(awake.box, cpus) {
+		p("**The CPU was the limit:** with all awake %.1f of %d cores were busy. Requests got slower, so each preview would have used more CPU than is shown here, and memory alone does not say how many fit.\n", awake.box.cpu, cpus)
+	}
 	p("| Each | Containers | Awake, MiB | cores | Paused, MiB | cores |\n|---|---|---|---|---|---|")
 	names := slices.SortedFunc(maps.Keys(awake.roles), func(x, y string) int {
 		return cmp.Or(cmp.Compare(y[:4], x[:4]), cmp.Compare(awake.roles[y].mem, awake.roles[x].mem))

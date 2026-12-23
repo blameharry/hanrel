@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -521,10 +522,13 @@ func TestStoppedServerComesBack(t *testing.T) {
 	f.m.Free = func(string) (uint64, error) { return free, nil }
 	f.m.CheckServers()
 	f.m.Wait()
-	later := time.Now().Add(reviveAfter + time.Minute)
+	now := time.Now()
+	f.m.clock = func() time.Time { return now }
+	later := now.Add(reviveAfter + time.Minute)
 	try := func(what string, at time.Time, want string) {
 		t.Helper()
-		f.m.ReviveServers(at)
+		now = at
+		f.m.ReviveServers()
 		f.m.Wait()
 		if got := f.r.State(srv); got != want {
 			t.Fatalf("%s: %s, want %s", what, got, want)
@@ -534,7 +538,7 @@ func TestStoppedServerComesBack(t *testing.T) {
 	free = 5<<30 + 100<<20
 	try("barely over the floor", later, "stopped")
 	free = 50 << 30
-	try("a moment later", time.Now(), "stopped")
+	try("a moment later", later.Add(-2*time.Minute), "stopped")
 	memory = false
 	try("memory is short", later, "stopped")
 	memory, awake = true, false
@@ -550,9 +554,117 @@ func TestStoppedServerComesBack(t *testing.T) {
 	f.m.CheckServers()
 	f.m.Wait()
 	starts := len(f.r.Execs("du -sk"))
-	try("over its cap", later, "stopped")
+	try("over its cap", later.Add(24*time.Hour), "stopped")
 	if len(f.r.Execs("du -sk")) != starts {
 		t.Fatal("it was started to find out")
+	}
+}
+
+// A comeback that ends in a stop, or a start that fails, is tried less and less
+// often, until the server has run well for some minutes.
+func TestComebackWaitsLonger(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	if _, err := f.ready(f.preview(t, f.p, "a", false), db); err != nil {
+		t.Fatal(err)
+	}
+	srv, now := f.server(t), time.Now()
+	f.m.clock = func() time.Time { return now }
+	blind := func(string) (int64, error) { return 0, errors.New("too slow") }
+	hours := func(n int) (starts int) {
+		t.Helper()
+		for range n * 60 {
+			now = now.Add(time.Minute)
+			before := f.r.Starts()
+			f.m.ReviveServers()
+			f.m.Wait()
+			f.m.CheckServers()
+			f.m.Wait()
+			starts += f.r.Starts() - before
+		}
+		return starts
+	}
+	f.r.Disk = blind
+	f.m.CheckServers()
+	f.m.Wait()
+	if n := hours(1); n < 2 || n > 4 { // after 5, 15 and 35 minutes
+		t.Fatalf("%d starts in the first hour of a server that cannot be measured", n)
+	}
+	if n := hours(24); n < 5 || n > 9 {
+		t.Fatalf("%d starts in the next day", n)
+	}
+	// One that cannot start at all is no different.
+	f.r.Fail("StartDatabase", errors.New("no such image"))
+	f.r.FailedStarts = 0
+	if hours(24); f.r.FailedStarts < 5 || f.r.FailedStarts > 7 {
+		t.Fatalf("%d failed starts in a day", f.r.FailedStarts)
+	}
+	// It comes back, passes the check at its start, and is blinded again by its
+	// previews: that was not a good run.
+	f.r.Fail("StartDatabase", nil)
+	f.r.Disk = nil
+	for f.r.State(srv) != "running" {
+		now = now.Add(time.Minute)
+		f.m.ReviveServers()
+		f.m.Wait()
+	}
+	f.r.Disk = blind
+	f.m.CheckServers()
+	f.m.Wait()
+	if n := hours(3); n != 0 {
+		t.Fatalf("a check at the start reset the wait: %d starts", n)
+	}
+	// A good run does reset it.
+	f.r.Disk = nil
+	hours(5)
+	f.r.Disk = blind
+	f.m.CheckServers()
+	f.m.Wait()
+	if n := hours(1); n < 2 {
+		t.Fatalf("%d starts in an hour after a good run", n)
+	}
+}
+
+// When the disk was low for all projects at once, their servers come back one by
+// one, each only if there is still memory after the last.
+func TestServersComeBackOneByOne(t *testing.T) {
+	f := setup(t)
+	free := uint64(50 << 30)
+	f.m.Free = func(string) (uint64, error) { return free, nil }
+	for i := range 4 {
+		p, err := f.st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: fmt.Sprintf("p%d", i), RepoURL: "https://github.com/a/c"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.ready(f.preview(t, p, "x", false), store.Database{ProjectID: p.ID, Name: "main", Engine: store.Postgres}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	running := func() (n int) {
+		all, _ := f.st.PreviewServers()
+		for _, ps := range all {
+			if f.r.State(Container(ps.ID)) == "running" {
+				n++
+			}
+		}
+		return n
+	}
+	f.m.MemoryFree = func() bool { return running() < 2 } // room for two
+	free = 1 << 30
+	f.m.CheckServers()
+	f.m.Wait()
+	if n := running(); n != 0 {
+		t.Fatalf("%d run on a full disk", n)
+	}
+	free = 50 << 30
+	now := time.Now().Add(time.Hour)
+	f.m.clock = func() time.Time { return now }
+	for round, want := range []int{1, 2, 2, 2} {
+		f.m.ReviveServers()
+		f.m.Wait()
+		if n := running(); n != want {
+			t.Fatalf("round %d: %d servers run, want %d", round+1, n, want)
+		}
 	}
 }
 

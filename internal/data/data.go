@@ -82,7 +82,8 @@ type Manager struct {
 	sizes  map[string]int64              // of preview servers, as last measured
 	infos  map[string]runtime.VolumeInfo // see volumeInfos
 	infoAt time.Time
-	halted map[string]time.Time // when stopServer stopped a preview server
+	backs  map[string]comeback // of preview servers that were stopped or did not start
+	clock  func() time.Time    // for tests; nil is time.Now
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed bool

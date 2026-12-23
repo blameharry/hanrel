@@ -30,6 +30,8 @@ type Runner struct {
 	// Disk is what a database's volume uses, in bytes; nil is 1 GiB.
 	Disk func(container string) (used int64, err error)
 
+	FailedStarts int // of StartDatabase, see Fail; read it while nothing runs
+
 	mu          sync.Mutex
 	containers  map[string]runtime.DatabaseSpec
 	volumes     map[string]bool // whether it is marked as initialized
@@ -65,6 +67,7 @@ func (r *Runner) StartDatabase(_ context.Context, s runtime.DatabaseSpec) error 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.err["StartDatabase"]; err != nil {
+		r.FailedStarts++
 		return err
 	}
 	if _, ok := r.volumes[s.Volume.Name]; !ok && !s.NewVolume && s.Volume.Name != "" {
@@ -195,6 +198,13 @@ func (r *Runner) InspectVolumes(ctx context.Context, names []string) (map[string
 		out[name], _ = r.InspectVolume(ctx, name)
 	}
 	return out, nil
+}
+
+// Starts counts the containers started, or found running as they should be.
+func (r *Runner) Starts() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.starts
 }
 
 // Inspections counts the calls of InspectVolumes, each a helper container.
