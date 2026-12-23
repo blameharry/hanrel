@@ -43,8 +43,8 @@ gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
 limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others
 (a container always has all three limits). A service's command is an argument
 list passed to the Docker API as the entrypoint, never a shell string. The
-only mount a user container can have is its own service's disk (see Service
-disks and helper containers). `crun` is used when the daemon has
+only mounts a user container can have are its own service's disk and empty
+volumes for its image's `VOLUME`s (see Service disks and helper containers). `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
 `.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
@@ -128,9 +128,16 @@ mount or remove a volume without that label. The mount path must be absolute
 and clean, and may not be `/` or under `/proc`, `/sys` or `/dev`. No host path
 is ever mounted into a user container. The volume's root is world writable
 inside it, so an image can run as any user; only its own service mounts it.
+Before a container starts with a disk, hanrel asks Docker whether any other
+container that runs or may restart mounts it, and refuses to start if so.
+
+For each `VOLUME` an image declares, hanrel mounts an empty named volume
+(`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
+anonymous one: Docker's copy of the image's files into it fails in rootless
+mode. It is removed with its container, or at the next start of `serve`.
 
 hanrel runs two short lived helper containers of its own, from an alpine image
-pinned by digest (`runtime.HelperImage`): one makes a new disk writable (no
+pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
 network), and one checks the health of a private service from inside the
 project network, so its port is never published on the host. Both have
 `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a read-only
@@ -625,7 +632,8 @@ credentials.
   `X-Hub-Signature-256` (HMAC-SHA256 with the webhook secret, compared with
   `hmac.Equal`), unsigned or SHA-1 only deliveries refused, the App id in
   `X-GitHub-Hook-Installation-Target-ID` checked, bodies capped at 5 MiB and
-  read within 30 s, delivery ids deduplicated (kept 30 days). Failed
+  read within 30 s, at most 8 bodies over 64 KiB held at once (more get
+  503), delivery ids deduplicated (kept 30 days). Failed
   signatures count against the per-IP auth limiter, which only ever refuses
   further failed signatures: GitHub sends every customer's webhooks from
   shared IPs, so a validly signed delivery is never rate limited. A pushed

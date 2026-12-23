@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -220,5 +222,35 @@ func TestCappedWriter(t *testing.T) {
 	}
 	if b.String() != "abcde\nhanrel: log truncated\n" {
 		t.Fatalf("got %q", b.String())
+	}
+}
+
+// Everything due in one minute runs, a few at a time.
+func TestCronRunsQueue(t *testing.T) {
+	e := setup(t)
+	for i := range maxJobs + 3 {
+		e.deployService(t, e.typed(t, "job"+string(rune('a'+i)), store.TypeCron, store.ServiceConfig{Schedule: "* * * * *"}))
+	}
+	e.r.JobBlock = make(chan struct{})
+	e.d.cronTick(context.Background(), time.Now())
+	waitUntil(t, "the first runs", func() bool { return len(e.r.Jobs()) == maxJobs })
+	time.Sleep(50 * time.Millisecond)
+	if n := len(e.r.Jobs()); n != maxJobs {
+		t.Fatalf("%d jobs run at once, want %d", n, maxJobs)
+	}
+	// A queued run ends with its service, without ever starting.
+	var queued store.Service
+	for _, svc := range func() []store.Service { s, _ := e.d.Store.ListServices(e.p.ID); return s }() {
+		if svc.Type == store.TypeCron && !slices.ContainsFunc(e.r.Jobs(), func(s runtime.RunSpec) bool { return s.Labels["hanrel.service"] == svc.ID }) {
+			queued = svc
+		}
+	}
+	if err := e.d.DeleteService(context.Background(), queued, false); err != nil {
+		t.Fatal(err)
+	}
+	close(e.r.JobBlock)
+	e.d.cronRuns.Wait()
+	if n := len(e.r.Jobs()); n != maxJobs+2 {
+		t.Fatalf("%d jobs ran, want %d", n, maxJobs+2)
 	}
 }
