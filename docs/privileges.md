@@ -157,7 +157,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   It is created only while the database holds no sealed values; if it goes
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
-- `logs/` (0700): build and cron run logs (0600), with known secret values redacted
+- `logs/` (0700): build and cron run logs, and the last output of apps that did not
+  come up (0600), with known secret values redacted
 - `backups/` (0700): database backups (0600). Not encrypted, so that they restore
   without the master key; they hold whatever the apps store
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
@@ -227,10 +228,13 @@ when `serve` starts once it is an hour old and its container is gone. The
 sweep also takes ones that lost their label, which it knows by the random ID
 of the container in their name; no other unlabelled volume is ever removed.
 
-hanrel runs two short lived helper containers of its own, from an alpine image
+hanrel runs three short lived helper containers of its own, from an alpine image
 pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
-network), and one checks the health of a private service from inside the
-project network, so its port is never published on the host. Both have
+network), one checks the health of a private service from inside the
+project network, so its port is never published on the host, and one joins the
+network namespace of a container that failed its health check, to read from
+`/proc/net/tcp` which ports it listens on. That one sees no process, file or
+variable of the app. All have
 `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a read-only
 rootfs and limits of half a CPU, 64 MiB and 32 PIDs, get no env, and are
 removed as soon as they are done. The probe runs as uid 65534. Commands are

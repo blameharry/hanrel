@@ -778,6 +778,14 @@ test('an internal box without a DNS token says so instead of offering a form tha
   expect(screen.queryByRole('button', { name: 'Add Domain' })).toBeNull()
 })
 
+test('a deploy that did not come up opens at what the app printed', async () => {
+  routes['GET /deploys/d3'] = deploy('d3', { status: 'failed', error: 'the app exited with code 1 after 0.8 s, before it answered on port 3000', runtimeLog: true })
+  open('/projects/web/deploys/d3')
+  await screen.findByText(/exited with code 1 after 0.8 s/)
+  expect(screen.getByRole('button', { name: 'Runtime' }).getAttribute('aria-pressed')).toBe('true')
+  routes['GET /deploys/d3'] = deploy('d3', { status: 'failed', error: 'build failed', builtAt: null })
+})
+
 test('a double click sends an action once, and it can be sent again after it failed', async () => {
   let answer = (_: Response) => {}
   routes['GET /overview'] = [{ ...project, services: [service, api] }]
