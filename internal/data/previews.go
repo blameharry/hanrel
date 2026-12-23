@@ -350,7 +350,9 @@ func (m *Manager) startServer(ctx context.Context, id string) error {
 	// which could otherwise fill the box's disk.
 	spec.Cmd = append(spec.Cmd, "-c", "max_connections="+strconv.Itoa(serverConns), "-c", "temp_file_limit=2GB",
 		// A connection has its slot before it says who it is.
-		"-c", "authentication_timeout=10s")
+		"-c", "authentication_timeout=10s",
+		// A preview chooses what its errors say.
+		"-c", "log_min_messages=fatal")
 	spec.Sysctls = map[string]string{"net.ipv4.ip_forward": "0"} // it is on several previews' networks
 	m.setIdle(ps.ID, false)
 	if ps.Ready {

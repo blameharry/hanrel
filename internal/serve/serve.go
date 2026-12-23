@@ -55,6 +55,8 @@ type Options struct {
 	// Internal is for a box the internet cannot reach: certificates by
 	// DNS-01 only, and GitHub is polled whatever GitHubPoll says.
 	Internal bool
+	// Version is the release the dashboard shows.
+	Version string
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
 	PreviewDomain string
 	// PreviewPostgresGB is how much disk the Postgres a project's previews
@@ -240,7 +242,7 @@ func Run(ctx context.Context, o Options) error {
 	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
-	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir, PreviewDisk: o.PreviewPostgresGB << 30}
+	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
 	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
@@ -392,7 +394,7 @@ func noDNSWarning(o Options) string {
 
 // network describes how o makes the box reachable.
 func network(o Options, previewDomain string, dns bool) api.Network {
-	n := api.Network{Mode: "public", BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, TLS: o.TLS, GitHub: "webhook"}
+	n := api.Network{Mode: "public", BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, TLS: o.TLS, GitHub: "webhook", Version: o.Version}
 	if o.Internal {
 		n.Mode = "internal"
 	}

@@ -3,10 +3,14 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/moby/moby/client"
 )
+
+// VolumesDir is where the daemon keeps volumes, on its own machine.
+func (r *Runtime) VolumesDir() string { return filepath.Join(r.info.DockerRootDir, "volumes") }
 
 // VolumeInfo is what Docker knows of a volume.
 type VolumeInfo struct {

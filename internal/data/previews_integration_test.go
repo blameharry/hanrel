@@ -173,12 +173,14 @@ func TestPreviewIsolation(t *testing.T) {
 			}
 
 			// Measured for real, and over a cap it stops with the reason.
-			f.m.CheckServers(ctx)
+			f.m.CheckServers()
+			f.m.Wait()
 			if all, err := f.m.PreviewServers(f.p.ID); err != nil || len(all) != 1 || all[0].Error != "" || all[0].SizeBytes == nil || *all[0].SizeBytes < 20<<20 || *all[0].SizeBytes > 1<<30 {
 				t.Fatalf("size: %+v %v", all, err)
 			}
 			f.m.PreviewDisk = 1 << 20
-			f.m.CheckServers(ctx)
+			f.m.CheckServers()
+			f.m.Wait()
 			if all, err := f.m.PreviewServers(f.p.ID); err != nil || !strings.Contains(all[0].Error, "is stopped: it uses") {
 				t.Fatalf("over the cap: %+v %v", all, err)
 			}
@@ -289,5 +291,66 @@ func TestPreviewRedisLive(t *testing.T) {
 				t.Fatalf("after filling it: %s", out)
 			}
 		})
+	}
+}
+
+// What a preview does to blind the size check, very many files and a busy
+// server, ends in a known size or a stopped server, soon. And what it writes to
+// the server's log is neither kept nor without a limit.
+func TestPreviewCannotEscapeTheCap(t *testing.T) {
+	f, cl := live(t), clients{}
+	db := f.mk(t, "main", store.Postgres, "18", "")
+	_, network, cs := f.livePreview(t, cl, "a", db)
+	image, url, srv := images[store.Postgres]["18"].image, cs[0].URL(), f.server(t)
+
+	prod, err := deploy.ProductionConn(f.m.Key, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const big = `(echo "SELECT 'secretrow' AS nothing_"; head -c 20000000 /dev/zero | tr '\0' x; echo " FROM nowhere;") | psql -XAtqw "$0" >/dev/null 2>&1; true`
+	for range 5 {
+		if out, err := cl.run(t, network, image, "sh", "-c", big, url); err != nil {
+			t.Fatal(out)
+		}
+	}
+	if out, err := cl.run(t, network, image, "psql", "-XAtqw", url, "-c", "DO $$ BEGIN RAISE EXCEPTION '%', repeat('secretrow', 100000); END $$"); err == nil {
+		t.Fatal(out)
+	}
+	_, _ = cl.run(t, deploy.Network(f.p), image, "psql", "-XAtqw", prod.URL(), "-c", "SELECT 'secretrow' FROM nowhere")
+	t.Cleanup(func() { _, _ = docker("rm", "-f", cl[deploy.Network(f.p)]) })
+	for _, name := range []string{srv, Container(db.ID)} {
+		if out, err := docker("logs", name); err != nil || len(out) > 100_000 || strings.Contains(out, "secretrow") {
+			t.Errorf("%s logged %d bytes, a statement's text: %v (%v)", name, len(out), strings.Contains(out, "secretrow"), err)
+		}
+		if out, err := docker("inspect", "-f", `{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}`, name); err != nil || out != "json-file 10m 3" {
+			t.Errorf("%s: log limit %q", name, out)
+		}
+	}
+
+	if out, err := cl.run(t, network, image, "psql", "-XAtqw", url, "-c", "SET synchronous_commit = off", "-c", `DO $$ DECLARE until timestamptz := clock_timestamp() + '25 s'; i int := 0; BEGIN
+  WHILE clock_timestamp() < until LOOP
+    i := i + 1; EXECUTE 'CREATE TABLE t' || i || ' (a int PRIMARY KEY, b text)';
+    IF i % 200 = 0 THEN COMMIT; END IF;
+  END LOOP; END $$`); err != nil {
+		t.Fatal(out)
+	}
+	for range 19 {
+		if out, err := docker("exec", "-d", cl[network], "psql", url, "-c", "DO $$ BEGIN LOOP END LOOP; END $$"); err != nil {
+			t.Fatal(out)
+		}
+	}
+	time.Sleep(2 * time.Second)
+	start := time.Now()
+	f.m.CheckServers()
+	f.m.Wait()
+	took := time.Since(start)
+	all, err := f.m.PreviewServers(f.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running, _ := docker("inspect", "-f", "{{.State.Running}}", srv)
+	t.Logf("checked in %v: %+v, running %s", took.Round(100*time.Millisecond), all[0], running)
+	if stopped := strings.Contains(all[0].Error, "could not be measured"); (stopped && running != "false") || (!stopped && all[0].SizeBytes == nil) || took > 2*diskTimeout+serverGrace+5*time.Second {
+		t.Fatal("neither measured nor stopped, or too late")
 	}
 }

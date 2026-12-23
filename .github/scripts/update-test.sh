@@ -25,7 +25,17 @@ works() {
 	grep -qi fork <<<"$page" || fail "$2: the app serves something else"
 	page=$(hanrel project list)
 	grep -q '"name": "demo"' <<<"$page" || fail "$2: the project is gone"
+	if [ "$1" != v0.0.1 ]; then floor_required "$2"; fi
 	pass "$2"
+}
+# floor_required WHAT: hanrel's user manager, and nobody else's, needs the
+# host egress floor at its next start.
+floor_required() {
+	local uid
+	uid=$(id -u hanrel)
+	systemctl show -p DropInPaths --value "user@$uid" | grep hanrel-floor.conf >/dev/null || fail "$1: the user manager does not require the floor"
+	if systemctl show -p DropInPaths --value user@0 | grep hanrel >/dev/null; then fail "$1: root's user manager is changed too"; fi
+	/usr/local/libexec/hanrel/require-host-floor || fail "$1: the floor is not loaded"
 }
 # reverts VERSION WHAT: the update fails, says so, and v0.0.2 runs again.
 reverts() {
@@ -46,8 +56,16 @@ grep -q REFUSED <<<"$out" || fail "tampered update: $out"
 works v0.0.1 "a tampered update is refused without touching the running version"
 if runuser -u hanrel -- hanrel update --from "$releases/v0.0.2" --version v0.0.2 &>/dev/null; then fail "the hanrel user updated hanrel"; fi
 
+# As on a server installed before the floor was required at boot: the update
+# brings it. The running user manager, and so every app, is left alone.
+rm -r "/etc/systemd/system/user@$(id -u hanrel).service.d" /usr/local/libexec/hanrel/require-host-floor
+systemctl daemon-reload
+manager=$(systemctl show -p MainPID --value "user@$(id -u hanrel)")
+dockerd=$(pgrep -u hanrel -x dockerd)
 hanrel update --from "$releases/v0.0.2" --version v0.0.2
 works v0.0.2 "updated"
+[ "$(pgrep -u hanrel -x dockerd)" = "$dockerd" ] || fail "the update restarted Docker, and so every app"
+[ "$(systemctl show -p MainPID --value "user@$(id -u hanrel)")" = "$manager" ] || fail "the update restarted hanrel's user manager"
 if hanrel update --from "$releases/v0.0.1" --version v0.0.1 &>/dev/null; then fail "downgraded"; fi
 works v0.0.2 "a downgrade is refused"
 

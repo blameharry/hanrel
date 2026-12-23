@@ -171,11 +171,7 @@ const reserve = 1 << 30
 // ponytail: an estimate made once, and Docker's volumes are assumed to be on
 // the same disk; a run that fills the disk anyway fails and is cleaned up.
 func (m *Manager) room(need int64) error {
-	free := m.Free
-	if free == nil {
-		free = freeBytes
-	}
-	got, err := free(m.DataDir)
+	got, err := m.free(m.DataDir)
 	if err != nil {
 		return fmt.Errorf("free disk space: %w", err)
 	}
@@ -183,6 +179,13 @@ func (m *Manager) room(need int64) error {
 		return fmt.Errorf("not enough free disk space: %d MiB, needs %d MiB", got>>20, want>>20)
 	}
 	return nil
+}
+
+func (m *Manager) free(path string) (uint64, error) {
+	if m.Free != nil {
+		return m.Free(path)
+	}
+	return freeBytes(path)
 }
 
 func freeBytes(path string) (uint64, error) {
