@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -322,6 +323,14 @@ func TestWakingPreviewGivesWay(t *testing.T) {
 	answer := make(chan int, 1)
 	go func() { code, _ := fetch(e.d.Router, branch); answer <- code }()
 	waitUntil(t, "the preview's start", func() bool { return hanging() == 1 })
+	// Stopping what previews share may take a while: that is not the time
+	// reclaim has to wait for this one.
+	idle := e.d.StopIdle
+	e.d.StopIdle = func(ctx context.Context) bool {
+		time.Sleep(reclaimWait)
+		e.d.StopIdle = idle
+		return false
+	}
 	e.memory(9)
 	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
 		t.Fatalf("production answers %q", got)
@@ -362,4 +371,121 @@ func (e env) asleepForLongPreviews(t *testing.T) {
 		}
 	}
 	e.calls()
+}
+
+// Something else holds a preview's lock for a long time: production goes on
+// with the previews it can stop, and answers within seconds if there are none.
+func TestReclaimPassesOverLockedPreviews(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	prod := deployOK(t, e)
+	other := e.project(t, "other")
+	otherProd := deployOK(t, other)
+	e.asleepForLong()
+	locked, _ := e.preview(t, "a")
+	free := previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "free"}, SHA: sha("b")})
+	g := e.d.group(groupKey{projectID: e.p.ID, previewID: locked.PreviewID})
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	e.calls()
+
+	e.memory(8) // and two previews: production fits once one is gone
+	start := time.Now()
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	if took := time.Since(start); took > reclaimWait/2 {
+		t.Fatalf("waited %v for a preview it did not need", took)
+	}
+	e.want(t, "the free one goes", "halt "+free.ID+", start "+prod.ID)
+
+	// Now only the locked one could give memory. Two wakes at once: each gives
+	// up after a few seconds, and nobody waits for the lock.
+	e.asleepProduction(t)
+	e.memory(9)
+	start = time.Now()
+	codes := make(chan int, 2)
+	for _, h := range []string{e.host, other.host} {
+		go func() { code, _ := fetch(e.d.Router, h); codes <- code }()
+	}
+	for range 2 {
+		if code := <-codes; code != http.StatusServiceUnavailable {
+			t.Fatalf("answered %d", code)
+		}
+	}
+	if took := time.Since(start); took > 3*reclaimWait {
+		t.Fatalf("two production wakes took %v", took)
+	}
+	if got := e.calls(); strings.Contains(got, locked.ID) || strings.Contains(got, otherProd.ID) {
+		t.Fatalf("touched %q", got)
+	}
+}
+
+// One container of a preview cannot be stopped. Production starts if the
+// others gave enough, and what did stop comes back once there is memory.
+func TestReclaimWithAFailedStop(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	prod := deployOK(t, e)
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	deps := e.previewStack(t, "feat", "a")
+	e.asleepProduction(t)
+	id := map[string]string{}
+	for _, x := range deps {
+		s, err := e.d.slotOf(x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id[s.svc.Name] = x.ID
+	}
+	e.calls()
+	e.r.SetHalt(func(name string, _ time.Duration) error {
+		if strings.HasSuffix(name, id["web"]) {
+			return errors.New("daemon busy")
+		}
+		return nil
+	})
+	e.memory(8) // and the preview's two
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	e.want(t, "the worker made enough room", "halt "+id["jobs"]+", start "+prod.ID)
+	if !e.d.Awake(e.p.ID, deps[0].PreviewID) {
+		t.Error("its web service still runs, so what it shares must too")
+	}
+	e.r.SetHalt(nil)
+	e.memory(0)
+	e.idle(time.Second)
+	waitUntil(t, "the worker to come back", func() bool { return len(e.r.Running()) == 3 })
+}
+
+// Making room is quick, but not at the cost of what a disk still has to get.
+func TestReclaimGrace(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	deployOK(t, e)
+	e.service(t, "files", store.ServiceConfig{DiskPath: "/data"})
+	deps := e.previewStack(t, "feat", "a")
+	e.asleepProduction(t)
+	var mu sync.Mutex
+	grace := map[string]time.Duration{}
+	e.r.SetHalt(func(name string, g time.Duration) error {
+		mu.Lock()
+		defer mu.Unlock()
+		grace[name] = g
+		return nil
+	})
+	e.memory(8)
+	served(t, e.d.Router, e.host)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, x := range deps {
+		want := reclaimGrace
+		if x.Config.DiskPath != "" {
+			want = haltGrace
+		}
+		if got := grace[containerName(x)]; got != want {
+			t.Errorf("disk %q: %v after SIGTERM, want %v", x.Config.DiskPath, got, want)
+		}
+	}
 }

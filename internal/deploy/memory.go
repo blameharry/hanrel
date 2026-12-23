@@ -20,10 +20,11 @@ import (
 // memory is production's when that runs short.
 
 const (
-	wakeStarts   = 8           // stopped containers starting at once: production's, and as many of previews
-	projectTurns = 4           // of those, one project's at most
-	reclaimBatch = 4           // previews stopped at once when production needs memory
-	reclaimGrace = time.Second // for them after SIGTERM: a visitor is waiting
+	wakeStarts   = 8               // stopped containers starting at once: production's, and as many of previews
+	projectTurns = 4               // of those, one project's at most
+	reclaimBatch = 4               // previews stopped at once when production needs memory
+	reclaimGrace = time.Second     // for them after SIGTERM: a visitor is waiting
+	reclaimWait  = 3 * time.Second // for previews that are busy changing, in all, before going on without them
 )
 
 // inTurn runs start, which starts a container of k, once k has a turn, the
@@ -92,21 +93,32 @@ func (d *Deployer) room(ctx context.Context, k groupKey) error {
 		if d.free(10) {
 			return nil
 		}
-		d.reclaiming.Lock() // two at once would stop twice as much as needed
-		defer d.reclaiming.Unlock()
+		one := d.turn("reclaim", 1) // two at once would stop twice as much as needed
+		select {
+		case one <- struct{}{}:
+			defer func() { <-one }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	until := time.Now().Add(reclaimWait)
 	for !d.free(10) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		// Costs nobody anything: also what the previews below leave idle.
-		if d.StopIdle != nil && d.StopIdle(ctx) {
+		if d.StopIdle != nil {
+			start := time.Now()
+			stopped := d.StopIdle(ctx)
+			until = until.Add(time.Since(start)) // not the wait it is meant for
+			if stopped {
+				continue
+			}
+		}
+		if production && d.reclaim(ctx, until) {
 			continue
 		}
-		if production && d.reclaim(ctx) {
-			continue
-		}
-		if !d.haltOldest(ctx, production) {
+		if !d.haltOldest(ctx, production) && !d.free(10) { // what a failed stop did stop may be enough
 			return fmt.Errorf("%w: under a tenth of the box's memory is free", errRefused)
 		}
 	}
@@ -167,9 +179,10 @@ type victim struct {
 // request last. A preview that is waking up is told to give up. It reports
 // false when no preview is left to stop.
 //
-// The caller holds a production group's lock. Waiting for a preview's here is
-// safe, since nothing that holds one waits for production's.
-func (d *Deployer) reclaim(ctx context.Context) bool {
+// A preview's lock can be held for minutes (a replaced container that takes
+// its drainSeconds, a private service being restored), so it is waited for
+// only until the time given, and then passed over.
+func (d *Deployer) reclaim(ctx context.Context, until time.Time) bool {
 	keys, err := d.previewGroups()
 	if err != nil {
 		slog.Error("make room for production", "err", err)
@@ -206,16 +219,23 @@ func (d *Deployer) reclaim(ctx context.Context) bool {
 	if stopped.Load() {
 		return true
 	}
+	d.mu.Lock()
 	for _, v := range waking {
-		d.mu.Lock()
 		if cancel := d.wakes[v.k]; cancel != nil {
 			cancel()
 		}
-		d.mu.Unlock()
-		v.g.mu.Lock()   // until it has stopped what it started
-		v.g.mu.Unlock() //nolint:staticcheck // only waiting for whoever held it
 	}
-	return len(waking) > 0
+	d.mu.Unlock()
+	for len(waking) > 0 && ctx.Err() == nil && time.Now().Before(until) {
+		for _, v := range waking {
+			if v.g.mu.TryLock() { // it has stopped what it started; look again
+				v.g.mu.Unlock()
+				return true
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false
 }
 
 // previewGroups are the groups of every preview with a live deploy and of the
@@ -299,11 +319,12 @@ func (d *Deployer) park(ctx context.Context, k groupKey, g *group) bool {
 		d.Router.SetAsleep(hosts, d.waker(k))
 	}
 	g.asleep, g.since = true, v.used
+	// Before the stops: if one fails, those that worked come back all the same.
+	g.parked = len(sleepers(ms)) != len(ms)
 	if err := d.halt(ctx, g, ms, ids, reclaimGrace); err != nil {
 		slog.Warn("stop a preview for memory", "project", k.projectID, "preview", k.previewID, "err", err)
 		return false
 	}
-	g.parked = len(sleepers(ms)) != len(ms)
 	slog.Info("stopped a preview to make room for production", "project", k.projectID, "preview", k.previewID, "deploy", k.deployID)
 	return true
 }
