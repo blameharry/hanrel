@@ -10,6 +10,7 @@ on:
       - 'internal/build/**'
       - 'internal/runtime/runtime.go'
       - 'internal/deploy/deploy.go'
+      - 'internal/deploy/startfail.go'
       - 'test/e2e/lang_test.go'
       - 'test/e2e/testdata/lang/**'
       - '.github/workflows/languages.yml'
