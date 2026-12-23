@@ -15,6 +15,9 @@ CREATE TABLE IF NOT EXISTS projects (
   github_repo    TEXT NOT NULL DEFAULT '',    -- owner/name, refreshed from events
   installation_id INTEGER NOT NULL DEFAULT 0,
   fork_preview_env INTEGER NOT NULL DEFAULT 0,
+  deleting     INTEGER NOT NULL DEFAULT 0, -- 1: its databases are backed up first, 2: being removed; see deletion.go
+  delete_error TEXT NOT NULL DEFAULT '',   -- why the last deletion stopped
+  skip_final   INTEGER NOT NULL DEFAULT 0, -- deleting: take no final backups
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS projects_team ON projects(team_id);
@@ -161,10 +164,10 @@ CREATE TABLE IF NOT EXISTS databases (
 );
 
 -- Dumps, on this box (local) and in the project's bucket (remote, a URL).
--- No foreign key to databases: a backup outlives its database.
+-- No foreign keys: a backup outlives its database, and its project.
 CREATE TABLE IF NOT EXISTS backups (
   id            TEXT PRIMARY KEY,
-  project_id    TEXT NOT NULL REFERENCES projects(id),
+  project_id    TEXT NOT NULL,
   database_id   TEXT NOT NULL,
   database_name TEXT NOT NULL,
   engine        TEXT NOT NULL,
@@ -178,7 +181,9 @@ CREATE TABLE IF NOT EXISTS backups (
   remote        TEXT NOT NULL DEFAULT '',
   settings      BLOB,                      -- sealed ALTER DATABASE settings; NULL is none
   started_at    INTEGER NOT NULL,
-  finished_at   INTEGER
+  finished_at   INTEGER,
+  team_id       TEXT NOT NULL DEFAULT '', -- set once its project is deleted, with the name that had
+  project_name  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS backups_project ON backups(project_id, database_id, started_at);
 
@@ -238,9 +243,10 @@ CREATE TABLE IF NOT EXISTS restores (
 );
 CREATE INDEX IF NOT EXISTS restores_database ON restores(database_id, created_at);
 
--- The bucket a project's backups are copied to. secret is sealed.
+-- The bucket a project's backups are copied to. secret is sealed. It outlives
+-- its project as long as that has backups.
 CREATE TABLE IF NOT EXISTS backup_targets (
-  project_id TEXT PRIMARY KEY REFERENCES projects(id),
+  project_id TEXT PRIMARY KEY,
   endpoint   TEXT NOT NULL,
   region     TEXT NOT NULL,
   bucket     TEXT NOT NULL,

@@ -313,6 +313,7 @@ type Config struct {
 // wildcard certificate is available (first issuance, a bad token, a DNS
 // outage). Preview hosts are served only by a wildcard.
 type Certs struct {
+	dir       string // where certificates are stored
 	cache     *certmagic.Cache
 	wild      *certmagic.Config // nil without DNS
 	demand    *certmagic.Config
@@ -338,7 +339,7 @@ func NewCerts(r *Router, c Config) (*Certs, error) {
 	if ca == "" {
 		ca = certmagic.LetsEncryptProductionCA
 	}
-	m := &Certs{wildcards: c.Wildcards, custom: map[string]context.CancelFunc{}, failed: map[string]string{}}
+	m := &Certs{dir: certDir, wildcards: c.Wildcards, custom: map[string]context.CancelFunc{}, failed: map[string]string{}}
 	m.cache = certmagic.NewCache(certmagic.CacheOptions{
 		GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
 			if m.wild != nil && slices.ContainsFunc(cert.Names, func(n string) bool { return slices.Contains(m.wildcards, n) || m.isCustom(n) }) {
@@ -412,6 +413,21 @@ func (m *Certs) Forget(host string) {
 		cancel()
 	}
 	m.cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: host}})
+}
+
+// Erase is Forget, and deletes host's certificate and key from the disk.
+func (m *Certs) Erase(host string) error {
+	m.Forget(host)
+	name := certmagic.StorageKeys.Safe(normalize(host))
+	if name == "" || strings.ContainsAny(name, `/\*?[`) || name == "." || name == ".." {
+		return fmt.Errorf("not a certificate's host: %q", host)
+	}
+	dirs, err := filepath.Glob(filepath.Join(m.dir, "certificates", "*", name))
+	errs := []error{err}
+	for _, d := range dirs {
+		errs = append(errs, os.RemoveAll(d))
+	}
+	return errors.Join(errs...)
 }
 
 // event keeps why a certificate could not be obtained, until one is.
