@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -235,6 +236,7 @@ func TestWarmNextDeploy(t *testing.T) {
 	if warm.served > budget {
 		t.Fatalf("warm deploy took %v, over the %v budget (%v)", warm.served, budget, warm)
 	}
+	timeRollbacks(t, h)
 
 	// The design's wake target for a stopped Next.js app is 1 to 2 s.
 	h.call(t, "PATCH", "/api/projects/"+project+"/services/web", map[string]any{"sleep": "on"}, nil)
@@ -256,6 +258,40 @@ func TestWarmNextDeploy(t *testing.T) {
 		if took := wake("stopped"); took > 5*time.Second { // runners are slower than the reference box
 			t.Errorf("a stopped Next.js app took %v to wake", took)
 		}
+	}
+}
+
+// timeRollbacks goes back to the cold deploy, forward and back again, each time
+// from the request until the other version is served. The design allows 2 s: no
+// build, only a start, a health check and the route.
+func timeRollbacks(t *testing.T, h harness) {
+	t.Helper()
+	const target = 2 * time.Second
+	var deps []store.Deploy // newest first: warm, cold
+	h.call(t, "GET", "/api/projects/"+project+"/deploys", nil, &deps)
+	if len(deps) != 2 {
+		t.Fatalf("%d deploys, want 2", len(deps))
+	}
+	var took []time.Duration
+	for i := range 3 {
+		to, want := deps[1-i%2], []string{"marker=cold", "marker=warm"}[i%2]
+		start := time.Now()
+		h.call(t, "POST", "/api/deploys/"+to.ID+"/rollback", nil, nil)
+		for {
+			if _, body, err := h.get(); err == nil && strings.Contains(body, want) {
+				break
+			}
+			if time.Since(start) > time.Minute {
+				t.Fatalf("rollback to %s: %s not served after a minute", to.ID, want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		took = append(took, time.Since(start))
+	}
+	slices.Sort(took)
+	t.Logf("rollback: median %v (%v to %v)", took[1].Round(time.Millisecond), took[0].Round(time.Millisecond), took[2].Round(time.Millisecond))
+	if took[1] > target {
+		t.Errorf("a rollback took %v, the design allows %v", took[1], target)
 	}
 }
 
