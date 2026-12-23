@@ -19,3 +19,5 @@ run:
     - rootless
     - bench
     - acme
+    - browser
+    - languages

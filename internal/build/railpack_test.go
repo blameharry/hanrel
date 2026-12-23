@@ -131,12 +131,12 @@ func TestPostProcessThirdPartyImagePassThrough(t *testing.T) {
 func TestRailpackBuildGetsNoEnv(t *testing.T) {
 	env := map[string]string{"API_KEY": "s3cr3t-value", "DB_URL": "postgres://u:pw@db/x"} //nolint:gosec // G101: fake test values
 	var log strings.Builder
-	files, err := writeSecrets(t.TempDir(), buildEnv(KindRailpack, env, &log))
-	if err != nil {
+	ids, values, err := secretEnv(buildEnv(KindRailpack, env, &log))
+	if err != nil || len(values) != 0 {
 		t.Fatal(err)
 	}
 	r := Request{CacheKey: "proj-a", SecretsHash: "abc123", Env: env}
-	args := buildxArgs("default", "hanrel/x:1", "/gen/plan.json", "/src", files, railpackArgs(r)...)
+	args := buildxArgs("default", "hanrel/x:1", "/gen/plan.json", "/src", ids, railpackArgs(r)...)
 	for _, a := range args {
 		for _, bad := range []string{"--secret", "secrets-hash", "API_KEY", "DB_URL", "s3cr3t-value", "pw@db"} {
 			if strings.Contains(a, bad) {
