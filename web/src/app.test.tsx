@@ -26,7 +26,7 @@ beforeEach(() => {
     'GET /box': { baseDomain: 'acme.dev', previewDomain: 'acme.dev', boxOwner: true, githubPoll: false, dns: false, github: { slug: 'h', installUrl: 'https://github.com/apps/h/installations/new' } },
     'GET /projects/web/deploys': [live, deploy('d2', {}), deploy('d3', { status: 'failed', error: 'build failed', builtAt: null, canRollback: false }), deploy('d4', { status: 'live', previewId: 'pv', ref: 'redesign', canRollback: false })],
     'GET /projects/web/services/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
-    'GET /projects/web/previews': [{ id: 'pv', branch: 'redesign', url: 'https://web-git-redesign.acme.dev', state: 'active', pr: 0, openPrs: [12], fork: false, headSha: 'abc', lastPushAt: '2026-12-23T10:00:00Z' }],
+    'GET /projects/web/previews': [{ id: 'pv', branch: 'redesign', url: 'https://web-git-redesign.acme.dev', state: 'active', pr: 0, openPrs: [12], fork: false, approved: false, headSha: 'abc', lastPushAt: '2026-12-23T10:00:00Z' }],
     'GET /tokens': [{ id: 't_1', name: 'CI', projectId: '', actions: ['deploys:create'], userName: 'Olive', createdAt: null, expiresAt: '2027-03-01T00:00:00Z' }],
     'GET /audit': [{ id: 1, actor: 'u_1', actorName: 'Olive', action: 'auth:login', target: 'password', ip: '127.0.0.1', at: '2026-12-23T10:00:00Z' }],
     'GET /github/repos': [{ repo: 'acme/docs', defaultBranch: 'main', private: true, project: '' }], 'GET /deploys/d3': deploy('d3', { status: 'failed', error: 'build failed', builtAt: null }),
@@ -226,7 +226,7 @@ test('when a deploy goes live, the project overview refreshes with it', async ()
 
 // ---- review of #20 ----
 
-const fork = { id: 'pv9', branch: 'fix-cart', url: 'https://web-git-pr-7.acme.dev', state: 'active', pr: 7, openPrs: [], fork: true, headSha: 'a'.repeat(40), lastPushAt: '2026-12-23T10:00:00Z' }
+const fork = { id: 'pv9', branch: 'fix-cart', url: 'https://web-git-pr-7.acme.dev', state: 'active', pr: 7, openPrs: [], fork: true, approved: false, headSha: 'a'.repeat(40), lastPushAt: '2026-12-23T10:00:00Z' }
 
 test('approving a fork builds the commit that was shown, whatever is pushed meanwhile', async () => {
   let head = 'a'.repeat(40)
@@ -384,3 +384,34 @@ test('a deploy page does not claim to be live either while hanrel is down', asyn
   vi.stubGlobal('fetch', answer)
   await screen.findByText('Live: traffic goes here', {}, { timeout: 7000 })
 }, 12_000)
+
+test('a malformed link shows a page, not a blank one', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  open('/projects/%E0%A4%A')
+  await screen.findByText(/No such project|This page broke/)
+})
+
+test('the title follows the tab back to the overview', async () => {
+  open('/projects/web/settings')
+  await waitFor(() => expect(document.title).toBe('Settings · web · hanrel'))
+  await userEvent.click(screen.getByRole('link', { name: 'Overview' }))
+  await waitFor(() => expect(document.title).toBe('web · hanrel'))
+})
+
+test('rolling back from a deploy page goes to the new deploy', async () => {
+  routes['GET /deploys/d2'] = deploy('d2', {})
+  routes['POST /deploys/d2/rollback'] = deploy('d9', { status: 'starting', builtAt: null, finishedAt: null })
+  routes['GET /deploys/d9'] = deploy('d9', { status: 'starting', builtAt: null, finishedAt: null })
+  open('/projects/web/deploys/d2')
+  await userEvent.click(await screen.findByRole('button', { name: /Roll back to/ }))
+  await waitFor(() => expect(location.pathname).toBe('/projects/web/deploys/d9'))
+  await screen.findByText(/Starting it and waiting/)
+})
+
+test('a preview keeps its link while an older deploy still serves', async () => {
+  routes['GET /projects/web/deploys'] = [deploy('n1', { previewId: 'pv', status: 'failed' }), deploy('n2', { previewId: 'pv', status: 'live' })]
+  routes['GET /projects/web/previews'] = [{ ...(routes['GET /projects/web/previews'] as object[])[0], id: 'pv' }, { ...fork, approved: true }]
+  open('/projects/web/previews')
+  expect((await screen.findByRole('link', { name: /web-git-redesign/ })).getAttribute('href')).toBe('https://web-git-redesign.acme.dev')
+  expect(screen.queryByText(/Waiting for someone to approve/)).toBeNull() // approved, but too old for the list
+})

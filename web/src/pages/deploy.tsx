@@ -24,7 +24,7 @@ export function DeployPage({ name, id }: { name: string; id: string }) {
               <h1 className="clip">{d.ref}{d.commit && <> <code>{shortSha(d.commit)}</code></>}</h1>
               <div className="row">
                 {commit && <External href={commit}>View Commit</External>}
-                {d.canRollback && !d.previewId && <RollbackButton deploy={d} name={name} />}
+                {d.canRollback && !d.previewId && <RollbackButton deploy={d} name={name} follow />}
                 {d.status === 'live' && <a className="button main" href={d.url} target="_blank" rel="noreferrer">Visit</a>}
               </div>
             </div>
