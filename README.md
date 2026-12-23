@@ -38,6 +38,8 @@ It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed
 
 If the install is interrupted, run the same command again.
 
+**Use a server with an encrypted disk** (LUKS, or your provider's volume encryption). hanrel encrypts the secrets it stores, but Docker keeps the environment of every existing container, env values and database passwords included, in plain text in its own files, and database backups are not encrypted either. Only the `hanrel` user and root can read them on a running server; disk encryption covers a stolen disk or a copy of it. Details: `docs/privileges.md`, Managed databases.
+
 Nothing from a release runs before it is verified: cosign is pinned by sha256, `checksums.txt` must be signed by this repository's release workflow for that exact version, and the archive must match it. To check the script itself before running it:
 
 ```sh
