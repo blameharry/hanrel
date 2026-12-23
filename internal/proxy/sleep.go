@@ -23,8 +23,23 @@ const (
 type nap struct {
 	wake   func()
 	held   int
-	waking chan struct{} // closed when the running wake ends; nil without one
-	failed time.Time     // when the last wake left a host asleep
+	waking chan struct{}            // closed when the running wake ends; nil without one
+	failed time.Time                // when the last wake left a host asleep
+	left   map[string]chan struct{} // by host: closed when it stops sleeping
+}
+
+// target is the host whose route serves host. Everything about a request
+// (route, nap, use, open connections) goes by it. The caller holds mu.
+func (r *Router) target(host string) string { return normalize(host) }
+
+// endNap forgets that host sleeps and lets its held requests go on, without
+// waiting for the other hosts of its nap. The caller holds mu.
+func (r *Router) endNap(host string) {
+	if n := r.naps[host]; n != nil {
+		close(n.left[host])
+		delete(n.left, host)
+		delete(r.naps, host)
+	}
 }
 
 // Sleep puts hosts to sleep unless one of them has a request in flight, was
@@ -65,13 +80,22 @@ func (r *Router) SetAsleep(hosts []string, wake func()) {
 }
 
 func (r *Router) nap(hosts []string, wake func()) {
-	n := &nap{wake: wake}
+	n := &nap{wake: wake, left: map[string]chan struct{}{}}
 	for _, h := range hosts {
 		h = normalize(h)
+		r.endNap(h)
+		n.left[h] = make(chan struct{})
 		r.routes[h] = asleepRoute
 		r.naps[h] = n
 		delete(r.retired, h)
 	}
+}
+
+// Asleep reports whether host sleeps.
+func (r *Router) Asleep(host string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.naps[normalize(host)] != nil
 }
 
 // LastUsed is when a request to any of hosts last began or ended, or when one
@@ -95,12 +119,13 @@ func (r *Router) Routed(host string) bool {
 	return r.routes[normalize(host)] != ""
 }
 
-// hold keeps a request to a sleeping host until its wake has ended, starting
-// one if none runs. The wake belongs to no request: a client that leaves does
+// hold keeps a request to a sleeping host until the host is awake or its wake
+// has ended, starting one if none runs. The wake belongs to no request: a client that leaves does
 // not stop it. Otherwise hold answers the request and returns false.
 func (r *Router) hold(w http.ResponseWriter, req *http.Request) bool {
 	r.mu.Lock()
-	n := r.naps[normalize(req.Host)]
+	host := r.target(req.Host)
+	n := r.naps[host]
 	switch {
 	case n == nil: // awake by now
 		r.mu.Unlock()
@@ -118,7 +143,7 @@ func (r *Router) hold(w http.ResponseWriter, req *http.Request) bool {
 		n.waking = make(chan struct{})
 		go r.wake(n)
 	}
-	waking := n.waking
+	waking, left := n.waking, n.left[host]
 	n.held++
 	r.held++
 	r.mu.Unlock()
@@ -131,6 +156,8 @@ func (r *Router) hold(w http.ResponseWriter, req *http.Request) bool {
 	t := time.NewTimer(r.holdTimeout)
 	defer t.Stop()
 	select {
+	case <-left:
+		return true
 	case <-waking:
 		return true
 	case <-req.Context().Done():

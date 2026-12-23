@@ -33,7 +33,7 @@ func TestSleep(t *testing.T) {
 	h.call(t, "POST", base, map[string]any{"name": "api", "type": "private", "config": map[string]any{
 		"port": 4000, "rootDir": "apps/api", "diskPath": "/data", "sleep": "on",
 	}}, &api)
-	t.Cleanup(func() { _ = exec.Command("docker", "volume", "rm", "-f", "hanrel-disk-"+api.ID).Run() })
+	t.Cleanup(func() { _ = exec.Command("docker", "volume", "rm", "-f", "hanrel-disk-"+api.ID).Run() }) //nolint:gosec // G204: fixed docker binary, no shell, store generated ID
 	h.deploy(t, base+"/api/deploys", map[string]any{})
 	web := h.deploy(t, base+"/web/deploys", map[string]any{})
 	expectVersion(t, h, "web got: starts=1")

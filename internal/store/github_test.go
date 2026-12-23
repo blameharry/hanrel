@@ -282,3 +282,25 @@ func TestGitHubPollDroppedOnLinkChanges(t *testing.T) {
 	_, err = s.GitHubPoll(42)
 	require(t, err == nil, "unrelated listing dropped: %v", err)
 }
+
+// A rename rewrites a github.com clone URL that no longer names the repo, and
+// only that.
+func TestRefreshRepoInstallationRename(t *testing.T) {
+	s, _ := open(t)
+	for i, c := range []struct{ url, name, want string }{
+		{"https://github.com/acme/web", "acme/shop", "https://github.com/acme/shop"},
+		{"https://github.com/acme/web.git", "acme/shop", "https://github.com/acme/shop"},
+		{"https://github.com/Acme/Web.git", "acme/web", "https://github.com/Acme/Web.git"},
+		{"https://127.0.0.1:9/acme/web.git", "acme/shop", "https://127.0.0.1:9/acme/web.git"},
+	} {
+		id := int64(100 + i)
+		p, err := s.CreateProject(Project{TeamID: DefaultTeam, Name: "a" + string(rune('0'+i)), RepoURL: c.url})
+		require(t, err == nil, "project: %v", err)
+		_, err = s.LinkRepo(DefaultTeam, p.ID, github.Repo{ID: id, Owner: "acme", Name: "web", Installation: 7}, true)
+		require(t, err == nil, "link: %v", err)
+		ok, err := s.RefreshRepoInstallation(id, 7, c.name)
+		require(t, err == nil && ok, "refresh: %v %v", ok, err)
+		p, err = s.ProjectByRepo(id)
+		require(t, err == nil && p.RepoURL == c.want && p.GitHubRepo == c.name, "%s renamed %s: %+v %v", c.url, c.name, p, err)
+	}
+}

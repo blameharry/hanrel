@@ -3,7 +3,6 @@ package deploy
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -192,6 +191,8 @@ func TestReplacedWhileDraining(t *testing.T) {
 // paused container, and nothing is left behind by the teardown.
 func TestReplacedRaces(t *testing.T) {
 	e := setup(t)
+	e.d.DrainDelay = time.Millisecond // as in serve, a replaced container ends its open requests
+	t.Cleanup(e.d.WaitDrains)
 	d1, branch := e.preview(t, "a")
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -202,8 +203,10 @@ func TestReplacedRaces(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					w := httptest.NewRecorder()
-					e.d.Router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://"+h+"/", nil))
+					if code, _ := fetch(e.d.Router, h); code == http.StatusBadGateway {
+						t.Errorf("%s is routed to a closed port", h)
+						return
+					}
 				}
 			}
 		})
@@ -227,6 +230,7 @@ func TestReplacedRaces(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+	e.d.WaitDrains()
 	if n := len(e.r.Running()); n != 0 {
 		t.Fatalf("%d containers left behind", n)
 	}

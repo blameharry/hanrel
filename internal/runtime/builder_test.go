@@ -29,6 +29,13 @@ func builderFiles(t *testing.T) (toml, subuid, subgid string) {
 			t.Fatal(err)
 		}
 	}
+	// The ranges build.WriteConfig writes: with none, rootlesskit exits right
+	// after the start, and a test of a running builder races that exit.
+	for _, p := range []string{subuid, subgid} {
+		if err := os.WriteFile(p, []byte("user:1:999\nuser:1001:64536\n"), 0o644); err != nil { //nolint:gosec // fixture
+			t.Fatal(err)
+		}
+	}
 	return toml, subuid, subgid
 }
 
