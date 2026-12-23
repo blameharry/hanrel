@@ -13,13 +13,13 @@ func (s *Server) backupRoutes() {
 	const base = "/api/projects/{name}"
 	s.route("GET "+base+"/databases/{db}/backups", "databases:read", s.listBackups)
 	s.route("POST "+base+"/databases/{db}/backups", "databases:write", s.createBackup)
-	s.route("POST "+base+"/databases/{db}/restore", "databases:delete", s.restoreDatabase)
+	s.route("POST "+base+"/databases/{db}/restore", "databases:delete", fresh(s.restoreDatabase))
 	s.route("GET "+base+"/databases/{db}/restores", "databases:read", s.listRestores)
 	s.route("GET "+base+"/backups", "databases:read", s.listBackups)
-	s.route("DELETE "+base+"/backups/{id}", "databases:delete", s.deleteBackup)
+	s.route("DELETE "+base+"/backups/{id}", "databases:delete", fresh(s.deleteBackup))
 	s.route("GET "+base+"/backup-target", "databases:read", s.getBackupTarget)
-	s.route("PUT "+base+"/backup-target", "backups:target", s.setBackupTarget)
-	s.route("DELETE "+base+"/backup-target", "backups:target", s.deleteBackupTarget)
+	s.route("PUT "+base+"/backup-target", "backups:target", fresh(s.setBackupTarget))
+	s.route("DELETE "+base+"/backup-target", "backups:target", fresh(s.deleteBackupTarget))
 }
 
 // listBackups lists one database's backups, or the project's, which include
@@ -58,7 +58,7 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request, tok store.
 		internal(w, "audit", err)
 		return
 	}
-	b, err := m.Backup(tok, db)
+	b, err := m.Backup(actor(r, tok, store.RoleMember), db)
 	if err != nil {
 		writeFailed(w, "back up database", err)
 		return
@@ -109,7 +109,7 @@ func (s *Server) restoreDatabase(w http.ResponseWriter, r *http.Request, tok sto
 		internal(w, "audit", err)
 		return
 	}
-	job, err := m.RestoreBackup(tok, db, b)
+	job, err := m.RestoreBackup(actor(r, tok, store.RoleOwner), db, b)
 	if errors.Is(err, data.ErrVersion) {
 		writeErr(w, http.StatusBadRequest, "backup: "+err.Error())
 		return
@@ -151,7 +151,7 @@ func (s *Server) deleteBackup(w http.ResponseWriter, r *http.Request, tok store.
 		internal(w, "audit", err)
 		return
 	}
-	err := m.DeleteBackup(r.Context(), tok, b)
+	err := m.DeleteBackup(r.Context(), actor(r, tok, store.RoleOwner), b)
 	if te := (*data.TargetError)(nil); errors.As(err, &te) {
 		writeErr(w, http.StatusBadGateway, te.Error())
 		return
@@ -206,7 +206,7 @@ func (s *Server) setBackupTarget(w http.ResponseWriter, r *http.Request, tok sto
 		internal(w, "audit", err)
 		return
 	}
-	err := m.SetTarget(r.Context(), tok, p.ID, t)
+	err := m.SetTarget(r.Context(), actor(r, tok, store.RoleOwner), p.ID, t)
 	if te := (*data.TargetError)(nil); errors.As(err, &te) {
 		writeErr(w, http.StatusBadRequest, "could not write to and clean up in the bucket: "+te.Error())
 		return
@@ -232,7 +232,7 @@ func (s *Server) deleteBackupTarget(w http.ResponseWriter, r *http.Request, tok 
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.DeleteBackupTarget(tok, p.ID); err != nil {
+	if err := s.st.DeleteBackupTarget(actor(r, tok, store.RoleOwner), p.ID); err != nil {
 		writeFailed(w, "delete backup target", err)
 		return
 	}

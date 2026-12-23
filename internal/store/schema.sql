@@ -81,6 +81,8 @@ CREATE TABLE IF NOT EXISTS deploys (
   preview_id   TEXT NOT NULL DEFAULT '', -- '' is production; migrate adds it to older databases
   service_id   TEXT NOT NULL DEFAULT '', -- kept after its service is deleted
   config       TEXT NOT NULL DEFAULT '{}', -- the service's config when the deploy was made
+  built_at     INTEGER NOT NULL DEFAULT 0, -- when the build ended; 0: not built (yet, or a rollback)
+  finished_at  INTEGER NOT NULL DEFAULT 0, -- when it first went live or failed
   plain_env    TEXT NOT NULL DEFAULT '[]' -- JSON list of the env keys whose value is hanrel.yaml's, so not a secret
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
@@ -174,22 +176,43 @@ CREATE TABLE IF NOT EXISTS backups (
   sha256        TEXT NOT NULL DEFAULT '',
   local         INTEGER NOT NULL DEFAULT 0,
   remote        TEXT NOT NULL DEFAULT '',
+  settings      BLOB,                      -- sealed ALTER DATABASE settings; NULL is none
   started_at    INTEGER NOT NULL,
   finished_at   INTEGER
 );
 CREATE INDEX IF NOT EXISTS backups_project ON backups(project_id, database_id, started_at);
 
--- A preview's own part of a managed database. Kept until it is dropped from the
--- server, so a teardown that failed can be finished.
-CREATE TABLE IF NOT EXISTS preview_databases (
-  preview_id  TEXT NOT NULL REFERENCES previews(id),
-  database_id TEXT NOT NULL REFERENCES databases(id),
-  password    BLOB NOT NULL, -- sealed
-  network     TEXT NOT NULL, -- the preview's
-  ready       INTEGER NOT NULL DEFAULT 0,
-  created_at  INTEGER NOT NULL,
-  PRIMARY KEY (preview_id, database_id)
+-- The Postgres a project's previews share, one per major version in use. Never
+-- production's; removed with the last database on it.
+CREATE TABLE IF NOT EXISTS preview_servers (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  version    TEXT NOT NULL,
+  password   BLOB NOT NULL, -- sealed
+  ready      INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  UNIQUE (project_id, version)
 );
+
+-- What a preview has for each database name: a database and role on the preview
+-- server, or a Redis of its own (server_id ''). Kept until it is removed, so a
+-- teardown that failed can be finished.
+CREATE TABLE IF NOT EXISTS preview_databases (
+  id         TEXT PRIMARY KEY,
+  preview_id TEXT NOT NULL REFERENCES previews(id),
+  name       TEXT NOT NULL,
+  engine     TEXT NOT NULL CHECK (engine IN ('postgres', 'redis')),
+  version    TEXT NOT NULL,
+  server_id  TEXT NOT NULL,
+  password   BLOB NOT NULL, -- sealed
+  network    TEXT NOT NULL, -- the preview's
+  copy_from  TEXT NOT NULL, -- the production database whose backup fills it, or ''
+  ready      INTEGER NOT NULL DEFAULT 0,
+  replaced   INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS preview_databases_name ON preview_databases(preview_id, name) WHERE replaced = 0;
+CREATE INDEX IF NOT EXISTS preview_databases_server ON preview_databases(server_id);
 
 -- The services whose previewSeed ran in a preview since its databases were made.
 CREATE TABLE IF NOT EXISTS preview_seeds (
@@ -275,6 +298,9 @@ CREATE TABLE IF NOT EXISTS routes (
   deploy_id  TEXT NOT NULL DEFAULT ''
 );
 
+-- actions is a JSON list; ["*"] is an admin token, every action of the
+-- running release. user_id is the user who made it (directly or through
+-- another token): the token never outlives or exceeds that user's membership.
 CREATE TABLE IF NOT EXISTS tokens (
   id         TEXT PRIMARY KEY,
   team_id    TEXT NOT NULL REFERENCES teams(id),
@@ -282,8 +308,81 @@ CREATE TABLE IF NOT EXISTS tokens (
   actions    TEXT NOT NULL,
   hash       TEXT NOT NULL UNIQUE,
   expires_at INTEGER NOT NULL,
-  revoked_at INTEGER
+  revoked_at INTEGER,
+  user_id    TEXT NOT NULL DEFAULT '', -- '' is no user (bootstrap); migrate adds it to older databases
+  name       TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0 -- 0 is unknown (made by an older release)
 );
+
+-- password_hash is argon2id with its parameters. totp_secret is sealed, NULL
+-- when TOTP is off; totp_step is the last 30 s step a code was accepted for,
+-- so no code works twice. github_id is the linked account's immutable id (0:
+-- none), unique by an index migrate creates.
+CREATE TABLE IF NOT EXISTS users (
+  id            TEXT PRIMARY KEY,
+  email         TEXT NOT NULL UNIQUE, -- lower case
+  name          TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  totp_secret   BLOB,
+  totp_step     INTEGER NOT NULL DEFAULT 0,
+  github_id     INTEGER NOT NULL DEFAULT 0,
+  github_login  TEXT NOT NULL DEFAULT ''
+);
+
+-- WebAuthn credentials: credential is the library's JSON record (public key,
+-- sign counter), credential_id its id in hex.
+CREATE TABLE IF NOT EXISTS passkeys (
+  id            TEXT PRIMARY KEY,
+  user_id       TEXT NOT NULL REFERENCES users(id),
+  credential_id TEXT NOT NULL UNIQUE,
+  name          TEXT NOT NULL,
+  credential    TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  used_at       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
+
+CREATE TABLE IF NOT EXISTS memberships (
+  user_id    TEXT NOT NULL REFERENCES users(id),
+  team_id    TEXT NOT NULL REFERENCES teams(id),
+  role       TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, team_id)
+);
+CREATE INDEX IF NOT EXISTS memberships_team ON memberships(team_id);
+
+-- Pending invites, by the hash of the token in the link. A row is deleted
+-- when it is accepted or revoked; the audit log keeps the history.
+CREATE TABLE IF NOT EXISTS invites (
+  id         TEXT PRIMARY KEY,
+  hash       TEXT NOT NULL UNIQUE,
+  team_id    TEXT NOT NULL REFERENCES teams(id),
+  email      TEXT NOT NULL,
+  role       TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  UNIQUE (team_id, email)
+);
+
+-- Pending account resets, one per user, by the hash of the token in the link.
+CREATE TABLE IF NOT EXISTS resets (
+  user_id    TEXT PRIMARY KEY REFERENCES users(id),
+  hash       TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL
+);
+
+-- Browser sessions, by the SHA-256 of the cookie value. reauth_at is the last
+-- explicit re-auth (0: none; a login does not count).
+CREATE TABLE IF NOT EXISTS sessions (
+  hash       TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  seen_at    INTEGER NOT NULL,
+  reauth_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
 
 CREATE TABLE IF NOT EXISTS audit (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -317,3 +416,18 @@ CREATE TABLE IF NOT EXISTS github_poll (
   branches      TEXT NOT NULL DEFAULT '{}',
   pulls         TEXT NOT NULL DEFAULT '{}'
 );
+
+-- Custom domains. A project may claim any host; the claim is worth nothing
+-- until verified (verified_at set), and a host has one verified row at most
+-- (domains_verified), across every team. token is the public value the
+-- owner puts in a TXT record, not a secret.
+CREATE TABLE IF NOT EXISTS domains (
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  host        TEXT NOT NULL,
+  challenge   TEXT NOT NULL CHECK (challenge IN ('http-01', 'dns-01')),
+  token       TEXT NOT NULL,
+  verified_at INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (project_id, host)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS domains_verified ON domains(host) WHERE verified_at != 0;

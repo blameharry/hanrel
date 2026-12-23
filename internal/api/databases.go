@@ -15,11 +15,22 @@ func (s *Server) databaseRoutes() {
 	s.route("POST "+base+"/databases", "databases:write", s.createDatabase)
 	s.route("GET "+base+"/databases/{db}", "databases:read", s.getDatabase)
 	s.route("PATCH "+base+"/databases/{db}", "databases:write", s.updateDatabase)
-	s.route("DELETE "+base+"/databases/{db}", "databases:delete", s.deleteDatabase)
+	s.route("DELETE "+base+"/databases/{db}", "databases:delete", fresh(s.deleteDatabase))
 	s.backupRoutes()
 	s.route("GET "+base+"/services/{service}/links", "databases:read", s.listLinks)
 	s.route("PUT "+base+"/services/{service}/links/{key}", "databases:write", s.setLink)
 	s.route("DELETE "+base+"/services/{service}/links/{key}", "databases:write", s.deleteLink)
+}
+
+// fresh is h for what cannot be undone or gives data away: someone signed in
+// has to have confirmed it is them a moment ago. A token has its own action.
+func fresh(h handler) handler {
+	return func(w http.ResponseWriter, r *http.Request, tok store.Token) {
+		if x, ok := sessionOf(r); ok && !freshSession(w, x) {
+			return
+		}
+		h(w, r, tok)
+	}
 }
 
 // database resolves the {db} path value (a name or ID) inside the project
@@ -68,18 +79,20 @@ func databaseEditable(w http.ResponseWriter, db store.Database) bool {
 	return false
 }
 
-// writeFailed answers for a refused or failed store write. ErrNotFound is what
-// the write's own permission check reports: the token was revoked, or the
-// object went away, after the request began.
+// writeFailed answers for a refused or failed store write. ErrActor and
+// ErrNotFound are what the write's own check reports: the caller lost access, or
+// the object went away, after the request began.
 func writeFailed(w http.ResponseWriter, what string, err error) {
 	switch {
+	case errors.Is(err, store.ErrActor):
+		accessChanged(w)
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not found")
 	case errors.Is(err, validate.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, store.ErrBusy):
 		writeErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, store.ErrTooMany):
+	case errors.Is(err, store.ErrTooManyDatabases):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "name: the project already has a service or database with this name")
@@ -168,7 +181,7 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		internal(w, "audit", err)
 		return
 	}
-	db, err := m.Create(tok, store.Database{ProjectID: p.ID, Name: in.Name, Engine: in.Engine, Version: version, Config: in.Config, RestoreFrom: in.RestoreFrom}, ids)
+	db, err := m.Create(actor(r, tok, store.RoleMember), store.Database{ProjectID: p.ID, Name: in.Name, Engine: in.Engine, Version: version, Config: in.Config, RestoreFrom: in.RestoreFrom}, ids)
 	if errors.Is(err, data.ErrVersion) {
 		writeErr(w, http.StatusBadRequest, "restoreFrom: "+err.Error())
 		return
@@ -245,7 +258,7 @@ func (s *Server) updateDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		internal(w, "audit", err)
 		return
 	}
-	if err := m.Configure(tok, db, db.Config); err != nil {
+	if err := m.Configure(actor(r, tok, store.RoleMember), db, db.Config); err != nil {
 		writeFailed(w, "update database", err)
 		return
 	}
@@ -275,7 +288,7 @@ func (s *Server) deleteDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		internal(w, "audit", err)
 		return
 	}
-	if err := m.Delete(tok, db, skip); err != nil {
+	if err := m.Delete(actor(r, tok, store.RoleOwner), db, skip); err != nil {
 		writeFailed(w, "delete database", err)
 		return
 	}
@@ -324,7 +337,7 @@ func (s *Server) setLink(w http.ResponseWriter, r *http.Request, tok store.Token
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetLink(tok, svc, db, key, in.Property); err != nil {
+	if err := s.st.SetLink(actor(r, tok, store.RoleMember), svc, db, key, in.Property); err != nil {
 		writeFailed(w, "link database", err)
 		return
 	}
@@ -345,7 +358,7 @@ func (s *Server) deleteLink(w http.ResponseWriter, r *http.Request, tok store.To
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.DeleteLink(tok, svc, key); err != nil {
+	if err := s.st.DeleteLink(actor(r, tok, store.RoleMember), svc, key); err != nil {
 		writeFailed(w, "unlink database", err)
 		return
 	}

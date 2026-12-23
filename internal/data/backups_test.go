@@ -1,6 +1,7 @@
 package data
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -95,8 +96,10 @@ func TestScheduledAndPrune(t *testing.T) {
 		if e.Container == Container(broken.ID) {
 			return errors.New("refused")
 		}
-		_, err := io.WriteString(w, "dump")
-		return err
+		if e.Cmd[0] == "pg_dump" {
+			_, _ = io.WriteString(w, "dump")
+		}
+		return nil
 	}
 	// Rows are stamped with the real time, so each pass, a day or more later, finds the
 	// last one from an earlier night.
@@ -220,6 +223,7 @@ type server struct {
 	loads   int
 	onLoad  func() error
 	cut     context.CancelFunc // called right after the swap, like a crash
+	onDrop  func() error       // while app_old is dropped
 }
 
 func (s *server) exec(e datatest.Exec, w io.Writer) error {
@@ -243,6 +247,12 @@ func (s *server) exec(e datatest.Exec, w io.Writer) error {
 			_, _ = io.WriteString(w, "swapped\n")
 		}
 	case strings.Contains(e.Stdin, "DROP DATABASE IF EXISTS app_old"):
+		if s.swapped && s.onDrop != nil {
+			f := s.onDrop
+			s.onDrop = nil
+			s.swapped = false // the command goes on after hanrel is gone
+			return f()
+		}
 		s.swapped = false
 	case e.Cmd[0] == "pg_dump":
 		_, _ = io.WriteString(w, "a dump of "+e.Container)
@@ -400,6 +410,413 @@ func TestRestoreInterrupted(t *testing.T) {
 			f = f.restarted(t)
 		}
 	})
+}
+
+// crash is a shutdown in the middle of what calls it.
+func (f fixture) crash() error {
+	go func() { _ = f.m.Shutdown(context.Background()) }()
+	for f.m.ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	return context.Canceled
+}
+
+// Killed while the replaced data is dropped, a restore that worked is recorded
+// as done and never run again.
+func TestRestoreKilledAtDrop(t *testing.T) {
+	for _, fresh := range []bool{false, true} {
+		f := setup(t)
+		srv := &server{}
+		f.r.OnExec = srv.exec
+		db := f.create(t, "main", store.Postgres)
+		b := f.backupOf(t, db)
+		srv.onDrop = f.crash
+		var err error
+		if fresh {
+			db, err = f.m.Create(f.tok, store.Database{ProjectID: f.p.ID, Name: "copy", Engine: store.Postgres, RestoreFrom: b.ID}, nil)
+		} else {
+			_, err = f.m.RestoreBackup(f.tok, db, b)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.m.Wait()
+		if srv.onDrop != nil {
+			t.Fatal("not killed at the drop")
+		}
+		f = f.restarted(t)
+		rs, _ := f.st.ListRestores(db.ID)
+		if db = f.get(t, db.ID); rs[0].Status != store.RestoreDone || srv.loads != 1 || db.Status != store.DBAvailable || db.Error != "" {
+			t.Fatalf("fresh %v: %+v, %d loads, %s %q", fresh, rs, srv.loads, db.Status, db.Error)
+		}
+	}
+}
+
+// A Redis that does not start on its restored data goes back to the old, and
+// the row and the restore agree wherever hanrel is killed on the way.
+func TestRedisGoesBack(t *testing.T) {
+	for _, killed := range []bool{false, true} {
+		f := setup(t)
+		db := f.create(t, "main", store.Redis)
+		b := f.backupOf(t, db)
+		r := &backRunner{Runner: f.r, old: db.Volume}
+		if killed {
+			r.onOld = f.crash
+		}
+		f.m.Runner = r
+		if _, err := f.m.RestoreBackup(f.tok, db, b); err != nil {
+			t.Fatal(err)
+		}
+		f.m.Wait()
+		if killed {
+			f = f.restarted(t)
+		}
+		rs, _ := f.st.ListRestores(db.ID)
+		got := f.get(t, db.ID)
+		if rs[0].Status != store.RestoreFailed || got.Volume != db.Volume || got.Status != store.DBAvailable || len(volumes(f.r)) > 2 {
+			t.Fatalf("killed %v: %+v, %+v, volumes %v", killed, rs[0], got, volumes(f.r))
+		}
+	}
+}
+
+// Killed right after the new volume is loaded and marked, before the row names
+// it: the old data stays in use, or, if that was lost, the new is found.
+func TestRedisKilledAfterMark(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		f := setup(t)
+		db := f.create(t, "main", store.Redis)
+		b := f.backupOf(t, db)
+		if lost {
+			f.r.LoseVolume(db.Volume)
+			f = f.restarted(t)
+		}
+		touched := false
+		f.r.OnExec = func(e datatest.Exec, w io.Writer) error {
+			if strings.Contains(strings.Join(e.Cmd, " "), "--rdb") {
+				_, _ = io.WriteString(w, "a dump")
+			}
+			if e.Container == loaderContainer(db.ID) && e.Cmd[0] == "touch" {
+				touched = true
+				f.r.Fail("RemoveVolume", errors.New("hanrel is gone")) // no cleanup after a kill
+				return f.crash()
+			}
+			return nil
+		}
+		if _, err := f.m.RestoreBackup(f.tok, f.get(t, db.ID), b); err != nil {
+			t.Fatal(err)
+		}
+		f.m.Wait()
+		f.r.OnExec = nil
+		f.r.Fail("RemoveVolume", nil)
+		if !touched {
+			t.Fatal("the new volume is not marked before the switch")
+		}
+		f = f.restarted(t)
+		f = f.restarted(t) // and it stays settled
+		rs, _ := f.st.ListRestores(db.ID)
+		got := f.get(t, db.ID)
+		if got.Status != store.DBAvailable || lost != (got.Volume != db.Volume) || lost != (rs[0].Status == store.RestoreDone) {
+			t.Fatalf("lost %v: %+v, %+v", lost, rs[0], got)
+		}
+	}
+}
+
+// backRunner refuses to start the database on any volume but old.
+type backRunner struct {
+	*datatest.Runner
+	old   string
+	onOld func() error // when it is started on old again
+}
+
+func (r *backRunner) StartDatabase(ctx context.Context, s runtime.DatabaseSpec) error {
+	switch {
+	case s.Network == "": // the loader
+	case s.Volume.Name != r.old:
+		return errors.New("will not start")
+	case r.onOld != nil && r.moved():
+		return r.onOld()
+	}
+	return r.Runner.StartDatabase(ctx, s)
+}
+
+func (r *backRunner) moved() bool {
+	names, _ := r.VolumeNames(context.Background())
+	return len(names) > 0 && len(r.Execs("dump.rdb")) > 0
+}
+
+// The server's own work after the last byte of a dump shows no progress, and is
+// not cut off for it.
+func TestLongIndexBuild(t *testing.T) {
+	f := setup(t)
+	srv := &server{}
+	f.r.OnExec = srv.exec
+	db := f.create(t, "main", store.Postgres)
+	b := f.backupOf(t, db)
+	f.m.Stall = 50 * time.Millisecond
+	f.m.Runner = slowRunner{f.r, 4 * f.m.Stall}
+	if _, err := f.m.RestoreBackup(f.tok, db, b); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	if db = f.get(t, db.ID); db.Error != "" || srv.loads != 1 {
+		t.Fatalf("%s %q", db.Status, db.Error)
+	}
+}
+
+// slowRunner goes on working for a while after a restore has read its input.
+type slowRunner struct {
+	*datatest.Runner
+	after time.Duration
+}
+
+func (r slowRunner) Exec(ctx context.Context, name string, s runtime.ExecSpec) error {
+	if s.Cmd[0] == "pg_restore" {
+		in, err := io.ReadAll(s.Stdin)
+		if err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(r.after):
+		}
+		s.Stdin = bytes.NewReader(in)
+	}
+	return r.Runner.Exec(ctx, name, s)
+}
+
+// Restoring into a database whose volume is lost never leaves an empty one in
+// its place: failed or cut off, it waits for the lost volume as before.
+func TestRestoreIntoLostVolume(t *testing.T) {
+	for _, engine := range []string{store.Postgres, store.Redis} {
+		for _, how := range []string{"damaged file", "load fails", "killed", "works"} {
+			f := setup(t)
+			srv := &server{}
+			f.r.OnExec = func(e datatest.Exec, w io.Writer) error {
+				if strings.Contains(strings.Join(e.Cmd, " "), "cat > /data/dump.rdb") {
+					e.Cmd = []string{"pg_restore", "--single-transaction"} // the same hooks for Redis
+				} else if strings.Contains(strings.Join(e.Cmd, " "), "--rdb") {
+					e.Cmd = []string{"pg_dump"}
+				}
+				return srv.exec(e, w)
+			}
+			db := f.create(t, "main", engine)
+			b := f.backupOf(t, db)
+			f.r.LoseVolume(db.Volume)
+			f = f.restarted(t)
+			switch how {
+			case "damaged file":
+				if err := os.WriteFile(f.m.backupPath(b.ID), []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "load fails":
+				srv.onLoad = func() error { return &runtime.ErrExec{Code: 1} }
+			case "killed":
+				srv.onLoad = f.crash
+			}
+			if _, err := f.m.RestoreBackup(f.tok, f.get(t, db.ID), b); err != nil {
+				t.Fatal(err)
+			}
+			f.m.Wait()
+			if how == "killed" {
+				srv.onLoad = nil
+				f = f.restarted(t)
+			}
+			got := f.get(t, db.ID)
+			if how == "works" {
+				if got.Status != store.DBAvailable || got.Error != "" || got.Volume == db.Volume || len(volumes(f.r)) != 1 {
+					t.Errorf("%s, %s: %s %q, volumes %v", engine, how, got.Status, got.Error, volumes(f.r))
+				}
+				continue
+			}
+			if got.Status != store.DBFailed || got.Volume != db.Volume || !strings.Contains(got.Error, "missing") || strings.Contains(got.Error, "unchanged") {
+				t.Errorf("%s, %s: %s %q on %s", engine, how, got.Status, got.Error, got.Volume)
+			}
+			if _, running := f.r.Running(Container(db.ID)); running {
+				t.Errorf("%s, %s: an empty server runs", engine, how)
+			}
+			// Bringing the lost volume back is enough.
+			f.r.AddVolume(db.Volume)
+			f.r.MarkVolume(db.Volume)
+			f = f.restarted(t)
+			if got = f.get(t, db.ID); got.Status != store.DBAvailable || got.Volume != db.Volume {
+				t.Errorf("%s, %s, with the volume back: %+v", engine, how, got)
+			}
+		}
+	}
+}
+
+// Undoing a failed restore into a lost database is killed between any two of its
+// steps, or fails there: the empty server is never taken for the database.
+func TestUndoStartOverKilled(t *testing.T) {
+	for _, at := range []string{"stop", "remove", "row"} {
+		for _, killed := range []bool{true, false} {
+			f := setup(t)
+			srv := &server{}
+			f.r.OnExec = srv.exec
+			db := f.create(t, "main", store.Postgres)
+			b := f.backupOf(t, db)
+			f.r.LoseVolume(db.Volume)
+			f = f.restarted(t)
+			r := &undoRunner{Runner: f.r, at: at}
+			r.hit = func() error {
+				if killed {
+					return f.crash()
+				}
+				return errors.New("docker is not answering")
+			}
+			f.m.Runner = r
+			srv.onLoad = func() error {
+				r.armed = true
+				return &runtime.ErrExec{Code: 1}
+			}
+			if _, err := f.m.RestoreBackup(f.tok, f.get(t, db.ID), b); err != nil {
+				t.Fatal(err)
+			}
+			f.m.Wait()
+			if r.armed {
+				t.Fatalf("%s: never reached", at)
+			}
+			srv.onLoad = nil
+			if !killed { // a changed limit starts the database too
+				if err := f.m.Configure(f.tok, f.get(t, db.ID), store.DatabaseConfig{MemoryMB: 512}); err != nil {
+					t.Fatal(err)
+				}
+				f.m.Wait()
+			}
+			f = f.restarted(t)
+			got := f.get(t, db.ID)
+			rs, _ := f.st.ListRestores(db.ID)
+			if _, up := f.r.Running(Container(db.ID)); up || got.Status != store.DBFailed || got.Volume != db.Volume || !strings.Contains(got.Error, "missing") || len(volumes(f.r)) != 0 || rs[0].Status != store.RestoreFailed {
+				t.Errorf("%s, killed %v: running %v, %s %q on %s, volumes %v, restore %s", at, killed, up, got.Status, got.Error, got.Volume, volumes(f.r), rs[0].Status)
+			}
+		}
+	}
+}
+
+// undoRunner stops hanrel, once armed, right before a step of undoStartOver, or
+// ("row") after the last one Docker sees.
+type undoRunner struct {
+	*datatest.Runner
+	at    string
+	armed bool
+	hit   func() error
+}
+
+func (r *undoRunner) Stop(ctx context.Context, name string) error {
+	if r.armed && r.at == "stop" {
+		r.armed = false
+		return r.hit()
+	}
+	return r.Runner.Stop(ctx, name)
+}
+
+func (r *undoRunner) RemoveVolume(ctx context.Context, name string) error {
+	if r.armed && r.at == "remove" {
+		r.armed = false
+		return r.hit()
+	}
+	err := r.Runner.RemoveVolume(ctx, name)
+	if r.armed && r.at == "row" {
+		r.armed = false
+		return r.hit()
+	}
+	return err
+}
+
+// The nightly prune leaves a backup alone that a restore waits for.
+func TestPruneSparesWaitingRestore(t *testing.T) {
+	f := setup(t)
+	f.r.OnExec = (&server{}).exec
+	db := f.create(t, "main", store.Postgres)
+	if err := f.m.Configure(f.tok, db, store.DatabaseConfig{Backups: 1}); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	mk := func() store.Backup {
+		b, err := f.st.CreateBackup(db, store.BackupScheduled)
+		if err == nil {
+			b, err = f.m.dump(context.Background(), b)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	older := mk()
+	unlock := f.m.lock(db.ID) // the nightly dump
+	if _, err := f.m.RestoreBackup(f.tok, f.get(t, db.ID), older); err != nil {
+		t.Fatal(err)
+	}
+	mk()
+	f.m.prune(context.Background(), f.get(t, db.ID), time.Now())
+	if err := f.m.DeleteBackup(context.Background(), f.tok, older); !errors.Is(err, store.ErrBusy) {
+		t.Fatalf("a person deleted it: %v", err)
+	}
+	unlock()
+	f.m.Wait()
+	if got := f.get(t, db.ID); got.Error != "" || got.Status != store.DBAvailable {
+		t.Fatalf("%s %q", got.Status, got.Error)
+	}
+	// Once nothing waits for it, it goes, and nobody can start on it any more.
+	f.m.prune(context.Background(), f.get(t, db.ID), time.Now())
+	if _, err := f.st.GetBackup(f.p.ID, older.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("not pruned later: %v", err)
+	}
+	last := mk()
+	if err := f.st.ClaimBackupDeletion(nil, last); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.RestoreBackup(f.tok, f.get(t, db.ID), last); err == nil {
+		t.Fatal("a restore began of a backup that is being deleted")
+	}
+}
+
+// Redis restores leave one older copy at most, and a row from before one still
+// finds the current data.
+func TestRedisRestoresKeepOneVolume(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Redis)
+	first := db
+	b := f.backupOf(t, db)
+	for range 5 {
+		if _, err := f.m.RestoreBackup(f.tok, f.get(t, db.ID), b); err != nil {
+			t.Fatal(err)
+		}
+		f.m.Wait()
+		if db = f.get(t, db.ID); db.Error != "" || len(volumes(f.r)) != 2 {
+			t.Fatalf("%q, volumes %v", db.Error, volumes(f.r))
+		}
+	}
+	if _, err := f.m.RestoreBackup(f.tok, f.get(t, db.ID), b); err != nil {
+		t.Fatal(err)
+	}
+	f.m.Wait()
+	current := f.get(t, db.ID)
+	for _, row := range []store.Database{first, db} { // db's volume is there, replaced
+		f.forget(t, row)
+		f = f.restarted(t)
+		if got := f.get(t, db.ID); got.Volume != current.Volume || got.Status != store.DBAvailable {
+			t.Fatalf("an older row: %s on %s, want %s (%q)", got.Status, got.Volume, current.Volume, got.Error)
+		}
+	}
+}
+
+// What a database's settings hold reaches the server as data only.
+func TestSettingsAreData(t *testing.T) {
+	const evil = `x' \! touch /tmp/pwned`
+	sql := settingsSQL("app_restore", []byte(`[{"role":"","config":["app.x=`+evil+`"]}]`))
+	if strings.Contains(sql, "touch") || strings.Contains(sql, `\`) {
+		t.Fatalf("raw settings in SQL: %s", sql)
+	}
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	f.backupOf(t, db)
+	for _, e := range f.r.Execs("") {
+		if cmd := strings.Join(e.Cmd, " "); strings.Contains(cmd, "pg_restore") && strings.Contains(cmd, "|") {
+			t.Fatalf("a dump is piped into something: %s", cmd)
+		}
+	}
 }
 
 func TestInterruptedBackup(t *testing.T) {

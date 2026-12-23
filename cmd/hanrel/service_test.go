@@ -34,6 +34,7 @@ func TestServiceCommands(t *testing.T) {
 		"service create shop site --type static --publish-path docs/dist":               `POST /api/projects/shop/services {"config":{"publishPath":"docs/dist"},"name":"site","type":"static"}`,
 		"run shop digest":                        "POST /api/projects/shop/services/digest/runs",
 		"runs shop digest":                       "GET /api/projects/shop/services/digest/runs",
+		"runs shop digest --preview":             "GET /api/projects/shop/services/digest/runs?environment=preview",
 		"logs r_1 -f":                            "GET /api/runs/r_1/logs?follow=1",
 		"logs d_1":                               "GET /api/deploys/d_1/logs?type=runtime",
 		"service set shop digest --previews":     `PATCH /api/projects/shop/services/digest {"previews":true}`,

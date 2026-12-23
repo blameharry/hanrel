@@ -20,14 +20,15 @@ type Exec struct {
 	Stdin     string
 }
 
-// Runner records what a data.Manager asks of Docker. Every command succeeds
-// and prints a line, unless OnExec, called without a lock held, is set.
+// Runner records what a data.Manager asks of Docker. Every command succeeds,
+// and a dump prints a line, unless OnExec, called without a lock held, is set.
 type Runner struct {
 	OnExec func(e Exec, stdout io.Writer) error
 
 	mu         sync.Mutex
 	containers map[string]runtime.DatabaseSpec
 	volumes    map[string]bool // whether it is marked as initialized
+	retired    map[string]bool
 	execs      []Exec
 	networks   []string
 	starts     int
@@ -93,6 +94,9 @@ func (r *Runner) Exec(_ context.Context, name string, s runtime.ExecSpec) error 
 		out = io.Discard
 	}
 	if r.OnExec == nil {
+		if cmd := strings.Join(e.Cmd, " "); e.Cmd[0] != "pg_dump" && !strings.Contains(cmd, "--rdb") {
+			return nil
+		}
 		_, err := io.WriteString(out, "a dump of "+name)
 		return err
 	}
@@ -127,18 +131,26 @@ func (r *Runner) Running(name string) (runtime.DatabaseSpec, bool) {
 	return s, ok
 }
 
-// Volumes returns the volumes that exist, sorted.
-func (r *Runner) Volumes(context.Context) ([]string, error) {
+// VolumeNames returns the volumes that exist, sorted.
+func (r *Runner) VolumeNames(context.Context) ([]string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Sorted(maps.Keys(r.volumes)), nil
 }
 
-func (r *Runner) InspectVolume(_ context.Context, name string) (exists, marked bool, err error) {
+func (r *Runner) InspectVolume(_ context.Context, name string) (runtime.VolumeState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	marked, exists = r.volumes[name]
-	return exists, marked, nil
+	marked, ok := r.volumes[name]
+	switch {
+	case !ok:
+		return runtime.VolumeMissing, nil
+	case r.retired[name]:
+		return runtime.VolumeReplaced, nil
+	case marked:
+		return runtime.VolumeInitialized, nil
+	}
+	return runtime.VolumeUnmarked, nil
 }
 
 // AddVolume makes a volume without the mark, as a cut off first start leaves.
@@ -194,4 +206,21 @@ func (r *Runner) LoseVolume(name string) {
 	defer r.mu.Unlock()
 	delete(r.volumes, name)
 	delete(r.containers, name)
+}
+
+// MarkVolume marks a volume as initialized.
+func (r *Runner) MarkVolume(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.volumes[name] = true
+}
+
+func (r *Runner) RetireVolume(_ context.Context, name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.retired == nil {
+		r.retired = map[string]bool{}
+	}
+	r.retired[name], r.volumes[name] = true, false
+	return nil
 }

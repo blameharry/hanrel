@@ -58,7 +58,7 @@ func (d *Deployer) slotOf(dep store.Deploy) (slot, error) {
 
 // lockKey serializes deploys of one slot only, so the services of a project,
 // in production and in each preview, build in parallel.
-func (s slot) lockKey() string { return s.svc.ID + "/" + s.pv.ID }
+func (s slot) lockKey() string { return runKey(s.svc.ID, s.pv.ID) }
 
 func (s slot) network() string {
 	if s.pv.ID == "" {
@@ -239,12 +239,19 @@ func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv 
 		}
 		maps.Copy(snap, values)
 		plain = slices.Sorted(maps.Keys(values))
-		public, err := d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, snap)
+		public, err := d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, "", snap)
 		if err != nil {
 			return store.Deploy{}, err
 		}
 		plain = append(plain, public...)
 		if _, err := d.open(snap); err != nil {
+			return store.Deploy{}, err
+		}
+	} else if !pd.NoEnv {
+		// A fork without the preview env still gets a Redis: a container of the
+		// preview's own, that holds nothing and reaches nothing of the project.
+		var err error
+		if plain, err = d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, store.Redis, snap); err != nil {
 			return store.Deploy{}, err
 		}
 	}
@@ -447,7 +454,7 @@ func (d *Deployer) dropOwn(p store.Project, svc store.Service, pv store.Preview)
 			return err
 		}
 	}
-	runs, err := d.Store.ListRuns(svc.ID, -1)
+	runs, err := d.Store.ListRuns(svc.ID, "", -1)
 	if err != nil {
 		return err
 	}

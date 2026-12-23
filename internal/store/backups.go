@@ -42,17 +42,18 @@ type Backup struct {
 	SHA256       string     `json:"sha256"`
 	Local        bool       `json:"local"`  // a file on this box
 	Remote       string     `json:"remote"` // the URL of its copy in a bucket, or ""
+	Settings     []byte     `json:"-"`      // sealed: the ALTER DATABASE settings, see data.settings
 	StartedAt    time.Time  `json:"startedAt"`
 	FinishedAt   *time.Time `json:"finishedAt"`
 }
 
-const backupCols = `id, project_id, database_id, database_name, engine, version, kind, status, error, size, sha256, local, remote, started_at, finished_at`
+const backupCols = `id, project_id, database_id, database_name, engine, version, kind, status, error, size, sha256, local, remote, settings, started_at, finished_at`
 
 func scanBackup(row interface{ Scan(...any) error }) (Backup, error) {
 	var b Backup
 	var started int64
 	var finished sql.NullInt64
-	if err := row.Scan(&b.ID, &b.ProjectID, &b.DatabaseID, &b.DatabaseName, &b.Engine, &b.Version, &b.Kind, &b.Status, &b.Error, &b.Size, &b.SHA256, &b.Local, &b.Remote, &started, &finished); err != nil {
+	if err := row.Scan(&b.ID, &b.ProjectID, &b.DatabaseID, &b.DatabaseName, &b.Engine, &b.Version, &b.Kind, &b.Status, &b.Error, &b.Size, &b.SHA256, &b.Local, &b.Remote, &b.Settings, &started, &finished); err != nil {
 		return b, notFound(err)
 	}
 	b.StartedAt = time.Unix(0, started)
@@ -77,7 +78,7 @@ func (s *Store) CreateBackup(d Database, kind string) (Backup, error) {
 
 // RequestBackup records a running manual backup asked for by a token, unless
 // the database is not available or has one running (ErrBusy).
-func (s *Store) RequestBackup(by Token, d Database) (Backup, error) {
+func (s *Store) RequestBackup(by Actor, d Database) (Backup, error) {
 	var b Backup
 	err := s.write(by, d.ProjectID, func(tx *sql.Tx) error {
 		var ok bool
@@ -96,8 +97,14 @@ func (s *Store) RequestBackup(by Token, d Database) (Backup, error) {
 
 // FinishBackup records how a backup ended, and where it is.
 func (s *Store) FinishBackup(b Backup) error {
-	return mustAffect(s.db.Exec(`UPDATE backups SET status = ?, error = ?, size = ?, sha256 = ?, local = ?, remote = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?`,
-		b.Status, b.Error, b.Size, b.SHA256, b.Local, b.Remote, now(), b.ID))
+	return mustAffect(s.db.Exec(`UPDATE backups SET status = ?, error = ?, size = ?, sha256 = ?, local = ?, remote = ?, settings = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?`,
+		b.Status, b.Error, b.Size, b.SHA256, b.Local, b.Remote, b.Settings, now(), b.ID))
+}
+
+// RecordCopy records where a done backup's copy is, or why there is none. One
+// that is gone or going away is ErrNotFound.
+func (s *Store) RecordCopy(id, remote, errText string) error {
+	return mustAffect(s.db.Exec(`UPDATE backups SET remote = ?, error = ? WHERE id = ? AND status = 'done'`, remote, errText, id))
 }
 
 // GetBackup finds a backup by ID inside projectID only.
@@ -142,17 +149,31 @@ func (s *Store) DeleteBackup(id string) error {
 	return mustAffect(s.db.Exec(`DELETE FROM backups WHERE id = ?`, id))
 }
 
-// AuthorizeBackup rechecks, in one transaction, that by may still act on b
-// and that b is not running or waiting to be restored.
-func (s *Store) AuthorizeBackup(by Token, b Backup) error {
-	return s.write(by, b.ProjectID, func(tx *sql.Tx) error {
-		var free bool
-		err := tx.QueryRow(`SELECT status != 'running' AND NOT EXISTS (SELECT 1 FROM restores WHERE backup_id = backups.id AND restores.status IN ('pending', 'running')) FROM backups WHERE id = ? AND project_id = ?`, b.ID, b.ProjectID).Scan(&free)
-		if err == nil && !free {
+// ClaimBackupDeletion marks b as going away, so no restore of it can begin any
+// more, unless it is running or a restore waits for it (ErrBusy). It does so in
+// one transaction, after a recheck of by unless hanrel itself deletes it (nil).
+// Its files go next, and its row last.
+func (s *Store) ClaimBackupDeletion(by *Actor, b Backup) error {
+	claim := func(tx *sql.Tx) error {
+		err := mustAffect(tx.Exec(`UPDATE backups SET status = 'failed', error = 'being deleted' WHERE id = ? AND project_id = ? AND status != 'running'
+  AND NOT EXISTS (SELECT 1 FROM restores WHERE backup_id = backups.id AND restores.status IN ('pending', 'running'))`, b.ID, b.ProjectID))
+		if errors.Is(err, ErrNotFound) {
 			return ErrBusy
 		}
-		return notFound(err)
-	})
+		return err
+	}
+	if by != nil {
+		return s.write(*by, b.ProjectID, claim)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if err := claim(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // BackupTarget is the bucket a project's backups are copied to. Secret is
@@ -168,7 +189,7 @@ type BackupTarget struct {
 }
 
 // SetBackupTarget stores a project's target, sealing secret under key.
-func (s *Store) SetBackupTarget(by Token, key []byte, t BackupTarget, secret string) error {
+func (s *Store) SetBackupTarget(by Actor, key []byte, t BackupTarget, secret string) error {
 	sealed, err := secrets.Seal(key, []byte(secret))
 	if err != nil {
 		return fmt.Errorf("seal: %w", err)
@@ -190,7 +211,7 @@ func (s *Store) GetBackupTarget(projectID string) (BackupTarget, error) {
 }
 
 // DeleteBackupTarget forgets a project's target; copies already made stay.
-func (s *Store) DeleteBackupTarget(by Token, projectID string) error {
+func (s *Store) DeleteBackupTarget(by Actor, projectID string) error {
 	return s.write(by, projectID, func(tx *sql.Tx) error {
 		return mustAffect(tx.Exec(`DELETE FROM backup_targets WHERE project_id = ?`, projectID))
 	})

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/network"
@@ -10,8 +11,9 @@ import (
 )
 
 // ConnectNetwork puts container name on a bridge network too, where it answers
-// to alias. One that is on it already is left alone.
-func (r *Runtime) ConnectNetwork(ctx context.Context, name, networkName, alias string) error {
+// to aliases. One that is there with all of them is left alone; with fewer it
+// is connected anew, which cuts its connections there.
+func (r *Runtime) ConnectNetwork(ctx context.Context, name, networkName string, aliases ...string) error {
 	if err := r.checkBridge(ctx, networkName); err != nil {
 		return fmt.Errorf("network: %w", err)
 	}
@@ -23,9 +25,15 @@ func (r *Runtime) ConnectNetwork(ctx context.Context, name, networkName, alias s
 		return fmt.Errorf("refusing to connect container %s: it lacks the label hanrel=1", name)
 	}
 	if ns := res.Container.NetworkSettings; ns != nil && ns.Networks[networkName] != nil {
-		return nil
+		has := ns.Networks[networkName].Aliases
+		if !slices.ContainsFunc(aliases, func(a string) bool { return !slices.Contains(has, a) }) {
+			return nil
+		}
+		if err := r.DisconnectNetwork(ctx, name, networkName); err != nil {
+			return err
+		}
 	}
-	if _, err := r.cli.NetworkConnect(ctx, networkName, client.NetworkConnectOptions{Container: name, EndpointConfig: &network.EndpointSettings{Aliases: []string{alias}}}); err != nil {
+	if _, err := r.cli.NetworkConnect(ctx, networkName, client.NetworkConnectOptions{Container: name, EndpointConfig: &network.EndpointSettings{Aliases: aliases}}); err != nil {
 		return fmt.Errorf("connect to network %s: %w", networkName, err)
 	}
 	return nil

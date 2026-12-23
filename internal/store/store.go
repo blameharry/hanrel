@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"time"
@@ -78,6 +79,11 @@ type Deploy struct {
 	// PlainEnv are the keys of Env whose value hanrel.yaml set: it is in the
 	// repo, so it is not redacted. Set by CreateDeploy only.
 	PlainEnv []string `json:"-"`
+	// BuiltAt is when the build ended (nil for a rollback: nothing is built),
+	// FinishedAt when the deploy first went live or failed. The store sets
+	// both; nil also means the deploy predates them.
+	BuiltAt    *time.Time `json:"builtAt"`
+	FinishedAt *time.Time `json:"finishedAt"`
 }
 
 // Token.ProjectID "" means the token covers the whole team.
@@ -87,12 +93,22 @@ type Token struct {
 	ProjectID string    `json:"projectId"`
 	Actions   []string  `json:"actions"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	// UserID is the user who made the token ("" is none, as for a bootstrap
+	// token), Role that user's current role in the team, set by AuthToken.
+	UserID string `json:"userId"`
+	Role   string `json:"-"`
+	Name   string `json:"name"`
+	// Admin is an admin token (AdminAction) of no user, set by the API.
+	Admin bool `json:"-"`
 }
 
+// AuditEntry.ActorName is the name of the user or token Actor is, if known.
 type AuditEntry struct {
-	ID     int64     `json:"id"`
-	TeamID string    `json:"teamId"`
-	Actor  string    `json:"actor"`
+	ID        int64  `json:"id"`
+	TeamID    string `json:"teamId"`
+	Actor     string `json:"actor"`
+	ActorName string `json:"actorName"`
+
 	Action string    `json:"action"`
 	Target string    `json:"target"`
 	IP     string    `json:"ip"`
@@ -148,10 +164,21 @@ func migrate(db *sql.DB) error {
 		{"deploys", "service_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "config", "TEXT NOT NULL DEFAULT '{}'"},
 		{"databases", "skip_final", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "built_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "finished_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"tokens", "name", "TEXT NOT NULL DEFAULT ''"},
+		{"tokens", "created_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "totp_secret", "BLOB"},
+		{"users", "totp_step", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "github_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"users", "github_login", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
 	if err := migrateEnv(db); err != nil {
+		return err
+	}
+	if err := migrateTokens(db); err != nil {
 		return err
 	}
 	if err := migrateServices(db); err != nil {
@@ -165,6 +192,7 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0;
+CREATE UNIQUE INDEX IF NOT EXISTS users_github ON users(github_id) WHERE github_id != 0;
 CREATE INDEX IF NOT EXISTS deploys_preview ON deploys(preview_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_service ON deploys(service_id, preview_id, created_at);`)
 	return err
@@ -261,6 +289,18 @@ func (s *Store) CreateTeam(name string) (string, error) {
 // subdomain, and creates the project with its primary service (p.Port, 3000
 // if 0). A name another service's host uses is ErrHostTaken.
 func (s *Store) CreateProject(p Project) (Project, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Project{}, err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if p, err = createProject(tx, p); err != nil {
+		return Project{}, err
+	}
+	return p, tx.Commit()
+}
+
+func createProject(tx *sql.Tx, p Project) (Project, error) {
 	if err := validate.ProjectName(p.Name); err != nil {
 		return Project{}, err
 	}
@@ -271,11 +311,6 @@ func (s *Store) CreateProject(p Project) (Project, error) {
 		return Project{}, err
 	}
 	p.ID, p.CreatedAt = newID("p_"), time.Now()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return Project{}, err
-	}
-	defer func() { _ = tx.Rollback() }() // no-op after Commit
 	if _, err := tx.Exec(`INSERT INTO projects (id, team_id, name, repo_url, branch, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		p.ID, p.TeamID, p.Name, p.RepoURL, p.Branch, p.CreatedAt.UnixNano()); err != nil {
 		return Project{}, fmt.Errorf("create project: %w", err)
@@ -285,7 +320,7 @@ func (s *Store) CreateProject(p Project) (Project, error) {
 		return Project{}, err
 	}
 	p.Port = svc.Config.Port
-	return p, tx.Commit()
+	return p, nil
 }
 
 const projectCols = `id, team_id, name, repo_url, branch, COALESCE((SELECT json_extract(config, '$.port') FROM services WHERE project_id = projects.id AND is_primary = 1), 0), private_egress, github_repo_id, github_repo, installation_id, fork_preview_env, created_at`
@@ -427,29 +462,34 @@ func (s *Store) PromoteDeploy(newID, prevID string) error {
 			return err
 		}
 	}
-	if err := mustAffect(tx.Exec(`UPDATE deploys SET status = 'live', error = '' WHERE id = ?`, newID)); err != nil {
+	if err := mustAffect(tx.Exec(`UPDATE deploys SET status = 'live', error = '', finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END WHERE id = ?`, now(), newID)); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 // UpdateDeploy overwrites every mutable field of the deploy with ID d.ID.
-// Env is not mutable.
+// Env is not mutable. The step from building to starting stamps built_at, and
+// the first live or failed one finished_at.
 func (s *Store) UpdateDeploy(d Deploy) error {
-	return mustAffect(s.db.Exec(`UPDATE deploys SET commit_sha = ?, image = ?, container_id = ?, addr = ?, status = ?, error = ? WHERE id = ?`,
-		d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
+	t := now()
+	return mustAffect(s.db.Exec(`UPDATE deploys SET
+  built_at = CASE WHEN status = 'building' AND ? = 'starting' THEN ? ELSE built_at END,
+  finished_at = CASE WHEN finished_at = 0 AND status IN ('building', 'starting') AND ? IN ('live', 'failed') THEN ? ELSE finished_at END,
+  commit_sha = ?, image = ?, container_id = ?, addr = ?, status = ?, error = ? WHERE id = ?`,
+		d.Status, t, d.Status, t, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env`
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env, built_at, finished_at`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
-	var at int64
+	var at, built, finished int64
 	var env, cfg, plain string
-	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain); err != nil {
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain, &built, &finished); err != nil {
 		return d, err
 	}
-	d.CreatedAt = time.Unix(0, at)
+	d.CreatedAt, d.BuiltAt, d.FinishedAt = time.Unix(0, at), optionalTime(built), optionalTime(finished)
 	if err := json.Unmarshal([]byte(env), &d.Env); err != nil {
 		return d, fmt.Errorf("deploy env snapshot: %w", err)
 	}
@@ -461,6 +501,15 @@ func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	}
 	d.Config = d.Config.normalize()
 	return d, nil
+}
+
+// optionalTime is a stored time, nil for 0.
+func optionalTime(ns int64) *time.Time {
+	if ns == 0 {
+		return nil
+	}
+	t := time.Unix(0, ns)
+	return &t
 }
 
 func (s *Store) deploys(query string, args ...any) ([]Deploy, error) {
@@ -515,10 +564,10 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 }
 
 // HasSealedData reports whether any env value, deploy env snapshot, GitHub
-// App or setting is stored, so a missing master key would lose data.
+// App, setting or TOTP secret is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM blueprint_env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM databases) OR EXISTS (SELECT 1 FROM backup_targets)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM blueprint_env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM users WHERE totp_secret IS NOT NULL) OR EXISTS (SELECT 1 FROM databases) OR EXISTS (SELECT 1 FROM backup_targets)`).Scan(&n)
 	return n == 1, err
 }
 
@@ -641,6 +690,10 @@ func hashToken(plaintext string) string {
 // CreateToken makes a token from 32 random bytes and stores only its SHA-256
 // hash. The plaintext is returned once. A zero ExpiresAt means 90 days.
 func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) {
+	return createToken(s.db, t)
+}
+
+func createToken(q querier, t Token) (plaintext string, saved Token, err error) {
 	raw := make([]byte, 32)
 	rand.Read(raw)
 	plaintext = hex.EncodeToString(raw)
@@ -655,21 +708,25 @@ func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) 
 		return "", Token{}, err
 	}
 	t.ID = newID("t_")
-	_, err = s.db.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		t.ID, t.TeamID, t.ProjectID, string(actions), hashToken(plaintext), t.ExpiresAt.UnixNano())
+	_, err = q.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at, user_id, name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.TeamID, t.ProjectID, string(actions), hashToken(plaintext), t.ExpiresAt.UnixNano(), t.UserID, t.Name, now())
 	if err != nil {
 		return "", Token{}, fmt.Errorf("create token: %w", err)
 	}
 	return plaintext, t, nil
 }
 
-// AuthToken returns the token for plaintext, or ErrNotFound if it is unknown, revoked or expired.
+// AuthToken returns the token for plaintext, or ErrNotFound if it is unknown,
+// revoked or expired, or its user is no longer in the team. A token with a
+// user comes back with that user's current role.
 func (s *Store) AuthToken(plaintext string) (Token, error) {
 	var t Token
 	var actions string
 	var exp int64
-	err := s.db.QueryRow(`SELECT id, team_id, project_id, actions, expires_at FROM tokens WHERE hash = ? AND revoked_at IS NULL AND expires_at > ?`,
-		hashToken(plaintext), now()).Scan(&t.ID, &t.TeamID, &t.ProjectID, &actions, &exp)
+	err := s.db.QueryRow(`SELECT t.id, t.team_id, t.project_id, t.actions, t.expires_at, t.user_id, COALESCE(m.role, '')
+FROM tokens t LEFT JOIN memberships m ON m.user_id = t.user_id AND m.team_id = t.team_id
+WHERE t.hash = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND (t.user_id = '' OR m.role IS NOT NULL)`,
+		hashToken(plaintext), now()).Scan(&t.ID, &t.TeamID, &t.ProjectID, &actions, &exp, &t.UserID, &t.Role)
 	if err != nil {
 		return Token{}, notFound(err)
 	}
@@ -708,7 +765,18 @@ func audit(q querier, e AuditEntry) error {
 
 // ListAudit returns up to limit entries of a team, newest first.
 func (s *Store) ListAudit(teamID string, limit int) ([]AuditEntry, error) {
-	rows, err := s.db.Query(`SELECT id, team_id, actor, action, target, ip, at FROM audit WHERE team_id = ? ORDER BY id DESC LIMIT ?`, teamID, limit)
+	return s.ListAuditBefore(teamID, 0, limit)
+}
+
+// ListAuditBefore is ListAudit from the entry before entry before (0: from
+// the newest).
+func (s *Store) ListAuditBefore(teamID string, before int64, limit int) ([]AuditEntry, error) {
+	if before <= 0 {
+		before = math.MaxInt64
+	}
+	rows, err := s.db.Query(`SELECT a.id, a.team_id, a.actor, COALESCE(u.name, t.name, ''), a.action, a.target, a.ip, a.at
+FROM audit a LEFT JOIN users u ON u.id = a.actor LEFT JOIN tokens t ON t.id = a.actor
+WHERE a.team_id = ? AND a.id < ? ORDER BY a.id DESC LIMIT ?`, teamID, before, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -717,7 +785,7 @@ func (s *Store) ListAudit(teamID string, limit int) ([]AuditEntry, error) {
 	for rows.Next() {
 		var e AuditEntry
 		var at int64
-		if err := rows.Scan(&e.ID, &e.TeamID, &e.Actor, &e.Action, &e.Target, &e.IP, &at); err != nil {
+		if err := rows.Scan(&e.ID, &e.TeamID, &e.Actor, &e.ActorName, &e.Action, &e.Target, &e.IP, &at); err != nil {
 			return nil, err
 		}
 		e.At = time.Unix(0, at)

@@ -74,10 +74,11 @@ func (s *Store) GetRun(id string) (Run, error) {
 	return scanRun(s.db.QueryRow(`SELECT `+runCols+` FROM cron_runs WHERE id = ?`, id))
 }
 
-// ListRuns returns up to limit runs of a service, newest first; a negative
+// ListRuns returns up to limit runs of a service, newest first, in production
+// or in its previews (environment), or in both when that is ""; a negative
 // limit returns all.
-func (s *Store) ListRuns(serviceID string, limit int) ([]Run, error) {
-	return s.runs(`WHERE service_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?`, serviceID, limit)
+func (s *Store) ListRuns(serviceID, environment string, limit int) ([]Run, error) {
+	return s.runs(`WHERE service_id = ?1 AND (?2 = '' OR (preview_id = '') = (?2 = 'production')) ORDER BY started_at DESC, rowid DESC LIMIT ?3`, serviceID, environment, limit)
 }
 
 // RunningRuns returns the runs recorded as running, across all teams.

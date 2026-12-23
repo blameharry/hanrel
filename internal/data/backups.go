@@ -25,6 +25,7 @@ const (
 	defaultBackups = 7
 	dumpTimeout    = 3 * time.Hour
 	copyTimeout    = 2 * time.Hour
+	restoreTimeout = 12 * time.Hour // the index builds of a large database
 	retryScheduled = time.Hour
 	keepFailedFor  = 7 * 24 * time.Hour
 )
@@ -41,7 +42,7 @@ func (m *Manager) backupPath(id string) string  { return filepath.Join(m.backupD
 func (m *Manager) partialPath(id string) string { return m.backupPath(id) + ".partial" }
 
 // Backup records a manual backup and takes it in the background.
-func (m *Manager) Backup(by store.Token, db store.Database) (store.Backup, error) {
+func (m *Manager) Backup(by store.Actor, db store.Database) (store.Backup, error) {
 	b, err := m.Store.RequestBackup(by, db)
 	if err != nil {
 		return store.Backup{}, err
@@ -73,11 +74,14 @@ func (m *Manager) dump(ctx context.Context, b store.Backup) (store.Backup, error
 		if err := m.room(2 * m.lastSize(db)); err != nil {
 			return err
 		}
-		wctx, moved, stop := m.watch(ctx, dumpTimeout)
+		wctx, p, stop := m.watch(ctx, dumpTimeout)
 		defer stop()
+		if b.Settings, err = m.settings(ctx, db); err != nil {
+			return fmt.Errorf("read the database's settings: %w", err)
+		}
 		b.Size, b.SHA256, err = m.writeBackup(b.ID, func(w io.Writer) error {
 			spec := dumpCommand(db, string(raw))
-			spec.Stdout = movingWriter{w, moved}
+			spec.Stdout = movingWriter{w, p}
 			return cause(wctx, m.exec(wctx, Container(db.ID), spec))
 		})
 		if err != nil {
@@ -191,36 +195,35 @@ func (m *Manager) copyOut(ctx context.Context, b store.Backup) {
 		url = c.Target.URL(b.DatabaseName + "-" + b.DatabaseID + "/" + b.StartedAt.UTC().Format("20060102T150405Z") + "-" + b.ID)
 		err = m.upload(ctx, c, url, b)
 	}
+	text := ""
 	if err != nil {
-		b.Error = "the copy to the bucket failed: " + err.Error()
+		url, text = "", "the copy to the bucket failed: "+err.Error()
 		slog.Error("copy backup", "backup", b.ID, "err", err)
-	} else {
-		b.Remote, b.Error = url, ""
 	}
-	if err := m.Store.FinishBackup(b); err != nil {
+	if err := m.Store.RecordCopy(b.ID, url, text); err != nil {
 		slog.Error("record backup copy", "backup", b.ID, "err", err)
-		if errors.Is(err, store.ErrNotFound) && b.Remote != "" { // deleted meanwhile
-			if err := c.Delete(ctx, b.Remote); err != nil {
-				slog.Error("remove the copy of a deleted backup", "url", b.Remote, "err", err)
+		if errors.Is(err, store.ErrNotFound) && url != "" { // deleted meanwhile
+			if err := c.Delete(ctx, url); err != nil {
+				slog.Error("remove the copy of a deleted backup", "url", url, "err", err)
 			}
 		}
 	}
 }
 
 func (m *Manager) upload(ctx context.Context, c s3.Client, url string, b store.Backup) error {
-	ctx, moved, stop := m.watch(ctx, copyTimeout)
+	ctx, p, stop := m.watch(ctx, copyTimeout)
 	defer stop()
 	f, err := os.Open(m.backupPath(b.ID)) //nolint:gosec // path is DataDir plus a store generated ID
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }() // read only
-	return cause(ctx, c.Put(ctx, url, movingReader{f, moved}, b.Size, b.SHA256))
+	return cause(ctx, c.Put(ctx, url, movingReader{f, p}, b.Size, b.SHA256))
 }
 
 // SetTarget checks that the bucket takes and gives up an object, then stores
 // it as the project's backup target.
-func (m *Manager) SetTarget(ctx context.Context, by store.Token, projectID string, t s3.Target) error {
+func (m *Manager) SetTarget(ctx context.Context, by store.Actor, projectID string, t s3.Target) error {
 	if err := t.Validate(); err != nil {
 		return err
 	}
@@ -286,7 +289,7 @@ func (m *Manager) fetch(ctx context.Context, b store.Backup) (string, error) {
 	if err := m.room(b.Size); err != nil {
 		return "", err
 	}
-	ctx, moved, stop := m.watch(ctx, copyTimeout)
+	ctx, p, stop := m.watch(ctx, copyTimeout)
 	defer stop()
 	body, err := c.Get(ctx, b.Remote)
 	if err != nil {
@@ -295,7 +298,7 @@ func (m *Manager) fetch(ctx context.Context, b store.Backup) (string, error) {
 	defer func() { _ = body.Close() }()
 	name := b.ID + "-" + newName() + fetchedSuffix // two restores may fetch one backup
 	_, _, err = m.writeBackup(name, func(w io.Writer) error {
-		_, err := io.Copy(w, io.LimitReader(movingReader{body, moved}, b.Size+1))
+		_, err := io.Copy(w, io.LimitReader(movingReader{body, p}, b.Size+1))
 		return err
 	})
 	return m.backupPath(name), cause(ctx, err)
@@ -335,15 +338,16 @@ func restorable(b store.Backup, engine, version string) error {
 }
 
 // DeleteBackup deletes a backup's file, its copy in the bucket and its row.
-func (m *Manager) DeleteBackup(ctx context.Context, by store.Token, b store.Backup) error {
-	if err := m.Store.AuthorizeBackup(by, b); err != nil {
+func (m *Manager) DeleteBackup(ctx context.Context, by store.Actor, b store.Backup) error {
+	if err := m.Store.ClaimBackupDeletion(&by, b); err != nil {
 		return err
 	}
 	return m.dropBackup(ctx, b)
 }
 
-// dropBackup removes the copy first and the row last, so whatever fails is
-// still on record and can be tried again.
+// dropBackup deletes a backup its caller has claimed. It removes the copy
+// first and the row last, so whatever fails is still on record and can be
+// tried again.
 func (m *Manager) dropBackup(ctx context.Context, b store.Backup) error {
 	if b.Remote != "" {
 		c, err := m.bucket(b.ProjectID)
@@ -519,7 +523,14 @@ func (m *Manager) prune(ctx context.Context, db store.Database, at time.Time) {
 		return
 	}
 	for _, b := range expired(all, db.Config.Backups, at) {
-		if err := m.dropBackup(ctx, b); err != nil {
+		err := m.Store.ClaimBackupDeletion(nil, b)
+		if errors.Is(err, store.ErrBusy) {
+			continue // a restore waits for it; the next night comes back to it
+		}
+		if err == nil {
+			err = m.dropBackup(ctx, b)
+		}
+		if err != nil {
 			slog.Warn("prune backup", "backup", b.ID, "err", err)
 		}
 	}

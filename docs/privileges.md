@@ -101,7 +101,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
 
 - `builds/` (0700): one temp directory per running build, removed when it ends
 - the SQLite database (mode 0600): projects, services, deploys, sealed env values,
-  token hashes, and the append-only audit log
+  token hashes, argon2id password hashes, session id hashes, sealed
+  TOTP secrets, passkey public keys, and the append-only audit log
 - the 32-byte AES-256-GCM key file (mode 0600). hanrel refuses to load it if
   it is group or world accessible. It never goes in the database or the repo.
   It is created only while the database holds no sealed values; if it goes
@@ -136,7 +137,10 @@ container that runs or may restart mounts it, and refuses to start if so.
 For each `VOLUME` an image declares, hanrel mounts an empty named volume
 (`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
 anonymous one: Docker's copy of the image's files into it fails in rootless
-mode. It is removed with its container, or at the next start of `serve`.
+mode. It is removed with its container, or by a sweep
+when `serve` starts once it is an hour old and its container is gone. The
+sweep also takes ones that lost their label, which it knows by the random ID
+of the container in their name; no other unlabelled volume is ever removed.
 
 hanrel runs two short lived helper containers of its own, from an alpine image
 pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
@@ -187,10 +191,11 @@ container like a cron run, with the preview's env, on the preview's network.
 
 A restore of Redis uses a second container of the same kind,
 `hanrel-<database ID>-load`, with no network, on a new volume that becomes
-the database's own once it has loaded. The old one stays until the database is
-deleted. A restore of Postgres runs in the
+the database's own once it has loaded. The old one is set aside until the next
+restore. A restore of Postgres runs in the
 database's container as the app's role, never as the superuser, because a dump
-can run the app's own functions while it loads.
+can run the app's own functions while it loads. The text of a dump is never given
+to `psql`, which obeys shell commands in its input.
 
 Copies of backups go to an S3 compatible bucket a user names, straight from
 `hanrel serve`. It connects to https on public addresses only, checked on the
@@ -619,15 +624,25 @@ one per deploy.
   to clone project repos. Hosts must resolve to public IPs: private,
   loopback, link-local and metadata addresses (such as `169.254.169.254`)
   are blocked, and git is pinned to the checked address.
+- **GitHub sign in** (`github.com/login/oauth/access_token` and
+  `api.github.com/user`) when a user signs in with GitHub or links an
+  account. The user token is read once and dropped.
 - **The GitHub API** (`api.github.com`) once a GitHub App is set up: App
   JWT calls (installation tokens, installations), and installation token
   calls for branches, pull requests, check runs, PR comments and
-  collaborator permissions. See The GitHub App below.
+  collaborator permissions. The repo picker mints one token per listing that
+  covers a whole installation but can read metadata only; every other token
+  names a single repo. See The GitHub App below.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
   On-demand issuance is default deny: only hosts with a live deployment get
   one (or the API host), and never a preview host. Production and API hosts
   under a wildcard use their own certificate only while no wildcard is
-  available.
+  available. A custom domain gets one only after its project proved control
+  of it with a TXT record at `_hanrel.<host>`, and at most one project on
+  the box holds a host.
+- **DNS** through the host's resolver, for `_hanrel.<host>` TXT lookups when
+  a project verifies a custom domain. The name is looked up fully qualified,
+  so the host's search domains cannot answer for it.
 - **The Cloudflare API** (`api.cloudflare.com`) when a DNS provider is set,
   to create and delete `_acme-challenge` TXT records. See The Cloudflare DNS
   token below.
@@ -648,7 +663,8 @@ certificates by ACME DNS-01.
 
 - **Scope:** create it with Zone, DNS, Edit on the one zone holding the base
   domain (plus the preview domain's zone if that is a separate zone), and no
-  other permission. hanrel only creates and deletes `_acme-challenge` TXT
+  other permission. Add a custom domain's zone only if that domain should
+  use DNS-01. hanrel only creates and deletes `_acme-challenge` TXT
   records with it, through `github.com/libdns/cloudflare`, while a wildcard
   is issued or renewed.
 - **At rest:** sealed with AES-256-GCM under `master.key` in the `settings`
