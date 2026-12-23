@@ -16,6 +16,7 @@ import (
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
+	"github.com/blameharry/hanrel/internal/domains"
 	"github.com/blameharry/hanrel/internal/ghsync"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
@@ -56,6 +57,7 @@ func setup(t *testing.T) fixture {
 	t.Cleanup(r.Close)
 	d := &deploy.Deployer{Store: st, Builder: &deploytest.Builder{}, Runner: r, Router: proxy.NewRouter(), Key: make([]byte, 32), BaseDomain: "example.test", DataDir: dir}
 	s := New(d, fakeLogs{})
+	s.Domains = &domains.Manager{Store: st, Router: d.Router, BaseDomain: d.BaseDomain, LookupTXT: func(context.Context, string) ([]string, error) { return nil, nil }}
 	t.Cleanup(s.Wait) // runs before the store closes
 
 	f := fixture{s: s, st: st, d: d}
@@ -156,6 +158,10 @@ func projectRoutes(p store.Project, dep store.Deploy) []route {
 		{"GET", "/api/projects/" + p.Name + "/previews", ""},
 		{"POST", "/api/projects/" + p.Name + "/previews/6/approve", `{"sha":"` + strings.Repeat("a", 40) + `"}`},
 		{"GET", "/api/projects/" + p.Name + "/previews/6", ""},
+		{"POST", "/api/projects/" + p.Name + "/domains", `{"host":"www.shop.org"}`},
+		{"GET", "/api/projects/" + p.Name + "/domains", ""},
+		{"POST", "/api/projects/" + p.Name + "/domains/www.shop.org/verify", ""},
+		{"DELETE", "/api/projects/" + p.Name + "/domains/www.shop.org", ""},
 		{"GET", "/api/deploys/" + dep.ID, ""},
 		{"POST", "/api/deploys/" + dep.ID + "/rollback", ""},
 		{"GET", "/api/deploys/" + dep.ID + "/logs", ""},

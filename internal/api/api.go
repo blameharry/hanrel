@@ -23,6 +23,7 @@ import (
 
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/domains"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
@@ -68,6 +69,8 @@ type Server struct {
 	// the projects that unlinks (ghsync.Controller.Reassign); nil answers 503
 	// on the assign route.
 	Assign func(ctx context.Context, id int64, team, account string) (prevTeam string, unlinked int64, err error)
+	// Domains manages custom domains; nil answers 503 on their routes.
+	Domains *domains.Manager
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -115,6 +118,10 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("GET /api/projects/{name}/previews", "previews:read", s.listPreviews)
 	s.route("GET /api/projects/{name}/previews/{pr}", "previews:read", s.forkPull)
 	s.route("POST /api/projects/{name}/previews/{pr}/approve", "previews:approve", s.approvePreview)
+	s.route("POST /api/projects/{name}/domains", "projects:update", s.addDomain)
+	s.route("GET /api/projects/{name}/domains", "projects:read", s.listDomains)
+	s.route("POST /api/projects/{name}/domains/{host}/verify", "projects:update", s.verifyDomain)
+	s.route("DELETE /api/projects/{name}/domains/{host}", "projects:update", s.removeDomain)
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })

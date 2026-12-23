@@ -39,11 +39,12 @@ type Router struct {
 	mu      sync.RWMutex
 	routes  map[string]string
 	retired map[string]bool
+	aliases map[string]string // custom domain to the host whose route it serves
 	rp      *httputil.ReverseProxy
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}, retired: map[string]bool{}}
+	r := &Router{routes: map[string]string{}, retired: map[string]bool{}, aliases: map[string]string{}}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
@@ -53,7 +54,7 @@ func NewRouter() *Router {
 				}
 			}
 			r.mu.RLock()
-			up := r.routes[normalize(pr.In.Host)]
+			up := r.routes[r.target(pr.In.Host)]
 			r.mu.RUnlock()
 			// If the host was deleted since ServeHTTP checked, up is empty and
 			// the transport fails, which yields a 502.
@@ -92,6 +93,38 @@ func (r *Router) Set(host, upstreamAddr string) {
 	r.mu.Unlock()
 }
 
+// SetAlias serves host from whatever target serves, now and after every later
+// Set of target. A host with a route of its own keeps it.
+func (r *Router) SetAlias(host, target string) {
+	r.mu.Lock()
+	r.aliases[normalize(host)] = normalize(target)
+	r.mu.Unlock()
+}
+
+func (r *Router) DeleteAlias(host string) {
+	r.mu.Lock()
+	delete(r.aliases, normalize(host))
+	r.mu.Unlock()
+}
+
+// target is the host whose route serves host. The caller holds mu.
+func (r *Router) target(host string) string {
+	host = normalize(host)
+	if _, ok := r.routes[host]; !ok {
+		if t, ok := r.aliases[host]; ok {
+			return t
+		}
+	}
+	return host
+}
+
+func (r *Router) isAlias(host string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.aliases[normalize(host)]
+	return ok
+}
+
 // SetRetired makes host answer 410 with RetiredBody and no upstream.
 // ponytail: per-push URLs of replaced deploys are retired, not served; Phase 6
 // wakes them from their kept image.
@@ -114,14 +147,15 @@ func (r *Router) Delete(host string) {
 func (r *Router) Has(host string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	_, ok := r.routes[normalize(host)]
-	return ok || r.retired[normalize(host)]
+	h := r.target(host)
+	_, ok := r.routes[h]
+	return ok || r.retired[h]
 }
 
 func (r *Router) isRetired(host string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.retired[normalize(host)]
+	return r.retired[r.target(host)]
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -177,6 +211,9 @@ type Certs struct {
 	demand    *certmagic.Config
 	http      *certmagic.ACMEIssuer
 	wildcards []string
+
+	mu     sync.Mutex
+	custom map[string]context.CancelFunc // custom domains on DNS-01, by host; cancel stops issuance
 }
 
 // NewCerts sets up certificate storage under c.DataDir and the certmagic
@@ -193,10 +230,10 @@ func NewCerts(r *Router, c Config) (*Certs, error) {
 	if ca == "" {
 		ca = certmagic.LetsEncryptProductionCA
 	}
-	m := &Certs{wildcards: c.Wildcards}
+	m := &Certs{wildcards: c.Wildcards, custom: map[string]context.CancelFunc{}}
 	m.cache = certmagic.NewCache(certmagic.CacheOptions{
 		GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
-			if m.wild != nil && slices.ContainsFunc(cert.Names, func(n string) bool { return slices.Contains(m.wildcards, n) }) {
+			if m.wild != nil && slices.ContainsFunc(cert.Names, func(n string) bool { return slices.Contains(m.wildcards, n) || m.isCustom(n) }) {
 				return m.wild, nil
 			}
 			return m.demand, nil
@@ -231,6 +268,41 @@ func (m *Certs) Manage(ctx context.Context) error {
 	return m.wild.ManageAsync(ctx, m.wildcards)
 }
 
+// ManageDNS obtains (in the background) and maintains a certificate for
+// host by DNS-01. Without a DNS provider it fails.
+func (m *Certs) ManageDNS(ctx context.Context, host string) error {
+	if m.wild == nil {
+		return errors.New("no DNS provider")
+	}
+	m.UnmanageDNS(host)
+	ctx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	m.custom[normalize(host)] = cancel
+	m.mu.Unlock()
+	return m.wild.ManageAsync(ctx, []string{normalize(host)})
+}
+
+// UnmanageDNS stops obtaining, renewing and serving host's certificate. It
+// does nothing for a host ManageDNS does not hold.
+func (m *Certs) UnmanageDNS(host string) {
+	host = normalize(host)
+	m.mu.Lock()
+	cancel, ok := m.custom[host]
+	delete(m.custom, host)
+	m.mu.Unlock()
+	if ok {
+		cancel()
+		m.cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: host}})
+	}
+}
+
+func (m *Certs) isCustom(host string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.custom[normalize(host)]
+	return ok
+}
+
 // Stop ends certificate maintenance.
 func (m *Certs) Stop() { m.cache.Stop() }
 
@@ -249,6 +321,9 @@ func (m *Certs) TLSConfig() *tls.Config {
 	}
 	wild, demand := m.wild.TLSConfig(), tc.GetCertificate
 	tc.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if m.isCustom(hello.ServerName) {
+			return wild.GetCertificate(hello) // DNS-01 only: never on demand
+		}
 		w := wildcardFor(hello.ServerName, m.wildcards)
 		if w == "" {
 			return demand(hello)
@@ -289,7 +364,7 @@ func isPreviewHost(host string) bool {
 func decision(r *Router, c Config) func(context.Context, string) error {
 	return func(_ context.Context, name string) error {
 		switch {
-		case isPreviewHost(name): // serve warns at startup when there is no DNS provider
+		case isPreviewHost(name) && !r.isAlias(name): // a custom domain may look like one; serve warns at startup when there is no DNS provider
 			return errors.New("preview hosts are served only by the wildcard certificate")
 		case c.APIHost != "" && normalize(name) == c.APIHost:
 		case !r.Has(name):
