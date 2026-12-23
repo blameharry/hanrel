@@ -160,7 +160,7 @@ func (r *Runtime) helper(ctx context.Context, networkMode, user string, cmd []st
 	}
 	pids := int64(32)
 	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config: &container.Config{Image: helperImage, User: user, Entrypoint: cmd, Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"}},
+		Config: &container.Config{Image: helperImage, User: user, Entrypoint: cmd, Labels: map[string]string{"hanrel": "1", "hanrel.role": "helper"}},
 		HostConfig: &container.HostConfig{
 			NetworkMode:    container.NetworkMode(networkMode),
 			CapDrop:        []string{"ALL"},
