@@ -1,0 +1,301 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/validate"
+)
+
+// Service types. Only web can be created so far.
+const (
+	TypeWeb     = "web"
+	TypePrivate = "private"
+	TypeWorker  = "worker"
+	TypeCron    = "cron"
+	TypeStatic  = "static"
+)
+
+// PrimaryName is the name of the service every project is created with.
+const PrimaryName = "web"
+
+const defaultPort = 3000
+
+// maxServiceHost is the longest host label of a non primary service, so its
+// per-push preview host <label>-dpl-<10> still fits a 63 char label.
+const maxServiceHost = 63 - len("-dpl-") - 10
+
+// ErrPrimary means the operation is not allowed on a project's primary service.
+var ErrPrimary = errors.New("the primary service cannot be deleted")
+
+// Service is one thing a project runs. Host is the first label of its public
+// host, "" when it has none. Exactly one service per project is Primary: its
+// host is the project's name.
+type Service struct {
+	ID        string        `json:"id"`
+	ProjectID string        `json:"projectId"`
+	Name      string        `json:"name"`
+	Type      string        `json:"type"`
+	Host      string        `json:"host"`
+	Primary   bool          `json:"primary"`
+	ManagedBy string        `json:"managedBy"` // "blueprint": read only in the API
+	Config    ServiceConfig `json:"config"`
+	CreatedAt time.Time     `json:"createdAt"`
+}
+
+// ServiceConfig is how a service runs. A deploy keeps the copy it was made
+// with. Zero values mean the default; never change what a zero means, since
+// stored deploys rely on it.
+type ServiceConfig struct {
+	// Port is where the container listens, also given to it as PORT.
+	Port int `json:"port"`
+	// HealthPath must answer under 400 for a deploy to go live. "" accepts
+	// any answer under 500 on "/".
+	HealthPath string `json:"healthPath"`
+	// Command replaces the image's entrypoint and command. It is an argv, never
+	// a shell string.
+	Command []string `json:"command"`
+	// Limits. 0 is runtime.DefaultLimits: 1 CPU, 1024 MB, 512 PIDs.
+	CPUMillis int64 `json:"cpuMillis"`
+	MemoryMB  int64 `json:"memoryMB"`
+	PIDs      int64 `json:"pids"`
+}
+
+var healthPathRe = regexp.MustCompile(`^/([A-Za-z0-9._~-][A-Za-z0-9._~/-]{0,254})?$`)
+
+// Validate checks every field against its allowlist. Zero values pass.
+func (c ServiceConfig) Validate() error {
+	bad := func(field, why string) error { return fmt.Errorf("%w: %s: %s", validate.ErrInvalid, field, why) }
+	if c.Port < 0 || c.Port > 65535 {
+		return bad("port", "must be 1 to 65535")
+	}
+	if c.HealthPath != "" && !healthPathRe.MatchString(c.HealthPath) {
+		return bad("healthPath", "must be an absolute path of [A-Za-z0-9._~/-], without a query")
+	}
+	if len(c.Command) > 64 || (len(c.Command) > 0 && c.Command[0] == "") {
+		return bad("command", "must be a list of at most 64 arguments, the first not empty")
+	}
+	for _, a := range c.Command {
+		if len(a) > 4096 || strings.ContainsRune(a, 0) {
+			return bad("command", "each argument is at most 4096 bytes, without NUL")
+		}
+	}
+	for _, l := range []struct {
+		field    string
+		v        int64
+		min, max int64
+	}{{"cpuMillis", c.CPUMillis, 50, 256_000}, {"memoryMB", c.MemoryMB, 16, 1 << 20}, {"pids", c.PIDs, 8, 32768}} {
+		if l.v != 0 && (l.v < l.min || l.v > l.max) {
+			return bad(l.field, fmt.Sprintf("must be %d to %d, or 0 for the default", l.min, l.max))
+		}
+	}
+	return nil
+}
+
+// withDefaults fills what every stored config has explicitly.
+func (c ServiceConfig) withDefaults() ServiceConfig {
+	if c.Port == 0 {
+		c.Port = defaultPort
+	}
+	if c.Command == nil {
+		c.Command = []string{}
+	}
+	return c
+}
+
+const serviceCols = `id, project_id, name, type, host, is_primary, managed_by, config, created_at`
+
+func scanService(row interface{ Scan(...any) error }) (Service, error) {
+	var s Service
+	var cfg string
+	var at int64
+	if err := row.Scan(&s.ID, &s.ProjectID, &s.Name, &s.Type, &s.Host, &s.Primary, &s.ManagedBy, &cfg, &at); err != nil {
+		return s, notFound(err)
+	}
+	s.CreatedAt = time.Unix(0, at)
+	if err := json.Unmarshal([]byte(cfg), &s.Config); err != nil {
+		return s, fmt.Errorf("service config: %w", err)
+	}
+	s.Config = s.Config.withDefaults()
+	return s, nil
+}
+
+// insertService validates and inserts svc with a new ID.
+func insertService(q querier, svc Service) (Service, error) {
+	if err := svc.Config.Validate(); err != nil {
+		return Service{}, err
+	}
+	svc.Config = svc.Config.withDefaults()
+	cfg, err := json.Marshal(svc.Config)
+	if err != nil {
+		return Service{}, err
+	}
+	svc.ID, svc.CreatedAt = newID("s_"), time.Now()
+	_, err = q.Exec(`INSERT INTO services (id, project_id, name, type, host, is_primary, managed_by, config, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		svc.ID, svc.ProjectID, svc.Name, svc.Type, svc.Host, svc.Primary, svc.ManagedBy, string(cfg), svc.CreatedAt.UnixNano())
+	switch {
+	case err == nil:
+		return svc, nil
+	case strings.Contains(err.Error(), "services.host"):
+		return Service{}, fmt.Errorf("%w: %s", ErrHostTaken, svc.Host)
+	case strings.Contains(err.Error(), "services.project_id, services.name"):
+		return Service{}, ErrExists
+	}
+	return Service{}, fmt.Errorf("create service: %w", err)
+}
+
+// CreateService adds a non primary service to svc.ProjectID. A public one is
+// served at <project>-<name>; a label any project or service holds fails with
+// ErrHostTaken, a name the project already has with ErrExists.
+func (s *Store) CreateService(svc Service) (Service, error) {
+	if err := validate.ServiceName(svc.Name); err != nil {
+		return Service{}, err
+	}
+	p, err := s.ProjectByID(svc.ProjectID)
+	if err != nil {
+		return Service{}, err
+	}
+	if _, err := s.GetService(p.ID, svc.Name); err == nil {
+		return Service{}, ErrExists // else a taken name reads as a taken host
+	}
+	svc.Primary, svc.Host = false, ""
+	if svc.Type == TypeWeb || svc.Type == TypeStatic {
+		svc.Host = p.Name + "-" + svc.Name
+		// The project name rules also keep a service off every preview host:
+		// service "git-x" of "shop" would be the preview of shop's branch x.
+		if err := validate.ProjectName(svc.Host); err != nil || len(svc.Host) > maxServiceHost {
+			return Service{}, fmt.Errorf("%w: service name: %s must be at most %d characters and not a reserved preview form", validate.ErrInvalid, svc.Host, maxServiceHost)
+		}
+	}
+	return insertService(s.db, svc)
+}
+
+// GetService finds a service by ID or name inside projectID only.
+func (s *Store) GetService(projectID, idOrName string) (Service, error) {
+	return scanService(s.db.QueryRow(`SELECT `+serviceCols+` FROM services WHERE project_id = ? AND (id = ? OR name = ?)`, projectID, idOrName, idOrName))
+}
+
+// PrimaryService returns projectID's primary service.
+func (s *Store) PrimaryService(projectID string) (Service, error) {
+	return scanService(s.db.QueryRow(`SELECT `+serviceCols+` FROM services WHERE project_id = ? AND is_primary = 1`, projectID))
+}
+
+// ListServices returns a project's services, the primary first, then by name.
+func (s *Store) ListServices(projectID string) ([]Service, error) {
+	rows, err := s.db.Query(`SELECT `+serviceCols+` FROM services WHERE project_id = ? ORDER BY is_primary DESC, name`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }() // read-only cursor; rows.Err() reports iteration errors
+	out := []Service{}
+	for rows.Next() {
+		x, err := scanService(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+// SetServiceConfig replaces a service's config; it applies to later deploys.
+func (s *Store) SetServiceConfig(id string, c ServiceConfig) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	b, err := json.Marshal(c.withDefaults())
+	if err != nil {
+		return err
+	}
+	return mustAffect(s.db.Exec(`UPDATE services SET config = ? WHERE id = ?`, string(b), id))
+}
+
+// DeleteService removes a service and its env in one transaction. Its deploys
+// stay as history, with a live one superseded, so nothing restores it.
+func (s *Store) DeleteService(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	var primary bool
+	if err := tx.QueryRow(`SELECT is_primary FROM services WHERE id = ?`, id).Scan(&primary); err != nil {
+		return notFound(err)
+	}
+	if primary {
+		return ErrPrimary
+	}
+	for _, q := range []string{
+		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
+		`DELETE FROM env WHERE service_id = ?`,
+		`DELETE FROM services WHERE id = ?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListServiceDeploys returns every deploy of one service in one preview, or
+// in production when previewID is "", newest first.
+func (s *Store) ListServiceDeploys(serviceID, previewID string) ([]Deploy, error) {
+	return s.deploys(`WHERE service_id = ? AND preview_id = ? ORDER BY created_at DESC, rowid DESC`, serviceID, previewID)
+}
+
+// LiveDeploy returns a service's newest live production deploy.
+func (s *Store) LiveDeploy(serviceID string) (Deploy, error) { return s.LiveSlotDeploy(serviceID, "") }
+
+// LiveSlotDeploy returns a service's newest live deploy in one preview, or in
+// production when previewID is "".
+func (s *Store) LiveSlotDeploy(serviceID, previewID string) (Deploy, error) {
+	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE service_id = ? AND preview_id = ? AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`, serviceID, previewID))
+	return d, notFound(err)
+}
+
+// migrateServices turns every project of an older database into one primary
+// web service: its port and host, its deploys (each with a config snapshot)
+// and its env. projects.port exists only before it has run; the whole change
+// is one transaction. The service_id and config columns of deploys are
+// already added.
+func migrateServices(db *sql.DB) error {
+	if ok, err := hasColumn(db, "projects", "port"); err != nil || !ok {
+		return err
+	}
+	envByProject, err := hasColumn(db, "env", "project_id")
+	if err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if _, err := tx.Exec(`INSERT INTO services (id, project_id, name, type, host, is_primary, config, created_at)
+  SELECT 's_' || lower(hex(randomblob(12))), id, 'web', 'web', name, 1, json_object('port', port), created_at FROM projects;
+UPDATE deploys SET (service_id, config) = (SELECT id, config FROM services WHERE services.project_id = deploys.project_id);
+ALTER TABLE projects DROP COLUMN port;`); err != nil {
+		return fmt.Errorf("services: %w", err)
+	}
+	if envByProject {
+		if _, err := tx.Exec(`CREATE TABLE env_new (
+  service_id  TEXT NOT NULL REFERENCES services(id),
+  environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
+  key         TEXT NOT NULL,
+  sealed      BLOB NOT NULL,
+  PRIMARY KEY (service_id, environment, key)
+);
+INSERT INTO env_new (service_id, environment, key, sealed)
+  SELECT s.id, e.environment, e.key, e.sealed FROM env e JOIN services s ON s.project_id = e.project_id;
+DROP TABLE env;
+ALTER TABLE env_new RENAME TO env;`); err != nil {
+			return fmt.Errorf("service env: %w", err)
+		}
+	}
+	return tx.Commit()
+}

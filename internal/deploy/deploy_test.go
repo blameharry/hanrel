@@ -62,7 +62,7 @@ func (e env) setEnv(t *testing.T, k, v string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.d.Store.SetEnv(e.p.ID, store.EnvProduction, k, sealed); err != nil {
+	if err := e.d.Store.SetEnv(primary(t, e.d.Store, e.p.ID), store.EnvProduction, k, sealed); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -190,7 +190,7 @@ func TestConcurrentDeploysSerialize(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	all, err := e.d.Store.ListDeploys(e.p.ID, 100)
+	all, err := e.d.Store.ListDeploys(e.p.ID, "", 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestEnvInjectedNotLeaked(t *testing.T) {
 		t.Fatalf("stored error leaks: %+v", got)
 	}
 
-	vals, err := e.d.SecretValues(store.Deploy{ProjectID: e.p.ID})
+	vals, err := e.d.SecretValues(store.Deploy{ProjectID: e.p.ID, ServiceID: primary(t, e.d.Store, e.p.ID)})
 	if err != nil || len(vals) != 2 {
 		t.Fatalf("secret values: %d %v", len(vals), err)
 	}
@@ -362,7 +362,7 @@ func TestRunSpecHardened(t *testing.T) {
 	e := setup(t)
 	deployOK(t, e)
 	s := e.r.Specs()[0]
-	if s.Limits != nil || len(s.CapAdd) != 0 {
+	if *s.Limits != runtime.DefaultLimits || len(s.CapAdd) != 0 {
 		t.Fatalf("spec = %+v", s)
 	}
 }
@@ -904,4 +904,14 @@ func TestDeployRedactsToken(t *testing.T) {
 	if err == nil || !strings.Contains(dep.Error, "installation suspended") || len(e.b.Requests()) != 3 {
 		t.Fatalf("token failure: %v %+v builds %d", err, dep, len(e.b.Requests()))
 	}
+}
+
+// primary is the ID of a project's primary service.
+func primary(t *testing.T, st *store.Store, projectID string) string {
+	t.Helper()
+	svc, err := st.PrimaryService(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc.ID
 }

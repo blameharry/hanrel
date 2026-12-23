@@ -61,6 +61,15 @@ func ProjectName(s string) error {
 	return nil
 }
 
+// ServiceName allows a DNS label: the service's name on the project network.
+// "localhost" would shadow every container's own loopback name.
+func ServiceName(s string) error {
+	if !projectNameRe.MatchString(s) || s == "localhost" {
+		return invalid("service name", "must be a DNS label: 1 to 63 of [a-z0-9-], not starting or ending with '-', and not \"localhost\"")
+	}
+	return nil
+}
+
 // EnvKey allows ^[A-Za-z_][A-Za-z0-9_]{0,255}$.
 func EnvKey(s string) error {
 	if !envKeyRe.MatchString(s) {

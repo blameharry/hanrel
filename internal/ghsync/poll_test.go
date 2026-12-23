@@ -446,7 +446,7 @@ func TestReconcileKeepsRollback(t *testing.T) {
 	f := setup(t)
 	f.push(t, "main", sha("a"))
 	f.c.wg.Wait()
-	depA, err := f.c.Store.LiveDeploy(f.p.ID)
+	depA, err := f.c.Store.LiveDeploy(primary(t, f.c.Store, f.p.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,12 +460,12 @@ func TestReconcileKeepsRollback(t *testing.T) {
 	if evs := f.reconcile(t); len(evs) != 1 || !evs[0].Polled || evs[0].SHA != sha("b") {
 		t.Fatalf("reconcile events = %+v", evs)
 	}
-	if live, err := f.c.Store.LiveDeploy(f.p.ID); err != nil || live.ID != back.ID {
+	if live, err := f.c.Store.LiveDeploy(primary(t, f.c.Store, f.p.ID)); err != nil || live.ID != back.ID {
 		t.Fatalf("live = %+v %v, want the rollback %s", live, err, back.ID)
 	}
 	f.gh.SetBranch(f.repo, "main", sha("c"))
 	f.reconcile(t)
-	if live, err := f.c.Store.LiveDeploy(f.p.ID); err != nil || live.Ref != sha("c") {
+	if live, err := f.c.Store.LiveDeploy(primary(t, f.c.Store, f.p.ID)); err != nil || live.Ref != sha("c") {
 		t.Fatalf("new commit not deployed: %+v %v", live, err)
 	}
 }

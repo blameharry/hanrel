@@ -385,7 +385,7 @@ func TestDeployAndRollback(t *testing.T) {
 		t.Fatalf("rollback: %d %s", w.Code, w.Body)
 	}
 	f.s.Wait()
-	if live, _ := f.st.LiveDeploy(f.a.ID); live.ID != rb.ID {
+	if live, _ := f.st.LiveDeploy(primary(t, f.st, f.a.ID)); live.ID != rb.ID {
 		t.Fatalf("live = %+v, want %s", live, rb.ID)
 	}
 	if w := f.req(t, "DELETE", "/api/tokens/"+f.tokAID, f.tokA, ""); w.Code != 204 {
@@ -621,7 +621,7 @@ func TestNoDeployAfterShutdown(t *testing.T) {
 			t.Fatalf("POST %s after shutdown: %d %s", path, w.Code, w.Body)
 		}
 	}
-	ds, err := f.st.ListDeploys(f.a.ID, -1)
+	ds, err := f.st.ListDeploys(f.a.ID, "", -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -710,11 +710,11 @@ func TestEnvEnvironmentAPI(t *testing.T) {
 			t.Errorf("environment=%s: %d", q, w.Code)
 		}
 	}
-	pv, err := f.st.Env(f.a.ID, store.EnvPreview)
+	pv, err := f.st.Env(primary(t, f.st, f.a.ID), store.EnvPreview)
 	if err != nil || len(pv) != 1 || pv["K"] == nil {
 		t.Fatalf("preview env = %v %v", pv, err)
 	}
-	prod, err := f.st.Env(f.a.ID, store.EnvProduction)
+	prod, err := f.st.Env(primary(t, f.st, f.a.ID), store.EnvProduction)
 	if err != nil || len(prod) != 1 || prod["P"] == nil {
 		t.Fatalf("production env = %v %v", prod, err)
 	}
@@ -951,4 +951,14 @@ func TestDNSSettingAPI(t *testing.T) {
 	if strings.Contains(logs.String(), tok) {
 		t.Fatalf("log has the token: %s", logs.String())
 	}
+}
+
+// primary is the ID of a project's primary service.
+func primary(t *testing.T, st *store.Store, projectID string) string {
+	t.Helper()
+	svc, err := st.PrimaryService(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc.ID
 }

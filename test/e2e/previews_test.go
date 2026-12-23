@@ -166,7 +166,7 @@ func TestForkPreviewFlow(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if deps, _ := d.Store.ListDeploys(p.ID, 10); len(deps) != 0 {
+	if deps, _ := d.Store.ListDeploys(p.ID, "", 10); len(deps) != 0 {
 		t.Fatalf("fork PR deployed before approval: %+v", deps)
 	}
 

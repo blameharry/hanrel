@@ -110,6 +110,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("GET /api/projects/{name}/previews", "previews:read", s.listPreviews)
 	s.route("GET /api/projects/{name}/previews/{pr}", "previews:read", s.forkPull)
 	s.route("POST /api/projects/{name}/previews/{pr}/approve", "previews:approve", s.approvePreview)
+	s.serviceRoutes()
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })

@@ -309,7 +309,7 @@ func TestWarmPreviewDeploy(t *testing.T) {
 		})
 		var id string
 		for deadline := time.Now().Add(time.Minute); id == ""; time.Sleep(50 * time.Millisecond) {
-			ds, err := d.Store.ListDeploys(p.ID, -1)
+			ds, err := d.Store.ListDeploys(p.ID, "", -1)
 			if err != nil {
 				t.Fatal(err)
 			}

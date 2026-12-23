@@ -165,7 +165,7 @@ func cleanup(t *testing.T, dir, projectID string) {
 		return
 	}
 	defer func() { _ = st.Close() }()
-	ds, err := st.ListDeploys(projectID, -1)
+	ds, err := st.ListDeploys(projectID, "", -1)
 	if err != nil {
 		t.Errorf("cleanup: %v", err)
 	}

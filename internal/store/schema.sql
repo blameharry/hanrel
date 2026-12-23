@@ -10,7 +10,6 @@ CREATE TABLE IF NOT EXISTS projects (
   name       TEXT NOT NULL UNIQUE,
   repo_url   TEXT NOT NULL,
   branch     TEXT NOT NULL,
-  port       INTEGER NOT NULL,
   private_egress INTEGER NOT NULL DEFAULT 0, -- runtime opt-in to private ranges; migrate adds it to older databases
   github_repo_id INTEGER NOT NULL DEFAULT 0,  -- the linked repo's immutable id; 0 is unlinked
   github_repo    TEXT NOT NULL DEFAULT '',    -- owner/name, refreshed from events
@@ -21,6 +20,23 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE INDEX IF NOT EXISTS projects_team ON projects(team_id);
 -- projects_github_repo (one project per repo) is created by migrate, after
 -- the github columns exist on older databases.
+
+-- What a project runs. Exactly one service per project is primary: its host
+-- is the project's name. migrate makes it for projects of older databases.
+CREATE TABLE IF NOT EXISTS services (
+  id         TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  name       TEXT NOT NULL,             -- DNS label, the name on the project network
+  type       TEXT NOT NULL CHECK (type IN ('web', 'private', 'worker', 'cron', 'static')),
+  host       TEXT NOT NULL DEFAULT '',  -- first label of the public host; '' is not public
+  is_primary INTEGER NOT NULL DEFAULT 0,
+  config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.ServiceConfig
+  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
+  created_at INTEGER NOT NULL,
+  UNIQUE (project_id, name)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS services_host ON services(host) WHERE host != '';
+CREATE UNIQUE INDEX IF NOT EXISTS services_primary ON services(project_id) WHERE is_primary = 1;
 
 -- The box's one GitHub App. pem, webhook_secret and client_secret are sealed.
 CREATE TABLE IF NOT EXISTS github_app (
@@ -60,19 +76,21 @@ CREATE TABLE IF NOT EXISTS deploys (
   error        TEXT NOT NULL DEFAULT '',
   env          TEXT NOT NULL DEFAULT '{}', -- JSON of key to sealed value; never plaintext
   created_at   INTEGER NOT NULL,
-  preview_id   TEXT NOT NULL DEFAULT '' -- '' is production; migrate adds it to older databases
+  preview_id   TEXT NOT NULL DEFAULT '', -- '' is production; migrate adds it to older databases
+  service_id   TEXT NOT NULL DEFAULT '', -- kept after its service is deleted
+  config       TEXT NOT NULL DEFAULT '{}' -- the service's config when the deploy was made
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);
 
--- Older databases (no environment column) are rebuilt by migrate, their
--- keys kept in production.
+-- Older databases (keyed by project, or without environments) are rebuilt by
+-- migrate: their keys move to the project's primary service.
 CREATE TABLE IF NOT EXISTS env (
-  project_id  TEXT NOT NULL REFERENCES projects(id),
+  service_id  TEXT NOT NULL REFERENCES services(id),
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
-  PRIMARY KEY (project_id, environment, key)
+  PRIMARY KEY (service_id, environment, key)
 );
 
 -- One preview per branch, or per pull request (fork = 1 for fork PRs).

@@ -34,11 +34,16 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project create NAME --repo URL [--branch main] [--port 3000]
   hanrel project list
   hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]
-  hanrel deploy NAME [--ref R] [--wait]
-  hanrel deploys NAME
+  hanrel service list NAME
+  hanrel service create NAME SERVICE [settings] [-- COMMAND ARG...]
+  hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]   (applies at the next deploy)
+      settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N (0 is the default)
+  hanrel service delete NAME SERVICE
+  hanrel deploy NAME [--service S] [--ref R] [--wait]
+  hanrel deploys NAME [--service S]
   hanrel rollback DEPLOY_ID
   hanrel logs DEPLOY_ID [--build] [-f]
-  hanrel env set NAME KEY [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
+  hanrel env set NAME KEY [--service S] [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
   hanrel token create [--project NAME] --actions a,b [--ttl-days N]
   hanrel token revoke ID
   hanrel audit
@@ -340,14 +345,17 @@ func (c *client) command(args []string) error {
 			_, _ = fmt.Fprintf(c.errOut, "warning: code from fork pull requests to %s (anyone on GitHub, once approved) will now see %s's preview env vars.\n", pos[0], pos[0])
 		}
 		return nil
+	case args[0] == "service" && len(args) > 1:
+		return c.serviceCommand(args[1], args[2:])
 	case args[0] == "deploy":
+		service := fs.String("service", "", "")
 		ref := fs.String("ref", "", "")
 		wait := fs.Bool("wait", false, "")
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
 			return err
 		}
-		if err := need(1, pos, "deploy NAME [--ref R] [--wait]"); err != nil {
+		if err := need(1, pos, "deploy NAME [--service S] [--ref R] [--wait]"); err != nil {
 			return err
 		}
 		in := map[string]string{}
@@ -355,7 +363,7 @@ func (c *client) command(args []string) error {
 			in["ref"] = *ref
 		}
 		var dep store.Deploy
-		if err := c.call("POST", "/api/projects/"+esc(pos[0])+"/deploys", in, &dep); err != nil {
+		if err := c.call("POST", projectPath(pos[0], *service)+"/deploys", in, &dep); err != nil {
 			return err
 		}
 		if *wait {
@@ -363,14 +371,15 @@ func (c *client) command(args []string) error {
 		}
 		return c.print(dep)
 	case args[0] == "deploys":
+		service := fs.String("service", "", "")
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
 			return err
 		}
-		if err := need(1, pos, "deploys NAME"); err != nil {
+		if err := need(1, pos, "deploys NAME [--service S]"); err != nil {
 			return err
 		}
-		return c.show("GET", "/api/projects/"+esc(pos[0])+"/deploys", nil)
+		return c.show("GET", projectPath(pos[0], *service)+"/deploys", nil)
 	case args[0] == "rollback":
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
@@ -401,11 +410,12 @@ func (c *client) command(args []string) error {
 	case name == "env set":
 		allowEmpty := fs.Bool("allow-empty", false, "")
 		preview := fs.Bool("preview", false, "")
+		service := fs.String("service", "", "")
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {
 			return err
 		}
-		if err := need(2, pos, "env set NAME KEY [--allow-empty] (value on stdin)"); err != nil {
+		if err := need(2, pos, "env set NAME KEY [--service S] [--preview] [--allow-empty] (value on stdin)"); err != nil {
 			return err
 		}
 		k, v, err := c.envValue(pos[1])
@@ -415,7 +425,7 @@ func (c *client) command(args []string) error {
 		if v == "" && !*allowEmpty {
 			return fmt.Errorf("%w: the value for %s is empty (was stdin closed?); pass --allow-empty to set an empty value", errUsage, k)
 		}
-		path := "/api/projects/" + esc(pos[0]) + "/env/" + esc(k)
+		path := projectPath(pos[0], *service) + "/env/" + esc(k)
 		if *preview {
 			path += "?environment=" + store.EnvPreview
 		}

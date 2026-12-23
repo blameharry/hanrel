@@ -113,7 +113,7 @@ func TestEgressFailClosed(t *testing.T) {
 	// the router still points at (userland-proxy is off: a DNAT flow).
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := rt.WaitHealthy(ctx, c.Addr, 90*time.Second); err != nil {
+	if err := rt.WaitHealthy(ctx, c.Addr, "", 90*time.Second); err != nil {
 		t.Fatalf("d1 at %s not healthy after the docker restart: %v", c.Addr, err)
 	}
 	expectVersion(t, h, "version=1")
