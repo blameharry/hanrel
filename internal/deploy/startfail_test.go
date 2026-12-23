@@ -59,7 +59,7 @@ func TestLastOutput(t *testing.T) {
 	for i := range 90 {
 		_, _ = fmt.Fprintf(&o, "%d %s\n", i, strings.Repeat("x", 5000))
 	}
-	if got := o.String(); len(got) > outputBytes+1 || !strings.HasPrefix(got, "77 xxx") || !strings.HasSuffix(got, "x\n") {
+	if got := o.String(); len(got) > outputBytes+1 || !strings.HasPrefix(got, "87 xxx") || !strings.HasSuffix(got, "x\n") {
 		t.Errorf("%d bytes, starts %.20q", len(got), got)
 	}
 	o = lastOutput{}

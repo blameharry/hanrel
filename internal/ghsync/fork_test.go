@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/deploy/deploytest"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -351,6 +353,19 @@ func TestForkFailureHidesLogWithEnv(t *testing.T) {
 	cr := f.lastRun(t, sha("a"))
 	if cr.Conclusion != "failure" || strings.Contains(cr.Summary, "cHJl") || !strings.Contains(cr.Summary, "exit status 1") {
 		t.Fatalf("check run = %+v", cr)
+	}
+
+	// The same when it builds and then does not come up.
+	f.b.SetErr(nil)
+	r := f.c.Deployer.Runner.(*deploytest.Runner)
+	r.SetOutput("cHJldmlld3NlY3JldDEyMw==\n", runtime.Postmortem{Exited: true, Code: 1})
+	r.SetHealthErr(errors.New("no"))
+	f.forkPR(t, 6, "feat", sha("b"))
+	f.clickApprove(t, f.run(t, sha("b")), "writer")
+	f.c.wg.Wait()
+	cr = f.lastRun(t, sha("b"))
+	if cr.Conclusion != "failure" || strings.Contains(cr.Summary, "cHJl") || !strings.Contains(cr.Summary, "the app exited with code 1") {
+		t.Fatalf("failed start: check run = %+v", cr)
 	}
 }
 

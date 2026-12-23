@@ -8,7 +8,7 @@ import (
 )
 
 func TestStartError(t *testing.T) {
-	for in, want := range map[string]string{
+	for in, want := range map[string]string{ //nolint:gosec // G101: error texts, no credentials
 		`failed to create task for container: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "nope": executable file not found in $PATH: unknown`: `command not found: the image has no "nope"`,
 		"OCI runtime create failed: crun: executable file `nope` not found in $PATH: No such file or directory: OCI runtime attempted to invoke a command that was not found":                                           `command not found: the image has no "nope"`,
 		`unable to start container process: exec: "/app/run.sh": stat /app/run.sh: no such file or directory: unknown`:                                                                                                  `command not found: the image has no "/app/run.sh"`,

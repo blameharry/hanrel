@@ -20,7 +20,7 @@ import (
 const (
 	// A failed start keeps this much of the app's output.
 	outputLines = 100
-	outputBytes = 64 << 10
+	outputBytes = 16 << 10
 	// readLines is how many lines are read for it. They are redacted before they
 	// are cut, and a secret of several lines is only recognised whole.
 	readLines = 1000
