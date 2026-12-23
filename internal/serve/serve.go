@@ -244,6 +244,7 @@ func Run(ctx context.Context, o Options) error {
 
 	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
 	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
+	dbs.MemoryFree = d.MemoryFree
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
 	if _, err := dbs.Restore(); err != nil {

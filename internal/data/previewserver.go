@@ -33,6 +33,8 @@ const (
 	serverPauseAfter = 5 * time.Minute  // like a preview's containers
 	serverHaltAfter  = 30 * time.Minute // since then no preview was awake
 	serverGrace      = 10 * time.Second // to write a checkpoint
+	reviveAfter      = 5 * time.Minute  // a server stopped for the disk stays down at least this long
+	reviveRoom       = 1 << 30          // and until this much is free beyond the floor
 )
 
 // diskScript prints what a directory uses, in KiB. Files may vanish while it
@@ -85,7 +87,7 @@ func (m *Manager) checkDisk(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if why := m.lowDisk(); why != "" {
+	if why := m.lowDisk(0); why != "" {
 		return m.stopServer(ctx, ps, why)
 	}
 	// It runs in the server's container, where a preview can be in its way.
@@ -110,9 +112,9 @@ func (m *Manager) checkDisk(ctx context.Context, id string) error {
 	return nil
 }
 
-// lowDisk says why no preview server may run now, "" if nothing speaks against
-// it. It asks the file system and no container, so no preview can delay it.
-func (m *Manager) lowDisk() string {
+// lowDisk says why no preview server may run now, "" if there is more left than
+// the floor and extra. It asks the file system and no container, so no preview can delay it.
+func (m *Manager) lowDisk(extra uint64) string {
 	path := cmp.Or(m.VolumesDir, m.DataDir)
 	free, err := m.free(path)
 	// A rootful Docker's directory is closed to others, and Docker Desktop's is
@@ -124,7 +126,7 @@ func (m *Manager) lowDisk() string {
 	switch {
 	case err != nil:
 		return "the Postgres this project's previews share is stopped: how much disk the box has left could not be read: " + err.Error()
-	case free < previewDiskFloor:
+	case free < previewDiskFloor+extra:
 		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box has %.1f GiB of disk left, and previews leave %.0f GiB for production", float64(free)/(1<<30), gib(previewDiskFloor))
 	}
 	return ""
@@ -133,6 +135,12 @@ func (m *Manager) lowDisk() string {
 // stopServer stops a server for the reason why, which it records and returns.
 func (m *Manager) stopServer(ctx context.Context, ps store.PreviewServer, why string) error {
 	slog.Error("preview server stopped", "server", ps.ID, "project", ps.ProjectID, "why", why)
+	m.mu.Lock()
+	if m.halted == nil {
+		m.halted = map[string]time.Time{}
+	}
+	m.halted[ps.ID] = time.Now()
+	m.mu.Unlock()
 	return errors.Join(errors.New(why), m.Store.SetPreviewServerError(ps.ID, why), m.haltServer(ctx, ps.ID, serverGrace))
 }
 
@@ -172,6 +180,7 @@ func (m *Manager) runServers(ctx context.Context) {
 			m.CheckServers()
 			if i%6 == 0 {
 				m.once("sleep preview servers", func(ctx context.Context) { m.SleepServers(ctx, now) })
+				m.ReviveServers(now)
 			}
 			if i%60 == 0 { // what a teardown could not remove
 				m.once("sweep previews", func(ctx context.Context) {
@@ -206,7 +215,7 @@ func (m *Manager) checkServer(ctx context.Context, ps store.PreviewServer) error
 	if err != nil || !running || !ps.Ready {
 		return err
 	}
-	if why := m.lowDisk(); why != "" {
+	if why := m.lowDisk(0); why != "" {
 		return m.stopServer(ctx, ps, why) // whatever is at work on it: production comes first
 	}
 	unlock, ok := m.tryLock(ps.ID)
@@ -215,6 +224,52 @@ func (m *Manager) checkServer(ctx context.Context, ps store.PreviewServer) error
 	}
 	defer unlock()
 	return m.checkDisk(ctx, ps.ID)
+}
+
+// ReviveServers starts, in the background, the servers that were stopped for the
+// disk and that an awake preview needs, once there is room: it gets no other
+// wake. Each is checked again as it starts, and stopped if nothing got better.
+func (m *Manager) ReviveServers(now time.Time) {
+	servers, err := m.Store.PreviewServers()
+	if err != nil {
+		slog.Error("preview servers", "err", err)
+		return
+	}
+	for _, ps := range servers {
+		if ps.Error == "" {
+			continue
+		}
+		m.once("revive "+ps.ID, func(ctx context.Context) {
+			if err := m.reviveServer(ctx, ps, now); err != nil && ctx.Err() == nil {
+				slog.Warn("start a preview server again", "server", ps.ID, "err", err)
+			}
+		})
+	}
+}
+
+func (m *Manager) reviveServer(ctx context.Context, ps store.PreviewServer, now time.Time) error {
+	m.mu.Lock()
+	since, size := now.Sub(m.halted[ps.ID]), m.sizes[ps.ID] // zero since hanrel started: worth a try
+	m.mu.Unlock()
+	if since < reviveAfter || size > m.previewDisk() || m.lowDisk(reviveRoom) != "" || (m.MemoryFree != nil && !m.MemoryFree()) {
+		return nil
+	}
+	if needed, err := m.needed(ps); err != nil || !needed {
+		return err // a wake or a push starts it
+	}
+	unlock, ok := m.tryLock(ps.ID)
+	if !ok {
+		return nil // somebody is starting it
+	}
+	defer unlock()
+	if err := m.startServer(ctx, ps.ID); err != nil {
+		return err
+	}
+	if err := m.checkDisk(ctx, ps.ID); err != nil {
+		return err
+	}
+	m.touchServer(ps.ID)
+	return m.connectServer(ctx, ps.ID, "")
 }
 
 // touchServer notes that a preview needs a server now.

@@ -506,6 +506,56 @@ func TestPreviewDisk(t *testing.T) {
 	}
 }
 
+// An awake preview whose server was stopped for the disk gets it back by itself
+// once there is room, on its network, and not before.
+func TestStoppedServerComesBack(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	a := f.preview(t, f.p, "a", false)
+	if _, err := f.ready(a, db); err != nil {
+		t.Fatal(err)
+	}
+	srv, awake, memory, free := f.server(t), true, true, uint64(4<<30)
+	f.m.Awake = func(string, string) bool { return awake }
+	f.m.MemoryFree = func() bool { return memory }
+	f.m.Free = func(string) (uint64, error) { return free, nil }
+	f.m.CheckServers()
+	f.m.Wait()
+	later := time.Now().Add(reviveAfter + time.Minute)
+	try := func(what string, at time.Time, want string) {
+		t.Helper()
+		f.m.ReviveServers(at)
+		f.m.Wait()
+		if got := f.r.State(srv); got != want {
+			t.Fatalf("%s: %s, want %s", what, got, want)
+		}
+	}
+	try("the box is still low", later, "stopped")
+	free = 5<<30 + 100<<20
+	try("barely over the floor", later, "stopped")
+	free = 50 << 30
+	try("a moment later", time.Now(), "stopped")
+	memory = false
+	try("memory is short", later, "stopped")
+	memory, awake = true, false
+	try("nobody needs it", later, "stopped")
+	awake = true
+	try("there is room", later, "running")
+	if all, _ := f.m.PreviewServers(f.p.ID); all[0].Error != "" || f.r.Connected(srv, "net-a") != "main" {
+		t.Fatalf("%+v, on the preview's network as %q", all[0], f.r.Connected(srv, "net-a"))
+	}
+
+	// Over its cap it cannot have shrunk: no start in vain every few minutes.
+	f.r.Disk = func(string) (int64, error) { return 11 << 30, nil }
+	f.m.CheckServers()
+	f.m.Wait()
+	starts := len(f.r.Execs("du -sk"))
+	try("over its cap", later, "stopped")
+	if len(f.r.Execs("du -sk")) != starts {
+		t.Fatal("it was started to find out")
+	}
+}
+
 // A server that is slow to answer holds up no other project's check, and the
 // next round does not wait for it either.
 func TestDiskChecksRunSideBySide(t *testing.T) {
