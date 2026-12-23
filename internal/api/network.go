@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -34,6 +35,9 @@ type Network struct {
 	DiskFreeBytes  *uint64 `json:"diskFreeBytes,omitempty"`
 	DiskFloorBytes *uint64 `json:"diskFloorBytes,omitempty"`
 	DiskError      string  `json:"diskError,omitempty"`
+	// DiskPreviews are the previews that use the most of a low disk, of any
+	// team, for the box owner: DELETE /api/box/previews/{preview} closes one.
+	DiskPreviews []deploy.DiskPreview `json:"diskPreviews,omitempty"`
 }
 
 // network is box wide and holds nothing of any team, so every token with
@@ -52,7 +56,7 @@ func (s *Server) network(w http.ResponseWriter, r *http.Request, tok store.Token
 		}
 		if s.Disk != nil {
 			if x, ok := s.Disk(); ok {
-				n.Disk, n.DiskFreeBytes, n.DiskFloorBytes, n.DiskError = "ok", &x.Free, &x.Floor, x.Detail
+				n.Disk, n.DiskFreeBytes, n.DiskFloorBytes, n.DiskError, n.DiskPreviews = "ok", &x.Free, &x.Floor, x.Detail, x.Previews
 				if x.Low {
 					n.Disk = "low"
 				}
@@ -62,7 +66,7 @@ func (s *Server) network(w http.ResponseWriter, r *http.Request, tok store.Token
 			}
 		}
 		if !boxOwner(tok) {
-			n.EgressError, n.DiskError, n.DiskFreeBytes, n.DiskFloorBytes = "", "", nil, nil
+			n.EgressError, n.DiskError, n.DiskFreeBytes, n.DiskFloorBytes, n.DiskPreviews = "", "", nil, nil, nil
 		}
 	}
 	writeJSON(w, http.StatusOK, n)

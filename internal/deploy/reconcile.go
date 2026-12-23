@@ -157,6 +157,9 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 		}
 		if c, ok := byID[x.ContainerID]; ok && c.Up() {
 			d.repairs.Up(x.ID, now)
+			if HasRuntimeLog(d.DataDir, x.ID) {
+				wg.Go(func() { d.dropOldOutput(ctx, x) })
+			}
 			continue
 		}
 		preview := x.PreviewID != ""
@@ -261,6 +264,34 @@ func (d *Deployer) repairCompanions(ctx context.Context, k groupKey, up map[stri
 		default:
 			slog.Warn("a preview's database was down (its container was stopped or removed outside hanrel); it runs again, empty", "project", k.projectID, "preview", k.previewID, "container", c.Container)
 		}
+	}
+}
+
+// upNow is how long a look waits for the health of an app that runs. A worker
+// needs workerUp of it.
+const upNow = 2 * workerUp
+
+// dropOldOutput removes what was kept of a failed start of live deploy x once x
+// is up after all: it was only slow. Otherwise hanrel logs would show that
+// failure as the reason the next time x is down.
+func (d *Deployer) dropOldOutput(ctx context.Context, x store.Deploy) {
+	unlock, ok := d.tryLock(runKey(x.ServiceID, x.PreviewID))
+	if !ok {
+		return // the next look
+	}
+	defer unlock()
+	now, err := d.Store.GetDeploy(x.ID)
+	if err != nil || now.Status != "live" || now.ContainerID != x.ContainerID {
+		return
+	}
+	s, err := d.slotOf(now)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, upNow)
+	defer cancel()
+	if d.waitHealthy(ctx, s, now, runtime.Container{ID: now.ContainerID, Addr: now.Addr}) == nil {
+		d.dropOutput(x.ID)
 	}
 }
 

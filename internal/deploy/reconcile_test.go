@@ -375,6 +375,29 @@ func TestFailedRepairKeepsOutput(t *testing.T) {
 	}
 }
 
+// An app that was only slow comes up in the container whose start counted as
+// failed. The output kept of that goes, so that it does not explain a later one.
+func TestSlowStartDropsOutput(t *testing.T) {
+	e := setup(t)
+	dep := deployOK(t, e)
+	e.remove(t, dep.ContainerID)
+	e.r.SetHealthErr(errors.New("not healthy"))
+	e.reconcileAt(0)
+	c := status(t, e, dep.ID).ContainerID
+	if !HasRuntimeLog(e.dataDir, dep.ID) || c == "" {
+		t.Fatalf("nothing kept of a slow start, or its container %q is gone", c)
+	}
+	e.reconcileAt(time.Minute)
+	if !HasRuntimeLog(e.dataDir, dep.ID) {
+		t.Fatal("dropped while it does not answer")
+	}
+	e.r.SetHealthErr(nil)
+	e.reconcileAt(2 * time.Minute)
+	if HasRuntimeLog(e.dataDir, dep.ID) || status(t, e, dep.ID).ContainerID != c {
+		t.Fatal("kept though the app is up, or the app was started anew")
+	}
+}
+
 // Its logs cannot say why a service does not wake that the box refuses to start.
 func TestRefusedWakeSaysWhy(t *testing.T) {
 	for want, block := range map[string]func(e env){

@@ -200,21 +200,45 @@ func (s *Store) RetirePreview(id, state string) error {
 	if state != "stopped" && state != "closed" {
 		return fmt.Errorf("retire preview: bad state %q", state)
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	return s.tx(func(tx *sql.Tx) error { return retirePreview(tx, id, state) })
+}
+
+func retirePreview(tx *sql.Tx, id, state string) error {
 	if _, err := tx.Exec(`UPDATE previews SET state = ? WHERE id = ? AND (state = 'active' OR ? = 'closed')`, state, id, state); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE deploys SET status = 'superseded' WHERE preview_id = ? AND status = 'live'`, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM routes WHERE preview_id = ? AND deploy_id != ''`, id); err != nil {
-		return err
+	_, err := tx.Exec(`DELETE FROM routes WHERE preview_id = ? AND deploy_id != ''`, id)
+	return err
+}
+
+// ClosePreview is RetirePreview to "closed" for by, in a project by reaches.
+func (s *Store) ClosePreview(by Actor, projectID, id string) error {
+	return s.write(by, projectID, func(tx *sql.Tx) error { return closePreview(tx, projectID, id) })
+}
+
+// ClosePreviewForBox is ClosePreview in any team's project. by is checked as an
+// owner of its own team; the caller has checked that this team owns the box.
+func (s *Store) ClosePreviewForBox(by Actor, projectID, id string) error {
+	return s.tx(func(tx *sql.Tx) error {
+		if err := by.check(tx); err != nil {
+			return err
+		}
+		return closePreview(tx, projectID, id)
+	})
+}
+
+func closePreview(tx *sql.Tx, projectID, id string) error {
+	var deleting bool
+	if err := tx.QueryRow(`SELECT p.deleting != 0 FROM previews v JOIN projects p ON p.id = v.project_id WHERE v.id = ? AND p.id = ?`, id, projectID).Scan(&deleting); err != nil {
+		return notFound(err)
 	}
-	return tx.Commit()
+	if deleting {
+		return ErrProjectDeleting
+	}
+	return retirePreview(tx, id, "closed")
 }
 
 // LivePreviewDeploy returns the newest live deploy of a preview, whatever its
