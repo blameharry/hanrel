@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
@@ -159,7 +160,7 @@ func (c *Controller) findFork(p store.Project, ev github.Event) (store.Preview, 
 // association and sender are never trusted. The run must be on the PR's
 // current head.
 func (c *Controller) approveEvent(ctx context.Context, p store.Project, ev github.Event) error {
-	by := "github:" + ev.Sender
+	by := githubUser(ev.Sender)
 	sha := ev.SHA
 	if !shaRe.MatchString(sha) {
 		sha = "invalid"
@@ -275,14 +276,15 @@ func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, 
 			return sha, nil // approved and building or live already
 		}
 	}
-	if err := c.audit(ctx, p, pr, sha, by, ""); err != nil {
-		return "", err
-	}
 	deps, err := c.Deployer.PreparePreview(ctx, p.ID, deploy.PreviewDeploy{Preview: pv, SHA: sha, FetchRef: "refs/pull/" + strconv.Itoa(pr) + "/head"})
 	if err != nil {
-		return "", err
+		return "", errors.Join(err, c.audit(ctx, p, pr, sha, by, "the preview could not be prepared"))
 	}
 	j := &job{key: pv.ID, sha: sha, deps: deps, p: p, preview: true}
+	if err := c.auditApproval(ctx, p, pr, sha, by, deployed(deps)); err != nil {
+		c.abandon(j, store.ErrAudit)
+		return "", err
+	}
 	j.check, err = gh.CreateCheckRun(ctx, repoOf(p), github.CheckRun{Name: checkName(p), HeadSHA: sha, Status: "in_progress", Title: "Building preview", Summary: "Building " + sha + ", approved by " + mdEscape(by) + "."})
 	if err != nil {
 		slog.Warn("github check run", "project", p.Name, "pr", pr, "err", err) // build anyway
@@ -330,15 +332,17 @@ func (c *Controller) rerun(ctx context.Context, p store.Project, ev github.Event
 	return c.gate(ctx, gh, p, &pv, ev.SHA, pull.User)
 }
 
-// audit appends one previews:approve entry: an approval, or with refusal set
-// a refusal and why.
+// audit appends one previews:approve entry for a refusal and why.
 func (c *Controller) audit(ctx context.Context, p store.Project, pr int, sha, by, refusal string) error {
-	target := fmt.Sprintf("%s pr=%d sha=%s by=%s", p.Name, pr, sha, by)
-	if refusal != "" {
-		target += " refused: " + refusal
+	return c.auditApproval(ctx, p, pr, sha, by, " refused: "+refusal)
+}
+
+func (c *Controller) auditApproval(ctx context.Context, p store.Project, pr int, sha, by, outcome string) error {
+	ip, ok := ctx.Value(ipKey{}).(string)
+	if !ok && strings.HasPrefix(by, "github:") {
+		ip = fromGitHub
 	}
-	ip, _ := ctx.Value(ipKey{}).(string)
-	return c.Store.Audit(store.AuditEntry{TeamID: p.TeamID, Actor: by, Action: "previews:approve", Target: target, IP: ip})
+	return c.Store.Audit(store.AuditEntry{TeamID: p.TeamID, Actor: by, Action: "previews:approve", Target: fmt.Sprintf("%s pr=%d sha=%s by=%s%s", p.Name, pr, sha, by, outcome), IP: ip})
 }
 
 // lifetime is Start's context, so a build an API approval starts outlives

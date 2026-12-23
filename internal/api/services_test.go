@@ -239,3 +239,16 @@ func TestDeleteServiceWithDisk(t *testing.T) {
 		t.Fatal("the disk survived")
 	}
 }
+
+// A changed service names what changed, and no value: a command can hold a
+// secret.
+func TestAuditNamesWhatChanged(t *testing.T) {
+	f := setup(t)
+	if w := f.req(t, "PATCH", "/api/projects/alpha/services/web", f.tokA, `{"sleep":"on","command":["run","--key=topsecretvalue"]}`); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	es, err := f.st.ListAudit(store.DefaultTeam, 1)
+	if err != nil || es[0].Action != "services:update" || !strings.HasSuffix(es[0].Target, " changes=command,sleep") || strings.Contains(es[0].Target, "topsecret") {
+		t.Fatalf("%+v %v", es, err)
+	}
+}
