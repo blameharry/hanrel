@@ -81,8 +81,8 @@ export function usePutDatabase(project: string) {
 export const useBackups = (name: string) => useQuery({
   queryKey: key('backups', name), queryFn: get<Backup[]>(`/projects/${enc(name)}/backups`), refetchInterval: (q) => (q.state.data?.some((b) => b.status === 'running') ? 1_500 : 30_000),
 })
-/** The backups of the team's deleted projects. */
-export const useKeptBackups = (enabled = true) => useQuery({ queryKey: key('kept'), queryFn: get<Backup[]>('/backups'), enabled })
+/** The backups of the team's deleted projects. Looks again: they appear when a deletion ends, minutes after someone asked for it. */
+export const useKeptBackups = (enabled = true) => useQuery({ queryKey: key('kept'), queryFn: get<Backup[]>('/backups'), enabled, refetchInterval: 5_000 })
 export const unfinished = (r: Restore) => ['pending', 'running', 'switched'].includes(r.status)
 export const useRestores = (name: string, db: string) => useQuery({
   queryKey: key('restores', name, db), queryFn: get<Restore[]>(`/projects/${enc(name)}/databases/${enc(db)}/restores`), refetchInterval: (q) => (q.state.data?.some(unfinished) ? 1_500 : false),

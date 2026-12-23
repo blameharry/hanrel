@@ -1543,12 +1543,16 @@ test('after a failed backup it can go on without; once partly deleted there is o
   const base = globalThis.fetch
   vi.stubGlobal('fetch', (url: string, init: RequestInit) => (init.method === 'DELETE' ? (urls.push(url), Promise.resolve(new Response('', { status: 202 }))) : base(url, init)))
   routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/backups'] = [backup({ id: 'bk_1', databaseName: 'main' })]
   routes['GET /overview'] = [{ ...project, deleting: false, deleteError: 'main: pg_dump failed' }]
   let page = open('/projects/web/settings')
   await screen.findByText(/works as before/)
   await userEvent.click(screen.getByRole('button', { name: 'Delete web' }))
   const dialog = within(screen.getByRole('dialog'))
+  await dialog.findByText(/If a backup fails, nothing is deleted/)
   await userEvent.click(await dialog.findByRole('checkbox', { name: /Go on without the last backups/ }))
+  expect(dialog.queryByText(/first, while everything goes on|nothing is deleted/)).toBeNull()
+  expect(dialog.getByText(/written since the newest backup is lost/)).toBeTruthy()
   await userEvent.type(dialog.getByLabelText('Type web to confirm'), 'web')
   await userEvent.click(dialog.getByRole('button', { name: 'Delete Without Backups' }))
   await waitFor(() => expect(urls).toEqual(['/api/projects/web?confirm=web&skipFinalBackup=true']))
@@ -1578,6 +1582,39 @@ test('the backups of a deleted project are used in another one, or deleted', asy
   await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), 'back')
   await userEvent.click(screen.getByRole('button', { name: 'Create Database' }))
   await waitFor(() => expect(bodies[0]).toMatchObject({ name: 'back', restoreFrom: 'bk_k' }))
+})
+
+test('without any backup, skipping the last one loses everything, and nothing is said to stay', async () => {
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/backups'] = [backup({ id: 'bk_1', databaseName: 'main', status: 'failed' })]
+  routes['GET /overview'] = [{ ...project, deleting: false, deleteError: 'main: pg_dump failed' }]
+  open('/projects/web/settings')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete web' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await userEvent.click(await dialog.findByRole('checkbox', { name: /Go on without the last backups/ }))
+  expect(await dialog.findByText(/There is no backup, so all data/)).toBeTruthy()
+  expect(dialog.queryByText(/All its backups stay/)).toBeNull()
+})
+
+test('open settings find the backups a deletion leaves when it ends', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  try {
+    routes['GET /backups'] = []
+    open('/settings/backups')
+    await screen.findByText(/^None\./)
+    routes['GET /backups'] = [keptOne]
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(await screen.findByRole('link', { name: 'Backups' })).toBeTruthy()
+    expect(screen.queryByText(/^None\./)).toBeNull()
+  } finally { vi.useRealTimers() }
+})
+
+test('a kept backup has nowhere to go while every project is being deleted', async () => {
+  routes['GET /backups'] = [keptOne]
+  routes['GET /overview'] = [{ ...project, deleting: true }]
+  open('/settings/backups')
+  await userEvent.click(await screen.findByRole('button', { name: /^New database from/ }))
+  expect(await screen.findByText(/This team has no project to put it in/)).toBeTruthy()
 })
 
 test('a bucket that cannot be reached: a copy may stay there, in plain words', async () => {

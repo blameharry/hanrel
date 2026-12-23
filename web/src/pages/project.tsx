@@ -46,7 +46,7 @@ export function ProjectPage({ name, tab }: { name: string; tab: string }) {
 export function Deletion({ project: p }: { project: Overview }) {
   const owner = useOwner()
   const again = useAction(() => deleteProject(p), { refresh: ['overview', 'kept'], done: `Going on with deleting ${p.name}.` })
-  if (p.deleting && !p.deleteError) return <p className="notice" role="status"><strong>hanrel is deleting this project.</strong> If it has databases, they are backed up first, and everything runs until that is done. Nothing can be changed any more.</p>
+  if (p.deleting && !p.deleteError) return <p className="notice" role="status"><strong>hanrel is deleting this project.</strong> If it has databases, they are backed up first, unless an owner chose not to, and everything runs until that is done. Nothing can be changed any more.</p>
   if (!p.deleteError) return null
   const why = p.deleteError.charAt(0).toUpperCase() + p.deleteError.slice(1).replace(/[.\s]*$/, '.')
   if (!p.deleting) return <p className="notice"><strong>This project was not deleted, and works as before.</strong> {why} An owner can try again in its <Link href={`/projects/${p.name}/settings`}>settings</Link>, also without the last backups.</p>

@@ -288,7 +288,7 @@ export function PreviewServers({ project }: { project: Overview }) {
 export function KeptBackups() {
   const q = useKeptBackups()
   const owner = useOwner()
-  const projects = useOverview().data
+  const projects = useOverview().data?.filter((p) => !p.deleting)
   const [picked, pick] = useState<Backup | null>(null)
   return (
     <Section title="Backups of deleted projects">
@@ -311,7 +311,7 @@ export function KeptBackups() {
       }}</Loaded>
       <Dialog title="In which project?" open={!!picked} onClose={() => pick(null)}>
         {picked && (projects?.length
-          ? <ul className="ledger plain-rows">{projects.filter((p) => !p.deleting).map((p) => <li key={p.id}><p translate="no">{p.name}</p><div className="end"><Link className="button" href={`/projects/${p.name}/new-database?from=${enc(picked.id)}`} aria-label={`Use It Here, in ${p.name}`}>Use It Here</Link></div></li>)}</ul>
+          ? <ul className="ledger plain-rows">{projects.map((p) => <li key={p.id}><p translate="no">{p.name}</p><div className="end"><Link className="button" href={`/projects/${p.name}/new-database?from=${enc(picked.id)}`} aria-label={`Use It Here, in ${p.name}`}>Use It Here</Link></div></li>)}</ul>
           : <p>This team has no project to put it in. Make one first.</p>)}
       </Dialog>
     </Section>

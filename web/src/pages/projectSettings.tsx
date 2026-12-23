@@ -100,7 +100,8 @@ function DeleteDialog({ project: p, failed, close }: { project: Overview; failed
     ['Previews of', previews.data?.filter((v) => v.state !== 'closed').map((v) => v.branch)], ['Domains', domains.data?.map((d) => d.host)],
   ]
   const data = !databases.data || databases.data.length > 0
-  const kept = data || !backups.data || backups.data.length > 0
+  const stored = !backups.data || backups.data.some((b) => b.status === 'done')
+  const kept = (data && !skip) || stored
   const remove = useAction(() => deleteProject(p, skip), {
     inline: true, refresh: ['overview', 'kept'], done: data && !skip ? `Deleting ${p.name}. Its databases are backed up first.` : `Deleting ${p.name}.`, onDone: (x) => { if (x) put(x); close(); go('/') },
   })
@@ -112,7 +113,8 @@ function DeleteDialog({ project: p, failed, close }: { project: Overview; failed
           {rows.filter(([, list]) => !list || list.length).map(([what, list]) => <li key={what}>{what}: {loading && !list ? '…' : named(list)}</li>)}
           <li>Its variables, deploys and logs, and the API tokens made only for it</li>
         </ul>
-        {data && <p>hanrel backs up {databases.data?.length === 1 ? 'the database' : 'the databases'} first, while everything goes on running. What is written after that is lost. If a backup fails, nothing is deleted.</p>}
+        {data && !skip && <p>hanrel backs up {databases.data?.length === 1 ? 'the database' : 'the databases'} first, while everything goes on running. What is written after that is lost. If a backup fails, nothing is deleted.</p>}
+        {data && skip && <p><strong>hanrel makes no backup first.</strong> {stored ? 'What was written since the newest backup is lost, and everything in a database that has none.' : 'There is no backup, so all data in its databases is lost.'}</p>}
         {kept && <p><strong>All its backups stay</strong>, on this box and in the bucket if there is one, until an owner deletes them. You find them in the team’s <Link href="/settings/backups">Settings, under Backups</Link>.</p>}
         <p>The audit log stays too. The name, the addresses and the repository can be used again once it is gone.</p>
         {failed && data && <label className="check"><input type="checkbox" checked={skip} onChange={(e) => setSkip(e.target.checked)} /><span>Go on without the last backups<br /><span className="muted">Then only the backups that are there already are left.</span></span></label>}
