@@ -206,7 +206,7 @@ hanrel service delete myapp api
 | `--cpu-millis`, `cpuMillis` | CPU limit, 1000 is one CPU (50 to 256000) | 1000 |
 | `--memory-mb`, `memoryMB` | memory limit, no extra swap (16 to 1048576) | 1024 |
 | `--pids`, `pids` | process limit (8 to 32768) | 512 |
-| `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build | the repo root |
+| `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build, unless it is a Next.js app in a [workspace](#zero-config-builds) | the repo root |
 | `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
 | `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
 | `--disk-path`, `diskPath` | mounts the service's persistent disk there | no disk |
@@ -351,7 +351,8 @@ Next.js notes:
 - The image runs the standalone server as the non-root `node` user, with only that server, `.next/static`, `public` and hanrel's cache handler.
 - Project env vars are available to `next build` as BuildKit secrets, never as build args or image layers. The dependency install never sees them. Secrets stay out of the image only if the build does not copy them in: `NEXT_PUBLIC_*` values are inlined into the client bundle by design, and any env value a page reads while it is prerendered, or that `next.config` copies into `env`, ends up in the built output and so in the image. Read secrets at request time, never at build time.
 - Dependencies, the install layer and `.next/cache` are cached per project (never shared between projects), so a redeploy that only changes source skips the install.
-- Only apps at the repo root are supported for now; monorepos need a Dockerfile.
+- **Monorepos:** set the service's `rootDir` to the app (`apps/web`). If a directory above it is a pnpm, npm, yarn or bun workspace and the app has no lockfile of its own, hanrel installs and builds from that workspace, so the app can use its other packages. Packages that need a build step of their own must be built by the app's `build` script (or used through `transpilePackages`).
+- **Images:** `next/image` works without setup on x86_64 and arm64. hanrel adds a pinned `sharp` when the app has none that loads (Next 14, or a lockfile made on another system). `remotePatterns` applies as usual, and the optimizer's requests are under the [egress policy](#private-network-egress) like the rest of the app, so it cannot reach private addresses.
 
 ### Next.js caching and deploys
 

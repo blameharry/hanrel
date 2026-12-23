@@ -5,8 +5,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 module.exports = function hanrelConfig(cfg, major = Number(require("next/package.json").version.split(".")[0])) {
-  // The image's layout depends on both.
+  // The image's layout depends on these three.
   const out = { ...cfg, output: "standalone", distDir: ".next" };
+  const { root } = require("./build.cjs");
+  if (major >= 15) out.outputFileTracingRoot = root;
+  else out.experimental = { ...out.experimental, outputFileTracingRoot: root };
   if (!out.cacheHandler && !out.experimental?.incrementalCacheHandlerPath) {
     out.cacheHandler = path.join(__dirname, "next-isr.cjs");
   }

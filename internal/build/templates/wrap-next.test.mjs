@@ -16,17 +16,17 @@ async function load(files, next = "16.5.3") {
   mkdirSync(join(dir, "node_modules/next"), { recursive: true });
   writeFileSync(join(dir, "node_modules/next/package.json"), JSON.stringify({ version: next }));
   for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), body);
-  execFileSync(process.execPath, [wrap], { cwd: dir });
+  execFileSync(process.execPath, [wrap, dir], { cwd: dir });
   const name = existsSync(join(dir, "next.config.ts")) ? "next.config.ts" : "next.config.mjs";
   const mod = await import(pathToFileURL(join(dir, name)).href);
   const cfg = await (typeof mod.default === "function" ? mod.default("phase-production-build", { defaultConfig: {} }) : mod.default);
   // Paths inside the app dir, so results compare.
-  return JSON.parse(JSON.stringify(cfg).replaceAll(dir + "/", ""));
+  return JSON.parse(JSON.stringify(cfg).replaceAll(dir + "/", "").replaceAll(dir, "/repo"));
 }
 
 const isr = ".hanrel/next-isr.cjs";
 const uc = ".hanrel/next-use-cache.cjs";
-const base = { output: "standalone", distDir: ".next", cacheHandler: isr, cacheHandlers: { default: uc, remote: uc } };
+const base = { output: "standalone", distDir: ".next", outputFileTracingRoot: "/repo", cacheHandler: isr, cacheHandlers: { default: uc, remote: uc } };
 const want = { poweredByHeader: false, ...base };
 
 test("no config", async () => {
@@ -74,6 +74,6 @@ test("Next 15 has cacheHandlers under experimental, for apps that use them", asy
 });
 
 test("Next 14 has no cacheHandlers", async () => {
-  const { cacheHandlers, ...rest } = base;
-  assert.deepEqual(await load({}, "14.2.35"), rest);
+  const { cacheHandlers, outputFileTracingRoot, ...rest } = base;
+  assert.deepEqual(await load({}, "14.2.35"), { ...rest, experimental: { outputFileTracingRoot } });
 });

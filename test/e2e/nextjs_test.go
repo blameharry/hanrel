@@ -299,6 +299,8 @@ func TestNextMatrix(t *testing.T) {
 		same(t, "without it", s.val(t, "/draft", "draft"), "false")
 	})
 
+	t.Run("images", func(t *testing.T) { nextImages(t, s) })
+
 	// What an open tab holds when the next deploy lands.
 	form := s.get(t, "/action").body
 	home := s.get(t, "/").body
@@ -387,6 +389,42 @@ func TestNextMatrix(t *testing.T) {
 	})
 }
 
+// nextImages checks next/image: local and remote pictures, remotePatterns, and
+// that the optimizer cannot be used to reach a private address.
+func nextImages(t *testing.T, s site) {
+	img := func(src string) answer {
+		return s.do(t, "GET", "/_next/image?w=64&q=75&url="+url.QueryEscape(src), nil, "Accept", "image/webp")
+	}
+	if a := img("/pic.png"); a.status != 200 || a.header.Get("Content-Type") != "image/webp" || len(a.body) > 20_000 {
+		t.Errorf("local picture: %d %s, %d bytes", a.status, a.header.Get("Content-Type"), len(a.body))
+	}
+	if a := img("https://raw.githubusercontent.com/nodejs/node/v24.0.0/test/fixtures/person.jpg"); a.status != 200 || a.header.Get("Content-Type") != "image/webp" {
+		t.Errorf("remote picture: %d %s %.200s", a.status, a.header.Get("Content-Type"), a.body)
+	}
+	if a := img("https://raw.githubusercontent.com/other/x.png"); a.status != 400 {
+		t.Errorf("a path remotePatterns does not allow: %d, want 400", a.status)
+	}
+	private := os.Getenv("EGRESS_NONHOST_IP")
+	if private == "" {
+		if os.Getenv("GITHUB_ACTIONS") == "true" {
+			t.Fatal("EGRESS_NONHOST_IP is not set")
+		}
+		return // no egress policy on a dev machine
+	}
+	target := "http://" + private + ":18080/pic.png"
+	resp, err := http.Get(target) //nolint:gosec // G107: the CI fixture's own address
+	if err != nil {
+		t.Fatalf("positive control: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("positive control: %s", resp.Status)
+	}
+	if a := img(target); a.status < 400 {
+		t.Errorf("the optimizer reached a private address: %d %s", a.status, a.header.Get("Content-Type"))
+	}
+}
+
 // staticFiles lists the browser scripts in the image of dep.
 func staticFiles(t *testing.T, dep store.Deploy) []string {
 	t.Helper()
@@ -396,6 +434,30 @@ func staticFiles(t *testing.T, dep store.Deploy) []string {
 		files = append(files, (&url.URL{Path: "/_next/" + strings.TrimPrefix(f, ".next/")}).EscapedPath())
 	}
 	return files
+}
+
+// An app in a pnpm workspace, which uses another package of it.
+func TestNextWorkspace(t *testing.T) {
+	if nextVersion(t) != "16" {
+		t.Skip("Next 16 only")
+	}
+	app := newNextApp(t, "workspace")
+	app.h.call(t, "PATCH", "/api/projects/"+project+"/services/web", map[string]any{"rootDir": "apps/web"}, nil)
+	app.deploy(t)
+	s := app.live()
+	if b := s.get(t, "/").body; !strings.Contains(b, "release=one") || !strings.Contains(b, "shared=workspace;") {
+		t.Errorf("page: %s", b)
+	}
+	same(t, "public file", strings.TrimSpace(s.get(t, "/file.txt").body), "public file")
+	for _, c := range chunkRe.FindAllString(s.get(t, "/").body, -1) {
+		s.get(t, c)
+	}
+	old := s.val(t, "/isr", "isr")
+	for end := time.Now().Add(20 * time.Second); s.val(t, "/isr", "isr") == old; time.Sleep(500 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the page never renewed")
+		}
+	}
 }
 
 // Next 16's cache components: "use cache" and "use cache: remote".

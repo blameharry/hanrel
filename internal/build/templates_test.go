@@ -129,7 +129,7 @@ func TestNextTemplateRender(t *testing.T) {
 			}
 			// A new env must draw a new build id, and no build may see the
 			// fetch data of an earlier one.
-			if strings.Index(df, "ARG HANREL_SECRETS_HASH") > strings.Index(df, "wrap-next.mjs\nRUN") || !strings.Contains(build, "rm -rf .next/cache/fetch-cache && ") {
+			if strings.Index(df, "ARG HANREL_SECRETS_HASH") > strings.Index(df, "RUN node /hanrel/wrap-next.mjs /app\n") || !strings.Contains(build, "rm -rf .next/cache/fetch-cache && ") {
 				t.Errorf("build id or fetch cache handling:\n%s", df)
 			}
 			if !strings.Contains(last, "\nUSER node\n") || strings.Contains(last, "ARG ") || strings.Contains(last, "secret") {

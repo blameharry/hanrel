@@ -39,6 +39,9 @@ A page missing from the store falls back to the one prerendered in the image, un
 6. **No memory layer in front of the files.** The kernel caches them. Cost: some microseconds per hit; add one if a benchmark asks for it.
 7. **`distDir` and `outputFileTracingRoot` are set by hanrel**, because the image layout depends on them. Cost: an app that reads its own `distDir` at run time sees `.next`.
 
+8. **A Next.js app in a workspace is built from the workspace's directory**, not only from its `rootDir`. An app with its own lockfile keeps building alone. Cost: an edit in another package of the workspace reaches the build context, so it can cost a rebuild.
+9. **hanrel adds a pinned sharp only when the app has none that loads**, checked in the final image. Cost: about 0.3 s per build, and a download for such an app.
+
 ## Tests
 
 - `node --test` for the handlers and the wrapper: store, bounds, two processes sharing a directory, corrupt files, unwritable directory.
