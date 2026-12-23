@@ -1,0 +1,75 @@
+import { expect, test } from 'vitest'
+import { ago, commitUrl, duration, parseEnv, plain, projectName, spans } from './format.ts'
+import { nextPage } from './pages/auth.tsx'
+import type { Deploy, Project } from './types.ts'
+import { marks } from './ui.tsx'
+
+const deploy = (o: Partial<Deploy>): Deploy => ({ id: 'd', projectId: 'p', serviceId: 's', ref: 'main', commit: '', status: 'live', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: null, finishedAt: null, previewId: '', url: '', canRollback: false, ...o })
+const at = (s: number) => new Date(Date.parse('2026-12-23T10:00:00Z') + s * 1000).toISOString()
+
+test('spans', () => {
+  expect(spans(deploy({ builtAt: at(12), finishedAt: at(14) }))).toEqual({ build: 12000, start: 2000, total: 14000, reused: false })
+  expect(spans(deploy({ finishedAt: at(1) }))).toMatchObject({ build: 0, start: 1000, reused: true }) // a rollback builds nothing
+  expect(spans(deploy({ status: 'failed', finishedAt: at(7) }))).toMatchObject({ build: 7000, start: 0, reused: false })
+  expect(spans(deploy({ status: 'building' }), Date.parse(at(3)))).toMatchObject({ build: 3000, start: 0, total: 3000 })
+  expect(spans(deploy({}))).toBeNull() // from before times were recorded
+})
+
+test('durations and times', () => {
+  expect([400, 13400, 61000, -5].map(duration)).toEqual(['0.4s', '13s', '1m 1s', '0.0s'])
+  const now = Date.parse(at(0))
+  expect(ago(at(-10), now)).toBe('just now')
+  expect(ago(at(-7200), now)).toMatch(/2/)
+})
+
+test('marks never crowd the ruler', () => {
+  for (const s of [20, 45, 90, 400, 3000, 9000]) expect(marks(s * 1000).length).toBeLessThanOrEqual(7)
+  expect(marks(20_000)).toEqual([5, 10, 15, 20])
+})
+
+const parsed = (text: string) => { const { pairs, bad } = parseEnv(text); return bad.length ? { bad } : Object.fromEntries(pairs.map((p) => [p.key, p.value])) }
+
+test('parseEnv reads .env files', () => {
+  expect(parsed('# c\nA=1\nexport B="two words"\n\nC=x=y\nD=\nE = spaced \r\nF=\'#no $EXPANSION\\n\'')).toEqual({ A: '1', B: 'two words', C: 'x=y', D: '', E: 'spaced', F: '#no $EXPANSION\\n' })
+  expect(parsed('A=1 # note\nB=#fff\nC=a#b\nD="x" # note\nE= # empty')).toEqual({ A: '1', B: '#fff', C: 'a#b', D: 'x', E: '' })
+  expect(parsed('A="say \\"hi\\"\\n\\tbye \\\\ \\d"')).toEqual({ A: 'say "hi"\n\tbye \\ \\d' })
+  expect(parsed('A=1\nA=2')).toEqual({ A: '2' })
+  expect(parsed('')).toEqual({})
+})
+
+// Put together here so that no commit holds anything that looks like a key.
+const pemLine = (word: string) => ['-----', word, ' PRIVATE', ' KEY', '-----'].join('')
+const pem = [pemLine('BEGIN'), 'bm90IGEga2V5LCBqdXN0IGE=', 'bG9uZyB2YWx1ZSBmb3I==', 'abcd=', pemLine('END')].join('\n')
+
+test('parseEnv keeps values that span lines whole', () => {
+  for (const q of ['"', "'", '`']) expect(parsed(`BEFORE=1\nKEY=${q}${pem}${q}\nAFTER=2`)).toEqual({ BEFORE: '1', KEY: pem, AFTER: '2' })
+  expect(parsed(`KEY="${pem.replaceAll('\n', '\r\n')}"\r\nAFTER=2`)).toEqual({ KEY: pem, AFTER: '2' })
+})
+
+test('parseEnv refuses what it cannot read, by line number', () => {
+  expect(parsed(`A=1\nKEY=${pem}\nB=2`)).toMatchObject({ bad: expect.arrayContaining([2, 6]) }) // no quotes
+  expect(parsed(pem)).toMatchObject({ bad: expect.arrayContaining([1, 5]) }) // no name
+  expect(parsed('A="never closed\nB=2')).toEqual({ bad: [1] })
+  expect(parsed('A="x"y\nB=2')).toEqual({ bad: [1] })
+  expect(parsed('A=1\n\nnot a variable\n1BAD=x')).toEqual({ bad: [3, 4] })
+  expect(parsed('Zm9vYmFyCg==')).toEqual({ bad: [1] }) // base64 padding is no assignment
+  expect(parsed('A="x\ny"\noops')).toEqual({ bad: [3] }) // lines still count after a long value
+})
+
+test('projectName makes a name hanrel accepts', () => {
+  expect(['acme/My_Site.js', 'acme/--x--', 'a/' + 'b'.repeat(80)].map(projectName)).toEqual(['my-site-js', 'x', 'b'.repeat(48)])
+})
+
+test('commit links only go to GitHub repos', () => {
+  const p = (repoUrl: string) => ({ repoUrl }) as Project
+  expect(commitUrl(p('https://github.com/a/b.git'), 'abc')).toBe('https://github.com/a/b/commit/abc')
+  expect(commitUrl(p('https://github.com/a/b.js'), 'abc')).toBe('https://github.com/a/b.js/commit/abc')
+  expect(commitUrl(p('https://git.example.com/a/b'), 'abc')).toBeNull()
+})
+
+test('terminal colors are stripped from logs', () => expect(plain('\x1b[32mok\x1b[0m')).toBe('ok'))
+
+test('signing in never leads off the dashboard', () => {
+  for (const bad of ['https://evil.test', '//evil.test', '/\\evil.test', 'javascript:alert(1)', '']) expect(nextPage(`?next=${encodeURIComponent(bad)}`)).toBe('/')
+  expect(nextPage('?next=%2Fprojects%2Fweb')).toBe('/projects/web')
+})

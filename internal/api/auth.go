@@ -215,7 +215,8 @@ func (s *Server) noSession(w http.ResponseWriter, err error) {
 		internal(w, "auth", err)
 		return
 	}
-	writeErr(w, http.StatusUnauthorized, "not signed in")
+	// The code tells the dashboard this apart from a wrong password.
+	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "not signed in", "code": "session"})
 }
 
 var (

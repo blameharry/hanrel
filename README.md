@@ -26,6 +26,7 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 Needs Go, git, and Docker with buildx. On Linux, Docker must run in rootless mode with a seccomp profile; `serve` refuses to start otherwise (`--allow-rootful` exists for CI only). On macOS it warns and continues, for development.
 
 ```sh
+(cd web && npm ci --ignore-scripts && npm run build)   # the dashboard, embedded by the next line; needs Node 24
 go build ./cmd/hanrel
 ./hanrel serve --data "$PWD/data" --base-domain localtest \
   --http 127.0.0.1:8080 --https 127.0.0.1:8443 --api 127.0.0.1:7070
@@ -41,9 +42,19 @@ go build ./cmd/hanrel
 
 Apps are then reachable through the proxy by Host header, for example `curl -H 'Host: myapp.localtest' http://127.0.0.1:8080/`.
 
+## Dashboard
+
+The API address also serves the dashboard: `https://api.<base-domain>`, or `http://localhost:7070` without TLS (use Chrome or Firefox there: Safari can refuse `Secure` cookies on plain http). The first visit asks for the admin token and creates the owner.
+
+It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, previews, variables, team, tokens, audit log and account security. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
+
+The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
+
+A GitHub App created before this release needs one change to return you to the dashboard after you install it: set its Setup URL to `https://api.<base-domain>/new`.
+
 ## Users and sign in
 
-The first user is the box's owner. Create it with a valid admin token, once:
+The first user is the box's owner. The dashboard creates it on the first visit, or do it here with a valid admin token, once:
 
 ```sh
 printf %s "$PASSWORD" | hanrel owner create you@example.com --name "Your Name"
@@ -71,7 +82,7 @@ Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or 
 hanrel user reset you@example.com
 ```
 
-**Secrets.** Env values are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
+**Secrets.** Env values belong to one service and are listed by key only. A signed in user can reveal one after a re-auth, and every reveal is in the audit log. No token can reveal a value, manage members or send invites, admin tokens included: a token that could invite an owner could give itself anything.
 
 Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in, or of the default team for a user in none. Failed logins to addresses without an account are recorded there too, without the address. `GET /api/audit?before=ID` pages back through it.
 
@@ -162,7 +173,8 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `deploys:create` | deploy a project's services |
 | `deploys:read` | list and read deploys |
 | `deploys:rollback` | roll back to an earlier deploy |
-| `env:write` | set env values (values are write only) |
+| `env:read` | list env keys (never values) |
+| `env:write` | set and remove env values (values are write only) |
 | `logs:read` | stream build and runtime logs, redacted |
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |

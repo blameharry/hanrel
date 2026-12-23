@@ -1,0 +1,40 @@
+export interface User { id: string; email: string; name: string; totp: boolean; githubLogin: string }
+export interface Team { id: string; name: string; role: 'owner' | 'member' }
+export interface Me { user: User; teams: Team[] }
+export interface AuthState { setup: boolean; github: boolean }
+export interface Box {
+  baseDomain: string; previewDomain: string; boxOwner: boolean; githubPoll: boolean; dns?: boolean
+  github: { slug: string; installUrl: string } | null
+}
+export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'superseded'
+export interface Deploy {
+  id: string; projectId: string; serviceId: string; ref: string; commit: string; status: DeployStatus; error: string
+  createdAt: string; builtAt: string | null; finishedAt: string | null
+  previewId: string; url: string; canRollback: boolean
+}
+export interface Project {
+  id: string; name: string; repoUrl: string; branch: string; port: number; privateEgress: boolean
+  githubRepoId: number; githubRepo: string; forkPreviewEnv: boolean; createdAt: string
+}
+export interface Service {
+  id: string; name: string; type: string; host: string; primary: boolean; managedBy: string
+  url: string; live: Deploy | null; latest: Deploy | null
+}
+/** url, live and latest are the primary service's. */
+export interface Overview extends Project { url: string; live: Deploy | null; latest: Deploy | null; services: Service[] }
+export interface Preview {
+  id: string; branch: string; url: string; state: 'active' | 'stopped' | 'closed'; pr: number; openPrs: number[]
+  fork: boolean; headSha: string; approved: boolean; lastPushAt: string
+}
+export interface ForkPull { pr: number; sha: string; headRepo: string; branch: string; user: string; title: string; state: string }
+export type Environment = 'production' | 'preview'
+export interface EnvKey { key: string; environment: Environment }
+export interface Repo { repo: string; defaultBranch: string; private: boolean; project: string }
+export interface Member { id: string; email: string; name: string; role: 'owner' | 'member'; joinedAt: string }
+export interface Invite { id: string; email: string; role: string; expiresAt: string }
+export interface Token {
+  id: string; name: string; projectId: string; actions: string[]; userName: string
+  createdAt: string | null; expiresAt: string
+}
+export interface AuditEntry { id: number; actor: string; actorName: string; action: string; target: string; ip: string; at: string }
+export interface Passkey { id: string; name: string; createdAt: string; usedAt: string | null }
