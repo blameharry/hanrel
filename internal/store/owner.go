@@ -63,14 +63,20 @@ func (s *Store) Spent(name string) (bool, error) {
 	return !open, err
 }
 
-// Closed reports whether a volume is of a preview that is closed.
+// Closed reports whether a volume is of a preview that is closed, or of a preview
+// server whose previews all are.
 func (s *Store) Closed(volume string) (bool, error) {
 	var ok bool
 	for _, m := range idRe.FindAllStringSubmatch(strings.ReplaceAll(volume, "-", "--"), -1) {
-		if m[2] != "pv" {
+		var err error
+		switch m[2] {
+		case "pv":
+			err = s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM previews WHERE id = ? AND state = 'closed')`, m[1]).Scan(&ok)
+		case "ps":
+			err = s.db.QueryRow(`SELECT NOT EXISTS (SELECT 1 FROM preview_databases d JOIN previews v ON v.id = d.preview_id WHERE d.server_id = ? AND v.state != 'closed')`, m[1]).Scan(&ok)
+		default:
 			continue
 		}
-		err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM previews WHERE id = ? AND state = 'closed')`, m[1]).Scan(&ok)
 		return ok, err
 	}
 	return false, nil

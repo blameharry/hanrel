@@ -412,8 +412,11 @@ func (d *Deployer) waker(k groupKey) func(context.Context) {
 // try. A public member that is routed is never touched, whatever its health:
 // its route must not outlive its container. g.mu must be held.
 func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
-	if d.diskFor(k.previewID) != nil {
-		return // not even a paused one: its hosts go on answering 503
+	if d.diskFor(k.previewID) != nil { // not even a paused one
+		if ms, err := d.members(k); err == nil {
+			d.Router.Explain(d.publicHosts(ms), stoppedForDisk)
+		}
+		return
 	}
 	if k.previewID != "" {
 		var end func()

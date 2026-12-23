@@ -36,6 +36,13 @@ func full(t *testing.T, f fixture, p store.Project) store.Database {
 	do(201, "POST", base+"/domains", `{"host":"www.`+p.Name+`.org"}`)
 	do(202, "POST", base+"/deploys", `{}`)
 	do(202, "POST", base+"/services/jobs/deploys", `{}`)
+	r := f.d.Runner.(*deploytest.Runner) // one that did not come up, whose last output is kept
+	r.SetHealthErr(errors.New("not healthy"))
+	failed, err := f.d.Deploy(t.Context(), p.ID, "main")
+	r.SetHealthErr(nil)
+	if err == nil || !deploy.HasRuntimeLog(f.d.DataDir, failed.ID) {
+		t.Fatalf("a failed start kept no output: %v", err)
+	}
 	deps, err := f.d.PreparePreview(t.Context(), p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feature"}, SHA: strings.Repeat("a", 40)})
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +100,7 @@ func pairs(t *testing.T, f fixture, query string, args ...any) map[string][]stri
 
 func raw(t *testing.T, f fixture) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(f.d.DataDir, "hanrel.db"))
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(f.d.DataDir, "hanrel.db")+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,6 +400,37 @@ func TestDeleteProjectBackupFails(t *testing.T) {
 	}
 }
 
+// The Postgres that several previews share does not start any more: that holds
+// up no deletion of the project, which one DELETE finishes.
+func TestDeleteProjectWithDeadPreviewServer(t *testing.T) {
+	f, _, dr := deletable(t)
+	db := full(t, f, f.a)
+	for _, b := range []string{"second", "third"} {
+		pv, err := f.st.EnsurePreview(store.Preview{ProjectID: f.a.ID, Branch: b, Label: "alpha-git-" + b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Data.PreviewConn(db, pv, "net-"+b); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Data.ReadyPreview(context.Background(), pv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine := ids(t, f, f.a)
+	dr.Fail("StartDatabase", errors.New("no space left on device"))
+	if w := f.req(t, "DELETE", "/api/projects/alpha?confirm=alpha&skipFinalBackup=true", f.tokA, ""); w.Code != 202 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	if p, err := f.st.ProjectByID(f.a.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("one DELETE did not do: %q %v", p.DeleteError, err)
+	}
+	if got := mentions(t, f, mine); len(got) != 0 {
+		t.Errorf("rows left: %v", got)
+	}
+}
+
 func TestDeleteAuthz(t *testing.T) {
 	f, _, _ := deletable(t)
 	user := func(name, role string) (id, token string) {
@@ -523,6 +561,93 @@ func TestDeleteTeam(t *testing.T) {
 	var users int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&users); err != nil || users != 2 {
 		t.Errorf("accounts: %d %v", users, err)
+	}
+}
+
+func TestKeptBackups(t *testing.T) {
+	f, _, _ := deletable(t)
+	full(t, f, f.a)
+	full(t, f, f.a2)
+	list := func(tok string) []store.Backup {
+		t.Helper()
+		w := f.req(t, "GET", "/api/backups", tok, "")
+		var bs []store.Backup
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &bs) != nil || bs == nil {
+			t.Fatalf("list: %d %s", w.Code, w.Body)
+		}
+		return bs
+	}
+	if got := list(f.tokA); len(got) != 0 {
+		t.Fatalf("backups of living projects: %+v", got)
+	}
+	scoped, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, ProjectID: f.a2.ID, Actions: AllActions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: memberActions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "DELETE", "/api/projects/alpha?confirm=alpha", f.tokA, ""); w.Code != 202 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	f.s.Data.Wait()
+	bs := list(f.tokA)
+	if len(bs) != 2 || bs[0].Kind != store.BackupFinal || bs[0].ProjectName != "alpha" || !bs[0].Local {
+		t.Fatalf("kept: %+v", bs)
+	}
+	if len(list(f.tokB))+len(list(scoped)) != 0 {
+		t.Fatal("another team, or a token of one project, sees them")
+	}
+	betaBody := `{"name":"again","engine":"postgres","restoreFrom":"` + bs[0].ID + `"}`
+	if _, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "beta", RepoURL: "https://203.0.113.10/x/y.git"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		who, tok, method, path, body string
+		code                         int
+	}{
+		{"another team", f.tokB, "POST", "/api/projects/beta/databases", betaBody, 404},
+		{"one project", scoped, "POST", "/api/projects/alpha2/databases", betaBody, 404},
+		{"a member", member, "POST", "/api/projects/alpha2/databases", betaBody, 403},
+		{"another team", f.tokB, "DELETE", "/api/backups/" + bs[0].ID, "", 404},
+		{"one project", scoped, "DELETE", "/api/backups/" + bs[0].ID, "", 404},
+		{"a member", member, "DELETE", "/api/backups/" + bs[0].ID, "", 403},
+		{"over a database", f.tokA, "POST", "/api/projects/alpha2/databases/main/restore", `{"backup":"` + bs[0].ID + `","confirm":"main"}`, 404},
+		{"an owner", f.tokA, "POST", "/api/projects/alpha2/databases", betaBody, 202},
+	} {
+		if w := f.req(t, c.method, c.path, c.tok, c.body); w.Code != c.code {
+			t.Errorf("%s: %s %s: %d %s", c.who, c.method, c.path, w.Code, w.Body)
+		}
+	}
+	f.s.Data.Wait()
+	db, err := f.st.GetDatabase(f.a2.ID, "again")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// That it really loads is TestKeptBackup in internal/data: this fake cannot.
+	if rs, err := f.st.ListRestores(db.ID); err != nil || len(rs) != 1 || rs[0].BackupID != bs[0].ID || rs[0].ProjectID != f.a2.ID {
+		t.Errorf("restores: %+v %v", rs, err)
+	}
+	// One of a living project is not reached this way.
+	own, err := f.st.ListBackups(f.a2.ID, "")
+	if err != nil || len(own) == 0 {
+		t.Fatalf("own: %v %v", own, err)
+	}
+	if w := f.req(t, "DELETE", "/api/backups/"+own[0].ID, f.tokA, ""); w.Code != 404 {
+		t.Errorf("a living project's backup: %d %s", w.Code, w.Body)
+	}
+	for _, b := range bs {
+		if w := f.req(t, "DELETE", "/api/backups/"+b.ID, f.tokA, ""); w.Code != 204 {
+			t.Errorf("delete: %d %s", w.Code, w.Body)
+		}
+		if left := files(t, f.d.DataDir, []string{b.ID}); len(left) != 0 {
+			t.Errorf("files left: %v", left)
+		}
+	}
+	if got := list(f.tokA); len(got) != 0 {
+		t.Errorf("still listed: %+v", got)
 	}
 }
 

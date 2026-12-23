@@ -53,6 +53,9 @@ const (
 // sentence, shown as it is.
 var ErrDiskLow = errors.New("Deploys are paused because this server is low on disk space. Ask the server owner to free some.") //nolint:staticcheck // ST1005: not wrapped, shown to users
 
+// stoppedForDisk is what a visitor of a preview reads meanwhile.
+const stoppedForDisk = "This preview is stopped because the server is low on disk space. It starts again when somebody visits it once there is space."
+
 // DiskSpace is what a file system has left.
 type DiskSpace struct {
 	Free                uint64 // bytes

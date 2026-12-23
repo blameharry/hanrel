@@ -207,3 +207,57 @@ func TestOldCopyKeepsPreviewData(t *testing.T) {
 		}
 	})
 }
+
+// A preview server that cannot start cannot say what is on it. Closing its last
+// preview takes everything of it away but the volume.
+func TestDropWithoutTheServer(t *testing.T) {
+	ctx := context.Background()
+	for _, how := range []string{"does not start", "cut off by a restart"} {
+		f := setup(t)
+		db := f.create(t, "main", store.Postgres)
+		a, b := f.preview(t, f.p, "a", false), f.preview(t, f.p, "b", false)
+		for _, pv := range []store.Preview{a, b} {
+			if _, err := f.ready(pv, db); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srv := f.server(t)
+		listed := func() bool { // as hanrel leftovers does
+			owned, err := f.st.Owned(srv)
+			closed, cerr := f.st.Closed(srv)
+			if err != nil || cerr != nil {
+				t.Fatal(err, cerr)
+			}
+			return !owned || closed
+		}
+		if err := f.st.RetirePreview(a.ID, "closed"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.m.DropPreview(ctx, a.ID); err != nil || listed() {
+			t.Fatalf("%s: with one preview left: %v, listed %v", how, err, listed())
+		}
+		if err := f.st.RetirePreview(b.ID, "closed"); err != nil {
+			t.Fatal(err)
+		}
+		if how == "does not start" {
+			f.r.Fail("StartDatabase", errors.New("no space left on device"))
+			if err := f.m.DropPreview(ctx, b.ID); err != nil {
+				t.Fatal(err)
+			}
+			f.r.Fail("StartDatabase", nil)
+			if all, _ := f.st.PreviewServers(); len(all) != 0 {
+				t.Fatalf("%+v still on record", all)
+			}
+		} else {
+			f = f.restarted(t)
+		}
+		if pds, _ := f.st.PreviewDatabases(""); f.r.State(srv) != "gone" || !slices.Contains(volumes(f.r), srv) || !listed() || (how == "does not start" && len(pds) != 0) {
+			t.Fatalf("%s: server %s, volumes %v, listed %v, %d databases", how, f.r.State(srv), volumes(f.r), listed(), len(pds))
+		}
+		// The next preview has a server that works.
+		c := f.preview(t, f.p, "c", false)
+		if _, err := f.ready(c, db); err != nil || listed() == (how != "does not start") {
+			t.Fatalf("%s: the next preview: %v, listed %v", how, err, listed())
+		}
+	}
+}

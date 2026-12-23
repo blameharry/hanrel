@@ -257,7 +257,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if up, end, ok = r.begin(req.Host); up == asleepRoute {
-			wakeFailed(w)
+			wakeFailed(w, r.why(req.Host))
 			return
 		}
 	}

@@ -21,19 +21,6 @@ import (
 	"github.com/blameharry/hanrel/internal/store"
 )
 
-// settle polls a deploy until it leaves building and starting.
-func (h harness) settle(t *testing.T, dep store.Deploy) store.Deploy {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Minute); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
-		h.call(t, "GET", "/api/deploys/"+dep.ID, nil, &dep)
-		if dep.Status != "building" && dep.Status != "starting" {
-			return dep
-		}
-	}
-	t.Fatalf("deploy %s still %s", dep.ID, dep.Status)
-	return dep
-}
-
 // containersOf lists the containers (running or not) of a deploy.
 func containersOf(t *testing.T, deployID string) []string {
 	t.Helper()

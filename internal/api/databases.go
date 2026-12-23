@@ -163,7 +163,8 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		// Services get the database's URL in their env. Absent is the primary
 		// service, [] is none.
 		Services *[]string `json:"services"`
-		// RestoreFrom fills the new database from a backup of the project.
+		// RestoreFrom fills the new database from a backup of the project, or
+		// of a deleted project of the team.
 		RestoreFrom string `json:"restoreFrom"`
 	}
 	if !decode(w, r, &in, false) {
@@ -208,6 +209,27 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 	role, note, ok := configRole(w, r, tok, empty, in.Config)
 	if !ok {
 		return
+	}
+	if in.RestoreFrom != "" {
+		b, err := s.st.KeptBackup(p.TeamID, in.RestoreFrom)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			internal(w, "get kept backup", err)
+			return
+		}
+		if err == nil { // another project's data: for an owner, who confirms it is them
+			if tok.ProjectID != "" {
+				writeErr(w, http.StatusNotFound, "not found")
+				return
+			}
+			if lacks(w, tok, "databases:delete") {
+				return
+			}
+			if x, ok := sessionOf(r); ok && !freshSession(w, x) {
+				return
+			}
+			role = store.RoleOwner
+			note += " backup=" + b.ID + " of deleted project " + b.ProjectName
+		}
 	}
 	if err := s.audit(r, tok, "databases:create", p.Name+"/"+in.Name+" engine="+in.Engine+" version="+version+note); err != nil {
 		internal(w, "audit", err)

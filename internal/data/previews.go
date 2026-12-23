@@ -647,45 +647,48 @@ func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) erro
 	if !slices.ContainsFunc(on, func(x store.PreviewDatabase) bool { return x.ID == p.ID }) {
 		return nil // dropped meanwhile
 	}
+	mine, err := m.Store.PreviewByID(p.PreviewID)
+	if err != nil {
+		return err
+	}
+	project, err := m.Store.ProjectByID(mine.ProjectID)
+	if err != nil {
+		return err
+	}
+	// Nothing takes that back, so nothing on the server is needed, and nobody has
+	// to ask it.
+	removing := project.DeleteStage == store.DeleteRemoving
 	needed, attached := false, false // by another preview; this one's network, by another database
 	for _, x := range on {
-		if x.ID == p.ID || x.Replaced {
+		if x.ID == p.ID || x.Replaced || removing {
 			continue
 		}
 		pv, err := m.Store.PreviewByID(x.PreviewID)
 		if err != nil {
 			return err
 		}
-		if x.PreviewID != p.PreviewID && !m.dropping(pv) || pv.State != "closed" {
+		if pv.State != "closed" || (x.PreviewID != p.PreviewID && !m.dropping(pv)) {
 			needed = true
 			attached = attached || x.PreviewID == p.PreviewID
 		}
 	}
-	if !needed {
-		// Unless the whole project is going, which nothing takes back: then a
-		// server that does not even start must not hold it up.
-		pv, err := m.Store.PreviewByID(p.PreviewID)
-		if err != nil {
-			return err
-		}
-		project, err := m.Store.ProjectByID(pv.ProjectID)
-		if err != nil {
-			return err
-		}
-		if project.DeleteStage != store.DeleteRemoving {
-			if needed, err = m.holdsOthers(ctx, p.ServerID, on); err != nil {
-				return err
+	if !needed && !removing {
+		if needed, err = m.holdsOthers(ctx, p.ServerID, on); err != nil {
+			if ctx.Err() != nil {
+				return err // shutting down
 			}
+			// It cannot say, and may never: all of it goes but the volume, which
+			// hanrel leftovers lists from then on.
+			slog.Warn("a preview server does not start, so its volume is kept", "server", p.ServerID, "volume", Container(p.ServerID), "err", err)
+			return m.forgetServer(ctx, p.ServerID, on)
 		}
 	}
 	if !needed {
 		// The whole server goes with its volume, and with it any database a drop
 		// failed on before.
 		m.setDropping(p.ServerID, true) // should it fail with no row left to say so
-		for _, x := range on {
-			if err := m.Store.DeletePreviewDatabase(x.ID); err != nil {
-				return err
-			}
+		if err := m.deletePreviewDatabases(on); err != nil {
+			return err
 		}
 		if err := m.removeServer(ctx, p.ServerID); err != nil {
 			return err
@@ -712,6 +715,48 @@ func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) erro
 		return err
 	}
 	return m.Store.DeletePreviewDatabase(p.ID)
+}
+
+func (m *Manager) deletePreviewDatabases(all []store.PreviewDatabase) error {
+	for _, x := range all {
+		if err := m.Store.DeletePreviewDatabase(x.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forgetServer removes a preview server and what is on record of it, but not its
+// volume. The caller holds its lock.
+func (m *Manager) forgetServer(ctx context.Context, id string, on []store.PreviewDatabase) error {
+	if err := m.Runner.Stop(ctx, Container(id)); err != nil {
+		return err
+	}
+	if err := m.Runner.RemoveNetwork(ctx, serverNetwork(id)); err != nil {
+		return err
+	}
+	if err := m.deletePreviewDatabases(on); err != nil {
+		return err
+	}
+	return m.Store.DeletePreviewServer(id)
+}
+
+// restUnused removes, at a start, the containers of preview servers whose
+// previews are all closed, as after a teardown that was cut off. The volumes stay
+// and are in hanrel leftovers; a preview that is opened again starts the server.
+func (m *Manager) restUnused(ctx context.Context) error {
+	servers, err := m.Store.PreviewServers()
+	errs := []error{err}
+	for _, ps := range servers {
+		if unused, err := m.Store.Closed(Container(ps.ID)); err != nil || !unused {
+			errs = append(errs, err)
+			continue
+		}
+		unlock := m.lock(ps.ID)
+		errs = append(errs, m.Runner.Stop(ctx, Container(ps.ID)))
+		unlock()
+	}
+	return errors.Join(errs...)
 }
 
 // removeServer removes a preview server nothing is on. One that gets a database

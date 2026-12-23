@@ -344,6 +344,16 @@ func (m *Manager) DeleteBackup(ctx context.Context, by store.Actor, b store.Back
 	return m.dropBackup(ctx, b)
 }
 
+// ForgetBackup is DeleteBackup, but leaves the copy in the bucket where it is:
+// for a bucket that is gone or takes the key no more.
+func (m *Manager) ForgetBackup(ctx context.Context, by store.Actor, b store.Backup) error {
+	if err := m.Store.ClaimBackupDeletion(&by, b); err != nil {
+		return err
+	}
+	b.Remote = ""
+	return m.dropBackup(ctx, b)
+}
+
 // dropBackup deletes a backup its caller has claimed. It removes the copy
 // first and the row last, so whatever fails is still on record and can be
 // tried again.

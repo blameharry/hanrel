@@ -121,8 +121,10 @@ func TestLowDiskStopsPreviews(t *testing.T) {
 	e.d.DiskFree = func() (DiskSpace, error) { return DiskSpace{Free: free.Load()}, nil }
 	e.d.CheckDisk(context.Background())
 	for _, b := range []string{"writer", "bystander"} { // one removed, one paused
-		if code, _ := fetch(e.d.Router, host(b)); code != http.StatusServiceUnavailable {
-			t.Fatalf("%s woke on a low disk: %d", b, code)
+		for range 2 { // the one that asks for the wake, and the next
+			if code, body := fetch(e.d.Router, host(b)); code != http.StatusServiceUnavailable || !strings.Contains(body, "low on disk space") {
+				t.Fatalf("%s on a low disk: %d %q", b, code, body)
+			}
 		}
 	}
 	for b := range deps {

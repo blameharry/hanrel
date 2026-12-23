@@ -217,7 +217,7 @@ func (m *Manager) Create(by store.Actor, db store.Database, services []string) (
 	}
 	db.Version = v
 	if db.RestoreFrom != "" {
-		b, err := m.Store.GetBackup(db.ProjectID, db.RestoreFrom)
+		b, err := m.Store.BackupFor(db.ProjectID, db.RestoreFrom)
 		if err != nil {
 			return store.Database{}, err
 		}
@@ -322,7 +322,7 @@ func (m *Manager) Restore() (<-chan struct{}, error) {
 			})
 		}
 		wg.Wait()
-		if err := m.sweepPreviews(ctx); err != nil && ctx.Err() == nil {
+		if err := errors.Join(m.restUnused(ctx), m.sweepPreviews(ctx)); err != nil && ctx.Err() == nil {
 			slog.Error("drop the databases of closed previews", "err", err)
 		}
 	})

@@ -113,13 +113,18 @@ test("use cache entries: read twice, shared by the build only, invalidated by ta
 });
 
 test("a profile serves stale first and expires later", async () => {
-  const s = slot(fresh());
-  await s.use.set("k", entry("one"));
-  await sleep(2);
-  await s.use.updateTags(["t"], { expire: 0.05 });
-  assert.equal((await s.use.get("k", [])).revalidate, -1);
-  await sleep(80);
-  assert.equal(await s.use.get("k", []), undefined);
+  let ahead = 0;
+  const root = fresh();
+  const tags = new Tags(join(root, "tags"), { clock: () => performance.timeOrigin + performance.now() + ahead });
+  const use = useCache({ store: new Store(root), tags, build: "b" });
+  await use.set("k", entry("one"));
+  ahead = 1000;
+  await use.updateTags(["t"], { expire: 3600 });
+  assert.equal((await use.get("k", [])).revalidate, -1);
+  ahead += 3_599_000 - 60_000; // a minute before, for a slow machine
+  assert.equal((await use.get("k", [])).revalidate, -1);
+  ahead += 61_000;
+  assert.equal(await use.get("k", []), undefined);
 });
 
 test("a use cache render that fails half way is not kept, and get waits for a set", async () => {
@@ -216,7 +221,7 @@ test("pictures are left to Next when it has a limit, and trimmed when not", asyn
   }
   boundImages(dir, 10 * 4096, 20);
   const { setTimeout: wait } = await import("node:timers/promises");
-  for (let i = 0; i < 100 && readdirSync(dir).length > 10; i++) await wait(20);
+  while (readdirSync(dir).length > 10) await wait(20); // the test runner ends it if it never happens
   assert.equal(readdirSync(dir).length, 8);
 });
 
