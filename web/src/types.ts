@@ -26,6 +26,8 @@ export interface Functions { functions: { path: string; file: string }[]; total:
 export interface Project {
   id: string; name: string; repoUrl: string; branch: string; port: number; privateEgress: boolean
   githubRepoId: number; githubRepo: string; forkPreviewEnv: boolean; createdAt: string
+  /** With deleteError: partly deleted, and only trying again helps. deleteError alone: nothing was deleted. */
+  deleting?: boolean; deleteError?: string
 }
 export type ServiceType = 'web' | 'private' | 'worker' | 'cron' | 'static'
 /** Zero and empty mean hanrel's default. */
@@ -98,6 +100,8 @@ export interface Backup {
   id: string; projectId: string; databaseId: string; databaseName: string; engine: Engine; version: string
   kind: 'scheduled' | 'manual' | 'final' | 'restore'; status: 'running' | 'done' | 'failed'; error: string
   size: number; sha256: string; local: boolean; remote: string; startedAt: string; finishedAt: string | null
+  /** Only of a backup whose project was deleted: the name it had. */
+  projectName?: string
 }
 export interface Restore {
   id: string; projectId: string; databaseId: string; backupId: string; status: 'pending' | 'running' | 'switched' | 'done' | 'failed'

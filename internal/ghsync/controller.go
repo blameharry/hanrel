@@ -218,7 +218,7 @@ func (c *Controller) Handle(ctx context.Context, ev github.Event) error {
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
-	if err != nil {
+	if err != nil || p.Deleting {
 		return err
 	}
 	switch ev.Kind {

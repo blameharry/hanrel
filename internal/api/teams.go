@@ -30,6 +30,7 @@ func (s *Server) teamRoutes() {
 	s.userRoute("DELETE /api/invites/{id}", store.RoleOwner, s.revokeInvite)
 	s.userRoute("PATCH /api/team", store.RoleOwner, s.renameTeam)
 	s.userRoute("POST /api/teams", store.RoleOwner, owner(s.createTeam))
+	s.userRoute("DELETE /api/teams/{id}", store.RoleOwner, s.deleteTeam)
 
 	s.public("POST /api/auth/invite", s.showInvite)
 	s.public("POST /api/auth/invite/accept", s.acceptInvite)

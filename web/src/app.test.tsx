@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import axe from 'axe-core'
 import { beforeEach, expect, test, vi } from 'vitest'
+import { setTeam } from './api.ts'
 import { App } from './app.tsx'
 import { makeClient } from './queries.ts'
 import type { Backup, Database, Deploy, ServiceConfig } from './types.ts'
@@ -26,7 +27,7 @@ beforeEach(() => {
   routes = {
     'GET /auth/state': { setup: false, github: true }, 'GET /me': me, 'GET /overview': [project], 'GET /me/passkeys': [],
     'GET /box': { baseDomain: 'acme.dev', previewDomain: 'acme.dev', boxOwner: true, githubPoll: false, dns: false, github: { slug: 'h', installUrl: 'https://github.com/apps/h/installations/new' } },
-    'GET /projects/web/domains': [], 'GET /projects/web/databases': [], 'GET /projects/web/backups': [], 'GET /projects/web/preview-servers': [], 'GET /projects/web/databases/main/restores': [], 'GET /projects/web/databases/main/volumes': [], 'GET /projects/web/services/web/links': [], 'GET /projects/web/services/api/links': [],
+    'GET /projects/web/domains': [], 'GET /projects/web/databases': [], 'GET /projects/web/backups': [], 'GET /backups': [], 'GET /projects/web/preview-servers': [], 'GET /projects/web/databases/main/restores': [], 'GET /projects/web/databases/main/volumes': [], 'GET /projects/web/services/web/links': [], 'GET /projects/web/services/api/links': [],
     'GET /network': { mode: 'internal', tls: true, dnsProvider: 'cloudflare', github: 'poll', version: 'v1.2.3' },
     'GET /projects/web/deploys': [live, deploy('d2', {}), deploy('d3', { status: 'failed', error: 'build failed', builtAt: null, canRollback: false }), deploy('d4', { status: 'live', previewId: 'pv', ref: 'redesign', canRollback: false })],
     'GET /projects/web/services/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
@@ -1412,4 +1413,255 @@ test('the read only page lists every setting that is set, also one it does not k
     await accessible()
     page.unmount()
   }
+})
+
+// ---- the production branch, deleting a team, a project on its way out ----
+
+test('an owner changes the production branch, a refusal is shown at the field, and nothing deploys', async () => {
+  const bodies: unknown[] = []
+  let refuse = true
+  routes['PATCH /projects/web'] = (b: unknown) => { bodies.push(b); return refuse ? Response.json({ error: 'branch: acme/web has no branch nxt' }, { status: 400 }) : (routes['GET /overview'] = [{ ...project, branch: 'next' }], { ...project, branch: 'next' }) }
+  open('/projects/web/settings')
+  await userEvent.click(await screen.findByRole('button', { name: 'Change Branch' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/with production’s variables/)).toBeTruthy()
+  const field = dialog.getByLabelText('New production branch')
+  await userEvent.type(field, 'main')
+  expect(dialog.getByRole('button', { name: 'Change Branch' })).toHaveProperty('disabled', true) // it is that already
+  await userEvent.clear(field)
+  await userEvent.type(field, 'nxt{Enter}')
+  await dialog.findByText('Acme/web has no branch nxt.')
+  await accessible()
+  refuse = false
+  await userEvent.clear(field)
+  await userEvent.type(field, ' next ')
+  await userEvent.click(dialog.getByRole('button', { name: 'Change Branch' }))
+  await screen.findByText(/next is the production branch now/)
+  expect(screen.getByRole('button', { name: 'Deploy next' })).toBeTruthy() // shown at once
+  expect(bodies).toEqual([{ branch: 'nxt' }, { branch: 'next' }])
+  expect(sent.filter((x) => x.startsWith('POST'))).toEqual([])
+})
+
+test('a member sees the production branch and who can change it', async () => {
+  asMember()
+  open('/projects/web/settings')
+  expect(await screen.findByRole('button', { name: 'Change Branch' })).toHaveProperty('disabled', true)
+  expect(screen.getByText('Only an owner of this team can change it.')).toBeTruthy()
+  await accessible()
+})
+
+const side = { id: 'tm_2', name: 'Side', role: 'owner' as const }
+test('a team is deleted after its name, and the page goes on as another team', async () => {
+  const asked: string[] = []
+  setTeam('tm_2')
+  routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], id: 'default' }, side] }
+  const base = globalThis.fetch
+  let gone = false
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+    const team = (init.headers as Record<string, string>)['X-Hanrel-Team']
+    if (init.method === 'DELETE') { asked.push(`${url} ${team}`); gone = true; routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], id: 'default' }] }; return Promise.resolve(new Response(null, { status: 204 })) }
+    if (gone && team === 'tm_2') asked.push(`as a deleted team: ${url}`)
+    if (url.includes('/overview') && team === 'tm_2') return Promise.resolve(Response.json([]))
+    return base(url, init)
+  })
+  open('/settings')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete Side' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/nobody can open its audit log any more/)).toBeTruthy()
+  await userEvent.type(dialog.getByLabelText('Type Side to confirm'), 'Side')
+  await accessible()
+  await userEvent.click(dialog.getByRole('button', { name: 'Delete Team' }))
+  await screen.findByRole('heading', { name: 'Projects' })
+  await screen.findByRole('link', { name: 'web' })
+  expect(asked.filter((a) => !a.includes('/me'))).toEqual(['/api/teams/tm_2?confirm=Side tm_2'])
+  setTeam('')
+})
+
+test('a team that cannot be deleted says why', async () => {
+  routes['GET /me'] = { ...me, teams: [side] }
+  const page = open('/settings')
+  await screen.findByText(/It still has a project/)
+  expect(screen.queryByRole('button', { name: 'Delete Side' })).toBeNull()
+  page.unmount()
+  routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], id: 'default' }] }
+  open('/settings')
+  await screen.findByText(/It cannot be deleted/)
+})
+
+test.each([
+  [{ deleting: true }, /everything runs until that is done/, true], [{ deleting: true, deleteError: 'deletion stopped at its databases' }, /partly deleted/, true],
+  [{ deleting: false, deleteError: 'main: pg_dump failed' }, /was not deleted, and works as before/, false],
+])('a project with %o says where it stands', async (state, words, going) => {
+  routes['GET /overview'] = [{ ...project, ...state }]
+  const page = open('/projects/web')
+  await screen.findByText(words)
+  await accessible()
+  page.unmount()
+  open('/')
+  await screen.findByRole('link', { name: 'web' })
+  expect(!!screen.queryByText('Deleting')).toBe(going)
+})
+
+// ---- deleting a project, and what it leaves ----
+
+const pv = (branch: string, state = 'active') => ({ id: branch, branch, url: '', state, pr: 0, openPrs: [], fork: false, approved: false, headSha: '', lastPushAt: '2026-12-23T10:00:00Z' })
+
+test('deleting a project names what goes and what stays, and asks for its name', async () => {
+  const urls: string[] = []
+  routes['GET /overview'] = [{ ...project, services: [service, { ...api, config: { ...config, diskPath: '/data' } }] }]
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/previews'] = [pv('redesign'), pv('old', 'closed')]
+  routes['GET /projects/web/domains'] = [{ ...shop, host: 'www.shop.org' }]
+  const base = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+    if (init.method !== 'DELETE') return base(url, init)
+    urls.push(url)
+    routes['GET /overview'] = [{ ...project, deleting: true }]
+    return Promise.resolve(Response.json({ ...project, deleting: true }, { status: 202 }))
+  })
+  open('/projects/web/settings')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete web' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await dialog.findByText('www.shop.org')
+  expect([...document.querySelectorAll('.goes li')].map((l) => l.textContent)).toEqual([
+    'Services: web and api', 'Disks, with their files, of: api', 'Databases, with their data: main', 'Previews of: redesign', 'Domains: www.shop.org', 'Its variables, deploys and logs, and the API tokens made only for it',
+  ])
+  expect(dialog.getByText(/What is written after that is lost\. If a backup fails, nothing is deleted/)).toBeTruthy()
+  expect(dialog.getByRole('link', { name: 'Settings, under Backups' }).getAttribute('href')).toBe('/settings/backups')
+  expect(dialog.queryByRole('checkbox')).toBeNull()
+  await userEvent.type(dialog.getByLabelText('Type web to confirm'), 'web')
+  await accessible()
+  await userEvent.click(dialog.getByRole('button', { name: 'Delete Project' }))
+  await screen.findByText('Deleting')
+  expect(location.pathname).toBe('/')
+  expect(urls).toEqual(['/api/projects/web?confirm=web'])
+})
+
+test('without a database, the dialog says nothing about backups; what did not load is said', async () => {
+  routes['GET /projects/web/domains'] = () => Response.json({ error: 'no' }, { status: 500 })
+  open('/projects/web/settings')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete web' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await dialog.findByText('could not be listed', {}, { timeout: 12_000 })
+  expect(dialog.queryByText(/back/i)).toEqual(dialog.queryByText(/cannot be brought back/))
+}, 20_000)
+
+test('after a failed backup it can go on without; once partly deleted there is only going on', async () => {
+  const urls: string[] = []
+  const base = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => (init.method === 'DELETE' ? (urls.push(url), Promise.resolve(new Response('', { status: 202 }))) : base(url, init)))
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/backups'] = [backup({ id: 'bk_1', databaseName: 'main' })]
+  routes['GET /overview'] = [{ ...project, deleting: false, deleteError: 'main: pg_dump failed' }]
+  let page = open('/projects/web/settings')
+  await screen.findByText(/works as before/)
+  await userEvent.click(screen.getByRole('button', { name: 'Delete web' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await dialog.findByText(/If a backup fails, nothing is deleted/)
+  await userEvent.click(await dialog.findByRole('checkbox', { name: /Go on without the last backups/ }))
+  expect(dialog.queryByText(/first, while everything goes on|nothing is deleted/)).toBeNull()
+  expect(dialog.getByText(/written since the newest backup is lost/)).toBeTruthy()
+  await userEvent.type(dialog.getByLabelText('Type web to confirm'), 'web')
+  await userEvent.click(dialog.getByRole('button', { name: 'Delete Without Backups' }))
+  await waitFor(() => expect(urls).toEqual(['/api/projects/web?confirm=web&skipFinalBackup=true']))
+  page.unmount()
+  routes['GET /overview'] = [{ ...project, deleting: true, deleteError: 'deletion stopped at its databases' }]
+  page = open('/projects/web/settings')
+  expect(await screen.findByText(/There is no way back/)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Delete web' })).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: 'Go On Deleting' }))
+  await waitFor(() => expect(urls[1]).toBe('/api/projects/web?confirm=web'))
+})
+
+const keptOne = backup({ id: 'bk_k', databaseName: 'main', projectName: 'shop', kind: 'final', remote: 'https://s3.test/x', version: '17' })
+test('the backups of a deleted project are used in another one, or deleted', async () => {
+  const bodies: Record<string, unknown>[] = []
+  routes['GET /backups'] = [keptOne]
+  routes['POST /projects/web/databases'] = (b: unknown) => { bodies.push(b as never); return Response.json({ ...main, notLinked: [] }, { status: 202 }) }
+  open('/settings')
+  await userEvent.click(await screen.findByRole('link', { name: 'Backups' }))
+  await screen.findByRole('heading', { name: /main of shop, Postgres 17/ })
+  expect(screen.getByText(/on this box and in the bucket/)).toBeTruthy()
+  await accessible()
+  await userEvent.click(screen.getByRole('button', { name: /^New database from the backup/ }))
+  await userEvent.click(within(screen.getByRole('dialog')).getByRole('link', { name: 'Use It Here, in web' }))
+  await screen.findByText('A backup loads only into the engine it came from.')
+  expect(screen.getByRole('option', { name: /of the deleted project shop/ })).toBeTruthy()
+  await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), 'back')
+  await userEvent.click(screen.getByRole('button', { name: 'Create Database' }))
+  await waitFor(() => expect(bodies[0]).toMatchObject({ name: 'back', restoreFrom: 'bk_k' }))
+})
+
+test('without any backup, skipping the last one loses everything, and nothing is said to stay', async () => {
+  routes['GET /projects/web/databases'] = [main]
+  routes['GET /projects/web/backups'] = [backup({ id: 'bk_1', databaseName: 'main', status: 'failed' })]
+  routes['GET /overview'] = [{ ...project, deleting: false, deleteError: 'main: pg_dump failed' }]
+  open('/projects/web/settings')
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete web' }))
+  const dialog = within(screen.getByRole('dialog'))
+  await userEvent.click(await dialog.findByRole('checkbox', { name: /Go on without the last backups/ }))
+  expect(await dialog.findByText(/There is no backup, so all data/)).toBeTruthy()
+  expect(dialog.queryByText(/All its backups stay/)).toBeNull()
+})
+
+test('open settings find the backups a deletion leaves when it ends', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  try {
+    routes['GET /backups'] = []
+    open('/settings/backups')
+    await screen.findByText(/^None\./)
+    routes['GET /backups'] = [keptOne]
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(await screen.findByRole('link', { name: 'Backups' })).toBeTruthy()
+    expect(screen.queryByText(/^None\./)).toBeNull()
+  } finally { vi.useRealTimers() }
+})
+
+test('a kept backup has nowhere to go while every project is being deleted', async () => {
+  routes['GET /backups'] = [keptOne]
+  routes['GET /overview'] = [{ ...project, deleting: true }]
+  open('/settings/backups')
+  await userEvent.click(await screen.findByRole('button', { name: /^New database from/ }))
+  expect(await screen.findByText(/This team has no project to put it in/)).toBeTruthy()
+})
+
+test('a bucket that cannot be reached: a copy may stay there, in plain words', async () => {
+  const urls: string[] = []
+  routes['GET /backups'] = [keptOne]
+  const base = globalThis.fetch
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+    if (init.method !== 'DELETE') return base(url, init)
+    urls.push(url)
+    return Promise.resolve(url.includes('keepCopy') ? new Response(null, { status: 204 }) : Response.json({ error: 'delete the copy https://s3.test/x: no such host. Repeat with keepCopy=true to leave the copy in the bucket' }, { status: 502 }))
+  })
+  open('/settings/backups')
+  await userEvent.click(await screen.findByRole('button', { name: /^Delete the backup/ }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.queryByRole('checkbox')).toBeNull()
+  await userEvent.type(dialog.getByLabelText('Type main to confirm'), 'main')
+  await userEvent.click(dialog.getByRole('button', { name: 'Delete Backup' }))
+  const box = await dialog.findByRole('checkbox', { name: /The bucket cannot be reached, so a copy may stay there/ })
+  expect(dialog.queryByText(/keepCopy/)).toBeNull()
+  await accessible()
+  await userEvent.click(box)
+  await userEvent.click(dialog.getByRole('button', { name: 'Delete Backup' }))
+  await screen.findByText(/A copy may still be in the bucket/)
+  expect(urls).toEqual(['/api/backups/bk_k', '/api/backups/bk_k?keepCopy=true'])
+})
+
+test('a member sees kept backups and who may use them; a team without any has no tab', async () => {
+  asMember()
+  routes['GET /backups'] = [keptOne]
+  let page = open('/settings/backups')
+  expect(await screen.findByRole('button', { name: /^New database from/ })).toHaveProperty('disabled', true)
+  expect(screen.getByText(/use or delete one of these/)).toBeTruthy()
+  page.unmount()
+  page = open('/projects/web/new-database?from=bk_k')
+  await screen.findByText(/Only an owner of this team can use the backup of a deleted project/)
+  expect(screen.getByRole('button', { name: 'Create Database' })).toHaveProperty('disabled', true)
+  page.unmount()
+  routes['GET /backups'] = []
+  open('/settings')
+  await screen.findByRole('heading', { name: 'Members' })
+  expect(screen.queryByRole('link', { name: 'Backups' })).toBeNull()
 })
