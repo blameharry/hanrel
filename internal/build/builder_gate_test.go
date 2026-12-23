@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -706,13 +707,13 @@ func teamBuild(t *testing.T, bk *Builders, s Scope, dir, tag string, env map[str
 		t.Fatalf("Acquire %+v: %v\n%s", s, err, log.String())
 	}
 	defer release()
-	files, err := writeSecrets(t.TempDir(), env)
+	ids, values, err := secretEnv(env)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = dockerCmd(context.Background(), "rmi", "-f", tag) })
-	args := buildxArgs(name, tag, filepath.Join(dir, "Dockerfile"), dir, files, "--progress", "plain")
-	if err := buildx(t.Context(), &log, bk.env(), args); err != nil {
+	args := buildxArgs(name, tag, filepath.Join(dir, "Dockerfile"), dir, ids, "--progress", "plain")
+	if err := buildx(t.Context(), &log, append(bk.env(), values...), args); err != nil {
 		t.Fatalf("build %s in %s: %v\n%s", tag, name, err, log.String())
 	}
 	return log.String()
@@ -790,4 +791,99 @@ func TestForkBuilderCold(t *testing.T) {
 	if out := teamBuild(t, bk, team, dir, "hanrel/bkf-cold:d", nil); !cached.MatchString(out) {
 		t.Fatalf("control: the second team build hit no cache:\n%s", out)
 	}
+}
+
+// A builder killed in the middle of a step (a power cut, out of memory) leaves
+// none of the step's secrets in its state volume, and what a hanrel before the
+// tmpfs left there goes when the builder is made again.
+func TestKilledBuilderKeepsNoSecret(t *testing.T) {
+	ctx := t.Context()
+	s := Scope{ScopeTeam, "tmk_" + nonce()[10:]}
+	bk := rootlessBuilders(t, s)
+	name, err := s.Name()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := "marker-" + nonce()
+	const state = "/home/user/.local/share/buildkit"
+	in := func(user, script string) string { // in a container of its own, so no tmpfs hides the volume
+		t.Helper()
+		out, err := dockerCmd(ctx, "run", "--rm", "--network", "none", "--user", user, "--entrypoint", "sh", "-v", name+"-state:"+state, buildkitImage, "-c", script)
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", script, err, out)
+		}
+		return strings.TrimSpace(out)
+	}
+	search := "grep -rl " + secret + " " + state + " 2>/dev/null || true"
+
+	var log syncBuffer
+	_, release, err := bk.Acquire(ctx, s, &log)
+	if err != nil {
+		t.Fatalf("Acquire: %v\n%s", err, log.String())
+	}
+	defer release()
+	ids, values, err := secretEnv(map[string]string{"K": secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := dockerfileDir(t, "FROM "+alpineImage+"\nRUN --mount=type=secret,id=K,env=K sh -c 'echo len ${#K}; sleep 120'\n")
+	done := make(chan error, 1)
+	go func() {
+		done <- buildx(ctx, &log, append(bk.env(), values...), buildxArgs(name, "hanrel/bkt-kill:a", filepath.Join(dir, "Dockerfile"), dir, ids, "--progress", "plain"))
+	}()
+	running := regexp.MustCompile(fmt.Sprintf(`(?m)^#\d+ \S+ len %d$`, len(secret)))
+	for end := time.Now().Add(2 * time.Minute); !running.MatchString(log.String()); time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("the step never ran:\n%s", log.String())
+		}
+	}
+	// The builder does hold it now: else this test would find nothing for the
+	// wrong reason, such as BuildKit writing it elsewhere.
+	if out, err := dockerCmd(ctx, "exec", name, "sh", "-c", search); err != nil || !strings.Contains(out, "/executor/") {
+		t.Fatalf("a running step's config is not where the tmpfs is: %v %q", err, out)
+	}
+	if out, err := dockerCmd(ctx, "kill", name); err != nil {
+		t.Fatalf("kill: %v\n%s", err, out)
+	}
+	<-done
+	if got := in("0:0", search); got != "" {
+		t.Errorf("on the disk after the kill: %s", got)
+	}
+
+	// As an older hanrel left it: the file in the volume, and a container of
+	// another spec, which is made again.
+	old := state + "/runc-overlayfs/executor/old"
+	in("1000:1000", "mkdir -p "+old+"/rootfs && echo "+secret+" > "+old+"/config.json")
+	if got := in("0:0", search); got == "" {
+		t.Fatal("the search finds nothing")
+	}
+	if out, err := dockerCmd(ctx, "rm", "-f", name); err != nil {
+		t.Fatalf("rm: %v\n%s", err, out)
+	}
+	_, again, err := bk.Acquire(ctx, s, &log)
+	if err != nil {
+		t.Fatalf("Acquire again: %v\n%s", err, log.String())
+	}
+	defer again()
+	if got := in("0:0", search); got != "" {
+		t.Errorf("an older hanrel's leftovers: %s", got)
+	}
+}
+
+// syncBuffer is a bytes.Buffer a build writes while a test reads it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
 }
