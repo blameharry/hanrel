@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/data"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -598,6 +599,96 @@ func TestNextWorkspace(t *testing.T) {
 	}
 }
 
+// The cache in a Redis the service asks for: used once an entry passed probation, never
+// needed, and never shared with a preview.
+func TestNextRedis(t *testing.T) {
+	if nextVersion(t) != "16" {
+		t.Skip("Next 16 only; the store does not depend on the release")
+	}
+	app := newNextApp(t, "common", "next16")
+	base := "/api/projects/" + project + "/databases"
+	app.h.call(t, "POST", base, map[string]any{"name": "cache", "engine": store.Redis, "services": []string{"web"}, "config": map[string]any{"memoryMB": 256}}, nil)
+	db := app.h.available(t, base+"/cache")
+	app.h.call(t, "PATCH", "/api/projects/"+project+"/services/web", map[string]any{"nextCacheRedis": "cache"}, nil)
+	one := app.deploy(t)
+	s := app.live()
+	redis := func(id string, args ...string) string {
+		t.Helper()
+		return dockerOut(t, append([]string{"exec", data.Container(id), "sh", "-c", `REDISCLI_AUTH=$REDIS_PASSWORD exec redis-cli --raw "$@"`, "sh"}, args...)...)
+	}
+	redis(db.ID, "SET", "own", "data")
+	values := func() [3]string {
+		return [3]string{s.val(t, "/data", "fetch"), s.val(t, "/data", "fn"), s.val(t, "/legacy/kept", "legacy kept")}
+	}
+	want := values()
+	if n := redis(db.ID, "DBSIZE"); n != "1" {
+		t.Errorf("%s keys while the entries are on probation, want the app's own", n)
+	}
+	time.Sleep(61 * time.Second)
+	check := func(when string) {
+		t.Helper()
+		if got := values(); got != want {
+			t.Errorf("%s: got %v, want %v", when, got, want)
+		}
+	}
+	check("after probation")
+	check("from Redis")
+	keys := strings.Fields(redis(db.ID, "--scan"))
+	if len(keys) != 1+3+2 { // own, three entries, the index
+		t.Errorf("keys in Redis: %v", keys)
+	}
+	for _, k := range keys {
+		if ttl := redis(db.ID, "TTL", k); k != "own" && (!strings.HasPrefix(k, "hanrel:next:") || strings.HasPrefix(ttl, "-")) {
+			t.Errorf("key %s, TTL %s", k, ttl)
+		}
+	}
+
+	app.release(t, "one", "two")
+	app.deploy(t)
+	if got := values(); got[0] != want[0] || got[1] != want[1] || got[2] == want[2] {
+		t.Errorf("after a redeploy: %v, want the data of %v and another page", got, want)
+	}
+	want = values()
+
+	// Slow (accepts, never answers), then down: pages keep coming, quickly.
+	for _, away := range [][2]string{{"pause", "unpause"}, {"stop", "start"}} {
+		dockerOut(t, away[0], data.Container(db.ID))
+		for i := range 10 {
+			start := time.Now()
+			s.val(t, "/data", "fn")
+			if took := time.Since(start); took > 3*time.Second {
+				t.Errorf("Redis after docker %s: request %d took %v", away[0], i, took)
+			}
+		}
+		app.container(t, one).post(t, "/api/revalidate?tag=data") // on the old container
+		fresh := s.val(t, "/data", "fn")
+		differs(t, "invalidated while Redis is away", fresh, want[1])
+		dockerOut(t, away[1], data.Container(db.ID))
+		time.Sleep(6 * time.Second) // the client rests for 5
+		// It still holds the invalidated entry, which must count as a miss.
+		differs(t, "once Redis is back, with the old entry in it", s.val(t, "/data", "fn"), want[1])
+		want = values()
+		check("and it settles")
+	}
+	same(t, "the app's own key", redis(db.ID, "GET", "own"), "data")
+
+	redis(db.ID, "FLUSHALL")
+	for range 3 {
+		values() // an empty Redis is a miss
+	}
+	pv := app.preview(t, "feat", app.commitOn(t, "feat"))
+	differs(t, "a preview's data", pv.val(t, "/data", "fn"), s.val(t, "/data", "fn"))
+}
+
+// commitOn makes branch from main and returns its head.
+func (a *nextApp) commitOn(t *testing.T, branch string) string {
+	t.Helper()
+	git(t, a.src, "checkout", "-q", "-b", branch)
+	sha := a.release(t, "two", branch)
+	git(t, a.src, "checkout", "-q", "main")
+	return sha
+}
+
 // Next 16's cache components: "use cache" and "use cache: remote".
 func TestNextCacheComponents(t *testing.T) {
 	if nextVersion(t) != "16" {
@@ -641,6 +732,7 @@ func TestNextCacheComponents(t *testing.T) {
 // cleanupNext is cleanup plus the cache volumes of the project's services.
 func cleanupNext(t *testing.T, dir, projectID string) {
 	t.Helper()
+	removeDatabases(t, dir) // before the network goes
 	cleanup(t, dir, projectID)
 	st, err := store.Open(filepath.Join(dir, "hanrel.db"))
 	if err != nil {

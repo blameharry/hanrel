@@ -304,7 +304,7 @@ func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deplo
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
 	}
-	public, err := d.addLinks(svc.ID, snap)
+	public, err := d.addLinks(svc, snap)
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -458,6 +458,9 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	w := secrets.Redactor(f, vals)
+	if name := dep.Config.NextCacheRedis; name != "" && env[nextRedisKey] == "" {
+		_, _ = fmt.Fprintf(w, "hanrel: nextCacheRedis: the service has no link to a Redis %s with its URL or password, so the Next.js cache stays on disk\n", name)
+	}
 	want := ""
 	switch {
 	case dep.Commit != "":
