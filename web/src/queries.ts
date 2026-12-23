@@ -2,7 +2,7 @@ import { QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } fro
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AuditEntry, Box, Deploy, EnvKey, Environment, Invite, Me, Member, Overview, Passkey, Preview, Repo, Run, Service, Token } from './types.ts'
+import type { AuditEntry, Box, Deploy, Domain, DomainStatus, EnvKey, Environment, Invite, Me, Member, Network, Overview, Passkey, Preview, Repo, Run, Service, Token } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -21,6 +21,7 @@ const key = (...k: unknown[]): QueryKey => [currentTeam(), ...k]
 
 export const useMe = () => useQuery({ queryKey: ['me'], queryFn: get<Me>('/me'), retry: false, staleTime: 60_000 })
 export const useBox = () => useQuery({ queryKey: key('box'), queryFn: get<Box>('/box'), staleTime: 60_000 })
+export const useNetwork = () => useQuery({ queryKey: key('network'), queryFn: get<Network>('/network'), staleTime: 60_000 })
 
 const overview = () => ({ queryKey: key('overview'), queryFn: get<Overview[]>('/overview') })
 export const useOverview = () => useQuery({
@@ -50,6 +51,12 @@ export const useRuns = (name: string, service: string, env: Environment) => useQ
 })
 export const useRun = (id: string) => useQuery({
   queryKey: key('run', id), queryFn: get<Run>(`/runs/${enc(id)}`), refetchInterval: (q) => (q.state.data?.status === 'running' ? 1_000 : false),
+})
+export const useDomains = (name: string) => useQuery({ queryKey: key('domains', name), queryFn: get<Domain[]>(`/projects/${enc(name)}/domains`) })
+/** Looks again while something is still to happen, more often while someone waits for it. */
+export const useDomainStatus = (name: string, host: string, enabled: boolean) => useQuery({
+  queryKey: key('domain', name, host), queryFn: get<DomainStatus>(`/projects/${enc(name)}/domains/${enc(host)}/status`), enabled,
+  refetchInterval: (q) => (q.state.data?.address === 'here' && ['active', 'off'].includes(q.state.data.certificate ?? '') ? 300_000 : 10_000),
 })
 export const usePreviews = (name: string) => useQuery({ queryKey: key('previews', name), queryFn: get<Preview[]>(`/projects/${enc(name)}/previews`), refetchInterval: 15_000 })
 export const useEnv = (name: string, service: string) => useQuery({ queryKey: key('env', name, service), queryFn: get<EnvKey[]>(`/projects/${enc(name)}/services/${enc(service)}/env`) })

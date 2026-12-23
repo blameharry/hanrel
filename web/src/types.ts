@@ -6,6 +6,9 @@ export interface Box {
   baseDomain: string; previewDomain: string; boxOwner: boolean; githubPoll: boolean; dns?: boolean
   github: { slug: string; installUrl: string } | null
 }
+export interface Network {
+  mode: 'public' | 'internal'; tls: boolean; dnsProvider: string; github: 'webhook' | 'poll'; version?: string
+}
 export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'superseded'
 export interface Deploy {
   id: string; projectId: string; serviceId: string; ref: string; commit: string; status: DeployStatus; error: string

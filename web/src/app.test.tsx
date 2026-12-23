@@ -26,6 +26,8 @@ beforeEach(() => {
   routes = {
     'GET /auth/state': { setup: false, github: true }, 'GET /me': me, 'GET /overview': [project], 'GET /me/passkeys': [],
     'GET /box': { baseDomain: 'acme.dev', previewDomain: 'acme.dev', boxOwner: true, githubPoll: false, dns: false, github: { slug: 'h', installUrl: 'https://github.com/apps/h/installations/new' } },
+    'GET /projects/web/domains': [],
+    'GET /network': { mode: 'internal', tls: true, dnsProvider: 'cloudflare', github: 'poll', version: 'v1.2.3' },
     'GET /projects/web/deploys': [live, deploy('d2', {}), deploy('d3', { status: 'failed', error: 'build failed', builtAt: null, canRollback: false }), deploy('d4', { status: 'live', previewId: 'pv', ref: 'redesign', canRollback: false })],
     'GET /projects/web/services/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
     'GET /projects/web/previews': [{ id: 'pv', branch: 'redesign', url: 'https://web-git-redesign.acme.dev', state: 'active', pr: 0, openPrs: [12], fork: false, approved: false, headSha: 'abc', lastPushAt: '2026-12-23T10:00:00Z' }],
@@ -57,7 +59,7 @@ async function accessible() {
 
 test.each([
   ['/', 'web'], ['/new', 'acme/docs'], ['/projects/web', 'build failed'], ['/projects/web/previews', 'redesign'], ['/projects/web/variables', 'API_KEY'],
-  ['/projects/web/settings', 'Production branch'], ['/projects/web/deploys/d3', 'The build failed'], ['/settings', 'olive@acme.dev'], ['/settings/tokens', 'CI'], ['/settings/audit', 'Signed in'],
+  ['/projects/web/settings', 'Production branch'], ['/projects/web/domains', 'Add a domain'], ['/projects/web/deploys/d3', 'The build failed'], ['/settings', 'olive@acme.dev'], ['/settings/tokens', 'CI'], ['/settings/audit', 'Signed in'],
   ['/settings/box', 'New team'], ['/account', 'Authenticator app'], ['/login', 'Sign in to hanrel'], ['/nowhere', 'Nothing at this address'],
 ])('%s renders and passes axe', async (path, text) => {
   open(path)
@@ -670,4 +672,97 @@ test('a cron service that runs now, or never deployed, cannot be started', async
   open('/projects/web/services/digest')
   expect(await screen.findByText('Deploy it first.')).toBeTruthy()
   expect((screen.getByRole('button', { name: 'Run Now' }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+test('box settings show the version, the update command and the network mode, and offer no update button', async () => {
+  open('/settings/box')
+  expect(await screen.findByText('v1.2.3')).toBeTruthy()
+  expect(screen.getByText('sudo hanrel update')).toBeTruthy()
+  expect(screen.getByText('Internal')).toBeTruthy()
+  expect(screen.getByText('Polling')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /update/i })).toBeNull()
+})
+
+// ---- custom domains ----
+
+const shop = { host: 'www.shop.org', challenge: 'http-01', status: 'pending', record: { type: 'TXT', name: '_hanrel.www.shop.org', value: 'hanrel-verify=abc' }, verifiedAt: null, createdAt: '2026-12-23T10:00:00Z' }
+const publicBox = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook' }
+
+test('a domain is looked up only once its owner says the record is there, and then verified by itself', async () => {
+  routes['GET /network'] = publicBox
+  let looks = 0
+  let verified = false
+  routes['GET /projects/web/domains'] = () => [verified ? { ...shop, status: 'verified' } : shop]
+  routes['GET /projects/web/domains/www.shop.org/status'] = () => { looks++; return verified ? { address: 'missing', addresses: ['203.0.113.7', '2001:db8::7'], certificate: 'waiting' } : { record: 'found', addresses: [] } }
+  routes['POST /projects/web/domains/www.shop.org/verify'] = () => { verified = true; return { ...shop, status: 'verified' } }
+  open('/projects/web/domains')
+  await screen.findByText('hanrel-verify=abc')
+  expect(screen.getByRole('button', { name: 'Copy value' })).toBeTruthy()
+  expect([looks, sent.length]).toEqual([0, 0])
+  await accessible()
+  await userEvent.click(screen.getByRole('button', { name: 'I Added the Record' }))
+  await screen.findByText('Verified, not pointing here yet')
+  expect(sent).toEqual(['POST /projects/web/domains/www.shop.org/verify'])
+  expect(screen.getByText('CNAME')).toBeTruthy()
+  expect(screen.getByText('AAAA')).toBeTruthy()
+  await accessible()
+})
+
+test('a record that is not there yet is no error, and nothing is verified', async () => {
+  routes['GET /projects/web/domains'] = [shop]
+  routes['GET /projects/web/domains/www.shop.org/status'] = { record: 'missing', addresses: [] }
+  open('/projects/web/domains')
+  await userEvent.click(await screen.findByRole('button', { name: 'I Added the Record' }))
+  await screen.findByText(/Not there yet/)
+  expect(sent).toEqual([])
+})
+
+test('a domain another project holds stops with the reason, and can be tried again', async () => {
+  routes['GET /projects/web/domains'] = [shop]
+  routes['GET /projects/web/domains/www.shop.org/status'] = { record: 'found', addresses: [] }
+  routes['POST /projects/web/domains/www.shop.org/verify'] = () => Response.json({ error: 'the domain is in use by another project' }, { status: 409 })
+  open('/projects/web/domains')
+  await userEvent.click(await screen.findByRole('button', { name: 'I Added the Record' }))
+  await screen.findByText('The domain is in use by another project.')
+  await screen.findByRole('button', { name: 'Try Again' })
+  expect(sent).toHaveLength(1)
+})
+
+test.each([
+  [{ address: 'here', certificate: 'active', expiresAt: '2027-03-22T10:00:00Z' }, 'Live', /renews it by itself/],
+  [{ address: 'elsewhere', certificate: 'active', expiresAt: '2027-03-22T10:00:00Z' }, 'Live', /That is fine if a proxy/],
+  [{ address: 'elsewhere', certificate: 'waiting' }, 'Verified, points elsewhere', /once the domain points here/],
+  [{ address: 'here', certificate: 'failed', failure: 'caa' }, 'No certificate', /letsencrypt\.org/],
+  [{ address: 'here', certificate: 'active', failure: 'connection', expiresAt: '2027-03-22T10:00:00Z' }, 'Live', /The last renewal failed/],
+  [{ address: 'here', certificate: 'off' }, 'Live', /plain HTTP/],
+])('a verified domain with %o says what to do', async (status, word, words) => {
+  routes['GET /network'] = publicBox
+  routes['GET /projects/web/domains'] = [{ ...shop, status: 'verified' }]
+  routes['GET /projects/web/domains/www.shop.org/status'] = { addresses: ['203.0.113.7'], ...status }
+  open('/projects/web/domains')
+  await screen.findByText(word)
+  await waitFor(() => expect(document.querySelector('.domain')!.textContent).toMatch(words))
+  await accessible()
+})
+
+test.each([
+  ['public without DNS', publicBox, false, false], ['public with DNS', { ...publicBox, dnsProvider: 'cloudflare' }, true, false],
+  ['internal', { ...publicBox, mode: 'internal', dnsProvider: 'cloudflare' }, false, true],
+])('adding a domain on a %s box', async (_, box, choice, note) => {
+  const bodies: unknown[] = []
+  routes['GET /network'] = box
+  routes['POST /projects/web/domains'] = (b: unknown) => { bodies.push(b); return shop }
+  open('/projects/web/domains')
+  await userEvent.type(await screen.findByLabelText('Domain'), 'https://WWW.Shop.org/cart?x=1')
+  if (choice) await userEvent.click(await screen.findByRole('radio', { name: /^Through DNS/ }))
+  if (note) await screen.findByText(/This box is internal/)
+  await userEvent.click(screen.getByRole('button', { name: 'Add Domain' }))
+  await waitFor(() => expect(bodies).toEqual([{ host: 'www.shop.org', ...(choice ? { challenge: 'dns-01' } : {}) }]))
+})
+
+test('an internal box without a DNS token says so instead of offering a form that cannot work', async () => {
+  routes['GET /network'] = { ...publicBox, mode: 'internal' }
+  open('/projects/web/domains')
+  await screen.findByText(/it has no Cloudflare token/)
+  expect(screen.queryByRole('button', { name: 'Add Domain' })).toBeNull()
 })
