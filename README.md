@@ -314,7 +314,7 @@ services:
 
 - While `deleting` is true, a request that changes the project answers 409, and pushes are ignored.
 - The name, hosts, domains and repo are free once the project is gone, not before.
-- **All backups of its databases stay**, on this server and in the bucket, with the bucket settings, until an owner deletes them. The audit log stays too.
+- **All backups of its databases stay**, on this server and in the bucket, until an owner deletes them ([Backups of a deleted project](#backups-of-a-deleted-project)). The audit log stays too.
 - hanrel does not touch the repo, except for its own comment on open pull requests.
 - The team's production build cache is shared, so layers of the project age out of it. It is removed with the team's last project.
 
@@ -373,6 +373,8 @@ hanrel db backup myapp main                               # one now; one a night
 hanrel db backups myapp                                   # all of the project's, deleted databases included
 hanrel db restore myapp main bk_...                       # asks for the name
 hanrel db create myapp main2 --engine postgres --from-backup bk_...
+hanrel db kept                                            # backups of deleted projects
+hanrel db delete-kept bk_...
 hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region eu-central-1 --bucket acme-backups --access-key AKIA... <secret.txt
 ```
 
@@ -386,6 +388,13 @@ hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region
 - **Delete** takes a final backup first. If that fails nothing is deleted; repeat the delete, with `--skip-final-backup` to go on without one.
 - A Redis restore leaves the volume it replaced on the disk, until the next restore or the deletion of the database.
 - A restore into a database whose volume is lost checks the backup first. If it fails, the database stays `failed` and waits for its volume as before: nothing empty takes its place.
+
+#### Backups of a deleted project
+
+- They stay until an owner deletes them. `hanrel db kept` (`GET /api/backups`, `databases:read`) lists the team's, with the project's old name. A token made for one project sees none.
+- An owner can make a new database from one in any project of the same team: `hanrel db create other main --engine postgres --from-backup bk_...` (`databases:delete`, audited with the old project's name). Not over a database that exists.
+- hanrel keeps the bucket settings, sealed, as long as the deleted project has a backup, so copies in the bucket can still be used.
+- `hanrel db delete-kept bk_...` (`DELETE /api/backups/{id}`, `databases:delete`) deletes one here and in the bucket. If the bucket is gone or refuses the key, `--keep-copy` (`?keepCopy=true`) leaves the copy there and deletes the rest.
 
 #### Moving to a new box
 
@@ -434,7 +443,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `previews:approve` | approve a fork pull request's preview build |
 | `databases:read` | list databases and links (never credentials) |
 | `databases:write` | create databases, change their limits, link them to services, take backups. Showing previews production's data and keeping fewer backups need `databases:delete` too |
-| `databases:delete` | delete databases and backups, and restore over a database; owners only, and someone signed in confirms their password first |
+| `databases:delete` | delete databases and backups, restore over a database, and use the backups of a deleted project; owners only, and someone signed in confirms their password first |
 | `backups:target` | set or remove the bucket a project's backups are copied to; its holder can send all of the data anywhere. Owners only, with the same confirmation |
 
 - A token made with `hanrel token create` holds the actions it was given and never grants itself more: after an upgrade that adds an action (such as `projects:update`), create a new token for it. Admin tokens hold new actions at once (see [Running serve locally](#running-serve-locally)).
