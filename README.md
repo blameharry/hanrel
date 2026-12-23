@@ -166,6 +166,8 @@ go test -tags integration ./...        # Docker tests, including the end-to-end 
 node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper (Node 24)
 ```
 
+On a rootful daemon with AppArmor (GitHub's ubuntu runners) the tests that start a rootless BuildKit builder, including every end-to-end test, skip: Docker's default AppArmor profile blocks the builder and hanrel never runs it unconfined. They run on Docker Desktop and in the rootless job.
+
 The `rootless` tag needs rootless Docker as user `hanrel` with the egress policy loaded, as the CI `rootless` job sets it up; [docs/rootless-local.md](docs/rootless-local.md) runs the same on a dev machine:
 
 ```sh

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blameharry/hanrel/internal/runtime/runtimetest"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
@@ -39,6 +40,7 @@ func TestStartBuilderHardening(t *testing.T) {
 		}
 	}
 
+	runtimetest.SkipIfBuildersBlocked(t)
 	r, id := setup(t, testBuildkitImage)
 	ctx := t.Context()
 	name := "hanrel-bk-itest_" + id

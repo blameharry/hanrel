@@ -33,6 +33,7 @@ import (
 	"github.com/blameharry/hanrel/internal/github/githubtest"
 	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/runtime"
+	"github.com/blameharry/hanrel/internal/runtime/runtimetest"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -744,6 +745,7 @@ func TestDetectBuildBun(t *testing.T) {
 // stop: a builder with a holder stays up, and once released it is stopped
 // within IdleStop plus one tick.
 func TestBuildersIdleStop(t *testing.T) {
+	runtimetest.SkipIfBuildersBlocked(t)
 	rt, err := runtime.New(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -819,6 +821,7 @@ func TestBuildersIdleStop(t *testing.T) {
 // itestBuilders returns Builders on the test daemon with a private ConfDir.
 func itestBuilders(t *testing.T) (*build.Builders, *runtime.Runtime) {
 	t.Helper()
+	runtimetest.SkipIfBuildersBlocked(t)
 	rt, err := runtime.New(t.Context())
 	if err != nil {
 		t.Fatal(err)

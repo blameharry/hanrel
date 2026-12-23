@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/runtime/runtimetest"
 	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -216,6 +217,7 @@ func startServe(t *testing.T, dir string, onDeployer ...func(*deploy.Deployer)) 
 // startServeOpts is startServe with opts (if not nil) applied to the Options.
 func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeployer ...func(*deploy.Deployer)) (h harness, out *syncBuffer, stop func() error) {
 	t.Helper()
+	runtimetest.SkipIfBuildersBlocked(t) // every serve test builds, in a builder
 	listen := func() net.Listener {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

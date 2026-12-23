@@ -71,6 +71,10 @@ jobs:
       # nothing else sets it (see docs/privileges.md).
       # internal/build runs about 20 sequential image builds (three cold
       # Railpack builds pull the builder image): past the 10 minute default.
+      # The runner's AppArmor default profile blocks the rootless BuildKit
+      # builder (never run unconfined), so tests that start one (the
+      # builder tests and every serve based e2e test) skip here
+      # (runtimetest.SkipIfBuildersBlocked); the rootless job runs them.
       - run: go test -tags integration -timeout 30m ./...
 
   # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
