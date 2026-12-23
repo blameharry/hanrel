@@ -174,7 +174,7 @@ The `rootless` tag needs rootless Docker as user `hanrel` with the egress policy
 GOOS=linux GOARCH=arm64 go test -c -tags rootless -o /tmp/build.test ./internal/build/
 scripts/rootless-local.sh run internal/build /tmp/build.test -test.v          # Railpack, builder gate, builder isolation
 GOOS=linux GOARCH=arm64 go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
-scripts/rootless-local.sh run test/e2e /tmp/e2e.test -test.v -test.timeout 30m  # egress proof and every end-to-end flow
+scripts/rootless-local.sh run test/e2e /tmp/e2e.test -test.v -test.timeout 20m  # egress proof and every end-to-end flow
 ```
 
 The rootless end-to-end binary adds the GitHub flows against a fake GitHub with real builds: `TestGitHubPreviewFlow` (push, preview, check run, comment), `TestForkPreviewFlow` (approval gate, throwaway builder), `TestTeardownFlow` (branch delete, PR close, limits) and `TestPollingFlow` (polling instead of webhooks).
