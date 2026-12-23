@@ -548,6 +548,8 @@ Railpack notes:
 
 ## Tests
 
+`main` is protected, for everybody: a change gets in through a pull request with all 13 required checks green, and nobody can bypass that.
+
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e

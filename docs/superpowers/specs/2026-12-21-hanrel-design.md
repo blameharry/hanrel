@@ -19,7 +19,7 @@ Everything below runs on one Linux VM.
 - Other frameworks auto-detected (Vite/SPA, Astro, Remix/React Router, SvelteKit, Nuxt, plain static).
 - Functions: request-driven services that scale to zero when idle and wake on the first request.
 - Instant rollback to any recent deploy; deploys are immutable.
-- Env vars per environment (production, preview, development), custom domains, automatic TLS, live build and runtime logs.
+- Env vars per environment (production, preview), custom domains, automatic TLS, live build and runtime logs.
 
 **Render parity**
 - Service types: web service, private service (internal network only), background worker, cron job, static site.
@@ -169,6 +169,7 @@ Public and internal (firewalled) VMs are both supported with one setup:
   - *Cost:* up to 768 MB for a project's awake previews and 128 MB for each awake preview with a Redis, a few seconds more when a preview wakes from stopped, and one more volume per project.
 - **Next.js support matrix:** 15 and 16 are required and tested; 14 is best effort. hanrel may inject config at build time (`output: "standalone"`, the cache handler) by wrapping `next.config` without editing the repo.
 - **Blueprint wins:** resources declared in `hanrel.yaml` are read-only in the dashboard (Render's model). Dashboard-created resources are editable and can be exported to the file.
+- **No development environment for variables** in this version (Harshit). hanrel runs nothing in development, so the values would only be there to be downloaded, and that needs secrets to be shown again after they were stored.
 
 ## Phase 2 decisions (2026-12-21)
 
