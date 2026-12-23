@@ -5,6 +5,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -287,5 +288,32 @@ func TestWaitPortRedirect(t *testing.T) {
 		if err := r.WaitPort(ctx, c.ID, netName, 8080, "/health", 4*time.Second); (err == nil) != tc.ok {
 			t.Errorf("%s: %v", tc.status, err)
 		}
+	}
+}
+
+// A private service that answers its health check with endless headers costs
+// hanrel nothing and is judged by its status alone.
+func TestWaitPortEndlessAnswer(t *testing.T) {
+	r, id := setup(t, alpineImage)
+	ctx := context.Background()
+	netName := "hanrel-test-" + id
+	if err := r.EnsureNetwork(ctx, netName); err != nil {
+		t.Fatal(err)
+	}
+	s := spec(id, alpineImage)
+	s.Network, s.Port, s.StopGrace = netName, 0, time.Second
+	s.Entrypoint = []string{"sh", "-c", `while true; do { printf 'HTTP/1.1 500 no\r\nX: '; cat /dev/zero; } | nc -l -p 8080; done`}
+	c, err := r.Run(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after goruntime.MemStats
+	goruntime.ReadMemStats(&before)
+	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/", 5*time.Second); err == nil {
+		t.Fatal("a 500 passed")
+	}
+	goruntime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > 64<<20 {
+		t.Fatalf("the probe allocated %d MiB", used>>20)
 	}
 }
