@@ -97,7 +97,8 @@ Picked: 1. Reason: gets both capability sets smooth soonest; speed comes from bu
 
 **Next.js fidelity on one box**
 - Build with `output: "standalone"`; run with Node.
-- ISR and the data cache use a custom cache handler backed by the project's managed Redis (or the filesystem if none), so cache survives redeploys and on-demand revalidation works.
+- ISR and the data cache use a custom cache handler backed by a volume of the service, shared by the containers of a deploy, so cache survives redeploys and on-demand revalidation works. A service can ask for a managed Redis instead (`nextCacheRedis`).
+  - *Changed on 2026-12-23.* The design had Redis as the default when the project has one. On one box the volume does the same and was measured faster (0.16 ms against 3 ms a read, on a laptop). And hanrel's Redis evicts any key with a TTL when it is full: with a cache in it, visitors could push out the app's own sessions (measured: 3,419 of 25,530 lost in a 64 MB Redis). It earns its place once a service runs on more than one machine.
 - Image optimization runs inside Next (sharp installed in the image).
 - Middleware runs in Next's own server (single region, so no edge split is needed).
 

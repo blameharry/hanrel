@@ -220,6 +220,18 @@ test("pictures are left to Next when it has a limit, and trimmed when not", asyn
   assert.equal(readdirSync(dir).length, 8);
 });
 
+test("a handler made without a server dir says nothing and does not spoil the next", () => {
+  const js = `
+    const { Tags, Store, incrementalCache } = require(${JSON.stringify(impl)});
+    const root = ${JSON.stringify(fresh())}, path = require("node:path");
+    const tags = new Tags(path.join(root, "tags"));
+    const C = incrementalCache({ store: new Store(root), tags, build: "b" });
+    const h = { "x-prerender-revalidate": ${JSON.stringify(SECRET)} };
+    new C({ _requestHeaders: {} });
+    console.log(new C({ _requestHeaders: h }).onDemand, new C({ _requestHeaders: h, serverDistDir: ${JSON.stringify(join(import.meta.dirname, "..", "testdata", "next-server", "server"))} }).onDemand);`;
+  assert.equal(execFileSync("sh", ["-c", 'exec "$0" -e "$1" 2>&1', process.execPath, js], { encoding: "utf8" }).trim(), "false true");
+});
+
 test("a made up x-prerender-revalidate invalidates nothing and leaves no line", async () => {
   const root = fresh();
   const [a, b] = [slot(root, "b1"), slot(root, "b2")];

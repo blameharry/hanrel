@@ -149,6 +149,7 @@ func TestPreviewDatabaseHooks(t *testing.T) {
 		}
 	}
 	web.Config.PreviewSeed = []string{"node", "seed.js"}
+	web.Config.NextCacheRedis = "cache"
 	if err := e.d.Store.SetServiceConfig(web, web.Config); err != nil {
 		t.Fatal(err)
 	}
@@ -180,6 +181,9 @@ func TestPreviewDatabaseHooks(t *testing.T) {
 	for what, env := range map[string]map[string]string{"seed": seed.Env, "service": specs[len(specs)-1].Env} {
 		if want := "postgresql://" + dep.PreviewID + ":previewpassword@main:5432/" + dep.PreviewID; env["DATABASE_URL"] != want {
 			t.Errorf("%s: DATABASE_URL = %s", what, env["DATABASE_URL"])
+		}
+		if !strings.Contains(env[nextRedisKey], "previewpassword@cache") {
+			t.Errorf("%s: the Next.js cache got %q", what, env[nextRedisKey])
 		}
 		if !strings.Contains(env["REDIS_URL"], "previewpassword@cache") || env["REDIS_PREFIX"] != dep.PreviewID+":" {
 			t.Errorf("%s: REDIS_URL = %s, REDIS_PREFIX = %s", what, env["REDIS_URL"], env["REDIS_PREFIX"])
