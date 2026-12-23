@@ -134,10 +134,11 @@ jobs:
         run: HANREL_WEB_BUILT=1 go test ./internal/web
         working-directory: .
 
-  # Two runners, so two Docker daemons: packages sharing one broke each
-  # other's builds, probably because one removing its images lets containerd
-  # collect a layer another is exporting ("parent snapshot ... not found").
-  # internal/build has a runner to itself, all other packages take turns.
+  # Two runners, so two Docker daemons: it is faster, and tests that count
+  # containers do not see another package's. internal/build has a runner to
+  # itself, all other packages take turns. (Sharing one was not the cause of
+  # "parent snapshot ... not found": a single build can hit that when an
+  # earlier one gave its tag away. See unpackRace in internal/runtime.)
   integration:
     strategy:
       fail-fast: false
