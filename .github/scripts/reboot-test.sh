@@ -61,7 +61,7 @@ booted() {
 	exit 1
 }
 reboot_vm() { vm systemctl reboot || true; booted; }
-guest() { vm bash /root/t/reboot-guest.sh "$@"; }
+guest() { vm "bash /root/t/reboot-guest.sh$(printf ' %q' "$@")"; } # ssh joins its arguments: quote them for the shell inside
 
 power_on
 booted
