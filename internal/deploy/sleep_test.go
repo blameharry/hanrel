@@ -695,3 +695,59 @@ func TestRoutesNeverOutliveContainers(t *testing.T) {
 		}
 	}
 }
+
+// A deploy of a service with a disk fails while its neighbour is broken. The
+// old container comes back and is routed: the group is awake, and nothing
+// stops it later behind its route.
+func TestFailedDiskDeployStaysUp(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	docs := e.service(t, "docs", store.ServiceConfig{Sleep: store.SleepOn, DiskPath: "/data"})
+	web, old := deployOK(t, e), e.deployService(t, docs)
+	const host = "app-docs.example.test"
+	e.idle(6 * time.Minute)
+	e.idle(time.Hour)
+	swapping := make(chan struct{})
+	var once sync.Once
+	e.r.SetHealth(func(_ context.Context, name string) error {
+		if name == containerName(old) {
+			return nil
+		}
+		if name != containerName(web) { // the new docs container, in the middle of the swap
+			once.Do(func() { close(swapping) })
+			time.Sleep(100 * time.Millisecond)
+		}
+		return errors.New("broken")
+	})
+	dep, err := e.d.PrepareService(docs, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = e.d.Execute(context.Background(), dep)
+	}()
+	<-swapping
+	e.d.Router.SetAsleep([]string{e.host}, e.d.waker(groupKey{projectID: e.p.ID}))
+	if code, _ := fetch(e.d.Router, e.host); code != http.StatusServiceUnavailable { // a wake during the swap
+		t.Fatalf("broken neighbour: %d", code)
+	}
+	<-done
+	if served(t, e.d.Router, host) != containerName(old) {
+		t.Fatal("the old container did not come back")
+	}
+	e.calls()
+	g := e.d.group(groupKey{projectID: e.p.ID})
+	if g.asleep {
+		t.Fatal("the group counts as asleep while a service of it is routed")
+	}
+	g.asleep, g.since = true, time.Time{} // even if it ever did
+	e.idle(time.Hour)
+	if got := e.calls(); strings.Contains(got, "halt "+old.ID) {
+		t.Fatalf("a routed service was stopped: %q", got)
+	}
+	if code, body := fetch(e.d.Router, host); code != http.StatusOK || body != containerName(old) {
+		t.Fatalf("after that: %d %q", code, body)
+	}
+}

@@ -261,7 +261,7 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 		return err
 	}
 	if g.asleep {
-		return d.halt(ctx, g, ids)
+		return d.halt(ctx, g, ms, ids)
 	}
 	hosts := d.publicHosts(ms)
 	// The routes are held before anything is paused, so no request ever
@@ -277,8 +277,14 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 	return errors.Join(errs...) // one that is still running only costs its CPU; a wake takes it as it is
 }
 
-// halt stops the containers ids of the sleeping group g. g.mu must be held.
-func (d *Deployer) halt(ctx context.Context, g *group, ids []string) error {
+// halt stops the containers ids of the members ms of the sleeping group g.
+// g.mu must be held. If one of them is routed after all, the group is awake and
+// nothing is stopped: a route must not outlive its container.
+func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string) error {
+	if slices.ContainsFunc(d.publicHosts(ms), func(h string) bool { return !d.Router.Asleep(h) }) {
+		g.asleep = false
+		return nil
+	}
 	errs := make([]error, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
@@ -321,6 +327,7 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 	for _, m := range all {
 		switch {
 		case g.swaps[m.s.svc.ID]:
+			up.Store(true) // its release routes it, whichever container wins
 		case m.s.svc.Type == store.TypePrivate:
 			private = append(private, m)
 		case !m.public() || !m.sleepable():
@@ -557,7 +564,7 @@ func (d *Deployer) haltOldest(ctx context.Context) bool {
 		if !g.mu.TryLock() {
 			continue
 		}
-		if !g.asleep || g.halted || (oldest != nil && !g.since.Before(oldest.since)) {
+		if !g.asleep || g.halted || g.busy > 0 || (oldest != nil && !g.since.Before(oldest.since)) {
 			g.mu.Unlock()
 			continue
 		}
@@ -570,9 +577,9 @@ func (d *Deployer) haltOldest(ctx context.Context) bool {
 		return false
 	}
 	defer oldest.mu.Unlock()
-	_, ids, err := d.sleeping(ctx, key)
+	ms, ids, err := d.sleeping(ctx, key)
 	if err == nil {
-		err = d.halt(ctx, oldest, ids)
+		err = d.halt(ctx, oldest, ms, ids)
 	}
 	if err != nil {
 		slog.Warn("stop a paused service for memory", "project", key.projectID, "preview", key.previewID, "err", err)
