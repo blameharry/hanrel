@@ -129,7 +129,11 @@ func builderConfig(s BuilderSpec, kind string) (*container.Config, *container.Ho
 		Cmd:    []string{"--addr", "unix:///run/user/1000/buildkit/buildkitd.sock", "--config", "/home/user/.config/buildkit/buildkitd.toml"},
 	}
 	pids := BuilderLimits.PIDs
-	tmpfs := "size=64m,mode=0700,uid=1000"
+	const tmpfs = "size=64m,mode=0700,uid=1000"
+	mounts := map[string]string{"/run/user/1000": tmpfs, "/home/user/.local/tmp": tmpfs, "/tmp": tmpfs}
+	for _, dir := range executorDirs {
+		mounts[builderStateDir+"/"+dir] = tmpfs
+	}
 	hc := &container.HostConfig{
 		LogConfig:     logLimit(),
 		NetworkMode:   "bridge",
@@ -145,7 +149,7 @@ func builderConfig(s BuilderSpec, kind string) (*container.Config, *container.Ho
 		ReadonlyRootfs: true,
 		// /tmp too: rootlesskit's child makes its bind dir under /tmp
 		// whatever TMPDIR says.
-		Tmpfs:     map[string]string{"/run/user/1000": tmpfs, "/home/user/.local/tmp": tmpfs, "/tmp": tmpfs},
+		Tmpfs:     mounts,
 		Resources: container.Resources{NanoCPUs: BuilderLimits.NanoCPUs, Memory: BuilderLimits.MemoryBytes, MemorySwap: BuilderLimits.MemoryBytes, PidsLimit: &pids},
 		Mounts: []mount.Mount{
 			{Type: mount.TypeVolume, Source: s.Name + "-state", Target: builderStateDir, VolumeOptions: &mount.VolumeOptions{NoCopy: true}},
@@ -179,14 +183,16 @@ func (r *Runtime) ensureImage(ctx context.Context, ref string) error {
 // builderStateDir is BuildKit's state dir, a VOLUME in the rootless image.
 const builderStateDir = "/home/user/.local/share/buildkit"
 
+// executorDirs are where BuildKit keeps the config.json of a running step,
+// with the step's environment in plain text, build secrets included: one for
+// each snapshotter it may pick, under builderStateDir. BuildKit removes the
+// file with the step, but not after the builder was killed, so each is a tmpfs.
+var executorDirs = []string{"runc-overlayfs/executor", "runc-fuse-overlayfs/executor", "runc-native/executor"}
+
 // prepareState creates the state volume (if missing; an existing one must
-// carry hanrel=1) and hands it to the builder's uid 1000 with a one shot
-// chown container: no network, CapDrop ALL plus CHOWN, no-new-privileges,
-// the default seccomp profile. The builder mounts it with NoCopy, since
-// Docker's copy-up of the image's dir fails rootless (set xattr
-// system.posix_acl_default: invalid argument). The helper mounts it at
-// builderStateDir too: the BuildKit image declares that dir a VOLUME, and
-// any other target leaves Docker an anonymous volume there to copy up into.
+// carry hanrel=1), hands it to the builder's uid 1000, and as that user makes
+// executorDirs anew, without what steps left there before they were tmpfs.
+// Each is a one shot container (stateHelper).
 func (r *Runtime) prepareState(ctx context.Context, volume, image string) error {
 	v, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: map[string]string{"hanrel": "1"}})
 	if err != nil {
@@ -195,17 +201,31 @@ func (r *Runtime) prepareState(ctx context.Context, volume, image string) error 
 	if v.Volume.Labels["hanrel"] != "1" {
 		return fmt.Errorf("refusing to use volume %s: it lacks the label hanrel=1", volume)
 	}
+	if err := r.stateHelper(ctx, volume, image, "0:0", []string{"CHOWN"}, "chown", "1000:1000", builderStateDir); err != nil {
+		return err
+	}
+	dirs := strings.Join(executorDirs, " ")
+	return r.stateHelper(ctx, volume, image, "1000:1000", nil, "sh", "-c", "cd "+builderStateDir+" && rm -rf "+dirs+" && mkdir -p "+dirs)
+}
+
+// stateHelper runs cmd on a state volume: no network, CapDrop ALL plus caps, no-new-privileges,
+// the default seccomp profile. The builder mounts it with NoCopy, since
+// Docker's copy-up of the image's dir fails rootless (set xattr
+// system.posix_acl_default: invalid argument). The helper mounts it at
+// builderStateDir too: the BuildKit image declares that dir a VOLUME, and
+// any other target leaves Docker an anonymous volume there to copy up into.
+func (r *Runtime) stateHelper(ctx context.Context, volume, image, user string, caps []string, cmd ...string) error {
 	pids := DefaultLimits.PIDs
 	res, err := r.create(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{
-			Image: image, User: "0:0", Entrypoint: []string{"chown"}, Cmd: []string{"1000:1000", builderStateDir},
+			Image: image, User: user, Entrypoint: cmd[:1], Cmd: cmd[1:],
 			Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"},
 		},
 		HostConfig: &container.HostConfig{
 			LogConfig:      logLimit(),
 			NetworkMode:    "none",
 			CapDrop:        []string{"ALL"},
-			CapAdd:         []string{"CHOWN"},
+			CapAdd:         caps,
 			SecurityOpt:    []string{"no-new-privileges:true"},
 			ReadonlyRootfs: true,
 			Mounts:         []mount.Mount{{Type: mount.TypeVolume, Source: volume, Target: builderStateDir, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}},
@@ -226,7 +246,7 @@ func (r *Runtime) prepareState(ctx context.Context, volume, image string) error 
 			return errors.New(w.Error.Message)
 		}
 		if w.StatusCode != 0 {
-			return fmt.Errorf("chown exited %d", w.StatusCode)
+			return fmt.Errorf("%s exited %d", cmd[0], w.StatusCode)
 		}
 		return nil
 	case err := <-wait.Error:
