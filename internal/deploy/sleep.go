@@ -116,7 +116,9 @@ func (m member) sleepable() bool {
 // everything in the preview sleeps, like a private service. On a wake it is
 // up before any service starts or gets a request.
 type Companion struct {
-	Container string // ID or name
+	// Container is its ID or name; "" for one other previews may be using,
+	// which is only ever woken here (see Awake).
+	Container string
 	// Up makes it run, whatever state it is in or if it is gone, and returns
 	// once it answers. It is called on a wake unless resuming the paused
 	// container was enough, after the memory and egress checks. What the
@@ -151,10 +153,18 @@ func (d *Deployer) sleeping(ctx context.Context, k groupKey) ([]member, []string
 		return ms, ids, nil // something awake may use the companions
 	}
 	cs, err := d.companions(ctx, k)
+	return ms, append(ids, own(cs)...), err
+}
+
+// own are the containers of cs that no other preview uses.
+func own(cs []Companion) []string {
+	var ids []string
 	for _, c := range cs {
-		ids = append(ids, c.Container)
+		if c.Container != "" {
+			ids = append(ids, c.Container)
+		}
 	}
-	return ms, ids, err
+	return ids
 }
 
 func (m member) public() bool { return store.Public(m.s.svc.Type) }
@@ -338,6 +348,32 @@ func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string
 	return err
 }
 
+// Awake reports whether anything of a preview may be running, so that what
+// previews share must be up for it. When in doubt it is.
+func (d *Deployer) Awake(projectID, previewID string) bool {
+	k := groupKey{projectID: projectID, previewID: previewID}
+	if d.replacedAwake(k) {
+		return true
+	}
+	g := d.group(k)
+	if !g.mu.TryLock() {
+		return true // falling asleep, waking up or being switched
+	}
+	defer g.mu.Unlock()
+	if g.busy > 0 {
+		return true
+	}
+	all, err := d.members(k)
+	if err != nil {
+		return true
+	}
+	// While its public services sleep, a worker or cron job does not, unless
+	// all of it was stopped for memory. If one of those stops failed, it may
+	// still run.
+	asleep := g.asleep && ((g.parked && g.halted) || len(sleepers(all)) == len(all))
+	return len(all) > 0 && !asleep
+}
+
 // waker is the wake function of k's sleeping hosts.
 func (d *Deployer) waker(k groupKey) func(context.Context) {
 	return func(gone context.Context) {
@@ -471,7 +507,10 @@ func (d *Deployer) wakeCompanions(ctx context.Context, k groupKey) {
 	var wg sync.WaitGroup
 	for _, c := range cs {
 		wg.Go(func() {
-			resumed, err := d.Runner.Unpause(ctx, c.Container)
+			resumed, err := false, error(nil)
+			if c.Container != "" {
+				resumed, err = d.Runner.Unpause(ctx, c.Container)
+			}
 			if err == nil && !resumed {
 				err = d.inTurn(ctx, k, c.Up)
 			}

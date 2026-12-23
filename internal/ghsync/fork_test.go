@@ -331,7 +331,12 @@ func TestForkFailureHidesLogWithEnv(t *testing.T) {
 	f := setup(t)
 	f.gh.SetPermission(f.repo, "writer", "write")
 	f.setEnv(t, store.EnvPreview, "TOKEN", "previewsecret123")
-	if _, err := f.c.Store.SetForkPreviewEnv(store.DefaultTeam, f.p.ID, true); err != nil {
+	_, tok, err := f.c.Store.CreateToken(store.Token{TeamID: store.DefaultTeam})
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := true
+	if _, err := f.c.Store.ChangeProject(store.Actor{TokenID: tok.ID, TeamID: tok.TeamID}, f.p.ID, store.ProjectChange{ForkPreviewEnv: &on}); err != nil {
 		t.Fatal(err)
 	}
 	f.p.ForkPreviewEnv = true

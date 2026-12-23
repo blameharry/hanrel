@@ -98,6 +98,8 @@ type Deployer struct {
 	// Tokens returns a read token for a project linked to a GitHub repo
 	// (GitHubRepoID != 0). nil: builds fetch without one.
 	Tokens func(ctx context.Context, p store.Project) (string, error)
+	// Data runs the managed databases; nil is none, for previews too.
+	Data Data
 	// Memory returns the box's available and total memory in bytes; a wake
 	// starts nothing while under a tenth is free (memory.go). nil skips the check.
 	Memory func() (avail, total uint64)
@@ -106,6 +108,10 @@ type Deployer struct {
 	// Companion). It is never called for production, whose databases never
 	// sleep. nil: there are none.
 	Companions func(ctx context.Context, projectID, previewID string) ([]Companion, error)
+	// StopIdle stops what previews share and none that is awake uses, when
+	// memory is short, and reports whether it stopped any. It never waits. nil:
+	// there is nothing.
+	StopIdle func(ctx context.Context) bool
 
 	mu        sync.Mutex
 	locks     map[string]*sync.Mutex
@@ -223,6 +229,9 @@ func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
 			if !seen[v] {
 				seen[v] = true
 				vals = append(vals, []byte(v))
+				if pw := urlPassword(v); pw != "" {
+					vals = append(vals, []byte(pw))
+				}
 			}
 		}
 	}
@@ -285,6 +294,10 @@ func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deplo
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
 	}
+	public, err := d.addLinks(svc.ID, snap)
+	if err != nil {
+		return store.Deploy{}, err
+	}
 	file, err := d.Store.BlueprintEnv(svc.ID, store.EnvProduction)
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
@@ -292,7 +305,7 @@ func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deplo
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	dep, err := d.Store.CreateServiceDeploy(svc, store.Deploy{Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: slices.Sorted(maps.Keys(file))})
+	dep, err := d.Store.CreateServiceDeploy(svc, store.Deploy{Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: append(slices.Sorted(maps.Keys(file)), public...)})
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -409,6 +422,10 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		}
 		dep.Image, dep.Commit = res.Image, res.Commit
 	}
+	if err := d.previewData(ctx, s, dep, vals); err != nil {
+		return d.fail(dep, "preview database", err, vals)
+	}
+	d.waitDatabases(ctx, s)
 	return d.release(ctx, s, dep, vals)
 }
 
@@ -969,7 +986,7 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 	}
 	errs = append(errs, part(ctx, false)...)
 	return func(ctx context.Context) error {
-		errs := part(ctx, true)
+		errs := append(part(ctx, true), d.stopSeeds(ctx, stuck))
 		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepDisks(ctx))...)
 	}, errors.Join(errs...)
 }
@@ -1073,6 +1090,7 @@ func (d *Deployer) bringUp(ctx context.Context, s slot, x store.Deploy) error {
 				return err
 			}
 		}
+		d.wakeCompanions(ctx, s.group())
 		if c, err = d.run(ctx, s, x); err != nil {
 			return errors.New(redact(err.Error(), vals))
 		}

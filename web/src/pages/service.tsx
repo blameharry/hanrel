@@ -119,10 +119,10 @@ export function configOf(type: ServiceType, d: Draft): Partial<ServiceConfig> | 
   return Object.fromEntries(fieldsOf(type).map((f) => [f, all[f]]))
 }
 
-type Refusal = { field: string; text: string } | null
+export type Refusal = { field: string; text: string } | null
 
 /** Moves to the field hanrel refused, opening the section it is in. */
-function useShowRefusal(refusal: Refusal) {
+export function useShowRefusal(refusal: Refusal) {
   const form = useRef<HTMLFormElement>(null)
   const { field, text } = refusal ?? {}
   useEffect(() => {

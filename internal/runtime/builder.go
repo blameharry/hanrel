@@ -99,7 +99,7 @@ func (r *Runtime) StartBuilder(ctx context.Context, s BuilderSpec) error {
 	if err := r.prepareState(ctx, s.Name+"-state", s.Image); err != nil {
 		return fmt.Errorf("builder %s state volume: %w", s.Name, err)
 	}
-	created, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc})
+	created, err := r.create(ctx, client.ContainerCreateOptions{Name: s.Name, Config: cfg, HostConfig: hc})
 	if err != nil {
 		return fmt.Errorf("create builder %s: %w", s.Name, err)
 	}
@@ -131,6 +131,7 @@ func builderConfig(s BuilderSpec, kind string) (*container.Config, *container.Ho
 	pids := BuilderLimits.PIDs
 	tmpfs := "size=64m,mode=0700,uid=1000"
 	hc := &container.HostConfig{
+		LogConfig:     logLimit(),
 		NetworkMode:   "bridge",
 		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyDisabled},
 		CapDrop:       []string{"ALL"},
@@ -195,12 +196,13 @@ func (r *Runtime) prepareState(ctx context.Context, volume, image string) error 
 		return fmt.Errorf("refusing to use volume %s: it lacks the label hanrel=1", volume)
 	}
 	pids := DefaultLimits.PIDs
-	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+	res, err := r.create(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{
 			Image: image, User: "0:0", Entrypoint: []string{"chown"}, Cmd: []string{"1000:1000", builderStateDir},
 			Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"},
 		},
 		HostConfig: &container.HostConfig{
+			LogConfig:      logLimit(),
 			NetworkMode:    "none",
 			CapDrop:        []string{"ALL"},
 			CapAdd:         []string{"CHOWN"},

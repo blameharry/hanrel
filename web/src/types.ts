@@ -8,6 +8,8 @@ export interface Box {
 }
 export interface Network {
   mode: 'public' | 'internal'; tls: boolean; dnsProvider: string; github: 'webhook' | 'poll'; version?: string
+  /** 'failing' while hanrel refuses builds and deploys; egressError says what to do on the server. */
+  egress?: 'enforced' | 'failing' | 'off'; egressError?: string
 }
 export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'superseded'
 export interface Deploy {
@@ -56,3 +58,13 @@ export interface Token {
 }
 export interface AuditEntry { id: number; actor: string; actorName: string; action: string; target: string; ip: string; at: string }
 export interface Passkey { id: string; name: string; createdAt: string; usedAt: string | null }
+export type Challenge = 'http-01' | 'dns-01'
+export interface Domain {
+  host: string; challenge: Challenge; status: 'pending' | 'verified'; record: { type: string; name: string; value: string }
+  verifiedAt: string | null; createdAt: string
+}
+/** What hanrel sees now: record while the domain is pending, the rest once it is verified. */
+export interface DomainStatus {
+  record?: 'found' | 'missing' | 'different' | 'unknown'; address?: 'here' | 'elsewhere' | 'missing' | 'unknown'; addresses: string[]
+  certificate?: 'active' | 'waiting' | 'failed' | 'off'; failure?: 'dns' | 'connection' | 'unauthorized' | 'caa' | 'rateLimited' | 'other'; expiresAt?: string
+}
