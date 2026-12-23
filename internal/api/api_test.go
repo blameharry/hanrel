@@ -804,6 +804,13 @@ func TestApproveAPI(t *testing.T) {
 	ctrl := &ghsync.Controller{Store: f.st, Deployer: f.d, GitHub: gh.Client(), PreviewDomain: "example.test"}
 	f.d.Tokens = ctrl.Token
 	f.s.Approve, f.s.ForkPull = ctrl.Approve, ctrl.ForkPull
+	// Join the approved build (its limit and report steps included) before
+	// setup's cleanup closes the store, as serve does on shutdown.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := ctrl.Start(ctx)
+	t.Cleanup(func() { cancel(); <-done })
+	// A slow health check holds the deploy in "starting", as on a loaded CI runner.
+	f.d.Runner.(*deploytest.Runner).SetHealthDelay(50 * time.Millisecond)
 	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	pull := github.Pull{Number: 6, HeadSHA: a, HeadRef: "feat", HeadRepoID: 99, BaseRepoID: 42, HeadRepo: "outsider/alpha", Fork: true, User: "outsider", Title: "Speed up"}
 	gh.OpenPR(repo, pull)
@@ -882,10 +889,11 @@ func TestApproveAPI(t *testing.T) {
 	if err != nil || pv.ApprovedSHA != a {
 		t.Fatalf("preview = %+v %v", pv, err)
 	}
-	// Wait for the build the approval queued before the store closes.
+	// Wait for the approved build to settle: building and starting are both
+	// in flight.
 	waitDeploy := func() bool {
 		d, _ := f.st.ListSlotDeploys(p.ID, pv.ID)
-		return len(d) == 1 && d[0].Status != "building"
+		return len(d) == 1 && d[0].Status != "building" && d[0].Status != "starting"
 	}
 	for deadline := time.Now().Add(10 * time.Second); !waitDeploy(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
