@@ -302,6 +302,57 @@ jobs:
           sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" GITHUB_ACTIONS=true HANREL_NEXT="$HANREL_NEXT" "${ci_env[@]}" \
             /tmp/next.test -test.v -test.timeout 20m -test.run '^TestNext'
 
+  # One walk through the dashboard in a real browser against a real hanrel
+  # serve (test/e2e/browser_test.go, web/smoke.mjs): the owner signs in, imports
+  # a repo, watches it go live, opens it, rolls back, makes a database. The
+  # version of playwright-core in web/package-lock.json decides which Chromium
+  # it is. A failed step leaves a picture of the page as an artifact.
+  dashboard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Build the dashboard, then the test binary with it inside
+        run: |
+          (cd web && npm ci --ignore-scripts && npm run build)
+          go test -c -tags integration,browser -o /tmp/dashboard.test ./test/e2e
+      - name: Chromium
+        run: npx playwright-core install --only-shell chromium
+        working-directory: web
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/dashboard/browsers
+      - name: Rootless Docker as hanrel
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
+      # As in the job rootless, hanrel cannot read the checkout.
+      - name: Through the dashboard as hanrel
+        run: |
+          mkdir -p /tmp/dashboard/web/node_modules /tmp/dashboard/shots
+          cp -R test/e2e/testdata /tmp/dashboard/
+          cp web/smoke.mjs /tmp/dashboard/web/
+          cp -R web/node_modules/playwright-core /tmp/dashboard/web/node_modules/
+          chmod -R a+rX /tmp/dashboard /tmp/dashboard.test
+          sudo chown hanrel /tmp/dashboard/shots
+          cd /tmp/dashboard
+          uid=$(id -u hanrel)
+          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" \
+            PLAYWRIGHT_BROWSERS_PATH=/tmp/dashboard/browsers HANREL_SMOKE=/tmp/dashboard/web HANREL_SMOKE_SHOTS=/tmp/dashboard/shots \
+            /tmp/dashboard.test -test.v -test.timeout 20m -test.run '^TestDashboard$'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: dashboard-failure
+          path: /tmp/dashboard/shots
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Warm Next.js deploy benchmarks (test/e2e/bench_test.go) on the same
   # rootless setup: cold deploy, then a one line change with unchanged
   # dependencies must be live within HANREL_BENCH_BUDGET, for production
