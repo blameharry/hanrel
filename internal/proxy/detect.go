@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 
 	"github.com/caddyserver/certmagic"
 )
+
+// ErrPort means Reachable could not listen on port 443 itself, so it says
+// nothing about the network: hanrel serve could not run here either.
+var ErrPort = errors.New("cannot listen on port 443")
 
 // Reachable reports whether the public internet reaches this machine on port
 // 443 under host. It asks an ACME CA (ca "" is Let's Encrypt's staging
@@ -16,10 +21,18 @@ import (
 // process. That is the path GitHub webhooks take, and no other service
 // learns about the machine. The account and certificate are thrown away.
 // It returns nil when reachable, otherwise why not. Nothing else may listen
-// on 443 meanwhile.
+// on 443 meanwhile: that is ErrPort.
 func Reachable(ctx context.Context, host, email, ca string) error {
 	if ca == "" {
 		ca = certmagic.LetsEncryptStagingCA
+	}
+	// certmagic assumes that whatever holds the port answers the challenge.
+	ln, err := net.Listen("tcp", ":443") //nolint:gosec // G102: the port serve will listen on, on every address like serve
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPort, err)
+	}
+	if err := ln.Close(); err != nil {
+		return err
 	}
 	dir, err := os.MkdirTemp("", "hanrel-detect-")
 	if err != nil {
