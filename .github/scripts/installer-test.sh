@@ -46,13 +46,19 @@ refused "shell in an argument" "$dist" "$version" "must be a lowercase domain na
 # interrupted WHEN: runs the installer until its output matches WHEN, then
 # kills it with everything it started, as a power cut or a lost VM would.
 interrupted() {
-	local out=/run/interrupted.log i=0
+	local out=/run/interrupted.log i=0 ended
 	: >"$out"
 	systemd-run --quiet --unit hanrel-interrupted -p StandardOutput="append:$out" -p StandardError="append:$out" \
 		sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" "${trust[@]}"
 	until grep -q "$1" "$out"; do
 		i=$((i + 1))
-		if [ "$i" -gt 6000 ] || ! systemctl is-active --quiet hanrel-interrupted; then
+		# Only a definite answer counts: systemctl gets none for a moment
+		# while an upgrade re-executes systemd.
+		case $(systemctl show -p ActiveState --value hanrel-interrupted 2>/dev/null || true) in
+		inactive | failed) ended=1 ;;
+		*) ended=0 ;;
+		esac
+		if [ "$ended" = 1 ] || [ "$i" -gt 6000 ]; then
 			tail -n 30 "$out"
 			fail "the install ended before: $1"
 		fi
