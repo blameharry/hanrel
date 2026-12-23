@@ -367,16 +367,13 @@ func (s *Server) bearer(r *http.Request) (store.Token, error) {
 	return tok, err
 }
 
-// authRecheck is how often a long lived response checks its caller again.
-var authRecheck = 30 * time.Second
-
 // whileAuthorized returns r's context, cancelled once its caller may no
 // longer use action in the same team: a followed log stream ends when the
 // token is revoked, or the user signs out or leaves the team.
 func (s *Server) whileAuthorized(r *http.Request, tok store.Token, action string) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(r.Context())
+	t := time.NewTicker(s.authRecheck)
 	go func() {
-		t := time.NewTicker(authRecheck)
 		defer t.Stop()
 		for {
 			select {

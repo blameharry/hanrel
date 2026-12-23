@@ -73,9 +73,8 @@ func TestRunAuthz(t *testing.T) {
 
 // A followed run log ends with the rights of whoever follows it.
 func TestRunLogStreamEndsWithSession(t *testing.T) {
-	defer func(d time.Duration) { authRecheck = d }(authRecheck)
-	authRecheck = 10 * time.Millisecond
 	f := setup(t)
+	f.s.authRecheck = 10 * time.Millisecond
 	b := f.setupOwner(t)
 	svc, _ := mkCron(t, f, f.a)
 	run, err := f.d.PrepareRun(svc, "manual") // never executed: it stays running

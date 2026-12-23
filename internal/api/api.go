@@ -91,6 +91,9 @@ type Server struct {
 	mux        *http.ServeMux
 	authMux    *http.ServeMux // sign in and account routes; each checks its own caller
 	limits     ipLimiter
+	// authRecheck is how often a long lived response checks its caller again.
+	// Tests lower it before the first request.
+	authRecheck time.Duration
 	// Login attempts per client and per account.
 	loginIPs, loginAccounts ipLimiter
 	totpTries               ipLimiter // per user, 10 in 15 minutes
@@ -105,7 +108,7 @@ type Server struct {
 // paths are accepted, come from d.Builder when it is a *build.Builder (the
 // production one never allows local paths; only the e2e test does).
 func New(d *deploy.Deployer, logs LogSource) *Server {
-	s := &Server{GitHubWeb: "https://github.com", d: d, st: d.Store, logs: logs, mux: http.NewServeMux(), authMux: http.NewServeMux(), resolve: validate.SystemResolver}
+	s := &Server{GitHubWeb: "https://github.com", d: d, st: d.Store, logs: logs, mux: http.NewServeMux(), authMux: http.NewServeMux(), resolve: validate.SystemResolver, authRecheck: 30 * time.Second}
 	s.loginIPs.burst, s.loginAccounts.burst = loginIPBurst, loginAccountBurst
 	s.totpTries.per = 15 * time.Minute
 	s.ctx, s.cancel = context.WithCancel(context.Background())
