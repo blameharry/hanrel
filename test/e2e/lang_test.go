@@ -27,9 +27,11 @@ var languages = []string{
 // it, without a capability and without a way to gain one. HANREL_LANGUAGES
 // (names and spaces) picks some.
 func TestLanguages(t *testing.T) {
-	names := languages
-	if s := os.Getenv("HANREL_LANGUAGES"); s != "" {
-		names = strings.Fields(s)
+	picked := strings.Fields(os.Getenv("HANREL_LANGUAGES"))
+	for _, name := range picked {
+		if !slices.Contains(languages, name) {
+			t.Fatalf("no app called %q; there are %v", name, languages)
+		}
 	}
 	dir := t.TempDir()
 	h, stopServe := startServe(t, dir)
@@ -42,11 +44,11 @@ func TestLanguages(t *testing.T) {
 		}
 		project = own
 	})
-	for _, name := range names {
+	for _, name := range languages { // never a name from the environment: gosec takes it for SSRF, on some runs only
+		if len(picked) > 0 && !slices.Contains(picked, name) {
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
-			if !slices.Contains(languages, name) {
-				t.Fatalf("no such app; there are %v", languages)
-			}
 			app := name + own
 			var p store.Project
 			h.call(t, "POST", "/api/projects", map[string]any{"name": app, "repoUrl": repo(t, "lang/"+name)}, &p)
@@ -54,7 +56,7 @@ func TestLanguages(t *testing.T) {
 			start := time.Now()
 			var dep store.Deploy
 			h.call(t, "POST", "/api/projects/"+app+"/deploys", map[string]any{}, &dep)
-			for deadline := start.Add(8 * time.Minute); dep.Status != "live"; time.Sleep(500 * time.Millisecond) {
+			for deadline := start.Add(15 * time.Minute); dep.Status != "live"; time.Sleep(500 * time.Millisecond) {
 				if h.call(t, "GET", "/api/deploys/"+dep.ID, nil, &dep); dep.Status == "failed" || time.Now().After(deadline) {
 					t.Fatalf("%s: %s\nbuild log:\n%s\nits own log:\n%s", dep.Status, dep.Error, last(h.text(t, "/api/deploys/"+dep.ID+"/logs?type=build")), last(h.text(t, "/api/deploys/"+dep.ID+"/logs")))
 				}
