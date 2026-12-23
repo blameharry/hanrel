@@ -76,6 +76,30 @@ jobs:
           # holds port 443.
           sudo env PATH="/tmp/acme:$PATH" unshare --net sh -c 'ip link set lo up && exec /tmp/acme/acme.test -test.v -test.run TestACME'
 
+  # The dashboard. Install scripts stay off: nothing in the tree needs one.
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: npm ci --ignore-scripts
+      - run: npm audit
+      - run: npm test
+      - run: npm run build
+      - name: The built dashboard fits its Content-Security-Policy
+        run: HANREL_WEB_BUILT=1 go test ./internal/web
+        working-directory: .
+
   # Two runners, so two Docker daemons: packages sharing one broke each
   # other's builds, probably because one removing its images lets containerd
   # collect a layer another is exporting ("parent snapshot ... not found").

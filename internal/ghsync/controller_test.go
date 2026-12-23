@@ -425,3 +425,107 @@ func TestPushMainDeploysEveryService(t *testing.T) {
 		t.Fatalf("%d builds, want 3", n)
 	}
 }
+
+// One push to a branch builds every service under one check run and one
+// comment; the check passes only when all of them are live.
+func TestFullStackPreviewReport(t *testing.T) {
+	f := setup(t)
+	for name, typ := range map[string]string{"docs": store.TypeStatic, "api": store.TypePrivate} {
+		if _, err := f.c.Store.CreateService(store.Service{ProjectID: f.p.ID, Name: name, Type: typ}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, Branch: "main", HeadRef: "feat", SHA: sha("a")})
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 3 {
+		t.Fatalf("%d builds, want 3", n)
+	}
+	cr := f.run(t, sha("a"))
+	for _, want := range []string{"**web**", "https://web-git-feat.preview.test", "**docs**", "https://web-docs-git-feat.preview.test", "**api**\n\nRunning, no public URL."} {
+		if cr.Conclusion != "success" || !strings.Contains(cr.Summary, want) {
+			t.Fatalf("check run has no %q: %+v", want, cr)
+		}
+	}
+	pv, _ := f.c.Store.PreviewByBranch(f.p.ID, "feat")
+	body := f.c.commentBody(f.p, pv)
+	for _, want := range []string{"Status: Ready", "- web: Ready, https://web-git-feat.preview.test", "- docs: Ready, https://web-docs-git-feat.preview.test", "- api: Ready\n"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("comment has no %q:\n%s", want, body)
+		}
+	}
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 3 {
+		t.Fatalf("the same push built again: %d", n)
+	}
+
+	f.b.SetErr(errors.New("exit status 1"))
+	f.push(t, "feat", sha("b"))
+	f.c.wg.Wait()
+	if cr := f.run(t, sha("b")); cr.Conclusion != "failure" || !strings.Contains(cr.Summary, "**api** failed.") || !strings.Contains(cr.Summary, "**docs** failed.") {
+		t.Fatalf("failed check run = %+v", cr)
+	}
+	if body := f.c.commentBody(f.p, pv); !strings.Contains(body, "Status: Failed") {
+		t.Fatalf("comment:\n%s", body)
+	}
+}
+
+func TestStackStatus(t *testing.T) {
+	mk := func(statuses ...string) (out []store.Deploy) {
+		for i, s := range statuses {
+			out = append(out, store.Deploy{ServiceID: string(rune('a' + i)), Commit: "x", Status: s})
+		}
+		return out
+	}
+	for want, stacks := range map[string][][]string{
+		"":           {{}},
+		"live":       {{"live"}, {"live", "live"}},
+		"failed":     {{"live", "failed"}, {"failed", "building"}},
+		"building":   {{"live", "starting"}, {"building", "superseded"}, {"superseded", "building"}},
+		"superseded": {{"live", "superseded"}, {"superseded", "live"}},
+	} {
+		for _, st := range stacks {
+			if got := stackStatus(mk(st...)); got != want {
+				t.Errorf("%v = %q, want %q", st, got, want)
+			}
+		}
+	}
+}
+
+// A push to the production branch releases what its hanrel.yaml declares,
+// once; a broken file is one failed deploy, retried by the next event.
+func TestPushAppliesBlueprint(t *testing.T) {
+	f := setup(t)
+	f.b.SetFile(sha("a"), "services: [{name: web, type: web}, {name: jobs, type: worker}]")
+	f.push(t, "main", sha("a"))
+	f.c.wg.Wait()
+	jobs, err := f.c.Store.GetService(f.p.ID, "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live, err := f.c.Store.LiveDeploy(jobs.ID); err != nil || live.Ref != sha("a") {
+		t.Fatalf("jobs = %+v %v", live, err)
+	}
+	f.push(t, "main", sha("a"))
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 2 {
+		t.Fatalf("%d builds, want 2", n)
+	}
+
+	f.b.SetFile(sha("b"), "nope: 1")
+	f.push(t, "main", sha("b"))
+	f.c.wg.Wait()
+	deps, _ := f.c.Store.ListDeploys(f.p.ID, "", 1)
+	if deps[0].Status != "failed" || !strings.Contains(deps[0].Error, "hanrel.yaml") || len(f.b.Requests()) != 2 {
+		t.Fatalf("broken file: %+v", deps[0])
+	}
+
+	// On a branch it is the check run that says so.
+	f.b.SetFile(sha("c"), "nope: 1")
+	f.push(t, "feat", sha("c"))
+	f.c.wg.Wait()
+	if cr := f.run(t, sha("c")); cr.Conclusion != "failure" || !strings.Contains(cr.Summary, "hanrel.yaml") {
+		t.Fatalf("check run = %+v", cr)
+	}
+}

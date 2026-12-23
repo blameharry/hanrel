@@ -57,8 +57,8 @@ func loopbackRedirect(raw string) bool {
 // githubManifest returns the App manifest the CLI posts to GitHub.
 func (s *Server) githubManifest(w http.ResponseWriter, r *http.Request, _ store.Token) {
 	redirect := r.URL.Query().Get("redirect")
-	if !loopbackRedirect(redirect) {
-		writeErr(w, http.StatusBadRequest, "redirect: must be http://127.0.0.1:<port>/callback")
+	if own := s.origin(r); !loopbackRedirect(redirect) && (own == "" || redirect != own+githubCreated) {
+		writeErr(w, http.StatusBadRequest, "redirect: must be http://127.0.0.1:<port>/callback or the dashboard's own page")
 		return
 	}
 	name := "hanrel-" + s.d.BaseDomain
@@ -71,6 +71,8 @@ func (s *Server) githubManifest(w http.ResponseWriter, r *http.Request, _ store.
 		"url":             api,
 		"hook_attributes": map[string]any{"url": api + "/api/github/webhook", "active": !s.GitHubPoll},
 		"redirect_url":    redirect,
+		"setup_url":       api + "/new",                   // back to the repo picker after installing
+		"callback_urls":   []string{api + githubCallback}, // users signing in with GitHub
 		"public":          false,
 		"default_permissions": map[string]string{
 			"metadata": "read", "contents": "read", "pull_requests": "write", "checks": "write",
@@ -219,56 +221,85 @@ func (s *Server) linkGitHub(w http.ResponseWriter, r *http.Request, tok store.To
 		writeErr(w, http.StatusBadRequest, "repo: the project's repoUrl is "+p.RepoURL+", not "+want)
 		return
 	}
-	gh, ok := s.appClient(w)
+	repo, isOwner, ok := s.coveredRepo(w, r, tok, in.Repo)
 	if !ok {
 		return
+	}
+	if p, ok = s.linkRepo(w, r, tok, p, repo, isOwner); ok {
+		writeJSON(w, http.StatusOK, p)
+	}
+}
+
+// boxOwner reports whether tok may act for the box: an unscoped default team
+// caller with settings:admin.
+func boxOwner(tok store.Token) bool {
+	return tok.TeamID == store.DefaultTeam && tok.ProjectID == "" && slices.Contains(tok.Actions, "settings:admin")
+}
+
+func repoNotCovered(w http.ResponseWriter, repo string) {
+	writeErr(w, http.StatusNotFound, "repo: the hanrel GitHub App is not installed on "+repo+" for this team; install it, then ask the box owner to run hanrel github assign")
+}
+
+// coveredRepo looks up owner/name (a valid ghRepo) on GitHub and checks that
+// tok's team may link it.
+func (s *Server) coveredRepo(w http.ResponseWriter, r *http.Request, tok store.Token, name string) (repo github.Repo, isOwner, ok bool) {
+	m := ghRepo.FindStringSubmatch(name)
+	gh, ok := s.appClient(w)
+	if !ok {
+		return repo, false, false
 	}
 	// Not installed, installed but unbound (for a non owner), and bound to
 	// another team all get this one answer, so no team can probe which
 	// repos the App covers.
-	notCovered := func() {
-		writeErr(w, http.StatusNotFound, "repo: the hanrel GitHub App is not installed on "+in.Repo+" for this team; install it, then ask the box owner to run hanrel github assign")
-	}
 	repo, err := gh.RepoInstallation(r.Context(), m[1], m[2])
 	if errors.Is(err, github.ErrNotFound) {
-		notCovered()
-		return
+		repoNotCovered(w, name)
+		return repo, false, false
 	}
 	if err != nil {
-		slog.Error("api", "op", "repo installation", "repo", in.Repo, "err", err)
+		slog.Error("api", "op", "repo installation", "repo", name, "err", err)
 		writeErr(w, http.StatusBadGateway, "could not look up the repo's installation on GitHub; try again")
-		return
+		return repo, false, false
 	}
 	// Installations are bound to teams by the box owner (assignInstallation).
 	// The owner's own link binds an unbound installation to the default team.
-	isOwner := tok.TeamID == store.DefaultTeam && tok.ProjectID == "" && slices.Contains(tok.Actions, "settings:admin")
+	isOwner = boxOwner(tok)
 	team, err := s.st.InstallationTeam(repo.Installation)
 	switch {
 	case errors.Is(err, store.ErrNotFound) && isOwner:
 	case errors.Is(err, store.ErrNotFound) || (err == nil && team != tok.TeamID):
-		notCovered()
-		return
+		repoNotCovered(w, name)
+		return repo, false, false
 	case err != nil:
 		internal(w, "installation team", err)
-		return
+		return repo, false, false
 	}
-	p, err = s.st.LinkRepo(tok.TeamID, p.ID, repo, isOwner)
+	need := store.RoleMember
+	if isOwner {
+		need = store.RoleOwner
+	}
+	return repo, isOwner, s.stillAllowed(w, r, tok, need)
+}
+
+// linkRepo links p to a repo coveredRepo returned, and audits it.
+func (s *Server) linkRepo(w http.ResponseWriter, r *http.Request, tok store.Token, p store.Project, repo github.Repo, isOwner bool) (store.Project, bool) {
+	p, err := s.st.LinkRepo(tok.TeamID, p.ID, repo, isOwner)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		notCovered()
-		return
+		repoNotCovered(w, repo.Owner+"/"+repo.Name)
+		return p, false
 	case errors.Is(err, store.ErrExists) || (err != nil && strings.Contains(err.Error(), "UNIQUE")): // UNIQUE: a concurrent link won
 		writeErr(w, http.StatusConflict, "repo: already linked to another project")
-		return
+		return p, false
 	case err != nil:
 		internal(w, "link repo", err)
-		return
+		return p, false
 	}
 	if err := s.audit(r, tok, "projects:github", fmt.Sprintf("%s repo=%s/%s id=%d installation=%d", p.Name, repo.Owner, repo.Name, repo.ID, repo.Installation)); err != nil {
 		internal(w, "audit", err)
-		return
+		return p, false
 	}
-	writeJSON(w, http.StatusOK, p)
+	return p, true
 }
 
 // appClient returns a client for the stored App. It writes 503 (no GitHub
@@ -322,6 +353,9 @@ func (s *Server) assignInstallation(w http.ResponseWriter, r *http.Request, tok 
 	if err != nil {
 		slog.Error("api", "op", "list installations", "err", err)
 		writeErr(w, http.StatusBadGateway, "could not list the App's installations on GitHub")
+		return
+	}
+	if !s.stillAllowed(w, r, tok, store.RoleOwner) {
 		return
 	}
 	i := slices.IndexFunc(insts, func(x github.Installation) bool { return x.ID == id })
@@ -526,11 +560,13 @@ type previewView struct {
 	Branch     string    `json:"branch"`
 	Label      string    `json:"label"`
 	Host       string    `json:"host"`
+	URL        string    `json:"url"`
 	State      string    `json:"state"`
 	PR         int       `json:"pr"`      // a fork preview's PR; 0 for a branch preview
 	OpenPRs    []int     `json:"openPrs"` // same repo PRs the branch preview serves
 	Fork       bool      `json:"fork"`
 	HeadSHA    string    `json:"headSha"`
+	Approved   bool      `json:"approved"` // a fork's current head was approved to build
 	LastPushAt time.Time `json:"lastPushAt"`
 }
 
@@ -558,7 +594,8 @@ func (s *Server) listPreviews(w http.ResponseWriter, r *http.Request, tok store.
 				open = append(open, x.PR)
 			}
 		}
-		out = append(out, previewView{v.ID, v.Branch, v.Label, deploy.PreviewHost(v.Label, s.d.PreviewDomainName()), v.State, v.PR, open, v.Fork, v.HeadSHA, v.LastPushAt})
+		host := deploy.PreviewHost(v.Label, s.d.PreviewDomainName())
+		out = append(out, previewView{v.ID, v.Branch, v.Label, host, s.appURL(host), v.State, v.PR, open, v.Fork, v.HeadSHA, v.HeadSHA != "" && v.ApprovedSHA == v.HeadSHA, v.LastPushAt})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -636,6 +673,9 @@ func (s *Server) approvePreview(w http.ResponseWriter, r *http.Request, tok stor
 		return
 	}
 	by := "token:" + tok.ID
+	if _, ok := sessionOf(r); ok {
+		by = "user:" + tok.UserID
+	}
 	sha, err := s.Approve(ghsync.WithIP(r.Context(), remoteIP(r)), p, pr, in.SHA, by)
 	switch {
 	case errors.Is(err, ghsync.ErrNotHead):

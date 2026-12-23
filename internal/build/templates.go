@@ -65,6 +65,11 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 			return nil, err
 		}
 	}
+	if d.Publish != "" {
+		if err := validate.RepoPath(d.Publish); err != nil {
+			return nil, err
+		}
+	}
 	var name string
 	switch {
 	case d.Kind == KindNext:
@@ -72,7 +77,7 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 	case d.Kind == KindStatic && !d.Build:
 		// Plain static: no package manager, no node stage.
 		var buf bytes.Buffer
-		err := dockerfiles.ExecuteTemplate(&buf, "static.Dockerfile.tmpl", map[string]any{"Nginx": nginxImage})
+		err := dockerfiles.ExecuteTemplate(&buf, "static.Dockerfile.tmpl", map[string]any{"Nginx": nginxImage, "Publish": d.Publish})
 		return buf.Bytes(), err
 	case d.Kind == KindStatic:
 		name = "static.Dockerfile.tmpl"
@@ -99,7 +104,7 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 	err := dockerfiles.ExecuteTemplate(&buf, name, map[string]any{
 		"Image": nodeImage, "CacheKey": cacheKey, "PM": d.PM, "CacheTarget": p.cacheTarget,
 		"Corepack": p.corepack, "PMEnv": p.env, "Install": install, "Setup": p.setup,
-		"BuildCmd": buildCmd, "Secrets": secretKeys, "Build": d.Build, "Nginx": nginxImage,
+		"BuildCmd": buildCmd, "Secrets": secretKeys, "Build": d.Build, "Publish": d.Publish, "Nginx": nginxImage,
 		"Bun": d.PM == PMBun, "Alpine": alpineImage, "BunVersion": bunVersion, "BunAMD64": bunSHA256["amd64"], "BunARM64": bunSHA256["arm64"],
 	})
 	return buf.Bytes(), err

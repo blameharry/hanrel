@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -40,10 +41,11 @@ const (
 // Detected is what Detect found in a checkout.
 type Detected struct {
 	Kind           Kind
-	PM             PM   // set whenever package.json is used
-	Lockfile       bool // the chosen PM's lockfile exists; false means npm install, not npm ci
-	Build          bool // static only: run the build script
-	HasBuildScript bool // next and static Build: scripts.build exists
+	PM             PM     // set whenever package.json is used
+	Lockfile       bool   // the chosen PM's lockfile exists; false means npm install, not npm ci
+	Build          bool   // static only: run the build script
+	HasBuildScript bool   // next and static Build: scripts.build exists
+	Publish        string // static only: the directory to serve; "" is found
 }
 
 // ErrNoBuildPlan means no supported way to build the repo was found.
@@ -134,6 +136,91 @@ func Detect(dir string) (Detected, error) {
 		d.Kind, d.Build, d.HasBuildScript = KindStatic, true, true
 	}
 	return d, nil
+}
+
+// detect is Detect, unless dockerfile names one: then that file must exist and
+// is what builds dir.
+func detect(dir, dockerfile string) (Detected, error) {
+	if dockerfile == "" {
+		return Detect(dir)
+	}
+	if _, err := inRepo(dir, dockerfile, false); err != nil {
+		return Detected{}, err
+	}
+	// The docker CLI reads these too, and would follow a symlink to a host file.
+	for _, name := range []string{".dockerignore", dockerfile + ".dockerignore"} {
+		if fi, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(name))); err == nil && !fi.Mode().IsRegular() {
+			return Detected{}, fmt.Errorf("%w: %s: must be a regular file, not a symlink", validate.ErrInvalid, name)
+		}
+	}
+	return Detected{Kind: KindDockerfile}, nil
+}
+
+// detectStatic plans a static site: the package.json build script if there is
+// one, else the files of publish (checked by validate.RepoPath), else the root,
+// but only if Detect takes the repo for a plain static site.
+func detectStatic(dir, publish string) (Detected, error) {
+	d, err := Detect(dir) // refuses symlinked docker files, parses package.json
+	if err != nil {
+		return Detected{}, err
+	}
+	raw, ok, err := readCapped(dir, "package.json", maxPackageJSON)
+	if err != nil {
+		return Detected{}, err
+	}
+	var pkg struct {
+		Scripts        map[string]json.RawMessage `json:"scripts"`
+		PackageManager *string                    `json:"packageManager"`
+	}
+	if ok {
+		if err := json.Unmarshal(raw, &pkg); err != nil { // Detect skips it when there is a Dockerfile
+			return Detected{}, fmt.Errorf("%w: package.json: not valid JSON or has an unexpected field type", validate.ErrInvalid)
+		}
+	}
+	_, script := pkg.Scripts["build"]
+	switch {
+	case script:
+		out := Detected{Kind: KindStatic, Build: true, HasBuildScript: true, Publish: publish}
+		out.PM, out.Lockfile, err = packageManager(dir, pkg.PackageManager)
+		return out, err
+	case d.Kind == KindStatic && d.Build: // next export without a build script
+		d.Publish = publish
+		return d, nil
+	}
+	if publish != "" {
+		if _, err := inRepo(dir, publish, true); err != nil {
+			return Detected{}, err
+		}
+		return Detected{Kind: KindStatic, Publish: publish}, nil
+	}
+	if d.Kind != KindStatic {
+		// The root of anything else is source code: a site whose build script
+		// was renamed must not start publishing it.
+		return Detected{}, fmt.Errorf("%w: static site: package.json has no build script and the root is not a plain site (an index.html, no package.json, Dockerfile or other language's files); add a build script, or set publishPath to the directory to serve", validate.ErrInvalid)
+	}
+	return d, nil
+}
+
+// inRepo joins rel (checked by validate.RepoPath) to the checkout at dir and
+// requires a directory, or a regular file, with no symlink on the way: the
+// repo is attacker controlled, and a link would lead to the host's files.
+func inRepo(dir, rel string, wantDir bool) (string, error) {
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		dir = filepath.Join(dir, part)
+		fi, err := os.Lstat(dir)
+		switch last := i == len(parts)-1; {
+		case errors.Is(err, fs.ErrNotExist):
+			return "", fmt.Errorf("%w: %s: not in the repo", validate.ErrInvalid, rel)
+		case err != nil:
+			return "", err
+		case last && !wantDir && !fi.Mode().IsRegular():
+			return "", fmt.Errorf("%w: %s: must be a regular file, not a symlink or a directory", validate.ErrInvalid, rel)
+		case (!last || wantDir) && !fi.IsDir():
+			return "", fmt.Errorf("%w: %s: must be a directory, with no symlink in the path", validate.ErrInvalid, rel)
+		}
+	}
+	return dir, nil
 }
 
 // packageManager picks the PM from the packageManager field, else from

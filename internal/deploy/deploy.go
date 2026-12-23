@@ -43,19 +43,31 @@ const (
 	healthTimeout       = 60 * time.Second
 	defaultBuildTimeout = 30 * time.Minute
 	restoreParallel     = 8
+	defaultDrain        = 30 * time.Second // open requests of a replaced container
+	workerUp            = 5 * time.Second  // a worker is healthy after running this long
+	shutdownDrain       = 15 * time.Second // each old container, once hanrel shuts down
 )
 
 // Builder is satisfied by *build.Builder.
 type Builder interface {
 	Build(ctx context.Context, r build.Request) (build.Result, error)
+	ReadFile(ctx context.Context, r build.Request, name string, limit int64) (data []byte, commit string, ok bool, err error)
 }
 
 // Runner is satisfied by *runtime.Runtime.
 type Runner interface {
 	EnsureNetwork(ctx context.Context, name string) error
+	RemoveNetwork(ctx context.Context, name string) error
 	Run(ctx context.Context, s runtime.RunSpec) (runtime.Container, error)
+	RunJob(ctx context.Context, s runtime.RunSpec, log io.Writer) (exit int, err error)
 	Inspect(ctx context.Context, id string) (runtime.Container, bool, error)
 	WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error
+	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
+	WaitUp(ctx context.Context, id string, d time.Duration) error
+	Capacity() (cpuMillis, memoryMB int64)
+	VolumeExists(ctx context.Context, name string) (bool, error)
+	Volumes(ctx context.Context) ([]string, error)
+	RemoveVolume(ctx context.Context, name string) error
 	Stop(ctx context.Context, id string) error
 	RemoveImage(ctx context.Context, ref string) error
 }
@@ -69,9 +81,12 @@ type Deployer struct {
 	Router              *proxy.Router
 	Key                 []byte
 	BaseDomain, DataDir string
-	PreviewDomain       string        // preview hosts live under it; "" means BaseDomain
-	DrainDelay          time.Duration // 2s in serve; 0 in unit tests (old container stopped synchronously)
-	BuildTimeout        time.Duration // 0 means 30 minutes
+	PreviewDomain       string // preview hosts live under it; "" means BaseDomain
+	// DrainDelay is how long a replaced container always keeps running before
+	// hanrel waits for its open requests: 2 s in serve. 0 (unit tests) stops
+	// it synchronously without waiting.
+	DrainDelay   time.Duration
+	BuildTimeout time.Duration // 0 means 30 minutes
 	// Egress checks the egress policy before every build and every
 	// container start (deploys, rollbacks, Restore); an error refuses them.
 	// nil skips it: dev Macs and --allow-rootful CI.
@@ -80,19 +95,36 @@ type Deployer struct {
 	// (GitHubRepoID != 0). nil: builds fetch without one.
 	Tokens func(ctx context.Context, p store.Project) (string, error)
 
-	mu     sync.Mutex
-	locks  map[string]*sync.Mutex
-	builds map[string]context.CancelFunc // by slot.trackKey: the deploy holding its slot
-	drains sync.WaitGroup
-	closed bool // set by WaitDrains; later releases stop old containers at once
+	mu       sync.Mutex
+	locks    map[string]*sync.Mutex
+	builds   map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
+	drains   sync.WaitGroup
+	jobs     map[string]*job        // running cron runs by slot.lockKey
+	jobSlots map[bool]chan struct{} // places for cron runs, previews' under true; made on first use
+	cronRuns sync.WaitGroup         // runs RunCron started
+	closing  chan struct{}          // closed by WaitDrains; see closingLocked
+	closed   bool                   // set by WaitDrains; later releases stop old containers at once
 }
 
-// WaitDrains waits for delayed stops of superseded containers. Call it after
+// closingLocked returns the channel WaitDrains closes. d.mu must be held.
+func (d *Deployer) closingLocked() chan struct{} {
+	if d.closing == nil {
+		d.closing = make(chan struct{})
+	}
+	return d.closing
+}
+
+// WaitDrains ends the waits of delayed stops of superseded containers and
+// waits for the stops (at most shutdownDrain; Restore stops what is left).
+// Call it after
 // every deploy has finished, before the process (or an in process test) moves
 // on. A deploy that still finishes later (a shutdown that timed out) stops its
 // superseded container synchronously instead of scheduling a drain.
 func (d *Deployer) WaitDrains() {
 	d.mu.Lock()
+	if !d.closed {
+		close(d.closingLocked())
+	}
 	d.closed = true
 	d.mu.Unlock()
 	d.drains.Wait()
@@ -148,17 +180,21 @@ func (d *Deployer) open(sealed map[string][]byte) (map[string]string, error) {
 // preview code that prints a guessed production secret must not learn from
 // a "[redacted]" in its check run that the guess was right.
 func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
-	envs := []map[string][]byte{dep.Env}
+	// Values hanrel.yaml sets are in the repo. Redacting them would only blank
+	// every "info" in the log of a service with LOG_LEVEL: info.
+	snap := maps.Clone(dep.Env)
+	for _, k := range dep.PlainEnv {
+		delete(snap, k)
+	}
+	envs := []map[string][]byte{snap}
 	if dep.PreviewID == "" {
-		prod, err := d.Store.Env(dep.ServiceID, store.EnvProduction)
-		if err != nil {
-			return nil, fmt.Errorf("read env: %w", err)
+		for _, environment := range []string{store.EnvProduction, store.EnvPreview} {
+			own, err := d.Store.OwnEnv(dep.ServiceID, environment)
+			if err != nil {
+				return nil, fmt.Errorf("read env: %w", err)
+			}
+			envs = append(envs, own)
 		}
-		pv, err := d.Store.Env(dep.ServiceID, store.EnvPreview)
-		if err != nil {
-			return nil, fmt.Errorf("read env: %w", err)
-		}
-		envs = append(envs, prod, pv)
 	}
 	var vals [][]byte
 	seen := map[string]bool{}
@@ -208,16 +244,39 @@ func (d *Deployer) Prepare(projectID, ref string) (store.Deploy, error) {
 // it, so a caller can return its ID at once and pass it to Execute in the
 // background.
 func (d *Deployer) PrepareService(svc store.Service, ref string) (store.Deploy, error) {
+	return d.prepare(svc, ref, "")
+}
+
+// prepare is PrepareService of exactly commit, unless that is "". If a
+// hanrel.yaml changes svc at the same moment, the deploy is of what svc is
+// after it.
+func (d *Deployer) prepare(svc store.Service, ref, commit string) (store.Deploy, error) {
+	for {
+		dep, err := d.prepareAs(svc, ref, commit)
+		if !errors.Is(err, store.ErrServiceChanged) {
+			return dep, err
+		}
+		if svc, err = d.Store.GetService(svc.ProjectID, svc.ID); err != nil {
+			return store.Deploy{}, err
+		}
+	}
+}
+
+func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deploy, error) {
 	// The sealed env is snapshotted (ciphertext only): a deploy is immutable,
 	// so later env and config changes only affect later deploys.
 	snap, err := d.Store.Env(svc.ID, store.EnvProduction)
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
 	}
+	file, err := d.Store.BlueprintEnv(svc.ID, store.EnvProduction)
+	if err != nil {
+		return store.Deploy{}, fmt.Errorf("read env: %w", err)
+	}
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: svc.ProjectID, ServiceID: svc.ID, Config: svc.Config, Ref: ref, Status: "building", Env: snap})
+	dep, err := d.Store.CreateServiceDeploy(svc, store.Deploy{Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: slices.Sorted(maps.Keys(file))})
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -229,9 +288,13 @@ func (d *Deployer) PrepareService(svc store.Service, ref string) (store.Deploy, 
 	return dep, nil
 }
 
-// createBuildLog creates the empty 0600 build log of deployID in a 0700 dir.
+// createBuildLog creates the empty build log of deployID.
 func createBuildLog(dataDir, deployID string) error {
-	path := BuildLogPath(dataDir, deployID)
+	return createLog(BuildLogPath(dataDir, deployID))
+}
+
+// createLog creates an empty 0600 log file in a 0700 dir.
+func createLog(path string) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -239,11 +302,21 @@ func createBuildLog(dataDir, deployID string) error {
 	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: a directory needs the x bit; 0700 is owner only. Tightens a dir that already existed.
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path is DataDir plus a store generated deploy ID
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path is DataDir plus a store generated ID
 	if err != nil {
 		return err
 	}
 	return f.Close()
+}
+
+// appendLog adds text to a log createLog made.
+func appendLog(path, text string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0) //nolint:gosec // path is DataDir plus a store generated ID
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(f, text)
+	return errors.Join(err, f.Close())
 }
 
 // PrepareRollback records a starting deploy that reuses the image of deployID.
@@ -255,7 +328,7 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	if target.Image == "" {
 		return store.Deploy{}, ErrImagePruned
 	}
-	if _, err := d.Store.GetService(target.ProjectID, target.ServiceID); errors.Is(err, store.ErrNotFound) {
+	if _, err := d.Store.DeployService(target); errors.Is(err, store.ErrNotFound) {
 		return store.Deploy{}, ErrServiceDeleted
 	} else if err != nil {
 		return store.Deploy{}, err
@@ -264,12 +337,15 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 	// remove the image; Execute then fails the deploy at container start.
 	// Once inserted, the starting row keeps its image safe from prune.
 	// The target's env and config snapshots come along: a rollback restores the whole deploy.
-	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, ServiceID: target.ServiceID, Config: target.Config, PreviewID: target.PreviewID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env})
+	return d.Store.CreateDeploy(store.Deploy{ProjectID: target.ProjectID, ServiceID: target.ServiceID, Config: target.Config, PreviewID: target.PreviewID, Ref: target.Ref, Commit: target.Commit, Image: target.Image, Status: "starting", Env: target.Env, PlainEnv: target.PlainEnv})
 }
 
 // Execute runs a deploy from Prepare or PreparePreview (build, then release)
 // or PrepareRollback (release only), holding its slot's lock.
 func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy, error) {
+	if dep.Status == "failed" { // refused while it was prepared
+		return dep, errors.New(dep.Error)
+	}
 	s, err := d.slotOf(dep)
 	if err != nil {
 		return d.fail(dep, "deploy", err, nil)
@@ -278,7 +354,7 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	defer d.lock(s.lockKey())()
 	// Registered before the state is read, so a stop, teardown or service
 	// delete either sees this deploy to cancel it or this deploy sees its state.
-	ctx, done := d.track(ctx, s.trackKey())
+	ctx, done := d.track(ctx, s)
 	defer done()
 	if err := d.active(s); err != nil {
 		return d.fail(dep, "deploy", err, nil)
@@ -341,8 +417,8 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	w := secrets.Redactor(f, vals)
 	want := ""
 	switch {
-	case s.pv.ID != "":
-		want = dep.Commit // PreparePreview requires the pushed SHA
+	case dep.Commit != "":
+		want = dep.Commit // a preview's pushed SHA, or the commit a release read hanrel.yaml from
 	case p.GitHubRepoID != 0 && shaRe.MatchString(dep.Ref):
 		want = dep.Ref // a deploy from GitHub names its commit; build exactly that
 	}
@@ -351,7 +427,8 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 		fetch = dep.Ref // refs/pull/<n>/head of the base repo, from PreparePreview
 	}
 	res, err := d.Builder.Build(bctx, build.Request{
-		RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
+		RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, RootDir: dep.Config.RootDir, Dockerfile: dep.Config.Dockerfile,
+		Static: s.svc.Type == store.TypeStatic, PublishDir: dep.Config.PublishPath, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
 		Scope: s.scope(dep), Log: w,
 	})
@@ -423,33 +500,68 @@ func (d *Deployer) egress(ctx context.Context) error {
 	return d.Egress(ctx)
 }
 
-// run decrypts dep's env snapshot, ensures the slot's network, checks the
-// egress policy, and starts dep's container.
+// run starts dep's container.
 func (d *Deployer) run(ctx context.Context, s slot, dep store.Deploy) (runtime.Container, error) {
-	p := s.p
-	env, err := d.open(dep.Env)
+	spec, err := d.spec(ctx, s, dep)
 	if err != nil {
 		return runtime.Container{}, err
 	}
+	return d.Runner.Run(ctx, spec)
+}
+
+// spec decrypts dep's env snapshot, ensures the slot's network, checks the
+// egress policy, and returns the container to start right after.
+func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.RunSpec, error) {
+	p := s.p
+	env, err := d.open(dep.Env)
+	if err != nil {
+		return runtime.RunSpec{}, err
+	}
 	c := dep.Config
-	env["PORT"] = strconv.Itoa(c.Port)
+	if c.Port != 0 {
+		env["PORT"] = strconv.Itoa(c.Port)
+	}
 	if err := d.Runner.EnsureNetwork(ctx, s.network()); err != nil {
-		return runtime.Container{}, err
+		return runtime.RunSpec{}, err
 	}
 	if err := d.egress(ctx); err != nil {
-		return runtime.Container{}, fmt.Errorf("egress: %w", err)
+		return runtime.RunSpec{}, fmt.Errorf("egress: %w", err)
 	}
 	// CapAdd stays unset: the runtime drops every capability.
-	return d.Runner.Run(ctx, runtime.RunSpec{
+	spec := runtime.RunSpec{
 		Name:       containerFor(p, dep),
 		Image:      dep.Image,
 		Network:    s.network(),
 		Entrypoint: c.Command,
 		Env:        env,
-		Port:       c.Port,
 		Labels:     map[string]string{"hanrel.deploy": dep.ID, "hanrel.service": s.svc.ID},
 		Limits:     limits(c),
-	})
+		StopGrace:  time.Duration(c.DrainSeconds) * time.Second,
+	}
+	if store.Public(s.svc.Type) {
+		spec.Port = c.Port // published on loopback for the proxy; nothing else is
+	}
+	// The name on the project network. Both containers of a deploy's overlap
+	// carry it: a connection to the one that is not listening is refused at
+	// once, and clients try the next address.
+	if s.svc.Type != store.TypeWorker && s.svc.Type != store.TypeCron {
+		spec.Aliases = []string{s.svc.Name}
+	}
+	if c.DiskPath != "" {
+		spec.Volume = &runtime.Volume{Name: s.disk(), Path: c.DiskPath}
+	}
+	return spec, nil
+}
+
+// waitHealthy waits until dep's container c serves (or, for a worker, stays up).
+func (d *Deployer) waitHealthy(ctx context.Context, s slot, dep store.Deploy, c runtime.Container) error {
+	switch s.svc.Type {
+	case store.TypeWorker:
+		return d.Runner.WaitUp(ctx, c.ID, workerUp)
+	case store.TypePrivate:
+		return d.Runner.WaitPort(ctx, c.ID, s.network(), dep.Config.Port, dep.Config.HealthPath, healthTimeout)
+	}
+	return d.Runner.WaitHealthy(ctx, c.Addr, dep.Config.HealthPath, healthTimeout)
 }
 
 // limits are the runtime's defaults with c's overrides.
@@ -476,9 +588,9 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	if err := d.Store.UpdateDeploy(dep); err != nil {
 		return d.fail(dep, "record", err, vals)
 	}
-	if s.pv.ID != "" {
+	if s.pv.ID != "" && store.Public(s.svc.Type) {
 		// The per-push host is claimed for good before it is ever routed.
-		l, err := DeployLabel(p.Name, dep.ID)
+		l, err := DeployLabel(ServiceLabel(p, s.svc), dep.ID)
 		if err == nil {
 			err = d.Store.ClaimRoute(store.Route{Host: l, ProjectID: p.ID, PreviewID: s.pv.ID, DeployID: dep.ID})
 		}
@@ -486,29 +598,67 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 			return d.fail(dep, "route", err, vals)
 		}
 	}
+	prev, err := d.live(s)
+	hasPrev := err == nil
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return d.fail(dep, "record", err, vals)
+	}
+	if s.svc.Type == store.TypeCron {
+		// Nothing runs until the schedule says so; a run going on keeps the
+		// image it started with.
+		if err := d.Store.PromoteDeploy(dep.ID, prev.ID); err != nil { // prev.ID is "" without one
+			return d.fail(dep, "record", err, vals)
+		}
+		dep.Status = "live"
+		d.prune(ctx, s, dep)
+		return dep, nil
+	}
+	// Two containers must never write one disk: everything that may hold it
+	// stops first, and the live one comes back if the new one fails.
+	revive := func() {}
+	if dep.Config.DiskPath != "" {
+		holds := hasPrev && prev.ContainerID != "" && prev.Config.DiskPath != ""
+		if holds {
+			for _, h := range d.hosts(s, prev) {
+				d.Router.SetDown(h)
+			}
+			revive = func() {
+				if ctx.Err() != nil {
+					return // shutting down (Restore brings it back) or the service or preview is going away
+				}
+				if err := d.bringUp(ctx, s, prev); err != nil {
+					slog.Error("bring back the live deploy after a failed one", "deploy", prev.ID, "err", err)
+				}
+			}
+		}
+		if err := d.freeDisk(ctx, s, dep.ID); err != nil {
+			revive()
+			return d.fail(dep, "stop the old container", err, vals)
+		}
+		if holds {
+			prev.ContainerID, prev.Addr = "", ""
+		}
+	}
 	c, err := d.run(ctx, s, dep) // Run removes its own container on error
 	if err != nil {
+		revive()
 		return d.fail(dep, "start", err, vals)
 	}
 	stopNew := func() {
 		if err := d.Runner.Stop(context.WithoutCancel(ctx), c.ID); err != nil {
 			slog.Warn("stop failed deploy container", "deploy", dep.ID, "err", err)
+			return // it may still hold the disk; the next deploy or restart stops it first
 		}
+		revive()
 	}
 	dep.ContainerID, dep.Addr = c.ID, c.Addr
 	if err := d.Store.UpdateDeploy(dep); err != nil {
 		stopNew()
 		return d.fail(dep, "record", err, vals)
 	}
-	if err := d.Runner.WaitHealthy(ctx, c.Addr, dep.Config.HealthPath, healthTimeout); err != nil {
+	if err := d.waitHealthy(ctx, s, dep, c); err != nil {
 		stopNew()
 		return d.fail(dep, "health check", err, vals)
-	}
-	prev, err := d.live(s)
-	hasPrev := err == nil
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		stopNew()
-		return d.fail(dep, "record", err, vals)
 	}
 
 	hosts := d.hosts(s, dep)
@@ -544,8 +694,8 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	// The old container is stopped only once the store agrees the new one is
 	// live, so a failure above never leaves the project with nothing running.
 	if hasPrev && prev.ContainerID != "" && prev.ContainerID != c.ID {
-		stopOld := func() {
-			if err := d.Runner.Stop(context.WithoutCancel(ctx), prev.ContainerID); err != nil {
+		stopOld := func(ctx context.Context) {
+			if err := d.Runner.Stop(ctx, prev.ContainerID); err != nil {
 				slog.Warn("stop superseded container", "deploy", prev.ID, "err", err)
 			}
 		}
@@ -554,19 +704,76 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 		d.mu.Lock()
 		drain := d.DrainDelay > 0 && !d.closed
 		if drain {
-			// ponytail: fixed drain; track open connections per upstream if long requests matter.
-			d.drains.Go(func() {
-				time.Sleep(d.DrainDelay)
-				stopOld()
-			})
+			closing := d.closingLocked()
+			d.drains.Go(func() { d.drain(closing, prev, stopOld) })
 		}
 		d.mu.Unlock()
 		if !drain {
-			stopOld()
+			stopOld(context.WithoutCancel(ctx))
 		}
 	}
 	d.prune(ctx, s, dep)
 	return dep, nil
+}
+
+// freeDisk stops every container of the slot that may still mount its disk,
+// but except's: the live one, one that is draining, and one an earlier stop
+// failed on.
+func (d *Deployer) freeDisk(ctx context.Context, s slot, except string) error {
+	deps, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
+	if err != nil {
+		return err
+	}
+	for _, x := range deps {
+		if x.ID == except || x.ContainerID == "" || x.Config.DiskPath == "" {
+			continue
+		}
+		if err := d.Runner.Stop(ctx, x.ContainerID); err != nil { // one already gone is not an error
+			return fmt.Errorf("deploy %s holds the disk: %w", x.ID, err)
+		}
+		x.ContainerID, x.Addr = "", ""
+		if err := d.Store.UpdateDeploy(x); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// drain lets a replaced container finish: DrainDelay, then its open requests
+// for up to its DrainSeconds, then stop (SIGTERM with its grace). closing cuts
+// the waits short.
+func (d *Deployer) drain(closing <-chan struct{}, prev store.Deploy, stop func(context.Context)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-closing:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	select {
+	case <-time.After(d.DrainDelay):
+	case <-ctx.Done():
+	}
+	if prev.Addr != "" {
+		limit := time.Duration(prev.Config.DrainSeconds) * time.Second
+		if limit == 0 {
+			limit = defaultDrain
+		}
+		wctx, done := context.WithTimeout(ctx, limit)
+		if err := d.Router.WaitIdle(wctx, prev.Addr); err != nil && ctx.Err() == nil {
+			slog.Info("replaced container still has open requests, stopping it anyway", "deploy", prev.ID, "after", limit)
+		}
+		done()
+	}
+	if ctx.Err() == nil {
+		stop(context.Background()) // bounded by the container's own grace
+		return
+	}
+	sctx, done := context.WithTimeout(context.Background(), shutdownDrain)
+	defer done()
+	stop(sctx)
 }
 
 // prune keeps the images of the newest keepImages (keepPreviewImages for a
@@ -630,71 +837,95 @@ func (d *Deployer) Rollback(ctx context.Context, deployID string) (store.Deploy,
 	return d.Execute(ctx, dep)
 }
 
-// Restore fails deploys interrupted by a restart, stops containers left
-// behind by retired or interrupted deploys, and brings every live deploy
-// back: its container is rerun if not running, then routed once healthy (or
-// once the health check gives up). Live deploys restore concurrently, at most
-// restoreParallel at a time, and each is routed as soon as it is done.
-// Call it once at startup, before any Deploy.
+// Restore is RestoreProduction and then its previews.
 func (d *Deployer) Restore(ctx context.Context) error {
-	var errs []error
+	previews, err := d.RestoreProduction(ctx)
+	return errors.Join(err, previews(ctx))
+}
+
+// RestoreProduction brings every live production deploy back after a restart:
+// its container is rerun if not running, then routed once healthy (or once
+// the health check gives up). They restore concurrently, at most
+// restoreParallel at a time, and each is routed as soon as it is done. Then it
+// stops the containers retired or interrupted production deploys and cron
+// runs left behind. Everything a restart interrupted is recorded as failed.
+// Call it once at startup, before any deploy.
+//
+// The returned func does the same for previews, and finishes cut off deletes.
+// It can take long (a preview that does not come up costs a whole health
+// check), so production never waits for it: it may run beside new deploys.
+// Until it gets to a preview, its hosts answer 503.
+func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context.Context) error, err error) {
+	none := func(context.Context) error { return nil }
 	stuck, err := d.Store.InterruptedDeploys()
 	if err != nil {
-		return err
+		return none, err
 	}
+	var errs []error
 	for _, x := range stuck {
 		// A crash between Run and recording the ID leaves ContainerID empty,
-		// but the container carries the deploy's name.
-		ids := []string{x.ContainerID}
-		if p, err := d.Store.ProjectByID(x.ProjectID); err == nil {
-			ids = append(ids, containerFor(p, x))
-		}
-		for _, id := range ids {
-			if id == "" {
-				continue
-			}
-			if err := d.Runner.Stop(ctx, id); err != nil {
-				errs = append(errs, fmt.Errorf("stop interrupted deploy %s: %w", x.ID, err))
-			}
+		// but the container carries the deploy's name, and Stop takes either.
+		if p, err := d.Store.ProjectByID(x.ProjectID); err == nil && x.ContainerID == "" {
+			x.ContainerID = containerFor(p, x)
 		}
 		x.Status, x.Error = "failed", "interrupted by restart"
-		if err := d.Store.UpdateDeploy(x); err != nil {
-			errs = append(errs, err)
-		}
+		errs = append(errs, d.Store.UpdateDeploy(x))
 	}
-	if err := d.resumeDeletes(ctx); err != nil {
-		errs = append(errs, err)
-	}
-	// Superseded and failed deploys whose stop never ran (a crash during the
-	// drain delay, a failed stop). Stop tolerates containers already gone.
+	runs, err := d.failInterruptedRuns()
+	errs = append(errs, err)
+	// Superseded and failed deploys whose stop never ran: the ones above, a
+	// crash during the drain, a failed stop.
 	retired, err := d.Store.RetiredWithContainer()
 	if err != nil {
-		return errors.Join(append(errs, err)...)
+		return none, errors.Join(append(errs, err)...)
 	}
-	for _, x := range retired {
-		if err := d.Runner.Stop(ctx, x.ContainerID); err != nil {
-			errs = append(errs, fmt.Errorf("stop retired deploy %s: %w", x.ID, err))
-			continue
-		}
-		x.ContainerID, x.Addr = "", ""
-		if err := d.Store.UpdateDeploy(x); err != nil {
-			errs = append(errs, err)
-		}
+	live, err := d.Store.ListLiveDeploys()
+	if err != nil {
+		return none, errors.Join(append(errs, err)...)
 	}
 	// Per-push hosts of replaced preview deploys answer the retired page again.
 	routes, err := d.Store.DeployRoutes()
 	if err != nil {
-		return errors.Join(append(errs, err)...)
+		return none, errors.Join(append(errs, err)...)
 	}
 	for _, rt := range routes {
 		if x, err := d.Store.GetDeploy(rt.DeployID); err == nil && x.Status == "superseded" {
 			d.Router.SetRetired(d.previewHost(rt.Host))
 		}
 	}
-	live, err := d.Store.ListLiveDeploys()
-	if err != nil {
-		return errors.Join(append(errs, err)...)
+	for _, x := range live {
+		if x.PreviewID == "" {
+			continue
+		}
+		if s, err := d.slotOf(x); err == nil && s.pv.State == "active" {
+			for _, h := range d.hosts(s, x) {
+				d.Router.SetDown(h)
+			}
+		}
 	}
+	part := func(ctx context.Context, preview bool) []error {
+		errs := d.restoreAll(ctx, slices.DeleteFunc(slices.Clone(live), func(x store.Deploy) bool { return (x.PreviewID != "") != preview }))
+		for _, x := range retired {
+			if (x.PreviewID != "") == preview {
+				errs = append(errs, d.stopRetired(ctx, x))
+			}
+		}
+		for _, r := range runs {
+			if (r.PreviewID != "") == preview {
+				errs = append(errs, d.stopInterruptedRun(ctx, r))
+			}
+		}
+		return errs
+	}
+	errs = append(errs, part(ctx, false)...)
+	return func(ctx context.Context) error {
+		errs := part(ctx, true)
+		return errors.Join(append(errs, d.resumeDeletes(ctx), d.sweepDisks(ctx))...)
+	}, errors.Join(errs...)
+}
+
+func (d *Deployer) restoreAll(ctx context.Context, live []store.Deploy) []error {
+	var errs []error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, restoreParallel)
@@ -702,7 +933,7 @@ func (d *Deployer) Restore(ctx context.Context) error {
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			if err := d.restore(ctx, x); err != nil {
+			if err := d.restore(ctx, x.ID); err != nil {
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("restore deploy %s: %w", x.ID, err))
 				mu.Unlock()
@@ -710,20 +941,52 @@ func (d *Deployer) Restore(ctx context.Context) error {
 		})
 	}
 	wg.Wait()
-	return errors.Join(errs...)
+	return errs
 }
 
-func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
+// stopRetired stops the container a retired deploy left, and records it. Stop
+// tolerates one already gone.
+func (d *Deployer) stopRetired(ctx context.Context, x store.Deploy) error {
+	if err := d.Runner.Stop(ctx, x.ContainerID); err != nil {
+		return fmt.Errorf("stop retired deploy %s: %w", x.ID, err)
+	}
+	x, err := d.Store.GetDeploy(x.ID) // as it is now: a new deploy's prune may have written it
+	if err != nil {
+		return err
+	}
+	x.ContainerID, x.Addr = "", ""
+	return d.Store.UpdateDeploy(x)
+}
+
+// restore brings deploy id back if it is still live: for a preview, new
+// deploys, stops and teardowns may have come first.
+func (d *Deployer) restore(ctx context.Context, id string) error {
+	x, err := d.Store.GetDeploy(id)
+	if err != nil {
+		return err
+	}
+	defer d.lock(runKey(x.ServiceID, x.PreviewID))()
+	if x, err = d.Store.GetDeploy(id); err != nil || x.Status != "live" {
+		return err
+	}
 	s, err := d.slotOf(x)
 	if err != nil {
 		return err
 	}
-	defer d.lock(s.lockKey())()
 	if s.pv.ID != "" && s.pv.State != "active" {
 		// A crash between a stop or teardown and its cleanup: finish it,
 		// never route the preview again.
 		return d.shutdown(ctx, s)
 	}
+	if s.svc.Type == store.TypeCron {
+		return nil // the scheduler starts its runs
+	}
+	return d.bringUp(ctx, s, x)
+}
+
+// bringUp makes the live deploy x serve again: its container is rerun if it
+// is not running, then routed. The caller holds the slot lock.
+func (d *Deployer) bringUp(ctx context.Context, s slot, x store.Deploy) error {
 	vals, err := d.SecretValues(x)
 	if err != nil {
 		return err
@@ -735,9 +998,14 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 			return err
 		}
 	}
-	if !running || c.Addr == "" {
+	if !running || (c.Addr == "" && store.Public(s.svc.Type)) {
 		if x.ContainerID != "" {
 			if err := d.Runner.Stop(ctx, x.ContainerID); err != nil { // frees the container name
+				return err
+			}
+		}
+		if x.Config.DiskPath != "" {
+			if err := d.freeDisk(ctx, s, x.ID); err != nil {
 				return err
 			}
 		}
@@ -747,7 +1015,7 @@ func (d *Deployer) restore(ctx context.Context, x store.Deploy) error {
 	}
 	// The live version is routed even if not healthy yet: it may be slow to
 	// warm, and a running live container must never be left unrouted.
-	if err := d.Runner.WaitHealthy(ctx, c.Addr, x.Config.HealthPath, healthTimeout); err != nil {
+	if err := d.waitHealthy(ctx, s, x, c); err != nil {
 		slog.Warn("restored deploy not healthy, routing anyway", "deploy", x.ID, "err", redact(err.Error(), vals))
 	}
 	for _, h := range d.hosts(s, x) {
