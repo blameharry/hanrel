@@ -57,6 +57,12 @@ type deployView struct {
 	store.Deploy
 	URL         string `json:"url"`
 	CanRollback bool   `json:"canRollback"`
+	// Sleep is "asleep", "waking" or "failed" (asleep, and the last wake did
+	// not work); "" is awake.
+	Sleep string `json:"sleep,omitempty"`
+	// Served: a newer push replaced this preview deploy, and its URL still
+	// serves it.
+	Served bool `json:"served,omitempty"`
 }
 
 // appURL is where a host is reached: https on the usual port unless serve
@@ -83,7 +89,10 @@ func (s *Server) viewDeploy(p store.Project, svc *store.Service, d store.Deploy)
 	case svc.Host != "":
 		v.URL = s.appURL(svc.Host + "." + s.d.BaseDomain)
 	}
-	v.CanRollback = svc != nil && d.Status == "superseded" && d.Image != ""
+	if svc != nil {
+		v.CanRollback = d.Status == "superseded" && d.Image != ""
+		v.Sleep, v.Served = s.d.Nap(p, *svc, d), s.d.Served(p, *svc, d)
+	}
 	return v
 }
 

@@ -74,6 +74,7 @@ type Runner interface {
 	Halt(ctx context.Context, id string, grace time.Duration) error
 	Start(ctx context.Context, id string) (runtime.Container, error)
 	RemoveImage(ctx context.Context, ref string) error
+	ImageLabel(ctx context.Context, ref, key string) (string, error)
 }
 
 // Deployer runs deploys. Deploys of one service in production, or in one

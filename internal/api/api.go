@@ -130,6 +130,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/projects/{name}/deploys", "deploys:create", s.createDeploy)
 	s.route("GET /api/projects/{name}/deploys", "deploys:read", s.listDeploys)
 	s.route("GET /api/deploys/{id}", "deploys:read", s.getDeploy)
+	s.route("GET /api/deploys/{id}/functions", "deploys:read", s.listFunctions)
 	s.route("POST /api/deploys/{id}/rollback", "deploys:rollback", s.rollback)
 	s.route("PUT /api/projects/{name}/env/{key}", "env:write", s.setEnv)
 	s.route("GET /api/deploys/{id}/logs", "logs:read", s.streamLogs)

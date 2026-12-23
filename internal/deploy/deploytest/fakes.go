@@ -134,6 +134,7 @@ type Runner struct {
 	JobExit  int
 	JobBlock chan struct{}
 
+	labels     map[string]string // by image
 	jobs       []runtime.RunSpec
 	mu         sync.Mutex
 	n          int
@@ -515,6 +516,22 @@ func (r *Runner) Stop(_ context.Context, id string) error {
 		c.srv.Close()
 	}
 	return nil
+}
+
+// ImageLabel returns what SetImageLabel set, whatever the key.
+func (r *Runner) ImageLabel(_ context.Context, ref, _ string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.labels[ref], nil
+}
+
+func (r *Runner) SetImageLabel(ref, value string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.labels == nil {
+		r.labels = map[string]string{}
+	}
+	r.labels[ref] = value
 }
 
 func (r *Runner) RemoveImage(_ context.Context, ref string) error {

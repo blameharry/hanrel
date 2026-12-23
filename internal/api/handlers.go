@@ -318,6 +318,20 @@ func (s *Server) getDeploy(w http.ResponseWriter, r *http.Request, tok store.Tok
 	writeJSON(w, http.StatusOK, view)
 }
 
+// listFunctions lists the api/ functions in a deploy's image.
+func (s *Server) listFunctions(w http.ResponseWriter, r *http.Request, tok store.Token) {
+	dep, _, ok := s.deploy(w, r, tok)
+	if !ok {
+		return
+	}
+	fs, total, err := s.d.Functions(r.Context(), dep)
+	if err != nil {
+		internal(w, "list functions", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"functions": fs, "total": total})
+}
+
 func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	target, p, ok := s.deploy(w, r, tok)
 	if !ok {

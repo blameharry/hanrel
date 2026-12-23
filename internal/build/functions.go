@@ -64,12 +64,23 @@ func withFunctions(dir string, d Detected) (Detected, error) {
 }
 
 // hasFunctions reports whether api, not a symlink, has a function file.
-// WalkDir does not follow symlinks.
 func hasFunctions(api string) bool {
-	if fi, err := os.Lstat(api); err != nil || !fi.IsDir() {
+	found := false
+	walkFunctions(api, func(string) bool {
+		found = true
 		return false
+	})
+	return found
+}
+
+// walkFunctions calls visit with each function file below api, as a "/"
+// separated path relative to it, until visit returns false. api and everything
+// in it that is a symlink is left out: WalkDir does not follow them.
+func walkFunctions(api string, visit func(rel string) bool) {
+	if fi, err := os.Lstat(api); err != nil || !fi.IsDir() {
+		return
 	}
-	found, seen := false, 0
+	seen := 0
 	_ = filepath.WalkDir(api, func(p string, e fs.DirEntry, err error) error {
 		seen++
 		name := e.Name()
@@ -81,10 +92,55 @@ func hasFunctions(api string) bool {
 		case e.IsDir() && p != api && (name == "node_modules" || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".")):
 			return fs.SkipDir
 		case e.Type().IsRegular() && functionRe.MatchString(name) && !strings.HasSuffix(strings.TrimSuffix(name, filepath.Ext(name)), ".d"):
-			found = true
-			return fs.SkipAll
+			rel, err := filepath.Rel(api, p)
+			if err != nil || !visit(filepath.ToSlash(rel)) {
+				return fs.SkipAll
+			}
 		}
 		return nil
 	})
-	return found
+}
+
+// FunctionsLabel is the image label that lists an image's functions, for the
+// dashboard: the build log does not have them when the build was cached.
+const FunctionsLabel = "hanrel.functions"
+
+// MaxFunctionsLabel bounds the label's value. It is one argument of docker, and
+// Linux takes at most 128 KiB.
+const MaxFunctionsLabel = 64 << 10
+
+// Functions is what the label holds. Files is cut short if they do not fit.
+type Functions struct {
+	Total int      `json:"total"`
+	Files []string `json:"files"` // such as "api/users/[id].ts"
+}
+
+// testFileRe matches the files functions-build.mjs leaves out besides those
+// walkFunctions does.
+var testFileRe = regexp.MustCompile(`\.(test|spec)\.[^.]+$|\.hanrel\.`)
+
+func functionsLabel(api string) string {
+	f, size := Functions{Files: []string{}}, 0
+	walkFunctions(api, func(rel string) bool {
+		if testFileRe.MatchString(rel) {
+			return true
+		}
+		f.Total++
+		if size += 6*len(rel) + 8; size < MaxFunctionsLabel-100 { // 6: the longest JSON escape of a byte; 100: what is around the list
+			f.Files = append(f.Files, "api/"+rel)
+		}
+		return true
+	})
+	b, _ := json.Marshal(f) // strings and a number do not fail
+	return FunctionsLabel + "=" + string(b)
+}
+
+// Route is the URL path of a function file: "/api/users/[id]" for
+// "api/users/[id].ts".
+func Route(file string) string {
+	p := strings.TrimSuffix(file, filepath.Ext(file))
+	if p = strings.TrimSuffix(p, "/index"); p == "" {
+		return "/"
+	}
+	return "/" + p
 }

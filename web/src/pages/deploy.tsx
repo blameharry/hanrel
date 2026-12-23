@@ -8,6 +8,7 @@ import { useReachable } from '../reach.ts'
 import type { Deploy, ServiceType } from '../types.ts'
 import { Ago, External, Loaded, Problem, Ruler, Section, Status, Tape, useNow, useTitle } from '../ui.tsx'
 import { RollbackButton, scaleOf } from './project.tsx'
+import { FunctionList, Napping } from './sleep.tsx'
 
 export function DeployPage({ name, id }: { name: string; id: string }) {
   const q = useDeploy(id, name)
@@ -28,13 +29,15 @@ export function DeployPage({ name, id }: { name: string; id: string }) {
               <div className="row">
                 {commit && <External href={commit}>View Commit</External>}
                 {d.canRollback && !d.previewId && <RollbackButton deploy={d} name={name} follow />}
-                {d.status === 'live' && d.url && <a className="button main" href={d.url} target="_blank" rel="noreferrer">Visit</a>}
+                {(d.status === 'live' || d.served) && d.url && <a className="button main" href={d.url} target="_blank" rel="noreferrer">Visit</a>}
               </div>
             </div>
-            <div className="row facts"><Status status={d.status} /><span className="muted">{d.previewId ? 'Preview' : 'Production'}{project && project.services.length > 1 && <> of {service ? <Link href={`/projects/${name}/services/${service.name}`} translate="no">{service.name}</Link> : 'a deleted service'}</>}, started <Ago at={d.createdAt} /></span></div>
+            <div className="row facts"><Status status={d.status} sleep={d.sleep} /><span className="muted">{d.previewId ? 'Preview' : 'Production'}{project && project.services.length > 1 && <> of {service ? <Link href={`/projects/${name}/services/${service.name}`} translate="no">{service.name}</Link> : 'a deleted service'}</>}, started <Ago at={d.createdAt} /></span></div>
           </div>
+          <Napping deploy={d} type={type} />
           <Problem>{d.status === 'failed' && (d.error || 'This deploy failed. The build log below has the reason.')}</Problem>
           <Timeline deploy={d} type={type} />
+          {type === 'web' && <FunctionList deploy={d} />}
           <DeployLogs deploy={d} type={type} />
         </>
       )

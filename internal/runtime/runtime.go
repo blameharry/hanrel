@@ -655,3 +655,20 @@ func (r *Runtime) ImageID(ctx context.Context, ref string) (string, error) {
 	}
 	return res.ID, nil
 }
+
+// ImageLabel returns a label of the image ref names now, "" if the image or
+// the label is missing. A repo's own Dockerfile can set any label, so the
+// value is untrusted.
+func (r *Runtime) ImageLabel(ctx context.Context, ref, key string) (string, error) {
+	res, err := r.cli.ImageInspect(ctx, ref)
+	if cerrdefs.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("inspect image: %w", err)
+	}
+	if res.Config == nil {
+		return "", nil
+	}
+	return res.Config.Labels[key], nil
+}

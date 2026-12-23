@@ -10,7 +10,7 @@ import { useNow } from './ui.tsx'
 
 const user = { id: 'u_1', email: 'olive@acme.dev', name: 'Olive', totp: false, githubLogin: '' }
 const me = { user, teams: [{ id: 'default', name: 'Acme', role: 'owner' }] }
-const config: ServiceConfig = { port: 3000, healthPath: '', command: [], cpuMillis: 0, memoryMB: 0, pids: 0, rootDir: '', dockerfile: '', drainSeconds: 0, diskPath: '', schedule: '', timeoutSeconds: 0, publishPath: '', previews: false }
+const config: ServiceConfig = { port: 3000, healthPath: '', command: [], cpuMillis: 0, memoryMB: 0, pids: 0, rootDir: '', dockerfile: '', drainSeconds: 0, diskPath: '', schedule: '', timeoutSeconds: 0, publishPath: '', previews: false, sleep: '' }
 const deploy = (id: string, o: Partial<Deploy>): Deploy => ({ id, projectId: 'p', serviceId: 's', ref: 'main', commit: `${id}aaaaaaaaaa`, status: 'superseded', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: '2026-12-23T10:00:12Z', finishedAt: '2026-12-23T10:00:14Z', previewId: '', url: 'https://web.acme.dev', canRollback: true, config, ...o })
 const live = deploy('d1', { status: 'live', canRollback: false })
 const service = { id: 's', name: 'web', type: 'web', host: 'web', primary: true, managedBy: '', leftBlueprint: '', config, url: 'https://web.acme.dev', live, latest: live }
@@ -478,10 +478,10 @@ test('a release of one service goes to its deploy', async () => {
 })
 
 test.each([
-  ['Web service', { port: 0, healthPath: '', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0 }],
+  ['Web service', { port: 0, healthPath: '', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0, sleep: '' }],
   ['Worker', { command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', drainSeconds: 0 }],
   ['Cron job', { schedule: '0 6 * * *', command: [], rootDir: '', dockerfile: '', cpuMillis: 0, memoryMB: 0, diskPath: '', timeoutSeconds: 0, previews: false }],
-  ['Static site', { rootDir: '', publishPath: '', cpuMillis: 0, memoryMB: 0, drainSeconds: 0 }],
+  ['Static site', { rootDir: '', publishPath: '', cpuMillis: 0, memoryMB: 0, drainSeconds: 0, sleep: '' }],
 ])('a new %s is sent only the settings it takes', async (kind, want) => {
   const bodies: { name: string; type: string; config: object }[] = []
   routes['POST /projects/web/services'] = (b: unknown) => { bodies.push(b as never); return service }
@@ -820,4 +820,71 @@ test.each(['enforced', 'off', undefined])('no banner while the network protectio
   open('/settings/box')
   await screen.findByText('Webhooks')
   expect(screen.queryByText('Deploys are paused.')).toBeNull()
+})
+
+// ---- sleep and functions ----
+
+test.each([
+  [{ sleep: 'asleep' }, 'Asleep', /The next visit wakes it/], [{ sleep: 'waking' }, 'Waking up', /It is starting/], [{ sleep: 'failed' }, 'Could not wake up', /runtime log says why/],
+] as const)('a service that is %o says so everywhere', async (state, word, words) => {
+  const d = deploy('d1', { status: 'live', url: 'https://web.acme.dev', ...state })
+  routes['GET /overview'] = [{ ...project, services: [{ ...service, live: d, latest: d }] }]
+  routes['GET /deploys/d1'] = d
+  const list = open('/projects/web')
+  await screen.findByText(word)
+  list.unmount()
+  const page = open('/projects/web/services/web')
+  await screen.findByText(words)
+  await accessible()
+  page.unmount()
+  open('/projects/web/deploys/d1')
+  await screen.findByText(words)
+  expect(screen.getByText(word)).toBeTruthy()
+  await accessible()
+})
+
+test('a replaced preview deploy that is still served can be visited, any other cannot', async () => {
+  for (const served of [true, false]) {
+    routes['GET /deploys/d8'] = deploy('d8', { status: 'superseded', previewId: 'pv', url: 'https://web-dpl-x.acme.dev', served, ...(served ? { sleep: 'asleep' } : {}) })
+    const page = open('/projects/web/deploys/d8')
+    await screen.findByRole('link', { name: 'All deploys of web' })
+    expect(!!screen.queryByRole('link', { name: 'Visit' })).toBe(served)
+    expect(!!screen.queryByText(/Its own address still serves it, and wakes/)).toBe(served)
+    page.unmount()
+  }
+})
+
+test('sleep is a setting of what answers requests, and goes out as one', async () => {
+  const patches: unknown[] = []
+  routes['PATCH /projects/web/services/web'] = (b: unknown) => { patches.push(b); return { ...service, config: { ...config, sleep: 'on' } } }
+  const page = open('/projects/web/services/web')
+  expect((await screen.findByRole('button', { name: 'In previews only' })).getAttribute('aria-pressed')).toBe('true')
+  await userEvent.click(screen.getByRole('button', { name: 'In production too' }))
+  await screen.findByText(/Timers and queues inside it stop/)
+  await userEvent.click(screen.getByRole('button', { name: 'Save Settings' }))
+  await waitFor(() => expect(patches).toEqual([{ sleep: 'on' }]))
+  page.unmount()
+  routes['GET /overview'] = [{ ...project, services: [service, { ...api, managedBy: '' }] }]
+  open('/projects/web/services/api') // a worker
+  await screen.findByLabelText('Command')
+  expect(screen.queryByRole('button', { name: 'In previews only' })).toBeNull()
+})
+
+test('a service from hanrel.yaml shows when it sleeps', async () => {
+  routes['GET /overview'] = [{ ...project, services: [service, { ...api, type: 'web', config: { ...config, sleep: 'off' } }] }]
+  open('/projects/web/services/api')
+  await screen.findByText(/These come from/)
+  expect(screen.getByText('Sleep')).toBeTruthy()
+  expect(screen.getByText('Never')).toBeTruthy()
+})
+
+test('functions are listed with their paths, and only a fixed path is a link', async () => {
+  const d = deploy('d1', { status: 'live', url: 'https://web.acme.dev' })
+  routes['GET /deploys/d1'] = d
+  routes['GET /deploys/d1/functions'] = { total: 5, functions: [{ path: '/api', file: 'api/index.ts' }, { path: '/api/users/[id]', file: 'api/users/[id].ts' }] }
+  open('/projects/web/deploys/d1')
+  expect((await screen.findByRole('link', { name: /^\/api/ })).getAttribute('href')).toBe('https://web.acme.dev/api')
+  expect(screen.getByText('/api/users/[id]').closest('a')).toBeNull()
+  expect(screen.getByText(/And 3 more\. What they print is in the runtime log below/)).toBeTruthy()
+  await accessible()
 })
