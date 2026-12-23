@@ -546,7 +546,7 @@ func (s *egressState) record(sync func(context.Context) error) func(context.Cont
 			}
 			s.status, s.detail = "enforced", ""
 		case errors.Is(err, egress.ErrFloor):
-			s.status, s.detail = "failing", egress.ErrFloor.Error()
+			s.status, s.detail = "failing", egress.ErrFloor.Error()+"; "+egress.FloorRepair
 		default: // the reason can name networks and paths of the host
 			s.status, s.detail = "failing", "the egress policy of builds and containers is not in place; see journalctl -u hanrel on the server"
 		}
@@ -589,7 +589,7 @@ func egressSync(ns egress.NS, st *store.Store, rt *runtime.Runtime) func(context
 		if err != nil && ctx.Err() == nil {
 			// Logged, not returned: the reason names the host's addresses,
 			// and a deploy's error is shown to its team.
-			slog.Error("host egress floor", "err", err)
+			slog.Error("host egress floor", "err", err, "repair", egress.FloorRepair)
 			return egress.ErrFloor
 		}
 		if err == nil {

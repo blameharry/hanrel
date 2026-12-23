@@ -517,10 +517,13 @@ build and every container start) and every 30 s. If the connection succeeds
 twice, a second apart, or times out because something else filters it:
 
 - builds, deploys and other container starts are refused, and private egress
-  can be turned off but not on;
+  can be turned off but not on. For any failed egress check, Layer 1's too,
+  what a team can see (the deploy's stored error, cron runs, the API's answer,
+  and the GitHub check run and comment, which can be public) is one plain
+  sentence. The reason and the repair are in the server's log;
 - hanrel serve logs `EGRESS POLICY NOT ENFORCED` every 30 s, and
-  `GET /api/network` says `"egress": "failing"` with the repair in
-  `egressError`;
+  `GET /api/network` says `"egress": "failing"` to signed in users, and the
+  repair in `egressError` to the box owner only;
 - running apps keep running: hanrel does not stop them by itself.
 
 The test covers the rule for the host's own addresses, which is loaded and
@@ -615,7 +618,7 @@ the check like a missing table. It checks this once at startup and refuses to st
 without it, then again before every build and every container start
 (deploys, rollbacks, restoring live deploys after a restart). A missing table
 (a docker restart outside the wrapper, a flush) fails the build or deploy
-with `egress policy is not loaded`, starts nothing, and leaves the live
+with a plain `Deploys are paused` sentence, starts nothing, and leaves the live
 deploy serving. Running containers keep running; `systemctl --user restart
 docker` reloads the table through the wrapper. On a rootful daemon
 (`--allow-rootful`, CI only) and on dev Macs serve does not check it and logs

@@ -30,6 +30,10 @@ import (
 	"github.com/blameharry/hanrel/internal/store"
 )
 
+// ErrPaused is all a team sees of an egress policy that is not in place: a
+// whole sentence, shown as it is.
+var ErrPaused = errors.New("Deploys are paused because this server failed a firewall check. Ask the server owner to repair it.") //nolint:staticcheck // ST1005: not wrapped, shown to users
+
 // ErrImagePruned means a rollback target's image was removed to keep only
 // the newest images.
 var ErrImagePruned = errors.New("image pruned")
@@ -486,6 +490,9 @@ func secretsHash(key []byte, projectID string, env map[string]string) string {
 // fail marks dep failed with a redacted error and returns that error.
 func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte) (store.Deploy, error) {
 	msg := redact(step+": "+err.Error(), vals)
+	if errors.Is(err, ErrPaused) {
+		msg = ErrPaused.Error()
+	}
 	dep.Status, dep.Error = "failed", msg
 	if uerr := d.Store.UpdateDeploy(dep); uerr != nil {
 		msg += "; record failure: " + uerr.Error()
@@ -493,11 +500,23 @@ func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte)
 	return dep, errors.New(msg)
 }
 
+// egress checks the policy before a build or a container start. Why it is
+// not in place names tables, networks and commands of the server, and what
+// comes back from here is stored on deploys and runs and shown to teams, on
+// GitHub even to the public: the reason goes to the log, they get ErrPaused.
 func (d *Deployer) egress(ctx context.Context) error {
 	if d.Egress == nil {
 		return nil
 	}
-	return d.Egress(ctx)
+	err := d.Egress(ctx)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		slog.Error("egress check: build or container start refused", "err", err)
+		return ErrPaused
+	}
+	return nil
 }
 
 // run starts dep's container.
@@ -525,7 +544,7 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 		return runtime.RunSpec{}, err
 	}
 	if err := d.egress(ctx); err != nil {
-		return runtime.RunSpec{}, fmt.Errorf("egress: %w", err)
+		return runtime.RunSpec{}, err
 	}
 	// CapAdd stays unset: the runtime drops every capability.
 	spec := runtime.RunSpec{

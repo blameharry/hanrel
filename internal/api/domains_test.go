@@ -185,13 +185,6 @@ func TestNetworkAPI(t *testing.T) {
 	if w := f.req(t, "GET", "/api/network", f.tokB, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"mode":"internal"`) {
 		t.Fatalf("any team reads the mode: %d %s", w.Code, w.Body)
 	}
-	if w := f.req(t, "GET", "/api/network", f.tokB, ""); !strings.Contains(w.Body.String(), `"egress":"off"`) {
-		t.Fatalf("no egress check: %s", w.Body)
-	}
-	f.s.Egress = func() (string, string) { return "failing", "run this" }
-	if w := f.req(t, "GET", "/api/network", f.tokB, ""); !strings.Contains(w.Body.String(), `"egress":"failing","egressError":"run this"`) {
-		t.Fatalf("a failing egress check is not shown: %s", w.Body)
-	}
 	none, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"deploys:read"}})
 	if err != nil {
 		t.Fatal(err)
@@ -215,5 +208,49 @@ func TestNetworkAPI(t *testing.T) {
 		if w := f.req(t, "GET", "/api/network", tok, ""); strings.Contains(w.Body.String(), "v1.2.3") {
 			t.Errorf("a token or nobody sees the version: %s", w.Body)
 		}
+	}
+}
+
+// The egress state is for signed in users, how to repair it for the box
+// owner, and neither for any other token or for nobody.
+func TestNetworkEgressVisibility(t *testing.T) {
+	f := setup(t)
+	boss := f.setupOwner(t)
+	if w := boss.want(t, 200, "GET", "/api/network", ""); !strings.Contains(w.Body.String(), `"egress":"off"`) {
+		t.Fatalf("no egress check: %s", w.Body)
+	}
+	f.s.Egress = func() (string, string) { return "failing", "run this" }
+	noAdmin, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"projects:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const state, repair = `"egress":"failing"`, `"egressError":"run this"`
+	check := func(who, body string, wantState, wantRepair bool) {
+		t.Helper()
+		if strings.Contains(body, state) != wantState || strings.Contains(body, repair) != wantRepair || (!wantState && strings.Contains(body, "egress")) {
+			t.Errorf("%s: %s", who, body)
+		}
+	}
+	check("box owner", boss.want(t, 200, "GET", "/api/network", "").Body.String(), true, true)
+	for _, u := range []struct{ team, role string }{{store.DefaultTeam, store.RoleMember}, {f.teamB, store.RoleOwner}, {f.teamB, store.RoleMember}} {
+		b := f.user(t, "egress-"+u.team+"-"+u.role+"@example.test", u.team, u.role)
+		check(u.role+" of "+u.team, b.want(t, 200, "GET", "/api/network", "").Body.String(), true, false)
+	}
+	for who, c := range map[string]struct {
+		tok  string
+		code int
+		all  bool
+	}{
+		"box owner's token":         {f.tokA, 200, true},
+		"another team's token":      {f.tokB, 200, false},
+		"project scoped token":      {f.tokScop, 200, false},
+		"token without admin right": {noAdmin, 200, false},
+		"nobody":                    {"", 401, false},
+	} {
+		w := f.req(t, "GET", "/api/network", c.tok, "")
+		if w.Code != c.code {
+			t.Errorf("%s: %d", who, w.Code)
+		}
+		check(who, w.Body.String(), c.all, c.all)
 	}
 }

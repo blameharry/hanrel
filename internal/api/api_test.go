@@ -731,7 +731,7 @@ func TestPrivateEgressWithoutFloor(t *testing.T) {
 	}
 	code, body := patch(`{"privateEgress":true,"forkPreviewEnv":true}`)
 	p, err := f.st.GetProject(store.DefaultTeam, "alpha")
-	if err != nil || code != 503 || !strings.Contains(body, "hanrel-egress") || p.PrivateEgress || p.ForkPreviewEnv || slices.Contains(seen, true) {
+	if err != nil || code != 503 || !strings.Contains(body, deploy.ErrPaused.Error()) || strings.Contains(body, "systemctl") || strings.Contains(body, "floor") || p.PrivateEgress || p.ForkPreviewEnv || slices.Contains(seen, true) {
 		t.Fatalf("turned on: %d %s, saved %+v, syncs saw %v, %v", code, body, p, seen, err)
 	}
 	if _, err := f.st.SetPrivateEgress(store.DefaultTeam, "alpha", true); err != nil {

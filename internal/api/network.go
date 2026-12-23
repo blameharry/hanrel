@@ -22,22 +22,30 @@ type Network struct {
 	// Version is the running release, for signed in users only: it tells an
 	// attacker which known bugs apply.
 	Version string `json:"version,omitempty"`
-	// Egress is "enforced", "failing" (builds and deploys are refused;
-	// EgressError says what to do) or "off" (development and CI only).
-	Egress      string `json:"egress"`
-	EgressError string `json:"egressError"`
+	// Egress is "enforced", "failing" (builds and deploys are refused) or
+	// "off" (development and CI only), for signed in users. EgressError says
+	// what to do about it, for the box owner.
+	Egress      string `json:"egress,omitempty"`
+	EgressError string `json:"egressError,omitempty"`
 }
 
 // network is box wide and holds nothing of any team, so every token with
-// projects:read may see it. Only a session gets the version.
-func (s *Server) network(w http.ResponseWriter, r *http.Request, _ store.Token) {
+// projects:read may see it. The version is for sessions only, the egress
+// state for them and the box owner's tokens: both say where the box is weak.
+func (s *Server) network(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	n := s.Network
-	if _, ok := sessionOf(r); !ok {
+	_, signedIn := sessionOf(r)
+	if !signedIn {
 		n.Version = ""
 	}
-	n.Egress = "off"
-	if s.Egress != nil {
-		n.Egress, n.EgressError = s.Egress()
+	if signedIn || boxOwner(tok) {
+		n.Egress = "off"
+		if s.Egress != nil {
+			n.Egress, n.EgressError = s.Egress()
+		}
+		if !boxOwner(tok) {
+			n.EgressError = ""
+		}
 	}
 	writeJSON(w, http.StatusOK, n)
 }

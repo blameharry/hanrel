@@ -104,6 +104,24 @@ func TestCronRunFailsAndRedacts(t *testing.T) {
 	}
 }
 
+// A run refused for the egress policy stores and logs only the plain
+// sentence.
+func TestCronRunPausedSaysNoMore(t *testing.T) {
+	e := setup(t)
+	svc := e.typed(t, "digest", store.TypeCron, store.ServiceConfig{Schedule: "* * * * *"})
+	e.deployService(t, svc)
+	e.d.Egress = func(context.Context) error { return errNoEgress }
+	run, err := e.d.PrepareRun(svc, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run = e.d.ExecuteRun(context.Background(), run)
+	log, err := os.ReadFile(RunLogPath(e.dataDir, run.ID))
+	if err != nil || run.Status != store.RunFailed || run.Error != ErrPaused.Error() || strings.Contains(string(log), "egress") {
+		t.Fatalf("run = %+v, log %q %v", run, log, err)
+	}
+}
+
 // A service never has two runs at once, and one that hangs is timed out.
 func TestCronNoOverlapAndTimeout(t *testing.T) {
 	e := setup(t)

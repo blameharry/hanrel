@@ -11,8 +11,12 @@ import (
 )
 
 // ErrFloor means the host egress floor (Layer 2, table inet
-// hanrel_host_egress) does not work, or that this cannot be told.
-var ErrFloor = errors.New("the host egress floor is not in place, so containers could reach services on this server's own addresses; on the server, run: sudo systemctl reload-or-restart hanrel-egress")
+// hanrel_host_egress) does not work, or that this cannot be told. Its text is
+// for the log and the server's owner; teams see deploy.ErrPaused.
+var ErrFloor = errors.New("the host egress floor is not in place, so containers could reach services on this server's own addresses")
+
+// FloorRepair restores the floor: for the server's owner and its log only.
+const FloorRepair = "on the server, run: sudo systemctl reload-or-restart hanrel-egress"
 
 const floorDial = 3 * time.Second
 

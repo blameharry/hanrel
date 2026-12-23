@@ -348,7 +348,7 @@ func TestEgressState(t *testing.T) {
 		status, detail string
 	}{
 		{nil, "enforced", ""},
-		{fmt.Errorf("%w (10.1.2.3: x)", egress.ErrFloor), "failing", egress.ErrFloor.Error()},
+		{fmt.Errorf("%w (10.1.2.3: x)", egress.ErrFloor), "failing", egress.ErrFloor.Error() + "; " + egress.FloorRepair},
 		{fmt.Errorf("%w: /run/user/997", egress.ErrMissing), "failing", "the egress policy of builds and containers is not in place; see journalctl -u hanrel on the server"},
 		{nil, "enforced", ""},
 	} {

@@ -171,7 +171,7 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store
 	// that has it already keeps it.
 	if in.PrivateEgress != nil && *in.PrivateEgress && !p.PrivateEgress && s.d.Egress != nil {
 		if err := s.d.Egress(context.WithoutCancel(r.Context())); errors.Is(err, egress.ErrFloor) {
-			writeErr(w, http.StatusServiceUnavailable, "privateEgress was not turned on: "+egress.ErrFloor.Error())
+			writeErr(w, http.StatusServiceUnavailable, "privateEgress was not turned on. "+deploy.ErrPaused.Error())
 			return
 		}
 	}

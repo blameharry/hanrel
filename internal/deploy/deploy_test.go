@@ -721,7 +721,8 @@ func TestCacheKeyIsUnguessable(t *testing.T) {
 	}
 }
 
-var errNoEgress = errors.New("egress policy is not loaded: test")
+// Everything a real egress error can carry that a team must not see.
+var errNoEgress = errors.New("table inet hanrel_host_egress, /run/user/997: run sudo systemctl reload-or-restart hanrel-egress")
 
 // A missing egress table refuses builds and container starts; the live
 // deploy keeps serving.
@@ -737,20 +738,23 @@ func TestEgressRefusesBuildAndRun(t *testing.T) {
 	e.d.Egress = func(context.Context) error { return errNoEgress }
 
 	d2, err := e.d.Deploy(context.Background(), e.p.ID, "main")
-	if err == nil || !strings.Contains(err.Error(), "egress") {
+	if err == nil || err.Error() != ErrPaused.Error() {
 		t.Fatalf("deploy err = %v", err)
 	}
-	if got := status(t, e, d2.ID); got.Status != "failed" || !strings.HasPrefix(got.Error, "egress: ") {
+	if got := status(t, e, d2.ID); got.Status != "failed" || got.Error != ErrPaused.Error() {
 		t.Fatalf("stored = %+v", got)
+	}
+	if log, err := os.ReadFile(BuildLogPath(e.d.DataDir, d2.ID)); err != nil || strings.Contains(string(log), "egress") {
+		t.Fatalf("build log %q %v", log, err)
 	}
 	if n := len(e.b.Requests()); n != builds {
 		t.Fatalf("builder saw %d new requests", n-builds)
 	}
 	rb, err := e.d.Rollback(context.Background(), d1.ID)
-	if err == nil || !strings.Contains(err.Error(), "egress") {
+	if err == nil || err.Error() != ErrPaused.Error() {
 		t.Fatalf("rollback err = %v", err)
 	}
-	if got := status(t, e, rb.ID); got.Status != "failed" || got.ContainerID != "" {
+	if got := status(t, e, rb.ID); got.Status != "failed" || got.ContainerID != "" || got.Error != ErrPaused.Error() {
 		t.Fatalf("rollback stored = %+v", got)
 	}
 	if n := len(e.r.Specs()); n != specs {

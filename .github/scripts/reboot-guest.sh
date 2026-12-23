@@ -121,7 +121,8 @@ lost() {
 	egress_is failing
 	journalctl -b --no-pager -u hanrel | grep 'EGRESS POLICY NOT ENFORCED' >/dev/null || fail "nothing loud in the journal"
 	if out=$(hanrel deploy demo --wait 2>&1); then fail "deployed without the floor"; fi
-	grep 'host egress floor' <<<"$out" >/dev/null || fail "refused for another reason: $out"
+	grep 'failed a firewall check' <<<"$out" >/dev/null || fail "refused for another reason: $out"
+	if grep -E 'systemctl|hanrel_host_egress' <<<"$out"; then fail "a team sees how the server is set up"; fi
 	page | grep -i fork >/dev/null || fail "the running app was stopped"
 	net=$(curl -fsS -H "Authorization: Bearer $HANREL_TOKEN" http://127.0.0.1:7070/api/network)
 	cmd=$(sed -n 's/.*on the server, run: sudo \([^"]*\)".*/\1/p' <<<"$net")
