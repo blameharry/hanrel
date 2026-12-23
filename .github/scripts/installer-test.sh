@@ -99,14 +99,10 @@ uid=$(id -u hanrel)
 state=/run/user/$uid/dockerd-rootless
 pidfile=$(runuser -u hanrel -- cat "$state/child_pid")
 runuser -u hanrel -- ln -sf /root/only-root "$state/child_pid"
-# Every command line on the host while it runs: hanrel can read them all.
-: >/run/seen
-(while [ ! -e /run/seen.stop ]; do cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' '; echo; done >/run/seen) &
 if out=$(/usr/local/lib/hanrel/current/install/setup.sh --offline 2>&1); then fail "setup.sh accepted a planted child_pid"; fi
-touch /run/seen.stop
-wait
-if grep -q "$secret" /run/seen || grep -q "$secret" <<<"$out"; then fail "setup.sh read a root only file for hanrel"; fi
-grep -q 'nsenter\|docker info' /run/seen || fail "the watcher saw nothing"
+# Denied: it was hanrel who tried to read it. Root would have succeeded.
+grep -q 'child_pid: Permission denied' <<<"$out" || fail "planted child_pid: $out"
+if grep -q "$secret" <<<"$out"; then fail "setup.sh printed a root only file"; fi
 runuser -u hanrel -- sh -c 'rm -f "$1" && printf %s "$2" >"$1"' sh "$state/child_pid" "$pidfile"
 /usr/local/lib/hanrel/current/install/setup.sh --offline >/dev/null
 pass "setup.sh reads nothing for hanrel that hanrel cannot read"

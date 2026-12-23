@@ -154,5 +154,5 @@ case $child in '' | *[!0-9]*) die "rootlesskit's child_pid is not a process id" 
 ns=$state/netns
 as_hanrel test -e "$ns" || ns=/proc/$child/ns/net
 as_hanrel nsenter --user="/proc/$child/ns/user" --net="$ns" --preserve-credentials nft list table inet hanrel_egress |
-	grep -q 'comment "hanrel-egress v1"' || die "the egress policy is not loaded"
+	grep 'comment "hanrel-egress v1"' >/dev/null || die "the egress policy is not loaded"
 say "rootless Docker is up as hanrel (uid $uid) with the egress policy loaded"
