@@ -44,8 +44,9 @@ keep() {
 # there is harmless, and the next run goes on with what it got.
 download() {
 	code=0
+	# --foreground: else Ctrl-C would not reach apt, nor end this script.
 	# shellcheck disable=SC2086 # a command and its options
-	timeout --kill-after=30 "$apt_limit" $apt "$@" || code=$?
+	timeout --foreground --kill-after=30 "$apt_limit" $apt "$@" || code=$?
 	[ "$code" != 0 ] || return 0
 	# Hosts only: a source can hold a password.
 	mirrors=$(cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | grep -v '^ *#' | grep -oE 'https?://[^/ ]+' | sed 's|.*[/@]||' | sort -u | paste -sd ' ' -)
@@ -136,7 +137,7 @@ install -D -o root -g root -m 0755 "$here/egress/require-host-floor" /usr/local/
 install -D -o root -g root -m 0644 "$here/systemd/hanrel-user-floor.conf" "/etc/systemd/system/user@$uid.service.d/hanrel-floor.conf"
 install -D -o root -g root -m 0644 "$here/systemd/nftables-floor.conf" /etc/systemd/system/nftables.service.d/hanrel-floor.conf
 for unit in hanrel.service hanrel-egress.service; do
-	sed "s/@UID@/$uid/g" "$here/systemd/$unit" >"/etc/systemd/system/$unit"
+	sed "s/@UID@/$uid/g" "$here/systemd/$unit" | keep "/etc/systemd/system/$unit"
 	chmod 0644 "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
@@ -191,9 +192,9 @@ if [ "$(cat /etc/hanrel/docker.stamp 2>/dev/null)" != "$stamp" ] || ! as_hanrel 
 	rm -f /etc/hanrel/docker.stamp
 	# Docker's tool writes this file in place and skips it if it is there. One
 	# that a kill or a power cut left empty is "masked" to systemd, and Docker
-	# would never start again. The tool makes it anew; a running Docker does
-	# not mind.
-	as_hanrel rm -f /home/hanrel/.config/systemd/user/docker.service
+	# would never start again. So one without its last line is made anew.
+	dockerunit=/home/hanrel/.config/systemd/user/docker.service
+	as_hanrel grep -qs '^WantedBy=default.target' "$dockerunit" || as_hanrel rm -f "$dockerunit"
 	as_hanrel dockerd-rootless-setuptool.sh install
 	as_hanrel systemctl --user restart docker
 	echo "$stamp" >/etc/hanrel/docker.stamp
