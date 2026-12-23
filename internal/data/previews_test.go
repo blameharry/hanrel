@@ -778,6 +778,13 @@ func TestServerAndPreviewsAgreeOnTheDisk(t *testing.T) {
 		}
 	}
 	look(5.5, "running")
+	// It was never low, so previews start, and so does their server.
+	if err := f.r.Halt(context.Background(), srv, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ready(a, db); err != nil || f.r.State(srv) != "running" {
+		t.Fatalf("refused on a box that was never low: %v", err)
+	}
 	look(4.9, "stopped")
 	before := starts()
 	for _, gb := range []float64{5.1, 5.9, 4.8, 5.9} {

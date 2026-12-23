@@ -40,6 +40,7 @@ type Runner interface {
 	InspectVolumes(ctx context.Context, names []string) (map[string]runtime.VolumeState, error)
 	RetireVolume(ctx context.Context, name string) error
 	VolumeInfos(ctx context.Context) (map[string]runtime.VolumeInfo, error)
+	Containers(ctx context.Context) ([]runtime.Found, error)
 }
 
 const (
@@ -68,6 +69,10 @@ type Manager struct {
 	// Awake reports whether a preview is awake (deploy.Deployer.Awake); nil is
 	// always, so no preview server ever sleeps.
 	Awake func(projectID, previewID string) bool
+	// Turn runs start, which starts a container of a project (or of its preview
+	// previewID), under the box's rules for that (deploy.Deployer.InTurn); nil
+	// runs it at once.
+	Turn func(ctx context.Context, projectID, previewID string, start func(context.Context) error) error
 	// MemoryFree reports whether the box has the memory to start something for
 	// previews (deploy.Deployer.MemoryFree); nil is always.
 	MemoryFree func() bool
@@ -78,10 +83,13 @@ type Manager struct {
 	// DefaultPreviewDisk.
 	PreviewDisk int64
 
+	repairs deploy.Repairs // of databases and preview servers, see reconcile.go
+
 	mu     sync.Mutex
 	locks  map[string]chan struct{}
 	busy   map[string]bool               // see once
 	dumps  chan struct{}                 // see slots
+	drops  map[string]bool               // closed previews, and servers, whose drop is not done; see dropping
 	used   map[string]time.Time          // see touchServer
 	idle   map[string]bool               // preview servers known to be stopped, see StopIdleServers
 	sizes  map[string]int64              // of preview servers, as last measured
@@ -216,7 +224,7 @@ func (m *Manager) Create(by store.Actor, db store.Database, services []string) (
 	}
 	db.Version = v
 	if db.RestoreFrom != "" {
-		b, err := m.Store.GetBackup(db.ProjectID, db.RestoreFrom)
+		b, err := m.Store.BackupFor(db.ProjectID, db.RestoreFrom)
 		if err != nil {
 			return store.Database{}, err
 		}
@@ -321,7 +329,7 @@ func (m *Manager) Restore() (<-chan struct{}, error) {
 			})
 		}
 		wg.Wait()
-		if err := m.sweepPreviews(ctx); err != nil && ctx.Err() == nil {
+		if err := errors.Join(m.restUnused(ctx), m.sweepPreviews(ctx)); err != nil && ctx.Err() == nil {
 			slog.Error("drop the databases of closed previews", "err", err)
 		}
 	})

@@ -131,3 +131,14 @@ grep -q -- '--remove-unknown-containers' /tmp/empty.log || fail "no word of how 
 put_back $data/aside.db
 systemctl start hanrel || fail "hanrel does not start with its own database again"
 works v0.0.2 "an empty database is refused and stops nothing"
+
+# Somebody removes a live app's container behind hanrel: it is back within a
+# minute or two, by itself.
+in_docker rm -f "$(in_docker ps -q --filter name=hanrel-demo-)" >/dev/null
+for _ in $(seq 30); do
+	if curl -fsS -o /dev/null -H "Host: demo.apps.example.test" http://127.0.0.1/ 2>/dev/null; then break; fi
+	sleep 5
+done
+works v0.0.2 "a removed container is started again"
+journalctl --no-pager -n 50 -u hanrel >/tmp/reconcile.log
+grep -q 'a live service was down' /tmp/reconcile.log || fail "the repair is not in the log: $(cat /tmp/reconcile.log)"

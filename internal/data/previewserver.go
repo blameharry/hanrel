@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -112,39 +111,53 @@ func (m *Manager) checkDisk(ctx context.Context, id string) error {
 	return nil
 }
 
-// FreeDisk is how many bytes are free where Docker keeps volumes, or where
-// hanrel keeps its own data if that is less.
-func (m *Manager) FreeDisk() (uint64, error) {
-	least := uint64(math.MaxUint64)
-	for _, path := range []string{cmp.Or(m.VolumesDir, m.DataDir), m.DataDir} {
-		free, err := m.free(path)
+// FreeDisk is what is free where Docker keeps volumes and where hanrel keeps its
+// own data: the lesser of each.
+func (m *Manager) FreeDisk() (deploy.DiskSpace, error) {
+	var least deploy.DiskSpace
+	for i, path := range []string{cmp.Or(m.VolumesDir, m.DataDir), m.DataDir} {
+		left, err := m.space(path)
 		// A rootful Docker's directory is closed to others, and Docker Desktop's is
 		// on another machine: what holds it is the best there is.
 		for (errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist)) && path != filepath.Dir(path) {
 			path = filepath.Dir(path)
-			free, err = m.free(path)
+			left, err = m.space(path)
 		}
 		if err != nil {
-			return 0, err
+			return deploy.DiskSpace{}, err
 		}
-		least = min(least, free)
+		if i == 0 {
+			least = left
+			continue
+		}
+		least.Free = min(least.Free, left.Free)
+		if left.InodesTotal > 0 && (least.InodesTotal == 0 || left.Inodes*(least.InodesTotal/100) < least.Inodes*(left.InodesTotal/100)) {
+			least.Inodes, least.InodesTotal = left.Inodes, left.InodesTotal
+		}
 	}
 	return least, nil
 }
 
+func (m *Manager) space(path string) (deploy.DiskSpace, error) {
+	if m.Free != nil {
+		n, err := m.Free(path)
+		return deploy.DiskSpace{Free: n}, err
+	}
+	return freeSpace(path)
+}
+
 // lowDisk says why no preview server may run now, "" if there is enough disk
 // left. It asks the file system and no container, so no preview can delay it.
-// One that runs stops under the floor. To start one takes more: what lets
-// previews themselves start again (DiskLow), so that the two never disagree and
-// a server does not stop and start around the floor.
+// One that runs stops under the floor. Whether one may start is what decides for
+// previews themselves (DiskLow), so that the two never disagree.
 func (m *Manager) lowDisk(start bool) string {
-	free, err := m.FreeDisk()
+	left, err := m.FreeDisk()
 	switch {
 	case err != nil:
 		return "the Postgres this project's previews share is stopped: how much disk the box has left could not be read: " + err.Error()
-	case free < deploy.DiskFloor:
-		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box has %.1f GiB of disk left, and previews leave %.0f GiB for production", gib(int64(free)), gib(deploy.DiskFloor)) //nolint:gosec // G115: under the floor
-	case start && (free < deploy.DiskEnough || (m.DiskLow != nil && m.DiskLow())):
+	case left.Low(deploy.DiskFloor, false):
+		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box has %s left, and previews leave %.0f GiB and a tenth of its inodes for production", left, gib(deploy.DiskFloor))
+	case start && m.DiskLow != nil && m.DiskLow(), start && m.DiskLow == nil && left.Low(deploy.DiskFloor, true):
 		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box was low on disk, and previews wait until %.0f GiB are free", gib(deploy.DiskEnough))
 	}
 	return ""
@@ -236,6 +249,7 @@ func (m *Manager) runServers(ctx context.Context) {
 		case now := <-t.C:
 			m.CheckServers()
 			if i%6 == 0 {
+				m.once("reconcile", func(ctx context.Context) { m.Reconcile(ctx, now) })
 				m.once("sleep preview servers", func(ctx context.Context) { m.SleepServers(ctx, now) })
 				m.ReviveServers()
 			}

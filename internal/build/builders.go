@@ -268,6 +268,24 @@ func (b *Builders) remove(ctx context.Context, name string) error {
 	return errors.Join(errs...)
 }
 
+// Remove removes s's builder with its whole cache. A build that holds it is an
+// error: cancel it and wait first.
+func (b *Builders) Remove(ctx context.Context, s Scope) error {
+	name, err := s.Name()
+	if err != nil {
+		return err
+	}
+	if err := b.remove(ctx, name); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if st := b.state[name]; st != nil && st.holders > 0 {
+		return fmt.Errorf("build container %s is still in use", name)
+	}
+	return nil
+}
+
 // Cleanup removes every fork builder (container, state volume, buildx
 // entry) a crash left behind. serve calls it before the API listens.
 func (b *Builders) Cleanup(ctx context.Context) error {

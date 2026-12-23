@@ -64,6 +64,8 @@ func (d *Deployer) stopReplaced(ctx context.Context, s slot, prev store.Deploy) 
 	if now.ContainerID == "" {
 		return nil
 	}
+	// A preview that is being stopped has its hosts until that gets to them.
+	d.Router.Vacate(now.Addr)
 	if err := d.Runner.Stop(ctx, now.ContainerID); err != nil {
 		return err
 	}

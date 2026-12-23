@@ -83,6 +83,7 @@ func TestReplacedWhileAsleepAndRestored(t *testing.T) {
 		t.Fatal("replaced while asleep")
 	}
 	e.d = &Deployer{Store: e.d.Store, Builder: e.b, Runner: e.r, Router: proxy.NewRouter(), Key: e.d.Key, BaseDomain: "example.test", DataDir: e.dataDir}
+	noRouteOutlives(t, e.r, e.d) // a restarted hanrel has routes of its own
 	if err := e.d.Restore(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -252,8 +253,9 @@ func TestReplacedRestoreRacesWake(t *testing.T) {
 		d1, _ := e.preview(t, "a")
 		d2, branch := e.preview(t, "b")
 		old := e.d
-		t.Cleanup(old.WaitDrains)
+		t.Cleanup(func() { e.r.OnDown = nil; old.WaitDrains() }) // the one that crashed is no part of it
 		e.d = &Deployer{Store: old.Store, Builder: e.b, Runner: e.r, Router: proxy.NewRouter(), Key: old.Key, BaseDomain: "example.test", DataDir: e.dataDir}
+		noRouteOutlives(t, e.r, e.d) // a restarted hanrel has routes of its own
 		var wg sync.WaitGroup
 		wg.Go(func() {
 			if err := e.d.Restore(context.Background()); err != nil {

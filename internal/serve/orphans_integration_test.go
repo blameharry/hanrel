@@ -106,7 +106,7 @@ func TestRestoredDatabase(t *testing.T) {
 	if got := ours(); len(got) != 1 || got[0] != "hanrel-"+project+"-"+dep.ID {
 		t.Fatalf("after: %v", got)
 	}
-	rt.Known = st.Owned
+	rt.Spent = st.Spent
 	if _, err := rt.Volumes(ctx); err != nil { // with its sweep
 		t.Fatal(err)
 	}

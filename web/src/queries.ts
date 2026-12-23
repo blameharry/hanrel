@@ -2,7 +2,7 @@ import { QueryClient, useMutation, useQueries, useQuery, useQueryClient, type Qu
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AsideVolume, AuditEntry, Backup, BackupTarget, Box, Database, DatabaseLink, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, PreviewServer, Repo, Restore, Run, Service, Token } from './types.ts'
+import type { AsideVolume, AuditEntry, Backup, BackupTarget, Box, Database, DatabaseLink, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, PreviewServer, Project, Repo, Restore, Run, Service, Token } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -26,7 +26,7 @@ export const useNetwork = () => useQuery({ queryKey: key('network'), queryFn: ge
 const overview = () => ({ queryKey: key('overview'), queryFn: get<Overview[]>('/overview') })
 export const useOverview = () => useQuery({
   ...overview(),
-  refetchInterval: (q) => (q.state.data?.some((p) => p.services.some((s) => (s.latest && running(s.latest)) || s.live?.sleep === 'waking')) ? 2_000 : 20_000),
+  refetchInterval: (q) => (q.state.data?.some((p) => (p.deleting && !p.deleteError) || p.services.some((s) => (s.latest && running(s.latest)) || s.live?.sleep === 'waking')) ? 2_000 : 20_000),
 })
 export function useProject(name: string) {
   const q = useOverview()
@@ -81,6 +81,8 @@ export function usePutDatabase(project: string) {
 export const useBackups = (name: string) => useQuery({
   queryKey: key('backups', name), queryFn: get<Backup[]>(`/projects/${enc(name)}/backups`), refetchInterval: (q) => (q.state.data?.some((b) => b.status === 'running') ? 1_500 : 30_000),
 })
+/** The backups of the team's deleted projects. Looks again: they appear when a deletion ends, minutes after someone asked for it. */
+export const useKeptBackups = (enabled = true) => useQuery({ queryKey: key('kept'), queryFn: get<Backup[]>('/backups'), enabled, refetchInterval: 5_000 })
 export const unfinished = (r: Restore) => ['pending', 'running', 'switched'].includes(r.status)
 export const useRestores = (name: string, db: string) => useQuery({
   queryKey: key('restores', name, db), queryFn: get<Restore[]>(`/projects/${enc(name)}/databases/${enc(db)}/restores`), refetchInterval: (q) => (q.state.data?.some(unfinished) ? 1_500 : false),
@@ -144,6 +146,17 @@ export function usePutService(project: string) {
   }
 }
 
+/** Takes a deleted team out of what is loaded, so that nothing is asked for as that team again. */
+export function useDropTeam() {
+  const qc = useQueryClient()
+  return (id: string) => qc.setQueryData<Me>(['me'], (me) => me && { ...me, teams: me.teams.filter((t) => t.id !== id) })
+}
+/** Puts a project hanrel just returned into the loaded overview, as usePutService does. */
+export function usePutProject() {
+  const qc = useQueryClient()
+  return (p: Project) => qc.setQueryData<Overview[]>(key('overview'), (all) => all?.map((x) => (x.id === p.id ? { ...x, ...p } : x)))
+}
+
 /** Loads a project's deploys on hover or focus, before the click. */
 export function usePrefetchProject() {
   const qc = useQueryClient()
@@ -198,6 +211,6 @@ export function fieldProblem(e: Error | null, fields: string[]): { field: string
   const parts = problem(e).split(': ')
   const at = parts.findIndex((p) => fields.some((f) => f.toLowerCase() === p.toLowerCase()))
   if (at < 0 || at > 2 || at === parts.length - 1) return null
-  const text = parts.slice(at + 1).join(': ').replace(/^(invalid input|service name|mount path|repo path|path): /i, '').replace(/^(service name|mount path|repo path|path): /i, '')
+  const text = parts.slice(at + 1).join(': ').replace(/^(invalid input|service name|mount path|repo path|path|ref): /i, '').replace(/^(service name|mount path|repo path|path|ref): /i, '')
   return { field: fields.find((f) => f.toLowerCase() === parts[at]!.toLowerCase())!, text: text.charAt(0).toUpperCase() + text.slice(1) }
 }

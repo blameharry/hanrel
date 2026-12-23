@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
@@ -360,8 +361,25 @@ func (m *Manager) startServer(ctx context.Context, id string) error {
 		"-c", "log_min_messages=fatal")
 	spec.Sysctls = map[string]string{"net.ipv4.ip_forward": "0"} // it is on several previews' networks
 	m.setIdle(ps.ID, false)
+	mark := runtime.ExecSpec{Cmd: []string{"touch", spec.Volume.Path + "/" + runtime.InitializedMark}}
+	if !ps.Ready {
+		// The volume knows better than the row, which can be older than it.
+		state, err := m.Runner.InspectVolume(ctx, spec.Volume.Name)
+		if err != nil {
+			return err
+		}
+		if state == runtime.VolumeInitialized {
+			if err := m.Store.SetPreviewServerReady(ps.ID, true); err != nil {
+				return err
+			}
+			ps.Ready = true
+		}
+	}
 	if ps.Ready {
 		err := m.startPreview(ctx, db, spec, password)
+		if err == nil {
+			err = m.exec(ctx, spec.Name, mark)
+		}
 		if !errors.Is(err, runtime.ErrVolumeMissing) {
 			return err
 		}
@@ -380,6 +398,9 @@ func (m *Manager) startServer(ctx context.Context, id string) error {
 	// has no password: it logs in from inside the container only.
 	if err := m.exec(ctx, spec.Name, psql("REVOKE ALL ON DATABASE postgres, template1 FROM PUBLIC;\nALTER ROLE postgres PASSWORD NULL;\n")); err != nil {
 		return fmt.Errorf("set up: %w", err)
+	}
+	if err := m.exec(ctx, spec.Name, mark); err != nil {
+		return fmt.Errorf("mark the volume: %w", err)
 	}
 	return m.Store.SetPreviewServerReady(ps.ID, true)
 }
@@ -543,6 +564,7 @@ func (m *Manager) detach(ctx context.Context, p store.PreviewDatabase) error {
 // server with the last one on it. What fails stays on record for the next
 // call, or the next start of hanrel.
 func (m *Manager) DropPreview(ctx context.Context, previewID string) error {
+	m.setDropping(previewID, true)
 	all, err := m.Store.PreviewDatabases(previewID)
 	errs := []error{err}
 	for _, p := range all {
@@ -550,7 +572,55 @@ func (m *Manager) DropPreview(ctx context.Context, previewID string) error {
 			errs = append(errs, fmt.Errorf("remove the preview's database %s: %w", p.Name, err))
 		}
 	}
-	return errors.Join(errs...)
+	err = errors.Join(errs...)
+	if err == nil {
+		m.setDropping(previewID, false)
+	}
+	return err
+}
+
+func (m *Manager) setDropping(id string, on bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.drops == nil {
+		m.drops = map[string]bool{}
+	}
+	if on {
+		m.drops[id] = true
+	} else {
+		delete(m.drops, id)
+	}
+}
+
+// holdsOthers asks a preview server itself whether it has a database that no
+// row in on is for: one made after the hanrel.db in use was copied. Then its
+// volume is not for hanrel to remove.
+func (m *Manager) holdsOthers(ctx context.Context, serverID string, on []store.PreviewDatabase) (bool, error) {
+	if err := m.startServer(ctx, serverID); err != nil {
+		return false, fmt.Errorf("look what is on the preview server: %w", err)
+	}
+	var out strings.Builder
+	q := psql(`SELECT datname FROM pg_database WHERE datname LIKE 'pd\_%';`)
+	q.Stdout = &out
+	if err := m.exec(ctx, Container(serverID), q); err != nil {
+		return false, fmt.Errorf("look what is on the preview server: %w", err)
+	}
+	for _, name := range strings.Fields(out.String()) {
+		if previewDatabaseRe.MatchString(name) && !slices.ContainsFunc(on, func(x store.PreviewDatabase) bool { return x.ID == name }) { // the rest is psql's table
+			slog.Warn("a preview server has a database hanrel.db does not know, so it is kept", "server", serverID, "database", name)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// dropping reports whether pv is closed and this process was asked to drop its
+// databases. That a row says closed is not enough to remove what other previews
+// use too: in a hanrel.db that was put back, it can be open again since.
+func (m *Manager) dropping(pv store.Preview) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return pv.State == "closed" && m.drops[pv.ID]
 }
 
 func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) error {
@@ -577,29 +647,54 @@ func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) erro
 	if !slices.ContainsFunc(on, func(x store.PreviewDatabase) bool { return x.ID == p.ID }) {
 		return nil // dropped meanwhile
 	}
+	mine, err := m.Store.PreviewByID(p.PreviewID)
+	if err != nil {
+		return err
+	}
+	project, err := m.Store.ProjectByID(mine.ProjectID)
+	if err != nil {
+		return err
+	}
+	// Nothing takes that back, so nothing on the server is needed, and nobody has
+	// to ask it.
+	removing := project.DeleteStage == store.DeleteRemoving
 	needed, attached := false, false // by another preview; this one's network, by another database
 	for _, x := range on {
-		if x.ID == p.ID || x.Replaced {
+		if x.ID == p.ID || x.Replaced || removing {
 			continue
 		}
 		pv, err := m.Store.PreviewByID(x.PreviewID)
 		if err != nil {
 			return err
 		}
-		if pv.State != "closed" {
+		if pv.State != "closed" || (x.PreviewID != p.PreviewID && !m.dropping(pv)) {
 			needed = true
 			attached = attached || x.PreviewID == p.PreviewID
 		}
 	}
-	if !needed {
-		// The whole server goes with its volume, asleep or not, and with it any
-		// database a drop failed on before.
-		for _, x := range on {
-			if err := m.Store.DeletePreviewDatabase(x.ID); err != nil {
-				return err
+	if !needed && !removing {
+		if needed, err = m.holdsOthers(ctx, p.ServerID, on); err != nil {
+			if ctx.Err() != nil {
+				return err // shutting down
 			}
+			// It cannot say, and may never: all of it goes but the volume, which
+			// hanrel leftovers lists from then on.
+			slog.Warn("a preview server does not start, so its volume is kept", "server", p.ServerID, "volume", Container(p.ServerID), "err", err)
+			return m.forgetServer(ctx, p.ServerID, on)
 		}
-		return m.removeServer(ctx, p.ServerID)
+	}
+	if !needed {
+		// The whole server goes with its volume, and with it any database a drop
+		// failed on before.
+		m.setDropping(p.ServerID, true) // should it fail with no row left to say so
+		if err := m.deletePreviewDatabases(on); err != nil {
+			return err
+		}
+		if err := m.removeServer(ctx, p.ServerID); err != nil {
+			return err
+		}
+		m.setDropping(p.ServerID, false)
+		return nil
 	}
 	if !previewDatabaseRe.MatchString(p.ID) {
 		return errors.New("not a preview database's ID")
@@ -622,6 +717,48 @@ func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) erro
 	return m.Store.DeletePreviewDatabase(p.ID)
 }
 
+func (m *Manager) deletePreviewDatabases(all []store.PreviewDatabase) error {
+	for _, x := range all {
+		if err := m.Store.DeletePreviewDatabase(x.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forgetServer removes a preview server and what is on record of it, but not its
+// volume. The caller holds its lock.
+func (m *Manager) forgetServer(ctx context.Context, id string, on []store.PreviewDatabase) error {
+	if err := m.Runner.Stop(ctx, Container(id)); err != nil {
+		return err
+	}
+	if err := m.Runner.RemoveNetwork(ctx, serverNetwork(id)); err != nil {
+		return err
+	}
+	if err := m.deletePreviewDatabases(on); err != nil {
+		return err
+	}
+	return m.Store.DeletePreviewServer(id)
+}
+
+// restUnused removes, at a start, the containers of preview servers whose
+// previews are all closed, as after a teardown that was cut off. The volumes stay
+// and are in hanrel leftovers; a preview that is opened again starts the server.
+func (m *Manager) restUnused(ctx context.Context) error {
+	servers, err := m.Store.PreviewServers()
+	errs := []error{err}
+	for _, ps := range servers {
+		if unused, err := m.Store.Closed(Container(ps.ID)); err != nil || !unused {
+			errs = append(errs, err)
+			continue
+		}
+		unlock := m.lock(ps.ID)
+		errs = append(errs, m.Runner.Stop(ctx, Container(ps.ID)))
+		unlock()
+	}
+	return errors.Join(errs...)
+}
+
 // removeServer removes a preview server nothing is on. One that gets a database
 // again while this runs starts from nothing. The caller holds its lock.
 func (m *Manager) removeServer(ctx context.Context, id string) error {
@@ -637,13 +774,15 @@ func (m *Manager) removeServer(ctx context.Context, id string) error {
 	return m.Store.DeletePreviewServer(id)
 }
 
-// sweepPreviews removes what a teardown that failed or was cut off left.
+// sweepPreviews tries again what a teardown of this process could not remove, and
+// drops what a later push replaced, which nothing takes back. What an earlier
+// process left stays: only its row would say that it may go.
 func (m *Manager) sweepPreviews(ctx context.Context) error {
 	all, err := m.Store.PreviewDatabases("")
 	errs := []error{err}
 	for _, p := range all {
 		pv, err := m.Store.PreviewByID(p.PreviewID)
-		if err == nil && (pv.State == "closed" || p.Replaced) {
+		if err == nil && (m.dropping(pv) || p.Replaced) {
 			err = m.dropPreview(ctx, p)
 		}
 		errs = append(errs, err)
@@ -653,7 +792,10 @@ func (m *Manager) sweepPreviews(ctx context.Context) error {
 	for _, ps := range servers {
 		unlock := m.lock(ps.ID)
 		on, err := m.Store.ServerDatabases(ps.ID)
-		if err == nil && len(on) == 0 {
+		m.mu.Lock()
+		drop := m.drops[ps.ID]
+		m.mu.Unlock()
+		if err == nil && len(on) == 0 && drop {
 			err = m.removeServer(ctx, ps.ID)
 		}
 		unlock()

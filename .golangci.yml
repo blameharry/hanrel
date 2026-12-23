@@ -19,3 +19,4 @@ run:
     - rootless
     - bench
     - acme
+    - browser

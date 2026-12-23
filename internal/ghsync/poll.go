@@ -142,6 +142,14 @@ func (c *Controller) cycle(ctx context.Context, full bool) (hint time.Duration, 
 // mayPoll reports whether p's stored installation is bound to p's team and
 // not suspended: no token is minted for any other.
 func (c *Controller) mayPoll(p store.Project) (bool, error) {
+	if p.Deleting { // if that ends early, the next listing finds what it missed
+		return false, nil
+	}
+	return c.linked(p)
+}
+
+// linked is mayPoll, for a project being deleted too.
+func (c *Controller) linked(p store.Project) (bool, error) {
 	team, err := c.Store.InstallationTeam(p.InstallationID)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil

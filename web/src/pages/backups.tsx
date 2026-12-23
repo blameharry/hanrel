@@ -1,8 +1,8 @@
 import { useState, type ReactNode } from 'react'
 import { Link } from 'wouter'
-import { call, enc } from '../api.ts'
+import { ApiError, call, enc } from '../api.ts'
 import { bytes, when } from '../format.ts'
-import { fieldProblem, problem, unfinished, useAction, useBackups, useBackupTarget, useDatabases, useOwner, usePreviewServers, usePutDatabase, useRestores, useVolumes } from '../queries.ts'
+import { fieldProblem, problem, unfinished, useAction, useBackups, useBackupTarget, useDatabases, useKeptBackups, useOverview, useOwner, usePreviewServers, usePutDatabase, useRestores, useVolumes } from '../queries.ts'
 import type { AsideVolume, Backup, BackupTarget, Database, Overview } from '../types.ts'
 import { Button, Confirm, Dialog, Field, Loaded, Problem, Section } from '../ui.tsx'
 import { useUnsaved } from '../unsaved.ts'
@@ -32,11 +32,19 @@ const kinds: Record<Backup['kind'], string> = { scheduled: 'Nightly', manual: 'T
 const looks: Record<Backup['status'], [look: string, word: string]> = { running: ['starting', 'Running'], done: ['live', 'Complete'], failed: ['failed', 'Failed'] }
 const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).replace(/[.\s]*$/, '.')
 
-function BackupList({ project, list, actions }: { project: Overview; list: Backup[]; actions: (b: Backup) => ReactNode }) {
+/** project is missing for those of deleted projects, which belong to the team. */
+function BackupList({ project, list, actions }: { project?: Overview; list: Backup[]; actions: (b: Backup) => ReactNode }) {
   const [all, showAll] = useState(false)
   const owner = useOwner()
   const [deleting, setDeleting] = useState<Backup | null>(null)
-  const remove = useAction((b: Backup) => call('DELETE', `${base(project.name)}/backups/${enc(b.id)}`), { inline: true, refresh: ['backups'], done: 'Deleted the backup.', onDone: () => setDeleting(null) })
+  const [keepCopy, setKeepCopy] = useState(false)
+  const remove = useAction((b: Backup) => call('DELETE', `${project ? base(project.name) : ''}/backups/${enc(b.id)}${keepCopy ? '?keepCopy=true' : ''}`), {
+    inline: true, refresh: ['backups', 'kept'], done: keepCopy ? 'Deleted the backup here. A copy may still be in the bucket.' : 'Deleted the backup.', onDone: () => setDeleting(null),
+  })
+  // Only then, and only for these: a project that is there can change its bucket.
+  const noBucket = !project && remove.error instanceof ApiError && remove.error.status === 502
+  // The rest of that sentence is for the API; the checkbox says it here.
+  const refusal = noBucket ? new ApiError(502, remove.error!.message.replace(/ Repeat with keepCopy.*$/, '')) : remove.error
   const shown = all ? list : list.slice(0, 10)
   return (
     <>
@@ -47,12 +55,13 @@ function BackupList({ project, list, actions }: { project: Overview; list: Backu
             <p className="muted">{kinds[b.kind]}{b.status === 'done' && <>, {bytes(b.size)}, {b.local && b.remote ? 'on this box and in the bucket' : b.remote ? 'only in the bucket' : 'only on this box'}</>}</p>
             {b.error && <p className="note bad">{b.status === 'done' ? 'Not copied to the bucket: ' : ''}{sentence(b.error)}</p>}
           </div>
-          {b.status !== 'running' && <div className="end">{b.status === 'done' && actions(b)}<Button disabled={!owner} onClick={() => { remove.reset(); setDeleting(b) }} aria-label={`Delete the backup of ${when(b.startedAt)}`}>Delete</Button></div>}
+          {b.status !== 'running' && <div className="end">{b.status === 'done' && actions(b)}<Button disabled={!owner} onClick={() => { remove.reset(); setKeepCopy(false); setDeleting(b) }} aria-label={`Delete the backup of ${when(b.startedAt)}`}>Delete</Button></div>}
         </li>
       ))}</ul>
       {list.length > shown.length && <div style={{ marginTop: 14 }}><Button onClick={() => showAll(true)}>Show All {list.length}</Button></div>}
-      {deleting && <Irreversible title="Delete this backup?" name={deleting.databaseName} action="Delete Backup" busy={remove.isPending} error={remove.error} onClose={() => setDeleting(null)} onConfirm={() => remove.mutate(deleting)}>
+      {deleting && <Irreversible title="Delete this backup?" name={deleting.databaseName} action="Delete Backup" busy={remove.isPending} error={refusal} onClose={() => setDeleting(null)} onConfirm={() => remove.mutate(deleting)}>
         <p>This deletes the backup of <strong translate="no">{deleting.databaseName}</strong> from {when(deleting.startedAt)}{deleting.remote && deleting.local ? ', here and in the bucket' : deleting.remote ? ' from the bucket' : ''}. You can never go back to that moment again.</p>
+        {(noBucket || keepCopy) && <label className="check"><input type="checkbox" checked={keepCopy} onChange={(e) => setKeepCopy(e.target.checked)} /><span>Delete it here anyway<br /><span className="muted">The bucket cannot be reached, so a copy may stay there. hanrel forgets it then: delete it in the bucket yourself.</span></span></label>}
       </Irreversible>}
     </>
   )
@@ -271,6 +280,40 @@ export function PreviewServers({ project }: { project: Overview }) {
           <div className="end"><span className="muted">{s.sizeBytes === null ? 'Up to' : `${bytes(s.sizeBytes)} of`} {bytes(s.limitBytes)}</span></div>
         </li>
       ))}</ul>
+    </Section>
+  )
+}
+
+/** Backups outlive their project too, for the team, until an owner deletes them. */
+export function KeptBackups() {
+  const q = useKeptBackups()
+  const owner = useOwner()
+  const projects = useOverview().data?.filter((p) => !p.deleting)
+  const [picked, pick] = useState<Backup | null>(null)
+  return (
+    <Section title="Backups of deleted projects">
+      <Loaded q={q} rows={3}>{(list) => {
+        if (!list.length) return <p className="muted">None. When a project with a database is deleted, its backups are listed here.</p>
+        // Two projects can have had the same name, one after the other.
+        const groups = [...new Set(list.map((b) => b.databaseId))].map((id) => list.filter((b) => b.databaseId === id))
+        return (
+          <>
+            <p className="muted" style={{ marginBottom: 14 }}>They stay until an owner deletes them. An owner can make a new database from one, in any project of this team.</p>
+            {groups.map((mine) => (
+              <div key={mine[0]!.databaseId} className="stack" style={{ marginBottom: 20 }}>
+                <h3><span translate="no">{mine[0]!.databaseName}</span> <span className="muted">of <span translate="no">{mine[0]!.projectName}</span>, {mine[0]!.engine === 'redis' ? 'Redis' : 'Postgres'} {mine[0]!.version}</span></h3>
+                <BackupList list={mine} actions={(b) => <Button disabled={!owner} onClick={() => pick(b)} aria-label={`New database from the backup of ${when(b.startedAt)}`}>New Database</Button>} />
+              </div>
+            ))}
+            {!owner && <p className="note">{ownersOnly} use or delete one of these.</p>}
+          </>
+        )
+      }}</Loaded>
+      <Dialog title="In which project?" open={!!picked} onClose={() => pick(null)}>
+        {picked && (projects?.length
+          ? <ul className="ledger plain-rows">{projects.map((p) => <li key={p.id}><p translate="no">{p.name}</p><div className="end"><Link className="button" href={`/projects/${p.name}/new-database?from=${enc(picked.id)}`} aria-label={`Use It Here, in ${p.name}`}>Use It Here</Link></div></li>)}</ul>
+          : <p>This team has no project to put it in. Make one first.</p>)}
+      </Dialog>
     </Section>
   )
 }

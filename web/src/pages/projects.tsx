@@ -27,7 +27,7 @@ export function ProjectsPage() {
                   <div className="muted">
                     {d ? <><p className="clip">{d.ref}{d.commit && <> at <code>{shortSha(d.commit)}</code></>}</p><p>Deployed <Ago at={d.createdAt} /></p></> : <p>No deploys</p>}
                   </div>
-                  {d ? <Status status={d.status} /> : <span />}
+                  {p.deleting ? <span className="status starting"><i aria-hidden="true" />Deleting</span> : d ? <Status status={d.status} /> : <span />}
                 </li>
               )
             })}

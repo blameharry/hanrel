@@ -40,7 +40,7 @@ type LogSource interface {
 const maxBody = 1 << 20
 
 var allActions = []string{
-	"projects:create", "projects:read", "projects:update",
+	"projects:create", "projects:read", "projects:update", "projects:delete", "projects:branch",
 	"deploys:create", "deploys:read", "deploys:rollback",
 	"env:read", "env:write", "logs:read", "tokens:create", "audit:read",
 	"settings:admin", "previews:read", "previews:approve",
@@ -92,6 +92,14 @@ type Server struct {
 	Disk func() (s deploy.DiskStatus, ok bool)
 	// Leftovers lists the volumes no row has, for GET /api/leftovers; nil is none.
 	Leftovers func(context.Context) ([]Leftover, error)
+	// ProjectGone tells GitHub that a project's previews are gone
+	// (ghsync.Controller.ProjectGone), as far as it can; nil tells nobody.
+	ProjectGone func(ctx context.Context, p store.Project)
+	// DropBuilder removes a build container with its cache
+	// (build.Builders.Remove), EraseCert a host's certificate from the disk
+	// (proxy.Certs.Erase); nil: there are none.
+	DropBuilder func(ctx context.Context, s build.Scope) error
+	EraseCert   func(host string) error
 	// Domains manages custom domains; nil answers 503 on their routes.
 	Domains *domains.Manager
 
@@ -116,6 +124,8 @@ type Server struct {
 	wg                      sync.WaitGroup
 	mu                      sync.Mutex // guards closed and every wg.Add, so none races wg.Wait
 	closed                  bool
+	delMu                   sync.Mutex
+	deletes                 map[string]bool // running deletions by project ID, see startDelete
 }
 
 // New returns the API. The git URL resolver, and whether absolute local repo
@@ -135,6 +145,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/projects", "projects:create", s.createProject)
 	s.route("GET /api/projects", "projects:read", s.listProjects)
 	s.route("PATCH /api/projects/{name}", "projects:update", s.updateProject)
+	s.route("DELETE /api/projects/{name}", "projects:delete", fresh(s.deleteProject))
 	s.route("POST /api/projects/{name}/deploys", "deploys:create", s.createDeploy)
 	s.route("GET /api/projects/{name}/deploys", "deploys:read", s.listDeploys)
 	s.route("GET /api/deploys/{id}", "deploys:read", s.getDeploy)

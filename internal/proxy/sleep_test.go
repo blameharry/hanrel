@@ -452,3 +452,22 @@ func TestNap(t *testing.T) {
 		r.mu.Unlock()
 	}
 }
+
+// Whatever had an address before a container starts there leads nowhere.
+func TestVacate(t *testing.T) {
+	r := NewRouter()
+	r.Set("a.test", "127.0.0.1:1")
+	r.Set("b.test", "127.0.0.1:2")
+	r.SetDown("c.test")
+	if !r.Routes("127.0.0.1:1") || r.Routes("127.0.0.1:3") || r.Routes("") {
+		t.Fatal("Routes")
+	}
+	r.Vacate("127.0.0.1:1")
+	r.Vacate("")
+	if r.Routes("127.0.0.1:1") || !r.Routes("127.0.0.1:2") {
+		t.Fatal("Vacate")
+	}
+	if w := do(t, r, "a.test", nil); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("answers %d", w.Code)
+	}
+}

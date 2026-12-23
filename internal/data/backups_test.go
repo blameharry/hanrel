@@ -649,7 +649,7 @@ func TestRestoreIntoLostVolume(t *testing.T) {
 // Undoing a failed restore into a lost database is killed between any two of its
 // steps, or fails there: the empty server is never taken for the database.
 func TestUndoStartOverKilled(t *testing.T) {
-	for _, at := range []string{"stop", "remove", "row"} {
+	for _, at := range []string{"stop", "retire", "row"} {
 		for _, killed := range []bool{true, false} {
 			f := setup(t)
 			srv := &server{}
@@ -687,7 +687,7 @@ func TestUndoStartOverKilled(t *testing.T) {
 			f = f.restarted(t)
 			got := f.get(t, db.ID)
 			rs, _ := f.st.ListRestores(db.ID)
-			if _, up := f.r.Running(Container(db.ID)); up || got.Status != store.DBFailed || got.Volume != db.Volume || !strings.Contains(got.Error, "missing") || len(volumes(f.r)) != 0 || rs[0].Status != store.RestoreFailed {
+			if _, up := f.r.Running(Container(db.ID)); up || got.Status != store.DBFailed || got.Volume != db.Volume || !strings.Contains(got.Error, "missing") || len(volumes(f.r)) != 1 || rs[0].Status != store.RestoreFailed {
 				t.Errorf("%s, killed %v: running %v, %s %q on %s, volumes %v, restore %s", at, killed, up, got.Status, got.Error, got.Volume, volumes(f.r), rs[0].Status)
 			}
 		}
@@ -711,12 +711,12 @@ func (r *undoRunner) Stop(ctx context.Context, name string) error {
 	return r.Runner.Stop(ctx, name)
 }
 
-func (r *undoRunner) RemoveVolume(ctx context.Context, name string) error {
-	if r.armed && r.at == "remove" {
+func (r *undoRunner) RetireVolume(ctx context.Context, name string) error {
+	if r.armed && r.at == "retire" {
 		r.armed = false
 		return r.hit()
 	}
-	err := r.Runner.RemoveVolume(ctx, name)
+	err := r.Runner.RetireVolume(ctx, name)
 	if r.armed && r.at == "row" {
 		r.armed = false
 		return r.hit()
@@ -1046,8 +1046,8 @@ func TestFreeSpace(t *testing.T) {
 	if db = f.get(t, db.ID); db.Status != store.DBAvailable || !strings.Contains(db.Error, "free disk space") || !strings.Contains(db.Error, "unchanged") {
 		t.Fatalf("%s %q", db.Status, db.Error)
 	}
-	if n, err := freeBytes(t.TempDir()); err != nil || n == 0 {
-		t.Fatalf("free bytes: %d %v", n, err)
+	if s, err := freeSpace(t.TempDir()); err != nil || s.Free == 0 || s.Inodes > s.InodesTotal {
+		t.Fatalf("free: %+v %v", s, err)
 	}
 }
 

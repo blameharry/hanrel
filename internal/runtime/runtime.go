@@ -64,6 +64,10 @@ type RunSpec struct {
 	// Project labels the volumes this makes, so that they can be told apart
 	// even when no database knows them (see internal/serve/orphans.go).
 	Project string
+	// Routed reports whether a host is still routed to a loopback address: then
+	// no new container gets it, or it would answer for the one that had it. nil
+	// is never.
+	Routed func(addr string) bool
 }
 
 // Container is a started container. Addr is "127.0.0.1:<host port>", or ""
@@ -76,11 +80,11 @@ var allowedCaps = []string{"CHOWN", "SETUID", "SETGID", "FOWNER", "DAC_OVERRIDE"
 // Runtime wraps a Docker client.
 type Runtime struct {
 	// Install labels every container and volume hanrel makes with the hanrel
-	// they belong to; "" leaves the label out. Known reports whether the owner
-	// in a container's name is one this hanrel's database has, so that Volumes
-	// keeps the scratch volume of any other; nil is always. Set both before use.
+	// they belong to; "" leaves the label out. Spent reports whether the scratch
+	// volumes a container called name left may go; nil is always. Set both
+	// before use.
 	Install string
-	Known   func(name string) (bool, error)
+	Spent   func(name string) (bool, error)
 
 	cli  *client.Client
 	info system.Info
@@ -305,9 +309,9 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 	return cfg, hc, nc, nil
 }
 
-// Run creates and starts a hardened container. If the container dies before
-// its port can be read, Run removes it and returns an error. Run never leaves
-// a container behind on any error path.
+// Run creates and starts a hardened container. One that has died already by
+// the time Run returns is no error: its health check fails. Run never leaves a
+// container behind on any error path.
 func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 	cfg, hc, nc, err := r.userContainer(ctx, s)
 	if err != nil {
@@ -336,6 +340,9 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 	for attempt := 1; ; attempt++ {
 		if s.Port > 0 {
 			hp, err := freePort()
+			for tries := 0; err == nil && tries < 100 && s.Routed != nil && s.Routed("127.0.0.1:"+strconv.Itoa(hp)); tries++ {
+				hp, err = freePort()
+			}
 			if err != nil {
 				return Container{}, err
 			}
@@ -351,20 +358,22 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 		}
 		r.discard(ctx, id)
 		if s.Port == 0 || attempt == 5 || !portClash(err) {
-			return Container{}, fmt.Errorf("start container: %w", err)
+			return Container{}, startError(err)
 		}
 	}
 	if s.Port == 0 {
 		return Container{ID: id}, nil
 	}
-	got, _, ierr := r.Inspect(ctx, id)
-	if err = ierr; err == nil && got.Addr == "" {
-		err = errors.New("container exited before its port was published")
-	}
+	got, _, err := r.Inspect(ctx, id)
 	if err != nil {
-		// No log tail in the error: logs are unredacted here and errors get logged.
 		r.discard(ctx, id)
 		return Container{}, err
+	}
+	if got.Addr == "" {
+		// It exited already. The caller's health check says so, while the
+		// container and its output are still there to tell why.
+		b := hc.PortBindings[port][0]
+		got.Addr = net.JoinHostPort(b.HostIP.String(), b.HostPort)
 	}
 	r.mu.Lock()
 	r.addrs[got.Addr] = id
@@ -510,6 +519,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 	}
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
+	status := 0
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
 		if err != nil {
@@ -518,16 +528,19 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 		resp, err := hc.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
-			if resp.StatusCode < limit {
+			if status = resp.StatusCode; status < limit {
 				return nil
 			}
 		}
 		if r.exited(ctx, addr) {
-			return fmt.Errorf("container at %s exited before becoming healthy", addr)
+			return errExited
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("container at %s not healthy after %v", addr, timeout)
+			if status != 0 {
+				return &UnhealthyError{Status: status}
+			}
+			return fmt.Errorf("not healthy after %v", timeout)
 		case <-tick.C:
 		}
 	}
@@ -539,6 +552,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 func (r *Runtime) Stop(ctx context.Context, id string) error { return r.stop(ctx, id, true) }
 
 func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
+	var grace *int // nil is the container's own, else Docker's 10 s
 	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("inspect container: %w", err)
@@ -549,6 +563,9 @@ func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
 			return fmt.Errorf("refusing to stop container %s: it lacks the label hanrel=1", id)
 		}
 		id = res.Container.ID
+		if !volumes && res.Container.Config.Labels["hanrel.role"] != "database" {
+			grace = new(evictGrace) // every site waits for this at a start; an app's own can be minutes
+		}
 	}
 	r.mu.Lock()
 	for a, cid := range r.addrs {
@@ -560,7 +577,7 @@ func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
 	if err != nil { // not found: nothing to stop
 		return nil
 	}
-	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{}) // the container's own StopTimeout, else Docker's 10 s
+	_, err = r.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: grace})
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("stop container: %w", err)
 	}
