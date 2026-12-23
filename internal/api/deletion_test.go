@@ -400,6 +400,37 @@ func TestDeleteProjectBackupFails(t *testing.T) {
 	}
 }
 
+// The Postgres that several previews share does not start any more: that holds
+// up no deletion of the project, which one DELETE finishes.
+func TestDeleteProjectWithDeadPreviewServer(t *testing.T) {
+	f, _, dr := deletable(t)
+	db := full(t, f, f.a)
+	for _, b := range []string{"second", "third"} {
+		pv, err := f.st.EnsurePreview(store.Preview{ProjectID: f.a.ID, Branch: b, Label: "alpha-git-" + b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Data.PreviewConn(db, pv, "net-"+b); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Data.ReadyPreview(context.Background(), pv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine := ids(t, f, f.a)
+	dr.Fail("StartDatabase", errors.New("no space left on device"))
+	if w := f.req(t, "DELETE", "/api/projects/alpha?confirm=alpha&skipFinalBackup=true", f.tokA, ""); w.Code != 202 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	if p, err := f.st.ProjectByID(f.a.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("one DELETE did not do: %q %v", p.DeleteError, err)
+	}
+	if got := mentions(t, f, mine); len(got) != 0 {
+		t.Errorf("rows left: %v", got)
+	}
+}
+
 func TestDeleteAuthz(t *testing.T) {
 	f, _, _ := deletable(t)
 	user := func(name, role string) (id, token string) {
