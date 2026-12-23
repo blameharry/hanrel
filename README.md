@@ -69,7 +69,7 @@ Pushing a tag such as `v1.2.3` on a commit of `main` runs `.github/workflows/rel
 3. **try** installs those files with `install.sh` on clean amd64 and arm64 runners, with the trust a user gets, and deploys an app.
 4. **publish** creates the GitHub release once all of that passed. A tag with a suffix (`v1.2.3-rc.1`) becomes a pre-release, which `latest` skips.
 
-A tag publishes, so pushing one is the decision to release. If a run fails after **sign**, fix the cause and use a new version number, never the same tag again: the failed one is already signed and in Sigstore's public log. A manual run, or a pull request that changes the release files, does the same with a throwaway key and publishes nothing.
+A tag publishes, so pushing one is the decision to release. If a run fails after **sign**, fix the cause and use a new version number, never the same tag again: the failed one is already signed and in Sigstore's public log. The same goes for a bad release: replace it with a new version. A repository ruleset on `refs/tags/v*` blocks moving and deleting release tags, for everyone. A manual run, or a pull request that changes the release files, does the same with a throwaway key and publishes nothing.
 
 ## Running serve locally
 
