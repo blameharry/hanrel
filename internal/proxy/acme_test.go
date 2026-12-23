@@ -84,7 +84,7 @@ func TestACME(t *testing.T) {
 	if err := Reachable(ctx, "api.ex.test", "a@ex.test", ca); err != nil {
 		t.Fatalf("reachable host: %v", err)
 	}
-	blocked, err := net.Listen("tcp", ":443") // something else answers: not us
+	blocked, err := net.Listen("tcp", "127.0.0.1:443") // something else answers: not us
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,8 @@ func TestACME(t *testing.T) {
 	if string(b) != "shop app" || resp.TLS.PeerCertificates[0].VerifyHostname("www.shop.test") != nil {
 		t.Fatalf("custom domain served %q", b)
 	}
-	if _, err := client.Get("https://unverified.test/"); err == nil {
+	if resp, err := client.Get("https://unverified.test/"); err == nil {
+		_ = resp.Body.Close()
 		t.Fatal("an unverified host got a certificate")
 	}
 }
