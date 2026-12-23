@@ -143,6 +143,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/projects/{name}/domains", "projects:update", s.addDomain)
 	s.route("GET /api/projects/{name}/domains", "projects:read", s.listDomains)
 	s.route("POST /api/projects/{name}/domains/{host}/verify", "projects:update", s.verifyDomain)
+	s.route("GET /api/projects/{name}/domains/{host}/status", "projects:read", s.domainStatus)
 	s.route("DELETE /api/domains/{host}", "settings:admin", owner(s.releaseDomain))
 	s.route("DELETE /api/projects/{name}/domains/{host}", "projects:update", s.removeDomain)
 	s.route("GET /api/network", "projects:read", s.network)

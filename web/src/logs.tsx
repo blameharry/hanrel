@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ApiError, enc, readLines } from './api.ts'
+import { ApiError, readLines } from './api.ts'
 import { plain } from './format.ts'
 import { Button, Copy } from './ui.tsx'
 
@@ -14,7 +14,7 @@ type State = 'connecting' | 'live' | 'retrying' | 'ended' | 'none' | { failed: s
  * session. hanrel sends a log from its start each time, so the old lines stay
  * until the first new ones replace them. Without follow it reads what there is.
  */
-export function Logs({ deployId, type, follow, idle }: { deployId: string; type: 'build' | 'runtime'; follow: boolean; idle: string }) {
+export function Logs({ path, name, follow, idle }: { path: string; name: string; follow: boolean; idle: string }) {
   const [lines, setLines] = useState<string[]>([])
   const [state, setState] = useState<State>('connecting')
   const [stuck, setStuck] = useState(true)
@@ -45,7 +45,7 @@ export function Logs({ deployId, type, follow, idle }: { deployId: string; type:
         setState('retrying')
         retry = window.setTimeout(connect, Math.min(500 * 2 ** failures, 15_000))
       }
-      readLines(`/deploys/${enc(deployId)}/logs?type=${type}${follow ? '&follow=1' : ''}`, stop.signal, (more) => {
+      readLines(follow ? `${path}${path.includes('?') ? '&' : '?'}follow=1` : path, stop.signal, (more) => {
         for (const l of more) pending.push(plain(l))
         if (follow) setState('live')
         flushing ||= window.setTimeout(flush, 60)
@@ -63,13 +63,12 @@ export function Logs({ deployId, type, follow, idle }: { deployId: string; type:
     }
     connect()
     return () => { stop.abort(); clearTimeout(flushing); clearTimeout(retry) }
-  }, [deployId, type, follow])
+  }, [path, follow])
 
   useLayoutEffect(() => {
     if (stuck && box.current) box.current.scrollTop = box.current.scrollHeight
   }, [lines, stuck])
 
-  const name = type === 'build' ? 'Build log' : 'Runtime log'
   return (
     <div className="log">
       <div className="log-head">
