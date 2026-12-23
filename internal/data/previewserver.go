@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/runtime"
@@ -265,23 +267,31 @@ func (m *Manager) StopIdleServers(ctx context.Context) bool {
 		slog.Error("preview servers", "err", err)
 		return false
 	}
-	stopped := false
+	var stopped atomic.Bool
+	var wg sync.WaitGroup
 	for _, ps := range servers {
 		m.mu.Lock()
 		idle := m.idle[ps.ID]
 		m.mu.Unlock()
-		unlock, ok := m.tryLock(ps.ID)
-		if !ok {
+		if idle {
 			continue
 		}
-		if needed, err := m.needed(ps); err == nil && !needed && !idle {
+		wg.Go(func() { // side by side: a visitor of production is waiting
+			unlock, ok := m.tryLock(ps.ID)
+			if !ok {
+				return
+			}
+			defer unlock()
+			if needed, err := m.needed(ps); err != nil || needed {
+				return
+			}
 			if err := m.haltServer(ctx, ps.ID, time.Second); err != nil {
 				slog.Warn("stop an idle preview server", "server", ps.ID, "err", err)
-			} else {
-				stopped = true
+				return
 			}
-		}
-		unlock()
+			stopped.Store(true)
+		})
 	}
-	return stopped
+	wg.Wait()
+	return stopped.Load()
 }

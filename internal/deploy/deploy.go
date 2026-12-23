@@ -113,20 +113,19 @@ type Deployer struct {
 	// there is nothing.
 	StopIdle func(ctx context.Context) bool
 
-	mu         sync.Mutex
-	locks      map[string]*sync.Mutex
-	builds     map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
-	drains     sync.WaitGroup
-	jobs       map[string]*job                 // running cron runs by slot.lockKey
-	jobSlots   map[bool]chan struct{}          // places for cron runs, previews' under true; made on first use
-	cronRuns   sync.WaitGroup                  // runs RunCron started
-	closing    chan struct{}                   // closed by WaitDrains; see closingLocked
-	groups     map[groupKey]*group             // see sleep.go
-	turns      map[string]chan struct{}        // places to start a waking container; see memory.go
-	wakes      map[groupKey]context.CancelFunc // running wakes of previews
-	reclaiming sync.Mutex                      // one production wake makes room at a time
-	replacing  sync.Mutex                      // one replaced deploy makes way at a time
-	closed     bool                            // set by WaitDrains; later releases stop old containers at once
+	mu        sync.Mutex
+	locks     map[string]*sync.Mutex
+	builds    map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
+	drains    sync.WaitGroup
+	jobs      map[string]*job                 // running cron runs by slot.lockKey
+	jobSlots  map[bool]chan struct{}          // places for cron runs, previews' under true; made on first use
+	cronRuns  sync.WaitGroup                  // runs RunCron started
+	closing   chan struct{}                   // closed by WaitDrains; see closingLocked
+	groups    map[groupKey]*group             // see sleep.go
+	turns     map[string]chan struct{}        // places to start a waking container; see memory.go
+	wakes     map[groupKey]context.CancelFunc // running wakes of previews
+	replacing sync.Mutex                      // one replaced deploy makes way at a time
+	closed    bool                            // set by WaitDrains; later releases stop old containers at once
 }
 
 // closingLocked returns the channel WaitDrains closes. d.mu must be held.
