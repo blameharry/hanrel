@@ -96,7 +96,9 @@ jobs:
       - run: |
           GOBIN=/tmp/acme go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3 github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.3
           go test -c -tags acme -o /tmp/acme/acme.test ./internal/proxy
-          sudo env PATH="/tmp/acme:$PATH" /tmp/acme/acme.test -test.v -test.run TestACME
+          # Its own network namespace: now and then something on a runner
+          # holds port 443.
+          sudo env PATH="/tmp/acme:$PATH" unshare --net sh -c 'ip link set lo up && exec /tmp/acme/acme.test -test.v -test.run TestACME'
 
   integration:
     runs-on: ubuntu-24.04
@@ -127,7 +129,10 @@ jobs:
       # builder (never run unconfined), so tests that start one (the
       # builder tests and every serve based e2e test) skip here
       # (runtimetest.SkipIfBuildersBlocked); the rootless job runs them.
-      - run: go test -tags integration -timeout 30m ./...
+      # One package at a time (-p 1): they share the runner's Docker, and one
+      # package removing its images lets containerd collect a layer another
+      # one is exporting ("parent snapshot ... not found").
+      - run: go test -p 1 -tags integration -timeout 30m ./...
 
   # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
   # with the egress policy installed as the installer ships it. Gates

@@ -221,7 +221,8 @@ install_cmd() {
 	if [ "$tls" = 1 ]; then
 		if [ "$mode" = auto ]; then
 			say "asking Let's Encrypt staging whether the internet reaches port 443 here (up to 90 s)"
-			mode=$(as_hanrel CAP_NET_BIND_SERVICE /usr/local/bin/hanrel detect-mode --base-domain "$domain" --email "$email" 2>"$work/detect.log") || mode=internal
+			mode=$(as_hanrel CAP_NET_BIND_SERVICE /usr/local/bin/hanrel detect-mode --base-domain "$domain" --email "$email" 2>"$work/detect.log") ||
+				die "could not check: $(tail -n 1 "$work/detect.log"). Free the port, or pass --mode public or --mode internal"
 			[ "$mode" = public ] || tail -n 1 "$work/detect.log" >&2
 		fi
 		say "mode: $mode"

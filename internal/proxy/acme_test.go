@@ -8,19 +8,22 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
 // TestACME runs the real issuance paths against Pebble, Let's Encrypt's test
 // CA, which connects back to ports 80 and 443 of this machine: run it as
-// root on Linux with pebble and pebble-challtestsrv in PATH (CI job acme).
+// root on Linux with pebble and pebble-challtestsrv in PATH, in a network
+// namespace of its own so that nothing else holds those ports (CI job acme).
 //
 // It checks that Reachable tells a reachable host from a firewalled one, and
 // that a custom domain gets a certificate and its project's app on the first
@@ -72,11 +75,13 @@ func TestACME(t *testing.T) {
 		return roots.AppendCertsFromPEM(b)
 	})
 	waitFor(t, "challtestsrv", func() bool {
-		conn, err := net.Dial("tcp", "127.0.0.1:8053") // every name resolves to 127.0.0.1
-		if err == nil {
-			_ = conn.Close()
+		// Every name resolves to 127.0.0.1 but this one, which nothing answers.
+		resp, err := http.Post("http://127.0.0.1:8055/add-a", "application/json", strings.NewReader(`{"host":"api.fw.test.","addresses":["203.0.113.1"]}`))
+		if err != nil {
+			return false
 		}
-		return err == nil
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -84,16 +89,17 @@ func TestACME(t *testing.T) {
 	if err := Reachable(ctx, "api.ex.test", "a@ex.test", ca); err != nil {
 		t.Fatalf("reachable host: %v", err)
 	}
-	blocked, err := net.Listen("tcp", "127.0.0.1:443") // something else answers: not us
+	if err := Reachable(ctx, "api.fw.test", "a@ex.test", ca); err == nil || errors.Is(err, ErrPort) {
+		t.Fatalf("firewalled host = %v", err)
+	}
+	other, err := net.Listen("tcp", "127.0.0.1:443")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Reachable(ctx, "api.fw.test", "a@ex.test", ca); err == nil {
-		t.Fatal("a host whose port 443 is not ours passed")
-	} else {
-		t.Logf("unreachable: %v", err)
+	if err := Reachable(ctx, "api.ex.test", "a@ex.test", ca); !errors.Is(err, ErrPort) {
+		t.Fatalf("port in use = %v, want ErrPort: it says nothing about the network", err)
 	}
-	_ = blocked.Close()
+	_ = other.Close()
 
 	r := NewRouter()
 	r.Set("web.ex.test", addr(upstream(t, "shop app", nil)))
