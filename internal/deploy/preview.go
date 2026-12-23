@@ -441,7 +441,7 @@ func (d *Deployer) dropOwn(p store.Project, svc store.Service, pv store.Preview)
 			return err
 		}
 	}
-	runs, err := d.Store.ListRuns(svc.ID, -1)
+	runs, err := d.Store.ListRuns(svc.ID, "", -1)
 	if err != nil {
 		return err
 	}
