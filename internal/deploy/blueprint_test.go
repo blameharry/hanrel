@@ -350,12 +350,12 @@ func TestLeavingTheFileKeepsRunning(t *testing.T) {
 // A branch cannot raise a limit above production's, or the default.
 func TestPreviewLimitsCapped(t *testing.T) {
 	e := setup(t)
-	big := e.service(t, "big", store.ServiceConfig{MemoryMB: 4096, CPUMillis: 250})
+	big := e.service(t, "big", store.ServiceConfig{MemoryMB: 4096, CPUMillis: 250, DrainSeconds: 90})
 	e.b.SetFile("", `services:
-  - {name: web, type: web, memoryMB: 1048576, cpuMillis: 256000, pids: 32768}
-  - {name: big, type: web, memoryMB: 8192}
+  - {name: web, type: web, memoryMB: 1048576, cpuMillis: 256000, pids: 32768, drainSeconds: 300}
+  - {name: big, type: web, memoryMB: 8192, drainSeconds: 300}
   - {name: new, type: worker, memoryMB: 2048}
-  - {name: small, type: worker, memoryMB: 64}`)
+  - {name: small, type: worker, memoryMB: 64, drainSeconds: 5}`)
 	deps := e.previewStack(t, "feat", "a")
 	want := map[string]runtime.Limits{
 		deps[0].ServiceID: runtime.DefaultLimits,
@@ -366,6 +366,11 @@ func TestPreviewLimitsCapped(t *testing.T) {
 	for _, s := range e.r.Specs() {
 		if w := want[s.Labels["hanrel.service"]]; *s.Limits != w {
 			t.Errorf("%v: limits %+v, want %+v", s.Aliases, *s.Limits, w)
+		}
+	}
+	for i, drain := range []int{30, 90, 0, 5} { // the default, production's, unset, less
+		if got := deps[i].Config.DrainSeconds; got != drain {
+			t.Errorf("deploy %d: drainSeconds %d, want %d", i, got, drain)
 		}
 	}
 	log, err := os.ReadFile(BuildLogPath(e.dataDir, deps[0].ID))

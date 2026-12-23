@@ -150,6 +150,7 @@ type Runner struct {
 	stopOnce   bool
 	calls      []string // Pause, Unpause, Halt, Start and Run, with the container name
 	startErr   error
+	halt       func(name string, grace time.Duration) error
 	pausedHits atomic.Int32
 	shared     bool // two running containers had the same volume
 
@@ -262,8 +263,16 @@ func (r *Runner) Unpause(_ context.Context, id string) (bool, error) {
 }
 
 // Halt stops a container and keeps it for Start.
-func (r *Runner) Halt(_ context.Context, id string, _ time.Duration) error {
+func (r *Runner) Halt(_ context.Context, id string, grace time.Duration) error {
 	r.mu.Lock()
+	if c, ok := r.containers[r.byName(id)]; ok {
+		if r.halt != nil {
+			if err := r.halt(c.spec.Name, grace); err != nil {
+				r.mu.Unlock()
+				return err
+			}
+		}
+	}
 	c, ok := r.containers[r.byName(id)]
 	was := ok && c.running
 	if was {
@@ -297,6 +306,14 @@ func (r *Runner) Start(_ context.Context, id string) (runtime.Container, error) 
 		r.calls = append(r.calls, "start "+c.spec.Name)
 	}
 	return runtime.Container{ID: id, Addr: c.addr()}, nil
+}
+
+// SetHalt makes every Halt ask f first, which must not call the Runner; an
+// error leaves the container running.
+func (r *Runner) SetHalt(f func(name string, grace time.Duration) error) {
+	r.mu.Lock()
+	r.halt = f
+	r.mu.Unlock()
 }
 
 // SetStartErr makes Start fail with err (nil restores it).
