@@ -248,10 +248,15 @@ container (`net.ipv4.ip_forward=0`), and it has no capability to change that. A 
 and can connect to no other (`CONNECT` is revoked from `PUBLIC` on every one),
 is not a superuser, and can create no roles or databases. It can still take the
 other previews of its project down, by using up connections or memory. Disk it
-cannot use up: hanrel stops the server over its cap, or when the box runs low.
+cannot use up: hanrel stops the server over its cap, when its size cannot be
+measured, or when the box runs low, which it reads from the host.
 A preview that is removed loses its login and sessions first, so nothing it did
 to its database (marking it a template, granting on it) keeps the data there. A fork's preview gets a role there only with
 the project's opt-in, and no data of production's in any case.
+
+Every container hanrel creates, of apps, jobs, builds and databases, keeps at
+most 30 MB of output (three files of 10 MB; `internal/runtime/logs_limit.go`),
+whatever the daemon's default is: a full disk would stop everything.
 
 A preview's Redis is a container of its own (`hanrel-pd_<id>`), also built like
 the ones above, on that preview's network only, with 128 MB and no volume.

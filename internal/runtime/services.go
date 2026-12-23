@@ -206,6 +206,7 @@ func (r *Runtime) helper(ctx context.Context, networkMode, user string, cmd []st
 	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{Image: helperImage, User: user, Entrypoint: cmd, Labels: map[string]string{"hanrel": "1", "hanrel.role": "helper"}},
 		HostConfig: &container.HostConfig{
+			LogConfig:      logLimit(),
 			NetworkMode:    container.NetworkMode(networkMode),
 			CapDrop:        []string{"ALL"},
 			SecurityOpt:    []string{"no-new-privileges:true"},

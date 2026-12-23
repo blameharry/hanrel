@@ -37,6 +37,7 @@ type Runner interface {
 	Inspect(ctx context.Context, id string) (c runtime.Container, running bool, err error) // paused is not running
 	VolumeNames(ctx context.Context) ([]string, error)
 	InspectVolume(ctx context.Context, name string) (runtime.VolumeState, error)
+	InspectVolumes(ctx context.Context, names []string) (map[string]runtime.VolumeState, error)
 	RetireVolume(ctx context.Context, name string) error
 	VolumeInfos(ctx context.Context) (map[string]runtime.VolumeInfo, error)
 }
@@ -60,6 +61,8 @@ type Manager struct {
 	Stall        time.Duration // how long a dump or a copy may make no progress; 0 is 5 minutes
 	// Free is how many bytes are free where path is; nil asks the file system.
 	Free func(path string) (uint64, error)
+	// VolumesDir is where Docker keeps volumes; "" is DataDir.
+	VolumesDir string
 	// Awake reports whether a preview is awake (deploy.Deployer.Awake); nil is
 	// always, so no preview server ever sleeps.
 	Awake func(projectID, previewID string) bool
@@ -69,11 +72,13 @@ type Manager struct {
 
 	mu     sync.Mutex
 	locks  map[string]chan struct{}
-	busy   map[string]bool      // see once
-	dumps  chan struct{}        // see slots
-	used   map[string]time.Time // see touchServer
-	idle   map[string]bool      // preview servers known to be stopped, see StopIdleServers
-	sizes  map[string]int64     // of preview servers, as last measured
+	busy   map[string]bool               // see once
+	dumps  chan struct{}                 // see slots
+	used   map[string]time.Time          // see touchServer
+	idle   map[string]bool               // preview servers known to be stopped, see StopIdleServers
+	sizes  map[string]int64              // of preview servers, as last measured
+	infos  map[string]runtime.VolumeInfo // see volumeInfos
+	infoAt time.Time
 	ctx    context.Context
 	cancel context.CancelFunc
 	closed bool
@@ -447,13 +452,13 @@ func (m *Manager) eachVolume(ctx context.Context, id string, f func(name string,
 	if err != nil {
 		return err
 	}
+	states, err := m.Runner.InspectVolumes(ctx, names)
+	if err != nil {
+		return err
+	}
 	var errs []error
 	for _, name := range names {
-		state, err := m.Runner.InspectVolume(ctx, name)
-		if err == nil {
-			err = f(name, state)
-		}
-		errs = append(errs, err)
+		errs = append(errs, f(name, states[name]))
 	}
 	return errors.Join(errs...)
 }

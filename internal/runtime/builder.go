@@ -131,6 +131,7 @@ func builderConfig(s BuilderSpec, kind string) (*container.Config, *container.Ho
 	pids := BuilderLimits.PIDs
 	tmpfs := "size=64m,mode=0700,uid=1000"
 	hc := &container.HostConfig{
+		LogConfig:     logLimit(),
 		NetworkMode:   "bridge",
 		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyDisabled},
 		CapDrop:       []string{"ALL"},
@@ -201,6 +202,7 @@ func (r *Runtime) prepareState(ctx context.Context, volume, image string) error 
 			Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"},
 		},
 		HostConfig: &container.HostConfig{
+			LogConfig:      logLimit(),
 			NetworkMode:    "none",
 			CapDrop:        []string{"ALL"},
 			CapAdd:         []string{"CHOWN"},

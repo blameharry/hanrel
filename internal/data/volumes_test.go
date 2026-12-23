@@ -39,6 +39,9 @@ func TestDeleteVolumeAfterRestore(t *testing.T) {
 	if got := f.aside(t, db); len(got) != 1 || got[old] != AsideReplaced {
 		t.Fatalf("set aside: %v", got)
 	}
+	if before := f.r.Inspections(); len(f.aside(t, db)) != 1 || f.r.Inspections() != before+1 {
+		t.Fatalf("%d helper containers for one list", f.r.Inspections()-before)
+	}
 	if err := f.m.DeleteVolume(ctx, f.tok, stale, db.Volume); !errors.Is(err, ErrInUse) {
 		t.Fatalf("the one in use: %v", err)
 	}

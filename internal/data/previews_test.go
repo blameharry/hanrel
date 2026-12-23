@@ -417,8 +417,9 @@ func TestCopyBlocksNoOther(t *testing.T) {
 	}
 }
 
-// Over its cap, or with the box low on disk, the preview server is stopped with
-// the reason, and runs again once there is room. Production's never is.
+// Over its cap, with the box low on disk, or when it cannot be measured, the
+// preview server is stopped with the reason, and runs again once that is over.
+// Production's never is.
 func TestPreviewDisk(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
@@ -430,11 +431,25 @@ func TestPreviewDisk(t *testing.T) {
 		}
 	}
 	srv := f.server(t)
-	for what, disk := range map[string][2]int64{"uses 11.0 GiB of the 10.0 GiB": {11 << 30, 50 << 30}, "the box has 4.0 GiB": {1 << 30, 4 << 30}} {
-		f.r.Disk = func() (int64, int64) { return disk[0], disk[1] }
-		f.m.CheckServers(ctx)
+	check := func() {
+		f.m.CheckServers()
+		f.m.Wait()
+	}
+	uses := func(n int64, err error) func(string) (int64, error) {
+		return func(string) (int64, error) { return n, err }
+	}
+	for what, x := range map[string]struct {
+		disk func(string) (int64, error)
+		free uint64
+	}{
+		"uses 11.0 GiB of the 10.0 GiB":       {uses(11<<30, nil), 50 << 30},
+		"the box has 4.0 GiB":                 {uses(0, errors.New("it is not even asked")), 4 << 30},
+		"could not be measured, so it cannot": {uses(0, errors.New("too slow")), 50 << 30},
+	} {
+		f.r.Disk, f.m.Free = x.disk, func(string) (uint64, error) { return x.free, nil }
+		check()
 		all, err := f.m.PreviewServers(f.p.ID)
-		if err != nil || len(all) != 1 || !strings.Contains(all[0].Error, what) || *all[0].SizeBytes != disk[0] || f.r.State(srv) != "stopped" {
+		if err != nil || len(all) != 1 || !strings.Contains(all[0].Error, what) || f.r.State(srv) != "stopped" {
 			t.Fatalf("%s: %+v %v, %s", what, all, err, f.r.State(srv))
 		}
 		if _, err := f.ready(a, db); err == nil || !strings.Contains(err.Error(), what) || f.r.State(srv) != "stopped" {
@@ -443,17 +458,43 @@ func TestPreviewDisk(t *testing.T) {
 		if f.r.State(Container(db.ID)) != "running" {
 			t.Fatal("production's database was stopped")
 		}
-		f.r.Disk = nil
+		f.r.Disk, f.m.Free = nil, nil
 		if _, err := f.ready(a, db); err != nil || f.r.State(srv) != "running" {
-			t.Fatalf("with room again: %v, %s", err, f.r.State(srv))
+			t.Fatalf("when it is over: %v, %s", err, f.r.State(srv))
 		}
 		if all, _ := f.m.PreviewServers(f.p.ID); all[0].Error != "" {
 			t.Fatalf("the error stays: %+v", all)
 		}
 	}
+
+	// One try that fails is not enough, nor is a caller that gave up.
+	tries := 0
+	f.r.Disk = func(string) (int64, error) {
+		if tries++; tries == 1 {
+			return 0, errors.New("busy")
+		}
+		return 1 << 30, nil
+	}
+	check()
+	gone, cancel := context.WithCancel(ctx)
+	f.r.Disk = func(string) (int64, error) { cancel(); return 0, gone.Err() }
+	if _, err := f.m.ReadyPreview(gone, a); !errors.Is(err, context.Canceled) || tries != 2 || f.r.State(srv) != "running" {
+		t.Fatalf("%v after %d tries, %s", err, tries, f.r.State(srv))
+	}
+	f.r.Disk = nil
+
+	// Low on disk it stops whatever is at work on it, a long teardown say.
+	unlock := f.m.lock(strings.TrimPrefix(srv, "hanrel-"))
+	f.m.Free = func(string) (uint64, error) { return 1 << 30, nil }
+	check()
+	unlock()
+	if f.r.State(srv) != "stopped" {
+		t.Fatal("a held lock keeps it writing to a full disk")
+	}
+	f.m.Free = nil
+
 	// Closing a preview works while it is over, or nothing would free the space.
-	f.r.Disk = func() (int64, int64) { return 11 << 30, 50 << 30 }
-	f.m.CheckServers(ctx)
+	f.r.Disk = uses(11<<30, nil)
 	if err := f.st.RetirePreview(a.ID, "closed"); err != nil {
 		t.Fatal(err)
 	}
@@ -463,6 +504,47 @@ func TestPreviewDisk(t *testing.T) {
 	if other, err := f.m.PreviewServers("p_other"); err != nil || len(other) != 0 {
 		t.Fatalf("another project's: %+v %v", other, err)
 	}
+}
+
+// A server that is slow to answer holds up no other project's check, and the
+// next round does not wait for it either.
+func TestDiskChecksRunSideBySide(t *testing.T) {
+	f := setup(t)
+	other, err := f.st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: "blog", RepoURL: "https://github.com/a/c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers := map[string]string{}
+	for _, p := range []store.Project{f.p, other} {
+		g := f
+		g.p = p
+		if _, err := g.ready(g.preview(t, p, "x", false), store.Database{ProjectID: p.ID, Name: "main", Engine: store.Postgres}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, _ := f.st.PreviewServers()
+	for _, ps := range all {
+		servers[ps.ProjectID] = Container(ps.ID)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.r.Disk = func(name string) (int64, error) {
+		if name == servers[f.p.ID] {
+			close(entered)
+			<-release
+			return 1 << 30, nil
+		}
+		return 11 << 30, nil
+	}
+	f.m.CheckServers()
+	<-entered
+	f.m.CheckServers() // must not enter it again
+	for end := time.Now().Add(5 * time.Second); f.r.State(servers[other.ID]) != "stopped"; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the other project's server waits for the slow one")
+		}
+	}
+	close(release)
+	f.m.Wait()
 }
 
 // A database that cannot be dropped goes with the server's volume once only

@@ -27,20 +27,20 @@ type Exec struct {
 // and a dump prints a line, unless OnExec, called without a lock held, is set.
 type Runner struct {
 	OnExec func(e Exec, stdout io.Writer) error
-	// Disk is what a database's volume uses and its disk has free, in bytes; nil
-	// is 1 and 50 GiB.
-	Disk func() (used, free int64)
+	// Disk is what a database's volume uses, in bytes; nil is 1 GiB.
+	Disk func(container string) (used int64, err error)
 
-	mu         sync.Mutex
-	containers map[string]runtime.DatabaseSpec
-	volumes    map[string]bool // whether it is marked as initialized
-	retired    map[string]bool
-	execs      []Exec
-	networks   []string
-	starts     int
-	connected  map[string]string // "container network" to its aliases, comma separated
-	state      map[string]string // of a container: "paused", "stopped" or "" (running)
-	err        map[string]error
+	mu          sync.Mutex
+	containers  map[string]runtime.DatabaseSpec
+	volumes     map[string]bool // whether it is marked as initialized
+	retired     map[string]bool
+	execs       []Exec
+	networks    []string
+	starts      int
+	inspections int
+	connected   map[string]string // "container network" to its aliases, comma separated
+	state       map[string]string // of a container: "paused", "stopped" or "" (running)
+	err         map[string]error
 }
 
 // Fail makes method ("StartDatabase", "Stop", "RemoveVolume") return err; nil
@@ -105,11 +105,14 @@ func (r *Runner) Exec(_ context.Context, name string, s runtime.ExecSpec) error 
 		out = io.Discard
 	}
 	if strings.HasPrefix(strings.Join(e.Cmd, " "), "sh -c du ") {
-		used, free := int64(1<<30), int64(50<<30)
+		used := int64(1 << 30)
 		if r.Disk != nil {
-			used, free = r.Disk()
+			var err error
+			if used, err = r.Disk(name); err != nil {
+				return err
+			}
 		}
-		_, err := fmt.Fprintf(out, "%d\t/data\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1 1 %d 1%% /data\n", used>>10, free>>10)
+		_, err := fmt.Fprintf(out, "%d\t/data\n", used>>10)
 		return err
 	}
 	if r.OnExec == nil {
@@ -181,6 +184,24 @@ func (r *Runner) VolumeInfos(context.Context) (map[string]runtime.VolumeInfo, er
 		out[name] = runtime.VolumeInfo{Size: 4096}
 	}
 	return out, nil
+}
+
+func (r *Runner) InspectVolumes(ctx context.Context, names []string) (map[string]runtime.VolumeState, error) {
+	r.mu.Lock()
+	r.inspections++
+	r.mu.Unlock()
+	out := map[string]runtime.VolumeState{}
+	for _, name := range names {
+		out[name], _ = r.InspectVolume(ctx, name)
+	}
+	return out, nil
+}
+
+// Inspections counts the calls of InspectVolumes, each a helper container.
+func (r *Runner) Inspections() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inspections
 }
 
 // AddVolume makes a volume without the mark, as a cut off first start leaves.

@@ -113,30 +113,54 @@ const (
 
 // InspectVolume looks for InitializedMark in volume name, on a read only mount.
 func (r *Runtime) InspectVolume(ctx context.Context, name string) (VolumeState, error) {
-	if ok, err := r.VolumeExists(ctx, name); err != nil || !ok {
-		return VolumeMissing, err
+	all, err := r.InspectVolumes(ctx, []string{name})
+	return all[name], err
+}
+
+// InspectVolumes does that for several volumes, in one helper container.
+func (r *Runtime) InspectVolumes(ctx context.Context, names []string) (map[string]VolumeState, error) {
+	out := map[string]VolumeState{}
+	var there []string
+	var mounts []mount.Mount
+	for _, name := range names {
+		if ok, err := r.VolumeExists(ctx, name); err != nil {
+			return nil, err
+		} else if !ok { // mounting it would make it
+			out[name] = VolumeMissing
+			continue
+		}
+		mounts = append(mounts, mount.Mount{Type: mount.TypeVolume, Source: name, Target: fmt.Sprintf("/disk/%d", len(there)), ReadOnly: true, VolumeOptions: &mount.VolumeOptions{NoCopy: true}})
+		there = append(there, name)
 	}
-	id, err := r.helper(ctx, "none", "0:0", []string{"sh", "-c", "[ -e /disk/" + InitializedMark + " ] && exit 0; [ -e /disk/" + replacedMark + " ] && exit 4; exit 3"},
-		[]mount.Mount{{Type: mount.TypeVolume, Source: name, Target: "/disk", ReadOnly: true, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}})
+	if len(there) == 0 {
+		return out, nil
+	}
+	fail := func(err error) (map[string]VolumeState, error) {
+		return nil, fmt.Errorf("look into volumes %s: %w", strings.Join(there, ", "), err)
+	}
+	id, err := r.helper(ctx, "none", "0:0", []string{"sleep", "60"}, mounts)
 	if err != nil {
-		return VolumeUnmarked, fmt.Errorf("look into volume %s: %w", name, err)
+		return fail(err)
 	}
 	defer r.discard(ctx, id)
-	wait := r.cli.ContainerWait(ctx, id, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
-	select {
-	case w := <-wait.Result:
-		switch {
-		case w.Error == nil && w.StatusCode == 0:
-			return VolumeInitialized, nil
-		case w.Error == nil && w.StatusCode == 3:
-			return VolumeUnmarked, nil
-		case w.Error == nil && w.StatusCode == 4:
-			return VolumeReplaced, nil
-		}
-		return VolumeUnmarked, fmt.Errorf("look into volume %s: exit code %d", name, w.StatusCode)
-	case err := <-wait.Error:
-		return VolumeUnmarked, fmt.Errorf("look into volume %s: %w", name, err)
+	var text strings.Builder
+	if err := r.Exec(ctx, id, ExecSpec{Cmd: []string{"sh", "-c", `i=0; while [ -d /disk/$i ]; do
+  if [ -e /disk/$i/` + InitializedMark + ` ]; then echo initialized; elif [ -e /disk/$i/` + replacedMark + ` ]; then echo replaced; else echo unmarked; fi
+  i=$((i+1)); done`}, Stdout: &text}); err != nil {
+		return fail(err)
 	}
+	states := strings.Fields(text.String())
+	if len(states) != len(there) {
+		return fail(fmt.Errorf("%d answers", len(states)))
+	}
+	for i, name := range there {
+		state, ok := map[string]VolumeState{"initialized": VolumeInitialized, "replaced": VolumeReplaced, "unmarked": VolumeUnmarked}[states[i]]
+		if !ok {
+			return fail(errors.New("an unknown answer"))
+		}
+		out[name] = state
+	}
+	return out, nil
 }
 
 // ErrVolumeMissing means a database's volume is gone. Starting it anyway would
@@ -216,6 +240,7 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 			Labels: map[string]string{"hanrel": "1", "hanrel.role": "database", specLabel: hash},
 		},
 		HostConfig: &container.HostConfig{
+			LogConfig:      logLimit(),
 			NetworkMode:    mode,
 			RestartPolicy:  container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
 			CapDrop:        []string{"ALL"},

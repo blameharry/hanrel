@@ -2,10 +2,13 @@ package data
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,15 +29,15 @@ const (
 	previewDiskFloor = 5 << 30
 
 	diskEvery        = 10 * time.Second
-	diskTimeout      = 30 * time.Second
+	diskTimeout      = 5 * time.Second  // of one try, on a server that may be busy
 	serverPauseAfter = 5 * time.Minute  // like a preview's containers
 	serverHaltAfter  = 30 * time.Minute // since then no preview was awake
 	serverGrace      = 10 * time.Second // to write a checkpoint
 )
 
-// diskScript prints what a directory uses and what is free on its disk, in KiB.
-// Files may vanish while du looks, which is no error.
-const diskScript = `du -sk "$1" 2>/dev/null; df -Pk "$1"`
+// diskScript prints what a directory uses, in KiB. Files may vanish while it
+// looks, which is no error.
+const diskScript = `du -sk "$1" 2>/dev/null || true`
 
 // PreviewServer is what the API shows of a preview server.
 type PreviewServer struct {
@@ -73,64 +76,91 @@ func (m *Manager) previewDisk() int64 {
 	return m.PreviewDisk
 }
 
-// checkDisk measures a running preview server, and stops it if it uses more
-// than it may or the box is low on disk: a full disk would stop production. The
-// reason goes on record and is returned. Its databases stay, and every later
-// start is measured again. The caller holds the server's lock.
+// checkDisk stops a running preview server if the box is low on disk, if it uses
+// more than it may, or if that cannot be told: a full disk would stop
+// production. The reason goes on record and is returned. Its databases stay, and
+// every later start is checked again. The caller holds the server's lock.
 func (m *Manager) checkDisk(ctx context.Context, id string) error {
 	ps, err := m.Store.GetPreviewServer(id)
 	if err != nil {
 		return err
 	}
-	used, free, err := m.measure(ctx, ps)
-	if err != nil {
-		return fmt.Errorf("measure the preview database server: %w", err)
+	if why := m.lowDisk(); why != "" {
+		return m.stopServer(ctx, ps, why)
 	}
+	// It runs in the server's container, where a preview can be in its way.
+	used, err := m.measure(ctx, ps)
+	if err != nil && ctx.Err() == nil {
+		used, err = m.measure(ctx, ps)
+	}
+	switch limit := m.previewDisk(); {
+	case ctx.Err() != nil:
+		return ctx.Err() // whoever asked gave up, which says nothing of the server
+	case err != nil:
+		slog.Warn("measure a preview server", "server", id, "err", err)
+		return m.stopServer(ctx, ps, fmt.Sprintf("the Postgres this project's previews share is stopped: how much disk it uses could not be measured, so it cannot be held to %.1f GiB. A preview with very many tables, or one that keeps the server busy, can be the cause", gib(limit)))
+	case used > limit:
+		m.setSize(id, used)
+		return m.stopServer(ctx, ps, fmt.Sprintf("the Postgres this project's previews share is stopped: it uses %.1f GiB of the %.1f GiB it may. Close previews that hold much data, or raise hanrel serve --preview-postgres-gb", gib(used), gib(limit)))
+	}
+	m.setSize(id, used)
+	if ps.Error != "" {
+		return m.Store.SetPreviewServerError(id, "")
+	}
+	return nil
+}
+
+// lowDisk says why no preview server may run now, "" if nothing speaks against
+// it. It asks the file system and no container, so no preview can delay it.
+func (m *Manager) lowDisk() string {
+	path := cmp.Or(m.VolumesDir, m.DataDir)
+	free, err := m.free(path)
+	// A rootful Docker's directory is closed to others, and Docker Desktop's is
+	// on another machine: what holds it is the best there is.
+	for (errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist)) && path != filepath.Dir(path) {
+		path = filepath.Dir(path)
+		free, err = m.free(path)
+	}
+	switch {
+	case err != nil:
+		return "the Postgres this project's previews share is stopped: how much disk the box has left could not be read: " + err.Error()
+	case free < previewDiskFloor:
+		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box has %.1f GiB of disk left, and previews leave %.0f GiB for production", float64(free)/(1<<30), gib(previewDiskFloor))
+	}
+	return ""
+}
+
+// stopServer stops a server for the reason why, which it records and returns.
+func (m *Manager) stopServer(ctx context.Context, ps store.PreviewServer, why string) error {
+	slog.Error("preview server stopped", "server", ps.ID, "project", ps.ProjectID, "why", why)
+	return errors.Join(errors.New(why), m.Store.SetPreviewServerError(ps.ID, why), m.haltServer(ctx, ps.ID, serverGrace))
+}
+
+func (m *Manager) setSize(id string, used int64) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.sizes == nil {
 		m.sizes = map[string]int64{}
 	}
 	m.sizes[id] = used
-	m.mu.Unlock()
-	why := ""
-	switch limit := m.previewDisk(); {
-	case used > limit:
-		why = fmt.Sprintf("the Postgres this project's previews share is stopped: it uses %.1f GiB of the %.1f GiB it may. Close previews that hold much data, or raise hanrel serve --preview-postgres-gb", gib(used), gib(limit))
-	case free < previewDiskFloor:
-		why = fmt.Sprintf("the Postgres this project's previews share is stopped: the box has %.1f GiB of disk left, and previews leave %.0f GiB for production", gib(free), gib(previewDiskFloor))
-	}
-	if why != ps.Error {
-		if err := m.Store.SetPreviewServerError(id, why); err != nil {
-			return err
-		}
-	}
-	if why == "" {
-		return nil
-	}
-	slog.Error("preview server stopped", "server", id, "project", ps.ProjectID, "why", why)
-	return errors.Join(errors.New(why), m.haltServer(ctx, id, serverGrace))
 }
 
 func gib(n int64) float64 { return float64(n) / (1 << 30) }
 
-func (m *Manager) measure(ctx context.Context, ps store.PreviewServer) (used, free int64, err error) {
+func (m *Manager) measure(ctx context.Context, ps store.PreviewServer) (used int64, err error) {
 	ctx, cancel := context.WithTimeout(ctx, diskTimeout)
 	defer cancel()
 	var out bytes.Buffer
 	if err := m.exec(ctx, Container(ps.ID), runtime.ExecSpec{Cmd: []string{"sh", "-c", diskScript, "sh", images[store.Postgres][ps.Version].volume}, Stdout: &out}); err != nil {
-		return 0, 0, err
+		return 0, err
 	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	du, df := strings.Fields(lines[0]), strings.Fields(lines[len(lines)-1])
-	if len(lines) < 3 || len(du) < 1 || len(df) < 4 {
-		return 0, 0, errors.New("du and df gave an unexpected answer")
-	}
-	used, err = strconv.ParseInt(du[0], 10, 53)
-	free, ferr := strconv.ParseInt(df[3], 10, 53)
-	return used << 10, free << 10, errors.Join(err, ferr)
+	kib, _, _ := strings.Cut(out.String(), "\t")
+	used, err = strconv.ParseInt(kib, 10, 53)
+	return used << 10, err
 }
 
-// runServers looks after the preview servers until Shutdown.
+// runServers looks after the preview servers until Shutdown. Nothing it starts
+// holds up the next check.
 func (m *Manager) runServers(ctx context.Context) {
 	t := time.NewTicker(diskEvery)
 	defer t.Stop()
@@ -139,41 +169,52 @@ func (m *Manager) runServers(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			m.CheckServers(ctx)
+			m.CheckServers()
 			if i%6 == 0 {
-				m.SleepServers(ctx, now)
+				m.once("sleep preview servers", func(ctx context.Context) { m.SleepServers(ctx, now) })
 			}
 			if i%60 == 0 { // what a teardown could not remove
-				if err := m.sweepPreviews(ctx); err != nil && ctx.Err() == nil {
-					slog.Error("drop the databases of closed previews", "err", err)
-				}
+				m.once("sweep previews", func(ctx context.Context) {
+					if err := m.sweepPreviews(ctx); err != nil && ctx.Err() == nil {
+						slog.Error("drop the databases of closed previews", "err", err)
+					}
+				})
 			}
 		}
 	}
 }
 
-// CheckServers measures every preview server that runs. One that is being
-// started or changed right now is measured by that, or the next time.
-func (m *Manager) CheckServers(ctx context.Context) {
+// CheckServers checks the disk of every preview server that runs, side by side
+// in the background: one that is slow to answer delays no other.
+func (m *Manager) CheckServers() {
 	servers, err := m.Store.PreviewServers()
 	if err != nil {
 		slog.Error("preview servers", "err", err)
 		return
 	}
 	for _, ps := range servers {
-		unlock, ok := m.tryLock(ps.ID)
-		if !ok {
-			continue
-		}
-		_, running, err := m.Runner.Inspect(ctx, Container(ps.ID))
-		if err == nil && running && ps.Ready {
-			err = m.checkDisk(ctx, ps.ID) // logs what it stops
-		}
-		unlock()
-		if err != nil && ctx.Err() == nil {
-			slog.Warn("preview server", "server", ps.ID, "err", err)
-		}
+		m.once("disk of "+ps.ID, func(ctx context.Context) {
+			if err := m.checkServer(ctx, ps); err != nil && ctx.Err() == nil {
+				slog.Warn("preview server", "server", ps.ID, "err", err)
+			}
+		})
 	}
+}
+
+func (m *Manager) checkServer(ctx context.Context, ps store.PreviewServer) error {
+	_, running, err := m.Runner.Inspect(ctx, Container(ps.ID))
+	if err != nil || !running || !ps.Ready {
+		return err
+	}
+	if why := m.lowDisk(); why != "" {
+		return m.stopServer(ctx, ps, why) // whatever is at work on it: production comes first
+	}
+	unlock, ok := m.tryLock(ps.ID)
+	if !ok {
+		return nil // being started or changed: the next time
+	}
+	defer unlock()
+	return m.checkDisk(ctx, ps.ID)
 }
 
 // touchServer notes that a preview needs a server now.

@@ -58,7 +58,11 @@ func (m *Manager) AsideVolumes(ctx context.Context, db store.Database) ([]AsideV
 	if err != nil || len(out) == 0 {
 		return out, err
 	}
-	infos, err := m.Runner.VolumeInfos(ctx)
+	names := make([]string, len(out))
+	for i, v := range out {
+		names[i] = v.Name
+	}
+	infos, err := m.volumeInfos(ctx, names)
 	if err != nil {
 		return nil, err
 	}
@@ -71,6 +75,25 @@ func (m *Manager) AsideVolumes(ctx context.Context, db store.Database) ([]AsideV
 		}
 	}
 	return out, nil
+}
+
+// volumeInfos is Runner.VolumeInfos, for which Docker sizes every volume on the
+// box, kept for a minute unless one of names is not in it.
+func (m *Manager) volumeInfos(ctx context.Context, names []string) (map[string]runtime.VolumeInfo, error) {
+	m.mu.Lock()
+	infos, at := m.infos, m.infoAt
+	m.mu.Unlock()
+	if time.Since(at) < time.Minute && !slices.ContainsFunc(names, func(n string) bool { _, ok := infos[n]; return !ok }) {
+		return infos, nil
+	}
+	infos, err := m.Runner.VolumeInfos(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	m.infos, m.infoAt = infos, time.Now()
+	m.mu.Unlock()
+	return infos, nil
 }
 
 // DeleteVolume removes one volume db has set aside, for good. It refuses the
