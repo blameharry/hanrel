@@ -1,10 +1,12 @@
 // Package api is hanrel's HTTP API. Every request is authenticated with a
-// bearer token, rate limited on failed auth per remote IP, authorized by
-// action, and resolved inside the token's team (and project, if scoped).
+// bearer token or a browser session, rate limited on failed auth per remote
+// IP, authorized by action, and resolved inside the caller's team (and
+// project, if scoped).
 // Anything else in another team or project is reported as not found.
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,7 +17,6 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -43,8 +44,9 @@ var allActions = []string{
 	"settings:admin", "previews:read", "previews:approve",
 }
 
-// AllActions returns every action a token can hold.
-func AllActions() []string { return slices.Clone(allActions) }
+// AllActions returns the actions of an admin token: every action, including
+// those later releases add. The API never grants it (see createToken).
+func AllActions() []string { return []string{store.AdminAction} }
 
 // Server is the API handler. Deploys and rollbacks it starts run in the
 // background under a server lifetime context, not the request's; Shutdown
@@ -80,17 +82,22 @@ type Server struct {
 	resolve    validate.Resolver
 	allowLocal bool
 	mux        *http.ServeMux
+	authMux    *http.ServeMux // sign in and account routes; each checks its own caller
 	limits     ipLimiter
-	wg         sync.WaitGroup
-	mu         sync.Mutex // guards closed and every wg.Add, so none races wg.Wait
-	closed     bool
+	// Login attempts per client and per account.
+	loginIPs, loginAccounts ipLimiter
+	reauths                 ipLimiter // per user; apart from login, which anyone can use up
+	wg                      sync.WaitGroup
+	mu                      sync.Mutex // guards closed and every wg.Add, so none races wg.Wait
+	closed                  bool
 }
 
 // New returns the API. The git URL resolver, and whether absolute local repo
 // paths are accepted, come from d.Builder when it is a *build.Builder (the
 // production one never allows local paths; only the e2e test does).
 func New(d *deploy.Deployer, logs LogSource) *Server {
-	s := &Server{d: d, st: d.Store, logs: logs, mux: http.NewServeMux(), resolve: validate.SystemResolver}
+	s := &Server{d: d, st: d.Store, logs: logs, mux: http.NewServeMux(), authMux: http.NewServeMux(), resolve: validate.SystemResolver}
+	s.loginIPs.burst, s.loginAccounts.burst = loginIPBurst, loginAccountBurst
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if b, ok := d.Builder.(*build.Builder); ok {
 		s.allowLocal = b.AllowLocal
@@ -123,6 +130,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/projects/{name}/domains/{host}/verify", "projects:update", s.verifyDomain)
 	s.route("DELETE /api/domains/{host}", "settings:admin", owner(s.releaseDomain))
 	s.route("DELETE /api/projects/{name}/domains/{host}", "projects:update", s.removeDomain)
+	s.authRoutes()
 	s.serviceRoutes()
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
@@ -191,29 +199,51 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 
-	ip := remoteIP(r)
-	if s.limits.blocked(ip) {
-		writeErr(w, http.StatusTooManyRequests, "too many failed auth attempts; retry later")
+	if _, pattern := s.authMux.Handler(r); pattern != "" {
+		s.authMux.ServeHTTP(w, r)
 		return
 	}
-	plain, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	var tok store.Token
-	var err error
-	if !ok || plain == "" {
-		err = store.ErrNotFound
-	} else {
-		tok, err = s.st.AuthToken(plain)
-	}
-	if errors.Is(err, store.ErrNotFound) {
-		s.limits.fail(ip)
-		writeErr(w, http.StatusUnauthorized, "missing, unknown or expired token")
+	authed, ok := s.authenticate(w, r)
+	if !ok {
 		return
+	}
+	// Authorize again once the body is in: a request opened early and
+	// finished late gets the rights its caller has then, not had before.
+	had, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	if had {
+		if authed, ok = s.authenticate(w, r); !ok {
+			return
+		}
+	}
+	s.mux.ServeHTTP(w, authed)
+}
+
+// bodyTimeout is how long a client may take to send a request body.
+var bodyTimeout = 30 * time.Second
+
+// readBody reads the whole body (ServeHTTP capped it) into memory, so no
+// handler ever waits for the client. It reports whether there was one, and
+// writes the error response and returns ok false on failure.
+func readBody(w http.ResponseWriter, r *http.Request) (had, ok bool) {
+	// httptest's recorder cannot set deadlines; a real connection can. The
+	// deadline is lifted again: it would cut off a log stream's connection.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyTimeout))
+	b, err := io.ReadAll(r.Body)
+	_ = rc.SetReadDeadline(time.Time{})
+	if _, big := errors.AsType[*http.MaxBytesError](err); big {
+		writeErr(w, http.StatusRequestEntityTooLarge, "request body over 1 MiB")
+		return false, false
 	}
 	if err != nil {
-		internal(w, "auth", err)
-		return
+		writeErr(w, http.StatusBadRequest, "could not read the request body")
+		return false, false
 	}
-	s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tokenKey{}, tok)))
+	r.Body = io.NopCloser(bytes.NewReader(b))
+	return len(b) > 0, true
 }
 
 // remoteIP is the TCP peer address. Forwarding headers are never trusted.
@@ -224,13 +254,15 @@ func remoteIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-// ipLimiter allows each client 10 failed auths per minute, refilled evenly.
+// ipLimiter allows each client burst attempts (10 failed auths if 0) per
+// minute, refilled evenly.
 // Clients are keyed by IPv4 address or IPv6 /64, since one host usually
 // holds a whole /64. At most maxLimiters entries are kept: idle ones are
 // swept, and when full the least recently seen entry is evicted.
 // ponytail: token bucket approximates "10 per minute window"; eviction is an
 // O(n) scan only when the map is full. Use an LRU list if that gets hot.
 type ipLimiter struct {
+	burst int
 	mu    sync.Mutex
 	m     map[string]*ipEntry
 	swept time.Time
@@ -268,7 +300,10 @@ func (l *ipLimiter) blocked(ip string) bool {
 	return ok && e.lim.Tokens() < 1
 }
 
-func (l *ipLimiter) fail(ip string) {
+func (l *ipLimiter) fail(ip string) { l.take(ip) }
+
+// take counts one attempt and reports whether it was within the limit.
+func (l *ipLimiter) take(ip string) bool {
 	key := limitKey(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -293,11 +328,15 @@ func (l *ipLimiter) fail(ip string) {
 			}
 			delete(l.m, oldest)
 		}
-		e = &ipEntry{lim: rate.NewLimiter(rate.Every(time.Minute/failedAuthBurst), failedAuthBurst)}
+		burst := l.burst
+		if burst == 0 {
+			burst = failedAuthBurst
+		}
+		e = &ipEntry{lim: rate.NewLimiter(rate.Every(time.Minute/time.Duration(burst)), burst)}
 		l.m[key] = e
 	}
 	e.seen = now
-	e.lim.Allow()
+	return e.lim.Allow()
 }
 
 func (l *ipLimiter) sweep(now time.Time) {

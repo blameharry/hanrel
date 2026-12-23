@@ -1,0 +1,109 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Racing setups create exactly one owner.
+func TestCreateOwnerOnce(t *testing.T) {
+	s, _ := open(t)
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Go(func() { _, errs[i] = s.CreateOwner(strconv.Itoa(i)+"@example.test", "n", "h") })
+	}
+	wg.Wait()
+	won := 0
+	for _, err := range errs {
+		if err == nil {
+			won++
+		} else {
+			require(t, errors.Is(err, ErrExists), "loser: %v", err)
+		}
+	}
+	require(t, won == 1, "%d owners", won)
+}
+
+// A database from before users gains the tables, and only its bootstrap
+// tokens become admin tokens.
+func TestTokenMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hanrel.db")
+	old, err := sql.Open("sqlite", "file:"+path)
+	require(t, err == nil, "open raw: %v", err)
+	const all = `["projects:create","projects:read","deploys:create","deploys:read","deploys:rollback","env:write","logs:read","tokens:create","audit:read"]`
+	exp := time.Now().Add(time.Hour).UnixNano()
+	_, err = old.Exec(`CREATE TABLE teams (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE tokens (id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id), project_id TEXT NOT NULL DEFAULT '',
+  actions TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, revoked_at INTEGER);
+CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+  target TEXT NOT NULL, ip TEXT NOT NULL, at INTEGER NOT NULL);
+INSERT INTO teams VALUES ('default', 'default', 1), ('tm_b', 'b', 1);
+INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES ('default', 't_boot', 'tokens:create', 't_minted', '', 1);`)
+	require(t, err == nil, "old schema: %v", err)
+	for _, tok := range [][4]string{
+		{"t_boot", "default", "", all},
+		{"t_minted", "default", "", all}, // audited: somebody asked for exactly these actions
+		{"t_scoped", "default", "p_x", all},
+		{"t_other", "tm_b", "", all},
+		{"t_narrow", "default", "", `["projects:read"]`},
+	} {
+		_, err = old.Exec(`INSERT INTO tokens VALUES (?, ?, ?, ?, ?, ?, NULL)`, tok[0], tok[1], tok[2], tok[3], hashToken(tok[0]), exp)
+		require(t, err == nil, "insert: %v", err)
+	}
+	require(t, old.Close() == nil, "close raw")
+
+	for range 2 { // the second open finds the database migrated already
+		s, err := Open(path)
+		require(t, err == nil, "open: %v", err)
+		for _, id := range []string{"t_boot", "t_minted", "t_scoped", "t_other", "t_narrow"} {
+			tok, err := s.AuthToken(id)
+			require(t, err == nil && tok.UserID == "", "%s: %+v %v", id, tok, err)
+			require(t, slices.Equal(tok.Actions, []string{AdminAction}) == (id == "t_boot"), "%s actions: %v", id, tok.Actions)
+		}
+		has, err := s.HasUsers()
+		require(t, err == nil && !has, "users: %v %v", has, err)
+		require(t, s.Close() == nil, "close")
+	}
+}
+
+// The write checks its actor in its own transaction.
+func TestActor(t *testing.T) {
+	s, _ := open(t)
+	u, err := s.CreateOwner("a@example.test", "A", "h")
+	require(t, err == nil, "owner: %v", err)
+	sess, err := s.CreateSession(u.ID, "h", "")
+	require(t, err == nil, "session: %v", err)
+	_, tok, err := s.CreateToken(Token{TeamID: DefaultTeam, Actions: []string{AdminAction}})
+	require(t, err == nil, "token: %v", err)
+	owner := Actor{Session: sess, UserID: u.ID, TeamID: DefaultTeam, Role: RoleOwner}
+	admin := Actor{TokenID: tok.ID, TeamID: DefaultTeam, Role: RoleOwner}
+	require(t, owner.check(s.db) == nil && admin.check(s.db) == nil, "valid actors refused")
+	for name, a := range map[string]Actor{
+		"nobody":          {},
+		"no session":      {Session: "x", UserID: u.ID},
+		"other user":      {Session: sess, UserID: "u_x"},
+		"other team":      {Session: sess, UserID: u.ID, TeamID: "tm_x", Role: RoleMember},
+		"user as a token": {TokenID: tok.ID, UserID: u.ID},
+	} {
+		require(t, errors.Is(a.check(s.db), ErrActor), "%s passed", name)
+	}
+	_, err = s.db.Exec(`UPDATE memberships SET role = 'member'`)
+	require(t, err == nil, "demote: %v", err)
+	require(t, errors.Is(owner.check(s.db), ErrActor), "a demoted owner passed")
+	owner.Role = RoleMember
+	require(t, owner.check(s.db) == nil, "a member refused")
+	_, _, err = s.CreateTokenAs(owner, Token{TeamID: DefaultTeam, UserID: u.ID})
+	require(t, err == nil, "token as a member: %v", err)
+	require(t, s.RevokeToken(DefaultTeam, "", tok.ID) == nil && errors.Is(admin.check(s.db), ErrActor), "a revoked token passed")
+	require(t, s.EndSession(sess) == nil, "end")
+	require(t, errors.Is(s.SetPassword(owner, "h2"), ErrActor), "a signed out session set a password")
+	_, _, err = s.CreateTokenAs(owner, Token{TeamID: DefaultTeam, UserID: u.ID})
+	require(t, errors.Is(err, ErrActor), "a signed out session made a token: %v", err)
+}

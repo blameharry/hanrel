@@ -83,6 +83,12 @@ type Token struct {
 	ProjectID string    `json:"projectId"`
 	Actions   []string  `json:"actions"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	// UserID is the user who made the token ("" is none, as for a bootstrap
+	// token), Role that user's current role in the team, set by AuthToken.
+	UserID string `json:"userId"`
+	Role   string `json:"-"`
+	// Admin is an admin token (AdminAction) of no user, set by the API.
+	Admin bool `json:"-"`
 }
 
 type AuditEntry struct {
@@ -155,6 +161,9 @@ func migrate(db *sql.DB) error {
 		}
 	}
 	if err := migrateEnv(db); err != nil {
+		return err
+	}
+	if err := migrateTokens(db); err != nil {
 		return err
 	}
 	if err := migrateServices(db); err != nil {
@@ -568,6 +577,10 @@ func hashToken(plaintext string) string {
 // CreateToken makes a token from 32 random bytes and stores only its SHA-256
 // hash. The plaintext is returned once. A zero ExpiresAt means 90 days.
 func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) {
+	return createToken(s.db, t)
+}
+
+func createToken(q querier, t Token) (plaintext string, saved Token, err error) {
 	raw := make([]byte, 32)
 	rand.Read(raw)
 	plaintext = hex.EncodeToString(raw)
@@ -582,21 +595,25 @@ func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) 
 		return "", Token{}, err
 	}
 	t.ID = newID("t_")
-	_, err = s.db.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		t.ID, t.TeamID, t.ProjectID, string(actions), hashToken(plaintext), t.ExpiresAt.UnixNano())
+	_, err = q.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.TeamID, t.ProjectID, string(actions), hashToken(plaintext), t.ExpiresAt.UnixNano(), t.UserID)
 	if err != nil {
 		return "", Token{}, fmt.Errorf("create token: %w", err)
 	}
 	return plaintext, t, nil
 }
 
-// AuthToken returns the token for plaintext, or ErrNotFound if it is unknown, revoked or expired.
+// AuthToken returns the token for plaintext, or ErrNotFound if it is unknown,
+// revoked or expired, or its user is no longer in the team. A token with a
+// user comes back with that user's current role.
 func (s *Store) AuthToken(plaintext string) (Token, error) {
 	var t Token
 	var actions string
 	var exp int64
-	err := s.db.QueryRow(`SELECT id, team_id, project_id, actions, expires_at FROM tokens WHERE hash = ? AND revoked_at IS NULL AND expires_at > ?`,
-		hashToken(plaintext), now()).Scan(&t.ID, &t.TeamID, &t.ProjectID, &actions, &exp)
+	err := s.db.QueryRow(`SELECT t.id, t.team_id, t.project_id, t.actions, t.expires_at, t.user_id, COALESCE(m.role, '')
+FROM tokens t LEFT JOIN memberships m ON m.user_id = t.user_id AND m.team_id = t.team_id
+WHERE t.hash = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND (t.user_id = '' OR m.role IS NOT NULL)`,
+		hashToken(plaintext), now()).Scan(&t.ID, &t.TeamID, &t.ProjectID, &actions, &exp, &t.UserID, &t.Role)
 	if err != nil {
 		return Token{}, notFound(err)
 	}
@@ -622,11 +639,13 @@ func (s *Store) HasValidToken() (bool, error) {
 }
 
 // Audit appends an entry. Triggers reject any UPDATE or DELETE on the table.
-func (s *Store) Audit(e AuditEntry) error {
+func (s *Store) Audit(e AuditEntry) error { return audit(s.db, e) }
+
+func audit(q querier, e AuditEntry) error {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
-	_, err := s.db.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
+	_, err := q.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
 		e.TeamID, e.Actor, e.Action, e.Target, e.IP, e.At.UnixNano())
 	return err
 }

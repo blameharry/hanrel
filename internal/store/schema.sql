@@ -134,6 +134,9 @@ CREATE TABLE IF NOT EXISTS routes (
   deploy_id  TEXT NOT NULL DEFAULT ''
 );
 
+-- actions is a JSON list; ["*"] is an admin token, every action of the
+-- running release. user_id is the user who made it (directly or through
+-- another token): the token never outlives or exceeds that user's membership.
 CREATE TABLE IF NOT EXISTS tokens (
   id         TEXT PRIMARY KEY,
   team_id    TEXT NOT NULL REFERENCES teams(id),
@@ -141,8 +144,38 @@ CREATE TABLE IF NOT EXISTS tokens (
   actions    TEXT NOT NULL,
   hash       TEXT NOT NULL UNIQUE,
   expires_at INTEGER NOT NULL,
-  revoked_at INTEGER
+  revoked_at INTEGER,
+  user_id    TEXT NOT NULL DEFAULT '' -- '' is no user (bootstrap); migrate adds it to older databases
 );
+
+-- password_hash is argon2id with its parameters.
+CREATE TABLE IF NOT EXISTS users (
+  id            TEXT PRIMARY KEY,
+  email         TEXT NOT NULL UNIQUE, -- lower case
+  name          TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memberships (
+  user_id    TEXT NOT NULL REFERENCES users(id),
+  team_id    TEXT NOT NULL REFERENCES teams(id),
+  role       TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, team_id)
+);
+CREATE INDEX IF NOT EXISTS memberships_team ON memberships(team_id);
+
+-- Browser sessions, by the SHA-256 of the cookie value. reauth_at is the last
+-- explicit re-auth (0: none; a login does not count).
+CREATE TABLE IF NOT EXISTS sessions (
+  hash       TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  seen_at    INTEGER NOT NULL,
+  reauth_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
 
 CREATE TABLE IF NOT EXISTS audit (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -303,3 +303,24 @@ func TestHTTPToTLSAPIExplains(t *testing.T) {
 		t.Fatalf("err = %v, want the HTTPS server message and the HANREL_URL hint", err)
 	}
 }
+
+// owner create reads the password from stdin so it never appears in argv.
+func TestOwnerCreateFromStdin(t *testing.T) {
+	var got map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method+" "+r.URL.Path != "POST /api/setup" || r.Header.Get("Authorization") != "Bearer t" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+	t.Setenv("HANREL_URL", srv.URL)
+	t.Setenv("HANREL_TOKEN", "t")
+	if err := run([]string{"owner", "create", "a@example.com", "--name", "Ada"}, strings.NewReader("correct horse battery\n"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got["email"] != "a@example.com" || got["name"] != "Ada" || got["password"] != "correct horse battery" {
+		t.Fatalf("sent %v", got)
+	}
+}

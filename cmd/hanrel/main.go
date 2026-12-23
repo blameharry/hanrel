@@ -48,6 +48,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel token create [--project NAME] --actions a,b [--ttl-days N]
   hanrel token revoke ID
   hanrel audit
+  hanrel owner create EMAIL [--name NAME]   (admin token: the box's first user; password read from stdin)
   hanrel github setup [--org ORG]           (box owner: create the GitHub App in your browser)
   hanrel github link NAME OWNER/REPO
   hanrel github assign INSTALLATION_ID TEAM (box owner: let TEAM link repos of that installation)
@@ -460,6 +461,24 @@ func (c *client) command(args []string) error {
 			return err
 		}
 		return c.call("DELETE", "/api/tokens/"+esc(pos[0]), nil, nil)
+	case name == "owner create":
+		fullName := fs.String("name", "", "")
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "owner create EMAIL [--name NAME] (password on stdin)"); err != nil {
+			return err
+		}
+		if *fullName == "" {
+			*fullName = pos[0]
+		}
+		b, err := io.ReadAll(io.LimitReader(c.in, 1<<16))
+		if err != nil {
+			return err
+		}
+		pw := strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
+		return c.show("POST", "/api/setup", map[string]string{"email": pos[0], "name": *fullName, "password": pw})
 	case args[0] == "audit":
 		return c.show("GET", "/api/audit", nil)
 	case args[0] == "github" && len(args) > 1:

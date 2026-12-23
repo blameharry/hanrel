@@ -387,13 +387,15 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 	}
 	follow := r.URL.Query().Get("follow") == "1"
 	var src func(io.Writer) error
+	ctx, stop := s.whileAuthorized(r, tok, "logs:read")
+	defer stop()
 	switch kind {
 	case "runtime":
 		if dep.ContainerID == "" {
 			writeErr(w, http.StatusNotFound, "deploy has no container")
 			return
 		}
-		src = func(out io.Writer) error { return s.logs.Logs(r.Context(), dep.ContainerID, follow, out) }
+		src = func(out io.Writer) error { return s.logs.Logs(ctx, dep.ContainerID, follow, out) }
 	case "build":
 		f, err := os.Open(deploy.BuildLogPath(s.d.DataDir, dep.ID))
 		if errors.Is(err, os.ErrNotExist) {
@@ -405,7 +407,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 			return
 		}
 		defer func() { _ = f.Close() }() // read only
-		src = func(out io.Writer) error { return s.tailBuild(r.Context(), f, dep.ID, follow, out) }
+		src = func(out io.Writer) error { return s.tailBuild(ctx, f, dep.ID, follow, out) }
 	default:
 		writeErr(w, http.StatusBadRequest, "type: must be build or runtime")
 		return
@@ -419,7 +421,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 	w.WriteHeader(http.StatusOK)
 	red := secrets.Redactor(sse{w: w, rc: http.NewResponseController(w)}, vals)
 	err = errors.Join(src(red), red.Close())
-	if err != nil && r.Context().Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		slog.Warn("log stream", "deploy", dep.ID, "err", err)
 		_, _ = io.WriteString(w, "event: error\ndata: log stream ended with an error\n\n") // client may be gone
 	}
@@ -456,6 +458,9 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 		ProjectID string   `json:"projectId"`
 		Actions   []string `json:"actions"`
 		TTLDays   int      `json:"ttlDays"`
+	}
+	if x, ok := sessionOf(r); ok && !freshSession(w, x) {
+		return
 	}
 	if !decode(w, r, &in, false) {
 		return
@@ -501,10 +506,14 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 	if tok.ExpiresAt.Before(exp) {
 		exp = tok.ExpiresAt
 	}
-	plain, saved, err := s.st.CreateToken(store.Token{
-		TeamID: tok.TeamID, ProjectID: projectID, Actions: slices.Compact(slices.Sorted(slices.Values(in.Actions))),
+	plain, saved, err := s.st.CreateTokenAs(actor(r, tok, store.RoleMember), store.Token{
+		UserID: tok.UserID, TeamID: tok.TeamID, ProjectID: projectID, Actions: slices.Compact(slices.Sorted(slices.Values(in.Actions))),
 		ExpiresAt: exp,
 	})
+	if errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return
+	}
 	if err != nil {
 		internal(w, "create token", err)
 		return
@@ -520,7 +529,12 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 
 func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	id := r.PathValue("id")
-	err := s.st.RevokeToken(tok.TeamID, tok.ProjectID, id)
+	var err error
+	if tok.Role == store.RoleMember { // only their own; anyone else's is not found
+		err = s.st.RevokeUserToken(tok.TeamID, tok.ProjectID, tok.UserID, id)
+	} else {
+		err = s.st.RevokeToken(tok.TeamID, tok.ProjectID, id)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "token not found")
 		return
