@@ -31,6 +31,8 @@ type Declared struct {
 	Defaults map[string]map[string][]byte
 	// Sync are the keys marked sync: false.
 	Sync []string
+	// Links are the env vars that come from a database, by key.
+	Links map[string]DeclaredLink
 }
 
 // match finds the service of rows, a project's own, that each declared one is,
@@ -101,8 +103,10 @@ func primaryFree(q querier, rows []Service) (bool, error) {
 // both is refused, and the API's value is never touched. A service the file no
 // longer declares is not changed in how it runs: it becomes editable and keeps
 // the file's last values as its own. Whatever the file cannot have is an error
-// that changes nothing. entry, if not nil, is recorded in the same transaction.
-func (s *Store) ApplyBlueprint(projectID, commit string, decl []Declared, entry *AuditEntry) (svcs []Service, left []string, err error) {
+// that changes nothing. The same goes for the databases dbs declares and the
+// links to them: one that is new or changed is left in status creating for the
+// caller to bring up, and none is ever deleted. entry, if not nil, is recorded in the same transaction.
+func (s *Store) ApplyBlueprint(projectID, commit string, decl []Declared, entry *AuditEntry, dbs ...DeclaredDatabase) (svcs []Service, left []string, err error) {
 	p, err := s.ProjectByID(projectID)
 	if err != nil {
 		return nil, nil, err
@@ -136,6 +140,9 @@ func (s *Store) ApplyBlueprint(projectID, commit string, decl []Declared, entry 
 		if _, err := tx.Exec(`UPDATE services SET managed_by = '', left_commit = ? WHERE id = ?`, commit, r.ID); err != nil {
 			return nil, nil, err
 		}
+		if _, err := tx.Exec(`UPDATE database_links SET managed = 0 WHERE service_id = ?`, r.ID); err != nil {
+			return nil, nil, err
+		}
 		left = append(left, r.Name)
 	}
 	svcs = make([]Service, len(decl))
@@ -152,6 +159,13 @@ func (s *Store) ApplyBlueprint(projectID, commit string, decl []Declared, entry 
 			}
 		} else {
 			svc := *matched[i]
+			if svc.Name != d.Name { // the primary service takes the file's name for it
+				if taken, err := nameTaken(tx, projectID, d.Name); err != nil {
+					return nil, nil, err
+				} else if taken {
+					return nil, nil, fmt.Errorf("service %s: %w", d.Name, ErrExists)
+				}
+			}
 			svc.Name, svc.Type, svc.Host, svc.ManagedBy, svc.LeftBlueprint, svc.Config = d.Name, d.Type, host, ManagedBlueprint, "", d.Config.withDefaults(d.Type)
 			if err := svc.Config.Validate(svc.Type); err != nil {
 				return nil, nil, fmt.Errorf("service %s: %w", d.Name, err)
@@ -187,6 +201,17 @@ func (s *Store) ApplyBlueprint(projectID, commit string, decl []Declared, entry 
 					return nil, nil, err
 				}
 			}
+		}
+	}
+	// After the services: a name moving from one to the other is taken until
+	// the file that moves it has renamed the service.
+	ids, err := applyDatabases(tx, projectID, dbs)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i, d := range decl {
+		if err := applyLinks(tx, svcs[i].ID, d, ids); err != nil {
+			return nil, nil, fmt.Errorf("service %s: %w", d.Name, err)
 		}
 	}
 	if entry != nil {

@@ -251,14 +251,22 @@ INSERT INTO projects VALUES ('p_old', 'default', 'old', 'https://github.com/a/b'
 	ps, err := s.PrivateEgressProjects()
 	require(t, err == nil && len(ps) == 0, "none opted in: %v %v", ps, err)
 
-	p, err = s.SetPrivateEgress(DefaultTeam, "old", true)
-	require(t, err == nil && p.PrivateEgress && p.Name == "old", "set: %+v %v", p, err)
+	_, made, err := s.CreateToken(Token{TeamID: DefaultTeam})
+	require(t, err == nil, "token: %v", err)
+	by, on, off := Actor{TokenID: made.ID, TeamID: made.TeamID}, true, false
+	p, err = s.ChangeProject(by, "p_old", ProjectChange{ForkPreviewEnv: &on})
+	require(t, err == nil && !p.PrivateEgress && p.ForkPreviewEnv, "set one: %+v %v", p, err)
+	p, err = s.ChangeProject(by, "p_old", ProjectChange{PrivateEgress: &on})
+	require(t, err == nil && p.PrivateEgress && p.ForkPreviewEnv && p.Name == "old", "the other stays: %+v %v", p, err)
 	teamB, err := s.CreateTeam("b")
 	require(t, err == nil, "team: %v", err)
-	_, err = s.SetPrivateEgress(teamB, "old", false)
-	require(t, errors.Is(err, ErrNotFound), "team B: %v", err)
-	_, err = s.SetPrivateEgress(teamB, "p_old", false)
-	require(t, errors.Is(err, ErrNotFound), "team B by id: %v", err)
+	byB := by
+	byB.TeamID = teamB
+	_, err = s.ChangeProject(byB, "p_old", ProjectChange{PrivateEgress: &off})
+	require(t, errors.Is(err, ErrNotFound) || errors.Is(err, ErrActor), "team B: %v", err)
+	require(t, s.RevokeToken(DefaultTeam, "", made.ID) == nil, "revoke")
+	_, err = s.ChangeProject(by, "p_old", ProjectChange{PrivateEgress: &off})
+	require(t, errors.Is(err, ErrActor), "a revoked token: %v", err)
 	ps, err = s.PrivateEgressProjects()
 	require(t, err == nil && len(ps) == 1 && ps[0].ID == "p_old", "opted in: %v %v", ps, err)
 
@@ -268,7 +276,9 @@ INSERT INTO projects VALUES ('p_old', 'default', 'old', 'https://github.com/a/b'
 	require(t, err == nil, "reopen: %v", err)
 	p, err = s.GetProject(DefaultTeam, "p_old")
 	require(t, err == nil && p.PrivateEgress, "after reopen: %+v %v", p, err)
-	p, err = s.SetPrivateEgress(DefaultTeam, "p_old", false)
+	_, made, err = s.CreateToken(Token{TeamID: DefaultTeam})
+	require(t, err == nil, "token: %v", err)
+	p, err = s.ChangeProject(Actor{TokenID: made.ID, TeamID: made.TeamID}, "p_old", ProjectChange{PrivateEgress: &off})
 	require(t, err == nil && !p.PrivateEgress, "unset: %+v %v", p, err)
 }
 

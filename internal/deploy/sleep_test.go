@@ -455,6 +455,7 @@ func TestCompanionSleepsWithPreview(t *testing.T) {
 		if _, err := e.r.Run(context.Background(), spec); err != nil {
 			t.Fatal(err)
 		}
+		sharedUp := 0 // one other previews use: woken with this one, never paused or stopped
 		up := func(ctx context.Context) error {
 			if n := len(e.r.Running()); !worker && n != 0 {
 				t.Errorf("%d services were up before it", n)
@@ -467,7 +468,8 @@ func TestCompanionSleepsWithPreview(t *testing.T) {
 			if previewID == "" {
 				t.Error("asked for production")
 			}
-			return []Companion{{Container: spec.Name, Up: up}}, nil
+			shared := Companion{Up: func(context.Context) error { sharedUp++; return nil }}
+			return []Companion{{Container: spec.Name, Up: up}, shared}, nil
 		}
 		deployOK(t, e)
 		e.idle(time.Hour) // production alone: nothing sleeps
@@ -481,10 +483,26 @@ func TestCompanionSleepsWithPreview(t *testing.T) {
 		e.idle(6 * time.Minute)
 		if worker {
 			e.want(t, "a worker may use it", "pause "+web.ID)
+			if !e.d.Awake(e.p.ID, web.PreviewID) {
+				t.Error("asleep, with a worker running")
+			}
 			continue
 		}
 		e.want(t, "paused together", "pause "+web.ID+", pause redis")
+		if e.d.Awake(e.p.ID, web.PreviewID) {
+			t.Error("awake while everything is paused")
+		}
+		old := e.d.group(groupKey{projectID: e.p.ID, previewID: web.PreviewID, deployID: "dep_old"})
+		old.asleep = false
+		if !e.d.Awake(e.p.ID, web.PreviewID) {
+			t.Error("asleep while a replaced deploy of it is awake")
+		}
+		old.asleep = true
+		sharedUp = 0
 		served(t, e.d.Router, branch)
+		if sharedUp != 1 || !e.d.Awake(e.p.ID, web.PreviewID) {
+			t.Errorf("a wake brought the shared one up %d times", sharedUp)
+		}
 		e.want(t, "resumed together", "unpause "+web.ID+", unpause redis")
 		e.idle(6 * time.Minute)
 		e.idle(time.Hour)

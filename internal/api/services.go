@@ -2,9 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 
 	"github.com/blameharry/hanrel/internal/blueprint"
 	"github.com/blameharry/hanrel/internal/deploy"
@@ -159,7 +161,20 @@ func (s *Server) exportBlueprint(w http.ResponseWriter, r *http.Request, tok sto
 		internal(w, "env keys", err)
 		return
 	}
-	out, err := blueprint.Export(svcs, keys)
+	dbs, err := s.st.ListDatabases(p.ID)
+	if err != nil {
+		internal(w, "list databases", err)
+		return
+	}
+	dbs = slices.DeleteFunc(dbs, func(db store.Database) bool { return db.Status == store.DBDeleting })
+	links := map[string][]store.Link{}
+	for _, svc := range svcs {
+		if links[svc.ID], err = s.st.ServiceLinks(svc.ID); err != nil {
+			internal(w, "list links", err)
+			return
+		}
+	}
+	out, err := blueprint.Export(svcs, keys, dbs, links)
 	if err != nil {
 		internal(w, "export blueprint", err)
 		return
@@ -249,7 +264,14 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, tok store
 	if !ok || !editable(w, svc) {
 		return
 	}
-	if !decode(w, r, &svc.Config, false) { // into the current config: absent fields stay
+	var patch json.RawMessage
+	if !decode(w, r, &patch, false) {
+		return
+	}
+	// Into the config it has when it is written: absent fields stay.
+	change := func(c *store.ServiceConfig) error { return unmarshal(patch, c) }
+	if err := change(&svc.Config); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := svc.Config.Validate(svc.Type); err != nil {
@@ -260,8 +282,8 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, tok store
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetServiceConfig(svc, svc.Config); err != nil {
-		internal(w, "update service", err)
+	if err := s.st.ChangeServiceConfig(actor(r, tok, store.RoleMember), svc, change); err != nil {
+		writeFailed(w, "update service", err)
 		return
 	}
 	got, err := s.st.GetService(p.ID, svc.ID)

@@ -163,6 +163,8 @@ func migrate(db *sql.DB) error {
 		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "service_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "config", "TEXT NOT NULL DEFAULT '{}'"},
+		{"databases", "skip_final", "INTEGER NOT NULL DEFAULT 0"},
+		{"database_links", "managed", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "built_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "finished_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"tokens", "name", "TEXT NOT NULL DEFAULT ''"},
@@ -345,32 +347,24 @@ func (s *Store) ProjectByID(id string) (Project, error) {
 	return p, notFound(err)
 }
 
-// SetPrivateEgress turns a project's private network opt-in on or off,
-// inside teamID only, and returns the project.
-func (s *Store) SetPrivateEgress(teamID, idOrName string, on bool) (Project, error) {
-	p, err := s.GetProject(teamID, idOrName)
-	if err != nil {
-		return Project{}, err
-	}
-	if err := mustAffect(s.db.Exec(`UPDATE projects SET private_egress = ? WHERE id = ? AND team_id = ?`, on, p.ID, teamID)); err != nil {
-		return Project{}, err
-	}
-	p.PrivateEgress = on
-	return p, nil
+// ProjectChange names what a request changes of a project; nil stays.
+type ProjectChange struct {
+	// PrivateEgress lets the project's production containers reach private
+	// networks.
+	PrivateEgress *bool `json:"privateEgress"`
+	// ForkPreviewEnv gives fork pull request previews the preview env, and a
+	// Postgres of their own.
+	ForkPreviewEnv *bool `json:"forkPreviewEnv"`
 }
 
-// SetForkPreviewEnv turns the preview env for fork PR previews on or off,
-// inside teamID only, and returns the project.
-func (s *Store) SetForkPreviewEnv(teamID, idOrName string, on bool) (Project, error) {
-	p, err := s.GetProject(teamID, idOrName)
-	if err != nil {
+// ChangeProject writes what c names, all of it or nothing.
+func (s *Store) ChangeProject(by Actor, projectID string, c ProjectChange) (Project, error) {
+	if err := s.write(by, projectID, func(tx *sql.Tx) error {
+		return mustAffect(tx.Exec(`UPDATE projects SET private_egress = COALESCE(?, private_egress), fork_preview_env = COALESCE(?, fork_preview_env) WHERE id = ?`, c.PrivateEgress, c.ForkPreviewEnv, projectID))
+	}); err != nil {
 		return Project{}, err
 	}
-	if err := mustAffect(s.db.Exec(`UPDATE projects SET fork_preview_env = ? WHERE id = ? AND team_id = ?`, on, p.ID, teamID)); err != nil {
-		return Project{}, err
-	}
-	p.ForkPreviewEnv = on
-	return p, nil
+	return s.ProjectByID(projectID)
 }
 
 func (s *Store) ListProjects(teamID string) ([]Project, error) {
@@ -566,7 +560,7 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 // App, setting or TOTP secret is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM blueprint_env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM users WHERE totp_secret IS NOT NULL)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM blueprint_env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM users WHERE totp_secret IS NOT NULL) OR EXISTS (SELECT 1 FROM databases) OR EXISTS (SELECT 1 FROM backup_targets)`).Scan(&n)
 	return n == 1, err
 }
 
@@ -625,6 +619,7 @@ func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error 
 	}
 	res, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) SELECT ?1, ?2, ?3, ?4
   WHERE NOT EXISTS (SELECT 1 FROM blueprint_env WHERE service_id = ?1 AND environment = ?2 AND key = ?3)
+    AND NOT EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND ?2 = 'production' AND key = ?3 AND managed != 0)
   ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed, generated = 0`, serviceID, environment, key, sealed)
 	if err := mustAffect(res, err); errors.Is(err, ErrNotFound) {
 		return ErrManaged

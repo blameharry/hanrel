@@ -102,6 +102,10 @@ type ServiceConfig struct {
 	// Previews runs a cron service in previews too; every other type always
 	// runs there.
 	Previews bool `json:"previews" yaml:"previews,omitempty"`
+	// PreviewSeed is run once in a new preview, in this service's image and
+	// with its env, before the service first starts there: migrations and
+	// sample data. It is an argv, and runs only if the preview has a database.
+	PreviewSeed []string `json:"previewSeed" yaml:"previewSeed,omitempty"`
 	// Sleep is when the service sleeps while nobody requests it: "" in
 	// previews only, "on" in production too, "off" never.
 	Sleep string `json:"sleep" yaml:"sleep,omitempty"`
@@ -128,13 +132,18 @@ func (c ServiceConfig) Validate(typ string) error {
 	if c.HealthPath != "" && !healthPathRe.MatchString(c.HealthPath) {
 		return bad("healthPath", "must be an absolute path of [A-Za-z0-9._~/-], without a query")
 	}
-	if len(c.Command) > 64 || (len(c.Command) > 0 && c.Command[0] == "") {
-		return bad("command", "must be a list of at most 64 arguments, the first not empty")
-	}
-	for _, a := range c.Command {
-		if len(a) > 4096 || strings.ContainsRune(a, 0) {
-			return bad("command", "each argument is at most 4096 bytes, without NUL")
+	for field, argv := range map[string][]string{"command": c.Command, "previewSeed": c.PreviewSeed} {
+		if len(argv) > 64 || (len(argv) > 0 && argv[0] == "") {
+			return bad(field, "must be a list of at most 64 arguments, the first not empty")
 		}
+		for _, a := range argv {
+			if len(a) > 4096 || strings.ContainsRune(a, 0) {
+				return bad(field, "each argument is at most 4096 bytes, without NUL")
+			}
+		}
+	}
+	if len(c.PreviewSeed) > 0 && (typ == TypeCron || typ == TypeStatic) {
+		return bad("previewSeed", "a "+typ+" service takes none; set it on the service that owns the database")
 	}
 	switch {
 	case typ == TypeCron:
@@ -201,6 +210,9 @@ func (c ServiceConfig) normalize() ServiceConfig {
 	if c.Command == nil {
 		c.Command = []string{}
 	}
+	if c.PreviewSeed == nil {
+		c.PreviewSeed = []string{}
+	}
 	return c
 }
 
@@ -230,6 +242,11 @@ func insertService(q querier, svc Service) (Service, error) {
 	cfg, err := json.Marshal(svc.Config)
 	if err != nil {
 		return Service{}, err
+	}
+	if taken, err := nameTaken(q, svc.ProjectID, svc.Name); err != nil {
+		return Service{}, err
+	} else if taken { // by a service, or by a database: they share the network's names
+		return Service{}, ErrExists
 	}
 	var n int
 	if err := q.QueryRow(`SELECT COUNT(*) FROM services WHERE project_id = ?`, svc.ProjectID).Scan(&n); err != nil {
@@ -263,14 +280,19 @@ func (s *Store) CreateService(svc Service) (Service, error) {
 	if err != nil {
 		return Service{}, err
 	}
-	if _, err := s.GetService(p.ID, svc.Name); err == nil {
-		return Service{}, ErrExists // else a taken name reads as a taken host
-	}
 	svc.Primary = false
 	if svc.Host, err = serviceHost(p.Name, svc.Name, svc.Type); err != nil {
 		return Service{}, err
 	}
-	return insertService(s.db, svc)
+	tx, err := s.db.Begin() // holds the write lock, so no database can take the name meanwhile
+	if err != nil {
+		return Service{}, err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if svc, err = insertService(tx, svc); err != nil {
+		return Service{}, err
+	}
+	return svc, tx.Commit()
 }
 
 // serviceHost is the production host label of a non primary service, "" for
@@ -325,6 +347,33 @@ func queryServices(q interface {
 	return out, rows.Err()
 }
 
+// ChangeServiceConfig applies change to the config svc has now, in the same
+// transaction: a request that took its time cannot bring back what another one
+// changed meanwhile. ErrManaged if hanrel.yaml declares the service by now.
+func (s *Store) ChangeServiceConfig(by Actor, svc Service, change func(*ServiceConfig) error) error {
+	return s.write(by, svc.ProjectID, func(tx *sql.Tx) error {
+		cur, err := scanService(tx.QueryRow(`SELECT `+serviceCols+` FROM services s WHERE s.id = ? AND s.project_id = ? AND s.deleting = 0`, svc.ID, svc.ProjectID))
+		if err != nil {
+			return err
+		}
+		if cur.ManagedBy != "" {
+			return ErrManaged
+		}
+		c := cur.Config
+		if err := change(&c); err != nil {
+			return err
+		}
+		if err := c.Validate(cur.Type); err != nil {
+			return err
+		}
+		b, err := json.Marshal(c.withDefaults(cur.Type))
+		if err != nil {
+			return err
+		}
+		return mustAffect(tx.Exec(`UPDATE services SET config = ? WHERE id = ?`, string(b), svc.ID))
+	})
+}
+
 // SetServiceConfig replaces svc's config with c; it applies to later deploys.
 func (s *Store) SetServiceConfig(svc Service, c ServiceConfig) error {
 	if err := c.Validate(svc.Type); err != nil {
@@ -356,6 +405,7 @@ func (s *Store) MarkServiceDeleting(id string) error {
 	for _, q := range []string{
 		`UPDATE services SET deleting = 1 WHERE id = ?`,
 		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
+		`DELETE FROM database_links WHERE service_id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err

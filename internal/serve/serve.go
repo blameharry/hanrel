@@ -27,6 +27,7 @@ import (
 
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/data"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/domains"
 	"github.com/blameharry/hanrel/internal/egress"
@@ -58,6 +59,9 @@ type Options struct {
 	Version string
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
 	PreviewDomain string
+	// PreviewPostgresGB is how much disk the Postgres a project's previews
+	// share may use, in GiB; 0 is data.DefaultPreviewDisk.
+	PreviewPostgresGB int64
 	// CA overrides the ACME directory (Let's Encrypt production): tests,
 	// and a staging run before production.
 	CA string
@@ -238,6 +242,13 @@ func Run(ctx context.Context, o Options) error {
 	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
+	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
+	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
+	// In the background: one broken database must not hold up anyone's apps or
+	// the API. An app that needs one that is still starting tries again.
+	if _, err := dbs.Restore(); err != nil {
+		slog.Warn("restore databases", "err", err)
+	}
 	previews, err := d.RestoreProduction(ctx)
 	if err != nil {
 		slog.Warn("restore", "err", err)
@@ -266,8 +277,10 @@ func Run(ctx context.Context, o Options) error {
 		ctrl.Poll(ctx, poll)
 		close(pollDone)
 	}()
+	dbs.StartSchedule()
 	apiSrv := api.New(d, rt)
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
+	apiSrv.Data = dbs
 	apiSrv.Web = web.Handler()
 	apiSrv.AppURL = appURL(o.TLS, pc.HTTPListener.Addr().String(), o.HTTPSAddr)
 	apiSrv.Domains = dom
@@ -317,6 +330,10 @@ func Run(ctx context.Context, o Options) error {
 	sctx, cancel := context.WithTimeout(bctx, 30*time.Second)
 	defer cancel()
 	if err := apiSrv.Shutdown(sctx); err != nil {
+		slog.Warn("shutdown", "err", err)
+		settled = false
+	}
+	if err := dbs.Shutdown(sctx); err != nil {
 		slog.Warn("shutdown", "err", err)
 		settled = false
 	}
