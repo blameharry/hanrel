@@ -22,8 +22,8 @@ RUN {{range .Secrets}}--mount=type=secret,id={{.}},env={{.}} {{end}}{{if .Corepa
 RUN ["cp", "-a", "--", "/app/{{.Publish}}", "/hanrel-out"]
 RUN ["chmod", "-R", "a+rX", "/hanrel-out"]
 {{- else}}
-RUN for d in out dist build; do if [ -d "$d" ]; then cp -a "$d" /hanrel-out && chmod -R a+rX /hanrel-out; exit; fi; done; \
-    echo "hanrel: no out, dist or build directory after the build" >&2; exit 1
+RUN for d in out dist build; do if [ -f "$d/index.html" ]; then cp -a "$d" /hanrel-out && chmod -R a+rX /hanrel-out; exit; fi; done; \
+    echo "hanrel: no out, dist or build directory with an index.html after the build" >&2; exit 1
 {{- end}}
 {{- else}}
 FROM {{.Nginx}} AS build

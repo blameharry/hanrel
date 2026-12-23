@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/build"
@@ -123,6 +124,7 @@ type container struct {
 	spec    runtime.RunSpec
 	srv     *httptest.Server
 	running bool
+	paused  atomic.Bool
 }
 
 // Runner fakes runtime.Runtime. Call Close (or register it with t.Cleanup)
@@ -140,11 +142,16 @@ type Runner struct {
 	networks   []string
 	removed    []string
 	healthErr  error
+	health     func(ctx context.Context, name string) error
 	runErr     error
 	volumes    map[string]bool
 	stopErr    error
 	stopSkip   int // with stopOnce: stops that still work before the failing one
 	stopOnce   bool
+	calls      []string // Pause, Unpause, Halt, Start and Run, with the container name
+	startErr   error
+	halt       func(name string, grace time.Duration) error
+	pausedHits atomic.Int32
 	shared     bool // two running containers had the same volume
 
 	healthDelay           time.Duration
@@ -202,13 +209,132 @@ func (r *Runner) Run(_ context.Context, s runtime.RunSpec) (runtime.Container, e
 	}
 	r.n++
 	id := fmt.Sprintf("c%d", r.n)
-	name := s.Name
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, name)
-	}))
-	r.containers[id] = &container{spec: s, srv: srv, running: true}
+	c := &container{spec: s}
+	r.containers[id] = c
+	r.serve(c)
+	r.calls = append(r.calls, "run "+s.Name)
 	return runtime.Container{ID: id, Addr: r.containers[id].addr()}, nil
 }
+
+// serve starts c's server on a new port.
+func (r *Runner) serve(c *container) {
+	name := c.spec.Name
+	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if c.paused.Load() {
+			r.pausedHits.Add(1)
+		}
+		_, _ = io.WriteString(w, name)
+	}))
+	c.running = true
+}
+
+// byName returns the ID of the container called id, or id itself.
+func (r *Runner) byName(id string) string {
+	for cid, c := range r.containers {
+		if c.spec.Name == id {
+			return cid
+		}
+	}
+	return id
+}
+
+// Pause freezes a running container.
+func (r *Runner) Pause(_ context.Context, id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.containers[r.byName(id)]; ok && c.running {
+		c.paused.Store(true)
+		r.calls = append(r.calls, "pause "+c.spec.Name)
+	}
+	return nil
+}
+
+// Unpause resumes a paused container.
+func (r *Runner) Unpause(_ context.Context, id string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.containers[r.byName(id)]
+	if !ok || !c.running || !c.paused.Load() {
+		return false, nil
+	}
+	c.paused.Store(false)
+	r.calls = append(r.calls, "unpause "+c.spec.Name)
+	return true, nil
+}
+
+// Halt stops a container and keeps it for Start.
+func (r *Runner) Halt(_ context.Context, id string, grace time.Duration) error {
+	r.mu.Lock()
+	if c, ok := r.containers[r.byName(id)]; ok {
+		if r.halt != nil {
+			if err := r.halt(c.spec.Name, grace); err != nil {
+				r.mu.Unlock()
+				return err
+			}
+		}
+	}
+	c, ok := r.containers[r.byName(id)]
+	was := ok && c.running
+	if was {
+		c.running = false
+		c.paused.Store(false)
+		r.calls = append(r.calls, "halt "+c.spec.Name)
+	}
+	r.mu.Unlock()
+	if was {
+		c.srv.Close()
+	}
+	return nil
+}
+
+// Start starts a halted or killed container, on a new address.
+func (r *Runner) Start(_ context.Context, id string) (runtime.Container, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.containers[id]
+	if !ok {
+		return runtime.Container{}, errors.New("no such container")
+	}
+	if r.startErr != nil {
+		return runtime.Container{}, r.startErr
+	}
+	if !c.running {
+		for _, x := range r.containers {
+			r.shared = r.shared || (x.running && x.spec.Volume != nil && c.spec.Volume != nil && x.spec.Volume.Name == c.spec.Volume.Name)
+		}
+		r.serve(c)
+		r.calls = append(r.calls, "start "+c.spec.Name)
+	}
+	return runtime.Container{ID: id, Addr: c.addr()}, nil
+}
+
+// SetHalt makes every Halt ask f first, which must not call the Runner; an
+// error leaves the container running.
+func (r *Runner) SetHalt(f func(name string, grace time.Duration) error) {
+	r.mu.Lock()
+	r.halt = f
+	r.mu.Unlock()
+}
+
+// SetStartErr makes Start fail with err (nil restores it).
+func (r *Runner) SetStartErr(err error) {
+	r.mu.Lock()
+	r.startErr = err
+	r.mu.Unlock()
+}
+
+// Calls returns the pause, unpause, halt, start and run calls that did
+// something, in order, and forgets them.
+func (r *Runner) Calls() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.calls
+	r.calls = nil
+	return out
+}
+
+// PausedHits is how many requests reached a paused container.
+func (r *Runner) PausedHits() int { return int(r.pausedHits.Load()) }
 
 // addr is the published address, "" without a published port.
 func (c *container) addr() string {
@@ -225,21 +351,36 @@ func (r *Runner) Inspect(_ context.Context, id string) (runtime.Container, bool,
 	if !ok {
 		return runtime.Container{}, false, nil
 	}
-	return runtime.Container{ID: id, Addr: c.addr()}, c.running, nil
+	return runtime.Container{ID: id, Addr: c.addr()}, c.running && !c.paused.Load(), nil
 }
 
 // WaitHealthy returns the error set by SetHealthErr, else nil if a running
 // container serves addr.
-func (r *Runner) WaitHealthy(_ context.Context, addr, _ string, _ time.Duration) error {
+func (r *Runner) WaitHealthy(ctx context.Context, addr, _ string, _ time.Duration) error {
 	r.mu.Lock()
 	r.inHealth++
 	r.maxInHealth = max(r.maxInHealth, r.inHealth)
 	delay := r.healthDelay
 	r.mu.Unlock()
 	time.Sleep(delay)
+	name, hook := "", r.hook()
+	r.mu.Lock()
+	for _, c := range r.containers {
+		if c.running && c.srv.Listener.Addr().String() == addr {
+			name = c.spec.Name
+		}
+	}
+	r.mu.Unlock()
+	var err error
+	if hook != nil {
+		err = hook(ctx, name)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.inHealth--
+	if err != nil {
+		return err
+	}
 	if r.healthErr != nil {
 		return r.healthErr
 	}
@@ -399,6 +540,19 @@ func (r *Runner) SetHealthErr(err error) {
 	r.mu.Lock()
 	r.healthErr = err
 	r.mu.Unlock()
+}
+
+// SetHealth makes every WaitHealthy also ask f, with the container's name.
+func (r *Runner) SetHealth(f func(ctx context.Context, name string) error) {
+	r.mu.Lock()
+	r.health = f
+	r.mu.Unlock()
+}
+
+func (r *Runner) hook() func(context.Context, string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.health
 }
 
 // SetHealthDelay makes every WaitHealthy call take d.
