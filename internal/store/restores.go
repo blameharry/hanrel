@@ -80,6 +80,30 @@ AND NOT EXISTS (SELECT 1 FROM restores WHERE database_id = databases.id AND stat
 	return r, err
 }
 
+// IdleDatabase returns d as it is now, if by may still change it and nothing is
+// under way that decides which volume holds its data: else ErrBusy, or
+// ErrDeleting.
+func (s *Store) IdleDatabase(by Actor, d Database) (Database, error) {
+	err := s.write(by, d.ProjectID, func(tx *sql.Tx) error {
+		var err error
+		if d, err = scanDatabase(tx.QueryRow(`SELECT `+databaseCols+` FROM databases d WHERE d.id = ? AND d.project_id = ?`, d.ID, d.ProjectID)); err != nil {
+			return err
+		}
+		if d.Status == DBDeleting {
+			return ErrDeleting
+		}
+		var busy bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM restores WHERE database_id = ? AND status IN ('pending', 'running', 'switched'))`, d.ID).Scan(&busy); err != nil {
+			return err
+		}
+		if busy {
+			return ErrBusy
+		}
+		return nil
+	})
+	return d, err
+}
+
 // ClaimRestore takes a pending restore to run it. Only one caller ever gets
 // it; everyone else gets ErrBusy.
 func (s *Store) ClaimRestore(id string) (Restore, error) {

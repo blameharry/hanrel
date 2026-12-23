@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -47,6 +48,8 @@ func databaseRoutesOf(p store.Project, db string) []route {
 		{"PUT", base + "/backup-target", `{"endpoint":"BUCKET","region":"r","bucket":"bucket","accessKey":"AK","secretKey":"not-a-secret"}`},
 		{"GET", base + "/backup-target", ""},
 		{"DELETE", base + "/backup-target", ""},
+		{"GET", base + "/databases/" + db + "/volumes", ""},
+		{"DELETE", base + "/databases/" + db + "/volumes/VOLUME", ""},
 		{"DELETE", base + "/databases/" + db + "?confirm=main", ""},
 	}
 }
@@ -64,8 +67,11 @@ func mkDatabase(t *testing.T, f fixture, p store.Project) store.Database {
 
 func TestDatabaseAuthz(t *testing.T) {
 	f := setup(t)
-	withData(t, f)
+	r := withData(t, f)
 	mine, theirs := mkDatabase(t, f, f.a), mkDatabase(t, f, f.a2)
+	aside := data.Container(mine.ID) + "-old"
+	r.AddVolume(aside)
+	r.AddVolume(data.Container(theirs.ID) + "-old")
 	for _, ref := range []string{"main", theirs.ID} {
 		for _, rt := range databaseRoutesOf(f.a2, ref) {
 			for who, tok := range map[string]string{"another team": f.tokB, "another project": f.tokScop} {
@@ -97,7 +103,7 @@ func TestDatabaseAuthz(t *testing.T) {
 		if rt.method == "DELETE" {
 			need = "databases:write"
 		}
-		if strings.Contains(rt.path, "confirm") || strings.Contains(rt.path, "BACKUP") || strings.HasSuffix(rt.path, "/restore") {
+		if strings.Contains(rt.path, "confirm") || strings.Contains(rt.path, "BACKUP") || strings.Contains(rt.path, "/volumes/") || strings.HasSuffix(rt.path, "/restore") {
 			need = "databases:delete"
 		}
 		if strings.HasSuffix(rt.path, "/backup-target") && rt.method != "GET" {
@@ -133,7 +139,7 @@ func TestDatabaseAuthz(t *testing.T) {
 				}
 			}
 		}
-		rt.path = strings.ReplaceAll(rt.path, "BACKUP", backup)
+		rt.path = strings.NewReplacer("BACKUP", backup, "VOLUME", aside).Replace(rt.path)
 		rt.body = strings.NewReplacer("BACKUP", backup, "BUCKET", srv.URL).Replace(rt.body)
 		if w := f.req(t, rt.method, rt.path, f.tokScop, rt.body); w.Code >= 300 {
 			t.Errorf("own: %s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
@@ -391,6 +397,7 @@ func TestDatabaseSessions(t *testing.T) {
 		{"DELETE", base + "/main?confirm=main", ""},
 		{"POST", base + "/main/restore", `{"backup":"bk_x","confirm":"main"}`},
 		{"DELETE", p + "/backups/bk_x", ""},
+		{"DELETE", base + "/main/volumes/" + data.Container(db.ID) + "-old", ""},
 		{"PUT", p + "/backup-target", target},
 		{"DELETE", p + "/backup-target", ""},
 	} {
@@ -545,6 +552,60 @@ func TestPatchKeepsWhatOthersChanged(t *testing.T) {
 	}
 	meanwhile(t, f, "projects:update", `UPDATE tokens SET revoked_at = 1`)
 	patch(f.tokA, "", `{"forkPreviewEnv":false}`, 403)
+}
+
+// The volumes a database set aside are listed with size and reason, and an
+// owner deletes one, on record. Nothing else can be deleted that way.
+func TestAsideVolumes(t *testing.T) {
+	f := setup(t)
+	r := withData(t, f)
+	db, other := mkDatabase(t, f, f.a), mkDatabase(t, f, f.a2)
+	const path = "/api/projects/alpha/databases/main/volumes"
+	own, old, theirs := data.Container(db.ID), data.Container(db.ID)+"-old", data.Container(other.ID)+"-old"
+	list := func() string {
+		t.Helper()
+		w := f.req(t, "GET", path, f.tokA, "")
+		if w.Code != 200 {
+			t.Fatalf("list: %d %s", w.Code, w.Body)
+		}
+		return strings.TrimSpace(w.Body.String())
+	}
+	if got := list(); got != "[]" {
+		t.Fatalf("nothing is set aside: %s", got)
+	}
+	r.AddVolume(old)
+	r.AddVolume(theirs)
+	if got := list(); !strings.Contains(got, `"name":"`+old+`","reason":"unfinished","sizeBytes":4096`) || strings.Contains(got, theirs) || strings.Contains(got, `"`+own+`"`) {
+		t.Fatalf("list: %s", got)
+	}
+	for name, want := range map[string]int{own: 409, theirs: 404, own + "-none": 404, "postgres": 404} {
+		if w := f.req(t, "DELETE", path+"/"+name, f.tokA, ""); w.Code != want {
+			t.Errorf("delete %s: %d %s, want %d", name, w.Code, w.Body, want)
+		}
+	}
+	// Revoked between the request's check and the deletion.
+	meanwhile(t, f, "databases:delete-volume", `UPDATE tokens SET revoked_at = 1`)
+	if w := f.req(t, "DELETE", path+"/"+old, f.tokA, ""); w.Code != 403 || !slices.Contains(volumes(r), old) {
+		t.Fatalf("with a revoked token: %d %s", w.Code, w.Body)
+	}
+	if _, err := rawExec(f, `DROP TRIGGER meanwhile`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawExec(f, `UPDATE tokens SET revoked_at = NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "DELETE", path+"/"+old, f.tokA, ""); w.Code != 204 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if v := volumes(r); slices.Contains(v, old) || !slices.Contains(v, own) || !slices.Contains(v, theirs) {
+		t.Fatalf("volumes left: %v", v)
+	}
+	raw, err := f.st.ListAudit(f.a.TeamID, 10)
+	if err != nil || !slices.ContainsFunc(raw, func(e store.AuditEntry) bool {
+		return e.Action == "databases:delete-volume" && e.Target == "alpha/main volume="+old
+	}) {
+		t.Fatalf("audit: %+v %v", raw, err)
+	}
 }
 
 // meanwhile has change happen once a request that action audits has read what

@@ -37,6 +37,8 @@ func TestDatabaseCommands(t *testing.T) {
 		"db restore shop main bk_1 --confirm main":                                        `POST ` + p + `/databases/main/restore {"backup":"bk_1","confirm":"main"}`,
 		"db restores shop main":                                                           "GET " + p + "/databases/main/restores",
 		"db delete-backup shop bk_1":                                                      "DELETE " + p + "/backups/bk_1",
+		"db volumes shop main":                                                            "GET " + p + "/databases/main/volumes",
+		"db delete-volume shop main hanrel-db_1-ab --confirm main":                        "DELETE " + p + "/databases/main/volumes/hanrel-db_1-ab",
 		"db bucket shop":                                                                  "GET " + p + "/backup-target",
 		"db bucket shop --remove":                                                         "DELETE " + p + "/backup-target",
 		"db bucket shop --endpoint https://s3 --region r --bucket b --access-key AK --prefix x": `PUT ` + p + `/backup-target {"accessKey":"AK","bucket":"b","endpoint":"https://s3","prefix":"x","region":"r","secretKey":"typed"}`,

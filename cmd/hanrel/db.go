@@ -21,6 +21,8 @@ const dbUsage = `db list NAME
   hanrel db restore NAME DB BACKUP_ID [--confirm DB]
   hanrel db restores NAME DB
   hanrel db delete-backup NAME BACKUP_ID
+  hanrel db volumes NAME DB
+  hanrel db delete-volume NAME DB VOLUME [--confirm DB]
   hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]] (secret key on stdin)
 settings: --cpu-millis N --memory-mb N --pids N --backups N --preview-copy=true|false`
 
@@ -28,7 +30,7 @@ settings: --cpu-millis N --memory-mb N --pids N --backups N --preview-copy=true|
 func (c *client) dbCommand(verb string, args []string) error {
 	bad := fmt.Errorf("%w: hanrel %s", errUsage, dbUsage)
 	want, ok := map[string]int{"list": 1, "create": 2, "set": 2, "delete": 2, "links": 1, "link": 3, "unlink": 2,
-		"backup": 2, "backups": 1, "restore": 3, "restores": 2, "delete-backup": 2, "bucket": 1}[verb]
+		"backup": 2, "backups": 1, "restore": 3, "restores": 2, "delete-backup": 2, "volumes": 2, "delete-volume": 3, "bucket": 1}[verb]
 	if verb == "backups" && len(args) == 2 {
 		want = 2
 	}
@@ -51,7 +53,7 @@ func (c *client) dbCommand(verb string, args []string) error {
 			fs.StringVar(&services, "services", "", "")
 			fs.StringVar(&fromBackup, "from-backup", "", "")
 		}
-	case "delete", "restore":
+	case "delete", "restore", "delete-volume":
 		fs.StringVar(&confirm, "confirm", "", "")
 		if verb == "delete" {
 			fs.BoolVar(&skipFinal, "skip-final-backup", false, "")
@@ -145,6 +147,13 @@ func (c *client) dbCommand(verb string, args []string) error {
 		return c.show("GET", base+"/databases/"+esc(pos[1])+"/restores", nil)
 	case "delete-backup":
 		return c.call("DELETE", base+"/backups/"+esc(pos[1]), nil, nil)
+	case "volumes":
+		return c.show("GET", base+"/databases/"+esc(pos[1])+"/volumes", nil)
+	case "delete-volume":
+		if err := c.confirmName(pos[1], &confirm, "deletes volume "+pos[2]+" of database "+pos[1]+" of "+pos[0]+" with the data in it"); err != nil {
+			return err
+		}
+		return c.call("DELETE", base+"/databases/"+esc(pos[1])+"/volumes/"+esc(pos[2]), nil, nil)
 	case "bucket":
 		return c.bucketCommand(base+"/backup-target", bucket, remove, bad)
 	case "links":

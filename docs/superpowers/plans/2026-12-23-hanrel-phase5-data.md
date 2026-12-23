@@ -125,4 +125,4 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 ## Still to do, and where
 
 - **When this meets the auth PRs** (whoever merges second, expected to be this phase): `recheck` in `internal/store/databases.go` must accept a session user's membership; `freshSession()` guards `backups:target` (PUT, DELETE), `databases:delete` and the restore route; members get `databases:read` and `databases:write`, and never `databases:delete` or `backups:target`. Done in #22, #24 and #27.
-- **Volumes set aside** (one per Redis restore, one per first start that was cut off): list them in the API with size and reason, and let an owner delete one, audited.
+- **Volumes set aside**: done, `internal/data/volumes.go`.

@@ -159,6 +159,17 @@ func (r *Runner) InspectVolume(_ context.Context, name string) (runtime.VolumeSt
 	return runtime.VolumeUnmarked, nil
 }
 
+// VolumeInfos gives every volume 4096 bytes.
+func (r *Runner) VolumeInfos(context.Context) (map[string]runtime.VolumeInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]runtime.VolumeInfo{}
+	for name := range r.volumes {
+		out[name] = runtime.VolumeInfo{Size: 4096}
+	}
+	return out, nil
+}
+
 // AddVolume makes a volume without the mark, as a cut off first start leaves.
 func (r *Runner) AddVolume(name string) {
 	r.mu.Lock()

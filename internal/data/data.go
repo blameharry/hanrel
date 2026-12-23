@@ -37,6 +37,7 @@ type Runner interface {
 	VolumeNames(ctx context.Context) ([]string, error)
 	InspectVolume(ctx context.Context, name string) (runtime.VolumeState, error)
 	RetireVolume(ctx context.Context, name string) error
+	VolumeInfos(ctx context.Context) (map[string]runtime.VolumeInfo, error)
 }
 
 const (
@@ -79,7 +80,20 @@ func Container(databaseID string) string { return "hanrel-" + databaseID }
 // lock serializes work on one database and returns its unlock.
 // ponytail: one mutex per database ever used, never freed.
 func (m *Manager) lock(id string) func() {
+	l := m.mutex(id)
+	l.Lock()
+	return l.Unlock
+}
+
+// tryLock is lock, unless something is at work on the database.
+func (m *Manager) tryLock(id string) (unlock func(), ok bool) {
+	l := m.mutex(id)
+	return l.Unlock, l.TryLock()
+}
+
+func (m *Manager) mutex(id string) *sync.Mutex {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.locks == nil {
 		m.locks = map[string]*sync.Mutex{}
 	}
@@ -88,9 +102,7 @@ func (m *Manager) lock(id string) func() {
 		l = &sync.Mutex{}
 		m.locks[id] = l
 	}
-	m.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	return l
 }
 
 // once runs f in the background unless the last f of the same key is still
@@ -395,7 +407,7 @@ func (m *Manager) settleVolume(ctx context.Context, db store.Database) (_ store.
 	case db.Initialized:
 		return db, "", fmt.Errorf("%w: %s; these are there, but none is known to hold it: %s", runtime.ErrVolumeMissing, db.Volume, strings.Join(names, ", "))
 	case len(unknown) >= maxAside:
-		return db, "", fmt.Errorf("its first start failed %d times; it does not try again while the volumes that left are there: %s. Look at them, or delete the database", len(unknown), strings.Join(unknown, ", "))
+		return db, "", fmt.Errorf("its first start failed %d times; it does not try again while the volumes that left are there: %s. An owner can delete them (hanrel db delete-volume)", len(unknown), strings.Join(unknown, ", "))
 	case !here:
 		return db, "", nil
 	}
@@ -423,11 +435,16 @@ func (m *Manager) eachVolume(ctx context.Context, id string, f func(name string,
 	return errors.Join(errs...)
 }
 
+// OwnVolume reports whether name is one a volume of db can have.
+func OwnVolume(db store.Database, name string) bool {
+	return name == Container(db.ID) || strings.HasPrefix(name, Container(db.ID)+"-")
+}
+
 // volumes returns the names of every volume of a database.
 func (m *Manager) volumes(ctx context.Context, id string) ([]string, error) {
 	all, err := m.Runner.VolumeNames(ctx)
 	return slices.DeleteFunc(slices.Clone(all), func(name string) bool {
-		return name != Container(id) && !strings.HasPrefix(name, Container(id)+"-")
+		return !OwnVolume(store.Database{ID: id}, name)
 	}), err
 }
 
@@ -582,7 +599,7 @@ func (m *Manager) final(ctx context.Context, db store.Database) error {
 }
 
 // removeVolumes removes every volume of a database that is being deleted, the
-// ones set aside included. Nothing else removes a database's volume.
+// ones set aside included. The one in use is removed nowhere else.
 func (m *Manager) removeVolumes(ctx context.Context, id string) error {
 	names, err := m.volumes(ctx, id)
 	if err != nil {

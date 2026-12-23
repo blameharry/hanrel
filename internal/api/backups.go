@@ -15,6 +15,8 @@ func (s *Server) backupRoutes() {
 	s.route("POST "+base+"/databases/{db}/backups", "databases:write", s.createBackup)
 	s.route("POST "+base+"/databases/{db}/restore", "databases:delete", fresh(s.restoreDatabase))
 	s.route("GET "+base+"/databases/{db}/restores", "databases:read", s.listRestores)
+	s.route("GET "+base+"/databases/{db}/volumes", "databases:read", s.listVolumes)
+	s.route("DELETE "+base+"/databases/{db}/volumes/{volume}", "databases:delete", fresh(s.deleteVolume))
 	s.route("GET "+base+"/backups", "databases:read", s.listBackups)
 	s.route("DELETE "+base+"/backups/{id}", "databases:delete", fresh(s.deleteBackup))
 	s.route("GET "+base+"/backup-target", "databases:read", s.getBackupTarget)

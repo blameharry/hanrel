@@ -78,6 +78,19 @@ func TestDatabaseRecovery(t *testing.T) {
 			if db = f.get(t, db.ID); db.Status != store.DBAvailable || !db.Initialized || db.Volume != volume || f.all(t, db) != "kept" {
 				t.Fatalf("with an older row: %+v", db)
 			}
+			aside, err := f.m.AsideVolumes(ctx, db)
+			if err != nil || len(aside) != 1 || aside[0].Name != Container(db.ID) || aside[0].Reason != AsideUnfinished || aside[0].SizeBytes == nil || *aside[0].SizeBytes <= 0 || aside[0].CreatedAt.IsZero() {
+				t.Fatalf("set aside: %+v %v", aside, err)
+			}
+			if err := f.m.DeleteVolume(ctx, f.tok, db, db.Volume); !errors.Is(err, ErrInUse) {
+				t.Fatalf("deleting the volume in use: %v", err)
+			}
+			if err := f.m.DeleteVolume(ctx, f.tok, db, aside[0].Name); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := docker("volume", "inspect", aside[0].Name); err == nil || f.all(t, db) != "kept" {
+				t.Fatalf("after deleting it: %s", out)
+			}
 
 			// An image that cannot be pulled leaves the running server alone.
 			id, _ := docker("inspect", "-f", "{{.Id}}", Container(db.ID))
