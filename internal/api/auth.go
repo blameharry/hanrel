@@ -111,7 +111,12 @@ func (s *Server) csrf(w http.ResponseWriter, r *http.Request) bool {
 func (s *Server) authRoutes() {
 	s.public("GET /api/auth/state", s.authState)
 	s.public("POST /api/auth/login", s.login)
-	s.public("POST /api/auth/logout", s.logout)
+	// Signing out is never refused for too many attempts.
+	s.authMux.HandleFunc("POST /api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		if s.csrf(w, r) {
+			s.logout(w, r)
+		}
+	})
 	s.account("GET /api/me", s.me)
 	s.account("POST /api/auth/reauth", s.reauth)
 	s.account("PUT /api/me/password", s.changePassword)
@@ -127,7 +132,9 @@ func (s *Server) public(pattern string, h http.HandlerFunc) {
 		if !s.csrf(w, r) || (!safeMethod(r.Method) && !s.takeLogin(w, remoteIP(r))) {
 			return
 		}
-		h(w, r)
+		if _, ok := readBody(w, r); ok {
+			h(w, r)
+		}
 	})
 }
 
@@ -136,7 +143,21 @@ func (s *Server) takeLogin(w http.ResponseWriter, ip string) bool {
 	if s.loginIPs.take(ip) {
 		return true
 	}
+	tooMany(w)
+	return false
+}
+
+func tooMany(w http.ResponseWriter) {
 	writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a minute and try again")
+}
+
+// takeReauth is takeLogin for a signed in user's re-auth. It has its own
+// budget: whoever knows an address can use up the login one.
+func (s *Server) takeReauth(w http.ResponseWriter, x session) bool {
+	if s.reauths.take("user " + x.UserID) {
+		return true
+	}
+	tooMany(w)
 	return false
 }
 
@@ -152,6 +173,15 @@ func (s *Server) account(pattern string, h func(http.ResponseWriter, *http.Reque
 			return
 		}
 		x, err := s.readSession(r, true)
+		if err == nil {
+			had, ok := readBody(w, r)
+			if !ok {
+				return
+			}
+			if had { // see ServeHTTP: the session must outlast the body
+				x, err = s.readSession(r, false)
+			}
+		}
 		if err != nil {
 			s.noSession(w, err)
 			return
@@ -225,6 +255,26 @@ type sessionKey struct{}
 func sessionOf(r *http.Request) (session, bool) {
 	x, ok := r.Context().Value(sessionKey{}).(session)
 	return x, ok
+}
+
+// actor is who made the request, for writes that check it again in their
+// transaction. role is the one the write needs in tok's team.
+func actor(r *http.Request, tok store.Token, role string) store.Actor {
+	a := store.Actor{UserID: tok.UserID, TeamID: tok.TeamID, Role: role}
+	if x, ok := sessionOf(r); ok {
+		a.Session = x.plain
+	} else {
+		a.TokenID = tok.ID
+	}
+	return a
+}
+
+// self is the signed in user acting on their own account.
+func (x session) self() store.Actor { return store.Actor{Session: x.plain, UserID: x.UserID} }
+
+// accessChanged answers store.ErrActor.
+func accessChanged(w http.ResponseWriter) {
+	writeErr(w, http.StatusForbidden, "your access changed while this was running; reload and try again")
 }
 
 // freshSession lets a session through only within reauthWindow of a re-auth,
@@ -368,13 +418,17 @@ func hashPassword(ctx context.Context, pw string) (string, error) {
 // as long as for one that does.
 var decoyHash = sync.OnceValues(func() (string, error) { return argon2id.CreateHash("no such account", hashParams) })
 
-// checkPassword verifies an account's password after counting the attempt
-// against the account. An unknown account and a wrong password get the same
-// answer in the same time. It writes the error response and returns false
-// otherwise.
+func wrongPassword(w http.ResponseWriter) {
+	writeErr(w, http.StatusUnauthorized, "wrong email or password")
+}
+
+// checkPassword verifies an account's password after the caller counted the
+// attempt. An unknown account and a wrong password get the same answer after
+// the same work, audit entry included. The user comes back with the hash that
+// was verified. It writes the error response and returns false otherwise.
 func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, email, pw string) (store.User, bool) {
-	if !s.loginAccounts.take("account " + email) {
-		writeErr(w, http.StatusTooManyRequests, "too many attempts; wait a minute and try again")
+	if len(pw) > maxPassword { // before the account is looked up: it says nothing about it
+		wrongPassword(w)
 		return store.User{}, false
 	}
 	u, err := s.st.UserByEmail(email)
@@ -390,25 +444,21 @@ func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, email, pw
 			return store.User{}, false
 		}
 	}
-	match := false
-	if len(pw) <= maxPassword {
-		match, err = withHashSlot(r.Context(), func() (bool, error) { return argon2id.ComparePasswordAndHash(pw, hash) })
-		if err != nil {
-			internal(w, "login", err)
-			return store.User{}, false
-		}
+	match, err := withHashSlot(r.Context(), func() (bool, error) { return argon2id.ComparePasswordAndHash(pw, hash) })
+	if err != nil {
+		internal(w, "login", err)
+		return store.User{}, false
 	}
 	if known && match {
 		return u, true
 	}
-	if known {
-		if err := s.auditUser(r, u.ID, "auth:failed", "password"); err != nil {
-			internal(w, "audit", err)
-			return store.User{}, false
-		}
+	// For an unknown account u.ID is "": the entry says so, never the address.
+	if err := s.auditUser(r, u.ID, "auth:failed", "password"); err != nil {
+		internal(w, "audit", err)
+		return store.User{}, false
 	}
 	slog.Warn("failed login", "ip", remoteIP(r))
-	writeErr(w, http.StatusUnauthorized, "wrong email or password")
+	wrongPassword(w)
 	return store.User{}, false
 }
 
@@ -437,18 +487,21 @@ func validName(s string) bool {
 // ---- handlers ----
 
 // auditUser records something about a user's account in every team the user
-// is in, so each team's owners see it.
+// is in, so each team's owners see it, or in the default team for a user in
+// none. userID "" is a login to an account that does not exist.
 func (s *Server) auditUser(r *http.Request, userID, action, target string) error {
 	ms, err := s.st.Memberships(userID)
 	if err != nil {
 		return err
 	}
-	for _, m := range ms {
-		if err := s.st.Audit(store.AuditEntry{TeamID: m.TeamID, Actor: userID, Action: action, Target: target, IP: remoteIP(r)}); err != nil {
-			return err
-		}
+	if len(ms) == 0 {
+		ms = []store.Membership{{TeamID: store.DefaultTeam}}
 	}
-	return nil
+	var es []store.AuditEntry
+	for _, m := range ms {
+		es = append(es, store.AuditEntry{TeamID: m.TeamID, Actor: userID, Action: action, Target: target, IP: remoteIP(r)})
+	}
+	return s.st.AuditAll(es)
 }
 
 func setSessionCookie(w http.ResponseWriter, plain string, maxAge int) {
@@ -457,7 +510,9 @@ func setSessionCookie(w http.ResponseWriter, plain string, maxAge int) {
 
 // startSession signs u in under a new session id, ending the one the browser
 // presented, and answers with the account. how names the login method in the
-// audit log, which is written first: no unaudited login.
+// audit log, which is written first: no unaudited login. u carries the
+// password hash the login was verified with; if it changed since, the login
+// fails like a wrong password.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u store.User, how string) {
 	if err := s.auditUser(r, u.ID, "auth:login", how); err != nil {
 		internal(w, "audit", err)
@@ -467,7 +522,15 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u store.Us
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		old = c.Value
 	}
-	plain, err := s.st.CreateSession(u.ID, old)
+	plain, err := s.st.CreateSession(u.ID, u.PasswordHash, old)
+	if errors.Is(err, store.ErrNotFound) {
+		if err := s.auditUser(r, u.ID, "auth:failed", how+": the password changed meanwhile"); err != nil {
+			internal(w, "audit", err)
+			return
+		}
+		wrongPassword(w)
+		return
+	}
 	if err != nil {
 		internal(w, "create session", err)
 		return
@@ -497,6 +560,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	email := normalEmail(in.Email)
 	if email == "" {
 		writeErr(w, http.StatusUnauthorized, "wrong email or password")
+		return
+	}
+	if !s.loginAccounts.take("account " + email) {
+		tooMany(w)
 		return
 	}
 	if u, ok := s.checkPassword(w, r, email, in.Password); ok {
@@ -536,7 +603,7 @@ func (s *Server) writeMe(w http.ResponseWriter, userID string) {
 // reauth confirms the signed in user's password. The session gets a new id,
 // so a stolen copy of the old one is signed out rather than elevated.
 func (s *Server) reauth(w http.ResponseWriter, r *http.Request, x session) {
-	if !s.takeLogin(w, remoteIP(r)) {
+	if !s.takeReauth(w, x) {
 		return
 	}
 	var in struct {
@@ -589,7 +656,10 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, x sessio
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetPassword(x.UserID, hash, x.plain); err != nil {
+	if err := s.st.SetPassword(x.self(), hash); errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return
+	} else if err != nil {
 		internal(w, "set password", err)
 		return
 	}

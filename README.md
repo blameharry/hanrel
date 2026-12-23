@@ -53,11 +53,12 @@ Browsers sign in with `POST /api/auth/login` on `https://api.<base-domain>` (or 
 - **Sessions** live in a `__Host-` cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. Only a hash is stored. A session ends after 24 hours without use, or 14 days after login, and gets a new id at every login and re-auth. Changing the password ends every other session.
 - **Cross-origin requests** that change anything are refused unless the browser says they come from the dashboard's own origin. Apps on `<project>.<base-domain>` are the same site, so `SameSite` alone would not stop them.
 - **Re-auth**: creating a token or changing the password needs the password again within the last 5 minutes. A login does not count.
-- **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account.
+- **Limits**: 30 sign in attempts a minute per client (IPv4 address or IPv6 /64), 10 a minute per account, and 10 re-auths a minute per user.
+- **Late requests**: a request is authorized after its whole body arrived (30 seconds at most), and the riskiest changes check their caller again as they are written, so nobody keeps rights by holding a request open.
 - **Roles**: an `owner` can do everything in the team; a `member` everything but the audit log and box settings. A token made by a user never exceeds that user's current role and stops working when the user leaves the team.
 - Someone in several teams names one per request in the `X-Hanrel-Team` header.
 
-Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in.
+Logins, failed logins, logouts, re-auths and password changes are in the audit log of every team the user is in, or of the default team for a user in none. Failed logins to addresses without an account are recorded there too, without the address.
 
 ## CLI
 

@@ -548,6 +548,10 @@ func hashToken(plaintext string) string {
 // CreateToken makes a token from 32 random bytes and stores only its SHA-256
 // hash. The plaintext is returned once. A zero ExpiresAt means 90 days.
 func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) {
+	return createToken(s.db, t)
+}
+
+func createToken(q querier, t Token) (plaintext string, saved Token, err error) {
 	raw := make([]byte, 32)
 	rand.Read(raw)
 	plaintext = hex.EncodeToString(raw)
@@ -562,7 +566,7 @@ func (s *Store) CreateToken(t Token) (plaintext string, saved Token, err error) 
 		return "", Token{}, err
 	}
 	t.ID = newID("t_")
-	_, err = s.db.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+	_, err = q.Exec(`INSERT INTO tokens (id, team_id, project_id, actions, hash, expires_at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		t.ID, t.TeamID, t.ProjectID, string(actions), hashToken(plaintext), t.ExpiresAt.UnixNano(), t.UserID)
 	if err != nil {
 		return "", Token{}, fmt.Errorf("create token: %w", err)
@@ -606,11 +610,13 @@ func (s *Store) HasValidToken() (bool, error) {
 }
 
 // Audit appends an entry. Triggers reject any UPDATE or DELETE on the table.
-func (s *Store) Audit(e AuditEntry) error {
+func (s *Store) Audit(e AuditEntry) error { return audit(s.db, e) }
+
+func audit(q querier, e AuditEntry) error {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
-	_, err := s.db.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
+	_, err := q.Exec(`INSERT INTO audit (team_id, actor, action, target, ip, at) VALUES (?, ?, ?, ?, ?, ?)`,
 		e.TeamID, e.Actor, e.Action, e.Target, e.IP, e.At.UnixNano())
 	return err
 }

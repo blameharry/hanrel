@@ -632,6 +632,9 @@ func (s *Server) approvePreview(w http.ResponseWriter, r *http.Request, tok stor
 		return
 	}
 	by := "token:" + tok.ID
+	if _, ok := sessionOf(r); ok {
+		by = "user:" + tok.UserID
+	}
 	sha, err := s.Approve(ghsync.WithIP(r.Context(), remoteIP(r)), p, pr, in.SHA, by)
 	switch {
 	case errors.Is(err, ghsync.ErrNotHead):

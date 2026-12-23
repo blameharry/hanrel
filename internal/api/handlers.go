@@ -496,10 +496,14 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 	if tok.ExpiresAt.Before(exp) {
 		exp = tok.ExpiresAt
 	}
-	plain, saved, err := s.st.CreateToken(store.Token{
+	plain, saved, err := s.st.CreateTokenAs(actor(r, tok, store.RoleMember), store.Token{
 		UserID: tok.UserID, TeamID: tok.TeamID, ProjectID: projectID, Actions: slices.Compact(slices.Sorted(slices.Values(in.Actions))),
 		ExpiresAt: exp,
 	})
+	if errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return
+	}
 	if err != nil {
 		internal(w, "create token", err)
 		return
@@ -515,7 +519,12 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request, tok store.T
 
 func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	id := r.PathValue("id")
-	err := s.st.RevokeToken(tok.TeamID, tok.ProjectID, id)
+	var err error
+	if tok.Role == store.RoleMember { // only their own; anyone else's is not found
+		err = s.st.RevokeUserToken(tok.TeamID, tok.ProjectID, tok.UserID, id)
+	} else {
+		err = s.st.RevokeToken(tok.TeamID, tok.ProjectID, id)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "token not found")
 		return
