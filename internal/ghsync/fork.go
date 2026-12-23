@@ -282,7 +282,7 @@ func (c *Controller) Approve(ctx context.Context, p store.Project, pr int, sha, 
 	}
 	j := &job{key: pv.ID, sha: sha, deps: deps, p: p, preview: true}
 	if err := c.auditApproval(ctx, p, pr, sha, by, deployed(deps)); err != nil {
-		c.abandon(j, errors.New("audit write failed"))
+		c.abandon(j, store.ErrAudit)
 		return "", err
 	}
 	j.check, err = gh.CreateCheckRun(ctx, repoOf(p), github.CheckRun{Name: checkName(p), HeadSHA: sha, Status: "in_progress", Title: "Building preview", Summary: "Building " + sha + ", approved by " + mdEscape(by) + "."})

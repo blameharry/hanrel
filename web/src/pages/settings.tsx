@@ -163,7 +163,7 @@ function Audit() {
         <>
           <div className="scroll"><table>
             <thead><tr><th scope="col">When</th><th scope="col">Who</th><th scope="col">What</th><th scope="col">Details</th><th scope="col">Address</th></tr></thead>
-            <tbody>{list.map((e) => <tr key={e.id}><td className="nowrap num">{when(e.at)}</td><td>{who(e)}</td><td>{actionWords[e.action] ?? e.action}</td><td className="mono" translate="no" style={{ overflowWrap: 'anywhere' }}>{e.target}</td><td className="mono nowrap">{e.ip}</td></tr>)}</tbody>
+            <tbody>{list.map((e) => <tr key={e.id}><td className="nowrap num">{when(e.at)}</td><td>{who(e)}</td><td>{what(e)}</td><td className="mono" translate="no" style={{ overflowWrap: 'anywhere' }}>{e.target}</td><td className="mono nowrap">{e.ip}</td></tr>)}</tbody>
           </table></div>
           <div className="actions">{pages.length > 1 && <Button onClick={() => setPages(pages.slice(0, -1))}>Newer</Button>}{list.length === 100 && <Button onClick={() => setPages([...pages, list[99]!.id])}>Older</Button>}</div>
         </>
@@ -171,6 +171,8 @@ function Audit() {
     </Section>
   )
 }
+
+const what = (e: AuditEntry) => e.action === 'previews:approve' && e.target.includes(' refused: ') ? 'Refused a fork preview' : actionWords[e.action] ?? e.action
 
 const who = (e: AuditEntry) => e.actorName || (e.action === 'auth:failed' && !e.actor ? 'Unknown account' : '') || (e.actor.startsWith('t_') ? 'API token' : e.actor === 'local' ? 'Someone on the box' : e.actor === 'github:unknown' ? 'Someone on GitHub' : e.actor || 'hanrel')
 

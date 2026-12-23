@@ -182,11 +182,12 @@ func (c *Controller) process(ctx context.Context, it item) {
 }
 
 // passing reports whether err may go away by itself: GitHub down, slow or
-// rate limiting, or hanrel stopping. A refusal (403, 404, a name with no
+// rate limiting, hanrel stopping, or an audit entry that could not be written
+// (nothing deploys without it). A refusal (403, 404, a name with no
 // preview label) is not.
 func passing(err error) bool {
 	return errors.Is(err, github.ErrTemporary) || errors.Is(err, github.ErrRateLimited) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, errStopped)
+		errors.Is(err, context.Canceled) || errors.Is(err, errStopped) || errors.Is(err, store.ErrAudit)
 }
 
 // Handle acts on one event. Builds it starts run in the background under ctx.

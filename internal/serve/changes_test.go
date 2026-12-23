@@ -49,6 +49,10 @@ func TestServerChangesAreAudited(t *testing.T) {
 	if got := entries(o); got != `server:update version="v1.1.0" previous="v1.0.0"` {
 		t.Fatalf("an update: %s", got)
 	}
+	o.Email = "b@example.test"
+	if got := entries(o); got != `server:settings email="b@example.test"` {
+		t.Fatalf("the address certificates are asked for with: %s", got)
+	}
 	o.AllowRootful = true
 	if got := entries(o); got != `server:settings allow-rootful="true"` {
 		t.Fatalf("a flag: %s", got)

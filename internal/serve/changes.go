@@ -22,7 +22,7 @@ func (o Options) running() map[string]string {
 		"version": o.Version, "base-domain": o.BaseDomain, "preview-domain": o.PreviewDomain,
 		"http": o.HTTPAddr, "https": o.HTTPSAddr, "api": o.APIAddr, "tls": strconv.FormatBool(o.TLS),
 		"internal": strconv.FormatBool(o.Internal), "github-poll": strconv.FormatBool(o.GitHubPoll),
-		"allow-rootful": strconv.FormatBool(o.AllowRootful), "preview-postgres-gb": strconv.FormatInt(o.PreviewPostgresGB, 10),
+		"email": o.Email, "github-poll-interval": o.GitHubPollInterval.String(), "allow-rootful": strconv.FormatBool(o.AllowRootful), "preview-postgres-gb": strconv.FormatInt(o.PreviewPostgresGB, 10),
 	}
 }
 

@@ -3,10 +3,12 @@ package ghsync
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/store"
@@ -118,34 +120,116 @@ func TestDeploysFromGitHubAreAudited(t *testing.T) {
 		"github:writer", "previews:approve", "web pr=5 sha="+sha("e")+" by=github:writer deploys=d_")
 }
 
-// Without its entry nothing deploys.
-func TestNoDeployWithoutAudit(t *testing.T) {
+// noAudit makes every audit write fail until the returned func is called.
+func (f fixture) noAudit(t *testing.T) (again func()) {
+	t.Helper()
+	exec := func(q string) {
+		raw, err := sql.Open("sqlite", "file:"+filepath.Join(f.dir, "hanrel.db")+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = raw.Close() }()
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TRIGGER full BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+	return func() { exec(`DROP TRIGGER full`) }
+}
+
+// Without its entry nothing deploys, and the push is not lost: it is tried
+// again, and then leaves one build and one entry, as from the same person.
+func TestPushSurvivesAFailedAudit(t *testing.T) {
 	f := setup(t)
-	raw, err := sql.Open("sqlite", "file:"+filepath.Join(f.dir, "hanrel.db")+"?_pragma=busy_timeout(5000)")
+	for branch, action := range map[string]string{"main": "deploys:push", "feat": "previews:deploy"} {
+		again := f.noAudit(t)
+		f.gh.SetBranch(f.repo, branch, sha("a"))
+		ev := hook(github.Event{Kind: github.EventPush, Branch: branch, SHA: sha("a"), Sender: "ada"})
+		builds := len(f.b.Requests())
+		err := f.c.Handle(context.Background(), ev)
+		f.c.wg.Wait()
+		if !errors.Is(err, store.ErrAudit) || !passing(err) || len(f.b.Requests()) != builds {
+			t.Fatalf("%s: %v, %d builds", branch, err, len(f.b.Requests())-builds)
+		}
+		deps, err := f.c.Store.ListDeploys(f.p.ID, "", 1)
+		if err != nil || len(deps) != 1 || deps[0].Status != "failed" || deps[0].Error != store.ErrAudit.Error() {
+			t.Fatalf("%s: left as %+v %v", branch, deps, err)
+		}
+		again()
+		if e := f.one(t, branch, func() { f.handle(t, ev) }); e.Actor != "github:ada" || e.Action != action || len(f.b.Requests()) != builds+1 {
+			t.Fatalf("%s: %+v, %d builds", branch, e, len(f.b.Requests())-builds)
+		}
+	}
+
+	// The entry of the file a push applies is no different: the push did not
+	// fail for anything in the file.
+	f.b.SetFile("", "services: [{name: web, type: web, memoryMB: 512}]")
+	f.gh.SetBranch(f.repo, "main", sha("b"))
+	ev := hook(github.Event{Kind: github.EventPush, Branch: "main", SHA: sha("b"), Sender: "ada"})
+	again := f.noAudit(t)
+	if err := f.c.Handle(context.Background(), ev); !passing(err) {
+		t.Fatalf("blueprint:apply: %v", err)
+	}
+	again()
+	if es := f.entries(t, func() { f.handle(t, ev) }); len(es) != 2 || es[0].Action != "blueprint:apply" || es[1].Action != "deploys:push" {
+		t.Fatalf("%+v", es)
+	}
+
+	// A preview goes even so, and its entry follows.
+	again = f.noAudit(t)
+	f.gh.DeleteBranch(f.repo, "feat")
+	gone := hook(github.Event{Kind: github.EventBranchDeleted, Branch: "feat", Sender: "ada"})
+	if err := f.c.Handle(context.Background(), gone); !passing(err) || f.preview(t, "feat").State != "closed" {
+		t.Fatalf("teardown: %v, %s", err, f.preview(t, "feat").State)
+	}
+	again()
+	if e := f.one(t, "the teardown again", func() { f.handle(t, gone) }); e.Action != "previews:teardown" {
+		t.Fatalf("%+v", e)
+	}
+}
+
+// Both ways an event arrives keep it: a webhook waits and tries again, polling
+// does not record the new head.
+func TestFailedAuditIsRetried(t *testing.T) {
+	for _, polled := range []bool{false, true} {
+		f := setup(t)
+		f.gh.SetPollInterval(0)
+		f.c.retryIn = 30 * time.Millisecond
+		k := startPoll(t, f, 10*time.Second)
+		<-k.waits
+		k.cycle(t) // seed
+		f.gh.SetBranch(f.repo, "main", sha("a"))
+		again := f.noAudit(t)
+		actor := "github:ada"
+		if polled {
+			actor = "github:unknown"
+			k.cycle(t)
+		} else {
+			f.c.Enqueue(hook(github.Event{Kind: github.EventPush, Branch: "main", SHA: sha("a"), Sender: "ada"}))
+			waitFor(t, "the first try", func() bool { return f.failedDeploys(t) > 0 })
+		}
+		if len(f.b.Requests()) != 0 {
+			t.Fatalf("polled %v: built without an entry", polled)
+		}
+		again()
+		if polled {
+			k.cycle(t)
+		}
+		waitFor(t, "the build", func() bool { return len(f.b.Requests()) == 1 })
+		waitFor(t, "the entry", func() bool { return f.audited(t, actor, "deploys:push", sha("a")) })
+	}
+}
+
+func (f fixture) failedDeploys(t *testing.T) (n int) {
+	t.Helper()
+	deps, err := f.c.Store.ListDeploys(f.p.ID, "", -1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = raw.Close() }()
-	if _, err := raw.Exec(`CREATE TRIGGER full BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
-		t.Fatal(err)
-	}
-	for _, branch := range []string{"main", "feat"} {
-		f.gh.SetBranch(f.repo, branch, sha("a"))
-		if err := f.c.Handle(context.Background(), github.Event{Kind: github.EventPush, Branch: branch, SHA: sha("a"), InstallationID: 7, RepoID: 42, Repo: "acme/web"}); err == nil {
-			t.Fatalf("%s: deployed without an entry", branch)
-		}
-	}
-	f.c.wg.Wait()
-	if n := len(f.b.Requests()); n != 0 {
-		t.Fatalf("%d builds", n)
-	}
-	deps, err := f.c.Store.ListDeploys(f.p.ID, "", -1)
-	if err != nil || len(deps) != 2 {
-		t.Fatalf("%+v %v", deps, err)
-	}
 	for _, d := range deps {
-		if d.Status != "failed" || d.Error != "audit write failed" {
-			t.Fatalf("left as %s %q", d.Status, d.Error)
+		if d.Status == "failed" {
+			n++
 		}
 	}
+	return n
 }

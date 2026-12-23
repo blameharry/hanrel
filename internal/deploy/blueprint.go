@@ -279,7 +279,9 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 		if err != nil {
 			return out, err
 		}
-		if svcs, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, decl, &entry, dbs...); err != nil {
+		if svcs, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, decl, &entry, dbs...); errors.Is(err, store.ErrAudit) {
+			return out, err // nothing is wrong with the file
+		} else if err != nil {
 			return refuse(got, fmt.Errorf("%s: %w", blueprint.Name, err))
 		}
 		if d.Data != nil {

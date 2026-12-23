@@ -1,7 +1,6 @@
 package ghsync
 
 import (
-	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -64,7 +63,7 @@ func (c *Controller) auditDeploys(p store.Project, ev github.Event, author, acti
 	actor := who(ev)
 	err := c.record(p.TeamID, actor, action, fmt.Sprintf("%s%s branch=%s commit=%s%s%s", p.Name, where, ev.Branch, ev.SHA, deployed(deps), claimed(actor, author)))
 	if err != nil {
-		c.abandon(&job{deps: deps}, errors.New("audit write failed"))
+		c.abandon(&job{deps: deps}, store.ErrAudit)
 	}
 	return err
 }
