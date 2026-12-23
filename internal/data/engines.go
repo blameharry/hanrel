@@ -140,7 +140,8 @@ func sqlSecret(s string) (string, error) {
 // setupPostgres makes the app's role and database, or repairs them. The role
 // owns its database and nothing else, and only it may connect there. The
 // superuser loses its password, so it can log in only from inside the
-// container.
+// container. What a restore left behind goes: app exists before and after its
+// swap commits, so app_old and app_restore are never the only copy.
 func (m *Manager) setupPostgres(ctx context.Context, db store.Database, password string) error {
 	pw, err := sqlSecret(password)
 	if err != nil {
@@ -149,6 +150,9 @@ func (m *Manager) setupPostgres(ctx context.Context, db store.Database, password
 	return m.Runner.Exec(ctx, Container(db.ID), psql(`SELECT 'CREATE ROLE app' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app') \gexec
 ALTER ROLE app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD `+pw+`;
 SELECT 'CREATE DATABASE app OWNER app' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'app') \gexec
+ALTER DATABASE app WITH ALLOW_CONNECTIONS true;
+DROP DATABASE IF EXISTS app_old WITH (FORCE);
+DROP DATABASE IF EXISTS app_restore WITH (FORCE);
 REVOKE ALL ON DATABASE app, postgres, template1 FROM PUBLIC;
 ALTER ROLE postgres PASSWORD NULL;
 `))

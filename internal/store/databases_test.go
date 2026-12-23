@@ -94,7 +94,7 @@ func TestDatabaseCRUD(t *testing.T) {
 
 	// Deleting is one way, and drops the links at once.
 	require(t, errors.Is(s.DeleteDatabase(second.ID), ErrNotFound), "deleted without being marked")
-	require(t, s.BeginDeleteDatabase(tok, second) == nil, "begin delete")
+	require(t, s.BeginDeleteDatabase(tok, second, false) == nil, "begin delete")
 	links, _ = s.ServiceLinks(web.ID)
 	require(t, len(links) == 0, "links to a deleted database: %+v", links)
 	require(t, errors.Is(s.SetDatabaseStatus(second.ID, DBAvailable, ""), ErrDeleting), "brought back")
@@ -131,7 +131,7 @@ func TestDatabaseWritesRecheckToken(t *testing.T) {
 	} {
 		_, err := s.CreateDatabase(tok, Database{ProjectID: p.ID, Name: "x", Engine: Redis, Version: "8", Password: []byte("x")}, nil)
 		for what, err := range map[string]error{
-			"create": err, "config": s.SetDatabaseConfig(tok, db, DatabaseConfig{PIDs: 200}), "delete": s.BeginDeleteDatabase(tok, db),
+			"create": err, "config": s.SetDatabaseConfig(tok, db, DatabaseConfig{PIDs: 200}), "delete": s.BeginDeleteDatabase(tok, db, false),
 			"link": s.SetLink(tok, web, db, "K", "host"), "unlink": s.DeleteLink(tok, web, "K"),
 		} {
 			require(t, errors.Is(err, ErrNotFound), "%s token, %s: %v", who, what, err)

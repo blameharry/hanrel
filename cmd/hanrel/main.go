@@ -41,11 +41,17 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
                 --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
   hanrel service delete NAME SERVICE [--delete-disk]
   hanrel db list NAME
-  hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [limits]
+  hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [--from-backup ID] [settings]
       gives the services (default web) DATABASE_URL or REDIS_URL from their next deploy
-      limits: --cpu-millis N --memory-mb N --pids N (0 is the default)
-  hanrel db set NAME DB [limits]            (restarts the database)
-  hanrel db delete NAME DB [--confirm DB]   (deletes its data for good)
+      settings: --cpu-millis N --memory-mb N --pids N --backups N (scheduled backups to keep; 0 is the default)
+  hanrel db set NAME DB [settings]          (a changed limit restarts the database)
+  hanrel db delete NAME DB [--confirm DB] [--skip-final-backup]
+  hanrel db backup NAME DB
+  hanrel db backups NAME [DB]
+  hanrel db restore NAME DB BACKUP_ID [--confirm DB]   (backs up what it replaces first)
+  hanrel db delete-backup NAME BACKUP_ID
+  hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]]
+      copies every backup to an S3 compatible bucket; the secret key is read from stdin
   hanrel db links NAME [--service S]
   hanrel db link NAME DB KEY [--service S] [--property url|host|port|user|password|database]
   hanrel db unlink NAME KEY [--service S]

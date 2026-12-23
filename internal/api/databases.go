@@ -16,6 +16,7 @@ func (s *Server) databaseRoutes() {
 	s.route("GET "+base+"/databases/{db}", "databases:read", s.getDatabase)
 	s.route("PATCH "+base+"/databases/{db}", "databases:write", s.updateDatabase)
 	s.route("DELETE "+base+"/databases/{db}", "databases:delete", s.deleteDatabase)
+	s.backupRoutes()
 	s.route("GET "+base+"/services/{service}/links", "databases:read", s.listLinks)
 	s.route("PUT "+base+"/services/{service}/links/{key}", "databases:write", s.setLink)
 	s.route("DELETE "+base+"/services/{service}/links/{key}", "databases:write", s.deleteLink)
@@ -76,6 +77,8 @@ func writeFailed(w http.ResponseWriter, what string, err error) {
 		writeErr(w, http.StatusNotFound, "not found")
 	case errors.Is(err, validate.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, store.ErrBusy):
+		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "name: the project already has a service or database with this name")
 	default:
@@ -119,6 +122,8 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		// Services get the database's URL in their env. Absent is the primary
 		// service, [] is none.
 		Services *[]string `json:"services"`
+		// RestoreFrom fills the new database from a backup of the project.
+		RestoreFrom string `json:"restoreFrom"`
 	}
 	if !decode(w, r, &in, false) {
 		return
@@ -161,7 +166,11 @@ func (s *Server) createDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		internal(w, "audit", err)
 		return
 	}
-	db, err := m.Create(tok, store.Database{ProjectID: p.ID, Name: in.Name, Engine: in.Engine, Version: version, Config: in.Config}, ids)
+	db, err := m.Create(tok, store.Database{ProjectID: p.ID, Name: in.Name, Engine: in.Engine, Version: version, Config: in.Config, RestoreFrom: in.RestoreFrom}, ids)
+	if errors.Is(err, data.ErrVersion) {
+		writeErr(w, http.StatusBadRequest, "restoreFrom: "+err.Error())
+		return
+	}
 	if err != nil {
 		writeFailed(w, "create database", err)
 		return
@@ -200,7 +209,9 @@ func (s *Server) updateDatabase(w http.ResponseWriter, r *http.Request, tok stor
 
 func (s *Server) deleteDatabase(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, db, ok := s.database(w, r, tok)
-	if !ok || !databaseEditable(w, db) {
+	// One already being deleted may be asked again: its final backup may have
+	// failed, which stops the deletion.
+	if !ok || (db.Status != store.DBDeleting && !databaseEditable(w, db)) {
 		return
 	}
 	m, ok := s.manager(w)
@@ -208,14 +219,18 @@ func (s *Server) deleteDatabase(w http.ResponseWriter, r *http.Request, tok stor
 		return
 	}
 	if r.URL.Query().Get("confirm") != db.Name {
-		writeErr(w, http.StatusBadRequest, "this deletes the database and all its data for good; repeat with confirm="+db.Name)
+		writeErr(w, http.StatusBadRequest, "this deletes the database and its data; repeat with confirm="+db.Name)
 		return
 	}
-	if err := s.audit(r, tok, "databases:delete", p.Name+"/"+db.Name); err != nil {
+	skip, target := r.URL.Query().Get("skipFinalBackup") == "true", p.Name+"/"+db.Name
+	if skip {
+		target += " skipFinalBackup=true"
+	}
+	if err := s.audit(r, tok, "databases:delete", target); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	if err := m.Delete(tok, db); err != nil {
+	if err := m.Delete(tok, db, skip); err != nil {
 		writeFailed(w, "delete database", err)
 		return
 	}

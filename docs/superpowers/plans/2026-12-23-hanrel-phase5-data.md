@@ -33,7 +33,7 @@ CREATE TABLE database_links (
   property    TEXT NOT NULL,             -- url, host, port, user, password or database
   PRIMARY KEY (service_id, key)
 );
--- PR 2
+-- PR 2 (databases also gains restore_from and skip_final)
 CREATE TABLE backups (
   id TEXT PRIMARY KEY, project_id, database_id, database_name, engine, version,
   kind   TEXT,                           -- scheduled, manual, final or restore (taken just before one)

@@ -215,7 +215,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 	errc := make(chan error, 2)
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
-	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck}
+	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir}
 	if done, err := dbs.Restore(); err != nil {
 		slog.Warn("restore databases", "err", err)
 	} else {
@@ -238,6 +238,7 @@ func Run(ctx context.Context, o Options, out io.Writer) error {
 		ctrl.Poll(ctx, poll)
 		close(pollDone)
 	}()
+	dbs.StartSchedule()
 	apiSrv := api.New(d, rt)
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull
 	apiSrv.Data = dbs

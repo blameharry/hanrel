@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -16,7 +17,7 @@ import (
 func withData(t *testing.T, f fixture) *datatest.Runner {
 	t.Helper()
 	r := &datatest.Runner{}
-	f.s.Data = &data.Manager{Store: f.st, Runner: r, Key: f.d.Key}
+	f.s.Data = &data.Manager{Store: f.st, Runner: r, Key: f.d.Key, DataDir: f.d.DataDir}
 	t.Cleanup(f.s.Data.Wait)
 	return r
 }
@@ -33,6 +34,14 @@ func databaseRoutesOf(p store.Project, db string) []route {
 		{"GET", base + "/services/web/links", ""},
 		{"PUT", base + "/services/web/links/KEY", `{"database":"` + db + `"}`},
 		{"DELETE", base + "/services/web/links/KEY", ""},
+		{"POST", base + "/databases/" + db + "/backups", ""},
+		{"GET", base + "/databases/" + db + "/backups", ""},
+		{"GET", base + "/backups", ""},
+		{"POST", base + "/databases/" + db + "/restore", `{"backup":"BACKUP","confirm":"main"}`},
+		{"DELETE", base + "/backups/BACKUP", ""},
+		{"PUT", base + "/backup-target", `{"endpoint":"BUCKET","region":"r","bucket":"bucket","accessKey":"AK","secretKey":"not-a-secret"}`},
+		{"GET", base + "/backup-target", ""},
+		{"DELETE", base + "/backup-target", ""},
 		{"DELETE", base + "/databases/" + db + "?confirm=main", ""},
 	}
 }
@@ -73,15 +82,18 @@ func TestDatabaseAuthz(t *testing.T) {
 	if db, err := f.st.GetDatabase(f.a2.ID, theirs.ID); err != nil || db.Status != store.DBAvailable || db.Config.MemoryMB != 0 {
 		t.Fatalf("a refused request changed the database: %+v %v", db, err)
 	}
+	if bs, err := f.st.ListBackups(f.a2.ID, ""); err != nil || len(bs) != 0 {
+		t.Fatalf("a refused request made a backup: %+v %v", bs, err)
+	}
 	// Each route needs its own action.
 	needs := map[string]string{"GET": "databases:read", "POST": "databases:write", "PATCH": "databases:write", "PUT": "databases:write"}
 	for _, rt := range databaseRoutesOf(f.a, "main") {
 		need := needs[rt.method]
 		if rt.method == "DELETE" {
 			need = "databases:write"
-			if strings.Contains(rt.path, "confirm") {
-				need = "databases:delete"
-			}
+		}
+		if strings.Contains(rt.path, "confirm") || strings.Contains(rt.path, "BACKUP") || strings.HasSuffix(rt.path, "/restore") {
+			need = "databases:delete"
 		}
 		var others []string
 		for _, a := range AllActions() {
@@ -97,7 +109,24 @@ func TestDatabaseAuthz(t *testing.T) {
 			t.Errorf("without %s: %s %s: %d", need, rt.method, rt.path, w.Code)
 		}
 	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	f.s.Data.HTTP = srv.Client()
+	backup := ""
 	for _, rt := range databaseRoutesOf(f.a, mine.ID) {
+		f.s.Data.Wait() // the step before, in the background
+		if bs, err := f.st.ListBackups(f.a.ID, ""); err == nil && len(bs) > 0 && backup == "" {
+			backup = bs[0].ID
+			// Another project's backup is as unreachable as a missing one, also with a token for both.
+			for _, x := range []route{{"DELETE", "/api/projects/alpha2/backups/" + backup, ""}, {"POST", "/api/projects/alpha2/databases/main/restore", `{"backup":"` + backup + `","confirm":"main"}`},
+				{"POST", "/api/projects/alpha2/databases", `{"name":"stolen","engine":"postgres","restoreFrom":"` + backup + `"}`}} {
+				if w := f.req(t, x.method, x.path, f.tokA, x.body); w.Code != 404 {
+					t.Errorf("another project's backup: %s %s: %d %s", x.method, x.path, w.Code, w.Body)
+				}
+			}
+		}
+		rt.path = strings.ReplaceAll(rt.path, "BACKUP", backup)
+		rt.body = strings.NewReplacer("BACKUP", backup, "BUCKET", srv.URL).Replace(rt.body)
 		if w := f.req(t, rt.method, rt.path, f.tokScop, rt.body); w.Code >= 300 {
 			t.Errorf("own: %s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
 		}
@@ -199,7 +228,15 @@ func (b *slowBody) Read(p []byte) (int, error) {
 func TestDatabaseTokenRevokedDuringBody(t *testing.T) {
 	f := setup(t)
 	withData(t, f)
-	mkDatabase(t, f, f.a)
+	db := mkDatabase(t, f, f.a)
+	backup, err := f.st.CreateBackup(db, store.BackupManual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup.Status = store.BackupDone
+	if err := f.st.FinishBackup(backup); err != nil {
+		t.Fatal(err)
+	}
 	for _, rt := range databaseRoutesOf(f.a, "main") {
 		if rt.body == "" {
 			continue
@@ -208,17 +245,21 @@ func TestDatabaseTokenRevokedDuringBody(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		body := &slowBody{Reader: strings.NewReader(rt.body), before: func() {
+		body := &slowBody{Reader: strings.NewReader(strings.NewReplacer("BACKUP", backup.ID, "BUCKET", "https://bucket.example").Replace(rt.body)), before: func() {
 			if err := f.st.RevokeToken(store.DefaultTeam, "", saved.ID); err != nil {
 				t.Error(err)
 			}
 		}}
+		f.s.Data.HTTP = &http.Client{Transport: okTransport{}}
 		if code := f.reqBody(t, rt.method, rt.path, plain, body); code != 404 {
 			t.Errorf("%s %s: %d", rt.method, rt.path, code)
 		}
 	}
 	if dbs, _ := f.st.ListDatabases(f.a.ID); len(dbs) != 1 || dbs[0].Config.MemoryMB != 0 {
 		t.Fatalf("a revoked token changed %+v", dbs)
+	}
+	if _, err := f.st.GetBackupTarget(f.a.ID); err == nil {
+		t.Fatal("a revoked token set a bucket")
 	}
 }
 
@@ -229,4 +270,63 @@ func (f fixture) reqBody(t *testing.T, method, path, token string, body io.Reade
 	w := httptest.NewRecorder()
 	f.s.ServeHTTP(w, r)
 	return w.Code
+}
+
+// okTransport is a bucket that accepts everything.
+type okTransport struct{}
+
+func (okTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+}
+
+func TestBackupAPI(t *testing.T) {
+	f := setup(t)
+	withData(t, f)
+	mkDatabase(t, f, f.a)
+	const p = "/api/projects/alpha"
+	target := func(endpoint string) string {
+		return `{"endpoint":"` + endpoint + `","region":"r","bucket":"bucket","accessKey":"AK","secretKey":"not-a-secret"}`
+	}
+	// SSRF: only https, only public addresses, and nothing is stored.
+	for _, e := range []string{"http://s3.example.com", "https://127.0.0.1", "https://169.254.169.254", "https://localhost:9000", "https://10.1.2.3", "https://[::1]"} {
+		if w := f.req(t, "PUT", p+"/backup-target", f.tokA, target(e)); w.Code != 400 || strings.Contains(w.Body.String(), "not-a-secret") {
+			t.Errorf("%s: %d %s", e, w.Code, w.Body)
+		}
+	}
+	if w := f.req(t, "GET", p+"/backup-target", f.tokA, ""); w.Code != 404 {
+		t.Fatalf("a refused bucket was stored: %d %s", w.Code, w.Body)
+	}
+	f.s.Data.HTTP = &http.Client{Transport: okTransport{}}
+	if w := f.req(t, "PUT", p+"/backup-target", f.tokA, target("https://s3.example.com")); w.Code != 204 {
+		t.Fatalf("target: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "GET", p+"/backup-target", f.tokA, ""); w.Code != 200 || strings.Contains(w.Body.String(), "not-a-secret") || strings.Contains(strings.ToLower(w.Body.String()), "secret") {
+		t.Fatalf("read back: %d %s", w.Code, w.Body)
+	}
+
+	w := f.req(t, "POST", p+"/databases/main/backups", f.tokA, "")
+	var b store.Backup
+	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &b) != nil || b.Kind != store.BackupManual {
+		t.Fatalf("backup: %d %s", w.Code, w.Body)
+	}
+	f.s.Data.Wait()
+	if b, _ = f.st.GetBackup(f.a.ID, b.ID); b.Status != store.BackupDone || !strings.HasPrefix(b.Remote, "https://s3.example.com/bucket/main-") {
+		t.Fatalf("%+v", b)
+	}
+	for body, code := range map[string]int{
+		`{"backup":"` + b.ID + `"}`:                     400, // not confirmed
+		`{"backup":"` + b.ID + `","confirm":"yes"}`:     400,
+		`{"backup":"bk_missing","confirm":"main"}`:      404,
+		`{"backup":"../../hanrel.db","confirm":"main"}`: 404,
+	} {
+		if w := f.req(t, "POST", p+"/databases/main/restore", f.tokA, body); w.Code != code {
+			t.Errorf("restore %s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	if w := f.req(t, "POST", p+"/databases", f.tokA, `{"name":"x","engine":"redis","restoreFrom":"`+b.ID+`"}`); w.Code != 400 {
+		t.Errorf("a Postgres backup into Redis: %d", w.Code)
+	}
+	if w := f.req(t, "POST", p+"/databases", f.tokA, `{"name":"x","engine":"postgres","version":"16","restoreFrom":"`+b.ID+`"}`); w.Code != 400 {
+		t.Errorf("a backup of 18 into 16: %d", w.Code)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,8 @@ type Manager struct {
 	// Egress is the check every container start passes (deploy.Deployer.Egress).
 	Egress       func(context.Context) error
 	ReadyTimeout time.Duration // 0 is 3 minutes
+	DataDir      string        // backups go to <DataDir>/backups
+	HTTP         *http.Client  // reaches buckets; nil is s3.HTTPClient()
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
@@ -113,13 +116,23 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 }
 
 // Create records a database with a new random password, linked to services,
-// and starts it in the background.
+// and starts it in the background, with the contents of the backup
+// db.RestoreFrom if that is set.
 func (m *Manager) Create(by store.Token, db store.Database, services []string) (store.Database, error) {
 	v, err := Version(db.Engine, db.Version)
 	if err != nil {
 		return store.Database{}, err
 	}
 	db.Version = v
+	if db.RestoreFrom != "" {
+		b, err := m.Store.GetBackup(db.ProjectID, db.RestoreFrom)
+		if err != nil {
+			return store.Database{}, err
+		}
+		if err := restorable(b, db.Engine, db.Version); err != nil {
+			return store.Database{}, err
+		}
+	}
 	raw := make([]byte, 24)
 	rand.Read(raw)
 	if db.Password, err = secrets.Seal(m.Key, []byte(hex.EncodeToString(raw))); err != nil {
@@ -143,9 +156,11 @@ func (m *Manager) Configure(by store.Token, db store.Database, c store.DatabaseC
 }
 
 // Delete deletes a database with its data, in the background once it is
-// marked: from then on no deploy is given its credentials.
-func (m *Manager) Delete(by store.Token, db store.Database) error {
-	if err := m.Store.BeginDeleteDatabase(by, db); err != nil {
+// marked: from then on no deploy is given its credentials. A final backup is
+// taken first unless skipFinal, and nothing is deleted if that fails: Delete
+// can then be called again, with or without skipFinal. Its backups stay.
+func (m *Manager) Delete(by store.Token, db store.Database, skipFinal bool) error {
+	if err := m.Store.BeginDeleteDatabase(by, db, skipFinal); err != nil {
 		return err
 	}
 	m.background(func(ctx context.Context) { m.remove(ctx, db.ID, db.ProjectID) })
@@ -157,6 +172,9 @@ func (m *Manager) Delete(by store.Token, db store.Database) error {
 // so and does not stop the others. The returned channel closes when all are
 // done.
 func (m *Manager) Restore() (<-chan struct{}, error) {
+	if err := m.cleanBackups(); err != nil {
+		slog.Error("clean up interrupted backups", "err", err)
+	}
 	dbs, err := m.Store.ListDatabases("")
 	if err != nil {
 		return nil, err
@@ -193,6 +211,12 @@ func (m *Manager) bringUp(ctx context.Context, id, projectID string) {
 	if err == nil {
 		err = m.start(ctx, db)
 	}
+	if err == nil {
+		err = m.clearSpare(ctx, db)
+	}
+	if err == nil && db.RestoreFrom != "" {
+		err = m.fill(ctx, db)
+	}
 	if ctx.Err() != nil {
 		return // shutting down; Restore starts over
 	}
@@ -204,6 +228,18 @@ func (m *Manager) bringUp(ctx context.Context, id, projectID string) {
 	if err := m.Store.SetDatabaseStatus(id, status, text); err != nil && !errors.Is(err, store.ErrDeleting) {
 		slog.Error("record database status", "database", id, "err", err)
 	}
+}
+
+// fill loads a new database from the backup it was created from.
+func (m *Manager) fill(ctx context.Context, db store.Database) error {
+	b, err := m.Store.GetBackup(db.ProjectID, db.RestoreFrom)
+	if err == nil {
+		err = m.load(ctx, db, b)
+	}
+	if err != nil {
+		return fmt.Errorf("load backup %s: %w", db.RestoreFrom, err)
+	}
+	return m.Store.ClearRestoreFrom(db.ID)
 }
 
 // start makes db's container run with its current config and waits until it
@@ -280,8 +316,14 @@ func (m *Manager) remove(ctx context.Context, id, projectID string) {
 	if errors.Is(err, store.ErrNotFound) {
 		return
 	}
+	if err == nil && !db.SkipFinal && db.RestoreFrom == "" { // one still to be filled holds nothing of its own
+		err = m.final(ctx, db)
+	}
 	if err == nil {
 		err = m.Runner.Stop(ctx, Container(id))
+	}
+	if err == nil {
+		err = m.clearSpare(ctx, db)
 	}
 	if err == nil {
 		err = m.Runner.RemoveVolume(ctx, db.Volume)
@@ -296,6 +338,24 @@ func (m *Manager) remove(ctx context.Context, id, projectID string) {
 	if err := m.Store.SetDatabaseStatus(id, store.DBDeleting, "deletion stopped, it is tried again when hanrel restarts: "+err.Error()); err != nil {
 		slog.Error("record database status", "database", id, "err", err)
 	}
+}
+
+// final takes the last backup of a database being deleted. A restart between
+// it and the deletion takes another: apps still running may have written since.
+func (m *Manager) final(ctx context.Context, db store.Database) error {
+	err := m.start(ctx, db)
+	var b store.Backup
+	if err == nil {
+		b, err = m.Store.CreateBackup(db, store.BackupFinal)
+	}
+	if err == nil {
+		b, err = m.dump(ctx, b)
+	}
+	if err != nil {
+		return fmt.Errorf("final backup: %w (nothing was deleted; delete again, or without a final backup)", err)
+	}
+	m.background(func(ctx context.Context) { m.copyOut(ctx, b) })
+	return nil
 }
 
 func redact(s string, values ...string) string {

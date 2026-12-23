@@ -44,22 +44,27 @@ type Database struct {
 	Error     string         `json:"error"`
 	ManagedBy string         `json:"managedBy"` // "blueprint": read only in the API
 	CreatedAt time.Time      `json:"createdAt"`
+	// RestoreFrom is the backup a new database is still to be filled from.
+	RestoreFrom string `json:"restoreFrom"`
+	// SkipFinal deletes it without a final backup.
+	SkipFinal bool `json:"-"`
 }
 
-// DatabaseConfig holds a database's limits. 0 is the default: 1 CPU, 1024 MB,
-// 512 PIDs.
+// DatabaseConfig holds a database's limits and how many scheduled backups to
+// keep. 0 is the default: 1 CPU, 1024 MB, 512 PIDs, 7 backups.
 type DatabaseConfig struct {
 	CPUMillis int64 `json:"cpuMillis"`
 	MemoryMB  int64 `json:"memoryMB"`
 	PIDs      int64 `json:"pids"`
+	Backups   int64 `json:"backups"`
 }
 
-// Validate checks every limit against its range.
+// Validate checks every field against its range.
 func (c DatabaseConfig) Validate() error {
 	for _, l := range []struct {
 		field       string
 		v, min, max int64
-	}{{"cpuMillis", c.CPUMillis, 100, 256_000}, {"memoryMB", c.MemoryMB, 128, 1 << 20}, {"pids", c.PIDs, 128, 32768}} {
+	}{{"cpuMillis", c.CPUMillis, 100, 256_000}, {"memoryMB", c.MemoryMB, 128, 1 << 20}, {"pids", c.PIDs, 128, 32768}, {"backups", c.Backups, 1, 365}} {
 		if l.v != 0 && (l.v < l.min || l.v > l.max) {
 			return fmt.Errorf("%w: %s: must be %d to %d, or 0 for the default", validate.ErrInvalid, l.field, l.min, l.max)
 		}
@@ -118,13 +123,13 @@ func (s *Store) write(by Token, projectID string, f func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
-const databaseCols = `d.id, d.project_id, d.name, d.engine, d.version, d.config, d.password, d.volume, d.status, d.error, d.managed_by, d.created_at`
+const databaseCols = `d.id, d.project_id, d.name, d.engine, d.version, d.config, d.password, d.volume, d.status, d.error, d.managed_by, d.created_at, d.restore_from, d.skip_final`
 
 func scanDatabase(row interface{ Scan(...any) error }, more ...any) (Database, error) {
 	var d Database
 	var cfg string
 	var at int64
-	err := row.Scan(append([]any{&d.ID, &d.ProjectID, &d.Name, &d.Engine, &d.Version, &cfg, &d.Password, &d.Volume, &d.Status, &d.Error, &d.ManagedBy, &at}, more...)...)
+	err := row.Scan(append([]any{&d.ID, &d.ProjectID, &d.Name, &d.Engine, &d.Version, &cfg, &d.Password, &d.Volume, &d.Status, &d.Error, &d.ManagedBy, &at, &d.RestoreFrom, &d.SkipFinal}, more...)...)
 	if err != nil {
 		return d, notFound(err)
 	}
@@ -167,8 +172,16 @@ func (s *Store) CreateDatabase(by Token, d Database, services []string) (Databas
 		} else if taken {
 			return ErrExists
 		}
-		if _, err := tx.Exec(`INSERT INTO databases (id, project_id, name, engine, version, config, password, volume, status, managed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			d.ID, d.ProjectID, d.Name, d.Engine, d.Version, string(cfg), d.Password, d.Volume, d.Status, d.ManagedBy, d.CreatedAt.UnixNano()); err != nil {
+		if d.RestoreFrom != "" { // it could have been deleted since the caller read it
+			var ok bool
+			if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM backups WHERE id = ? AND project_id = ? AND status = 'done')`, d.RestoreFrom, d.ProjectID).Scan(&ok); err != nil {
+				return err
+			} else if !ok {
+				return ErrNotFound
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO databases (id, project_id, name, engine, version, config, password, volume, status, managed_by, created_at, restore_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			d.ID, d.ProjectID, d.Name, d.Engine, d.Version, string(cfg), d.Password, d.Volume, d.Status, d.ManagedBy, d.CreatedAt.UnixNano(), d.RestoreFrom); err != nil {
 			return fmt.Errorf("create database: %w", err)
 		}
 		for _, id := range services {
@@ -246,10 +259,11 @@ func (s *Store) SetDatabaseStatus(id, status, errText string) error {
 }
 
 // BeginDeleteDatabase marks a database deleting and drops its links, so no
-// later deploy gets its credentials. From here on it only goes away.
-func (s *Store) BeginDeleteDatabase(by Token, d Database) error {
+// later deploy gets its credentials. From here on it only goes away, after a
+// final backup unless skipFinal. It may be called again to change skipFinal.
+func (s *Store) BeginDeleteDatabase(by Token, d Database, skipFinal bool) error {
 	return s.write(by, d.ProjectID, func(tx *sql.Tx) error {
-		if err := mustAffect(tx.Exec(`UPDATE databases SET status = 'deleting', error = '' WHERE id = ? AND project_id = ?`, d.ID, d.ProjectID)); err != nil {
+		if err := mustAffect(tx.Exec(`UPDATE databases SET status = 'deleting', error = '', skip_final = ? WHERE id = ? AND project_id = ?`, skipFinal, d.ID, d.ProjectID)); err != nil {
 			return err
 		}
 		_, err := tx.Exec(`DELETE FROM database_links WHERE database_id = ?`, d.ID)

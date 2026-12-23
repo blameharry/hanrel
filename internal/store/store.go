@@ -143,6 +143,8 @@ func migrate(db *sql.DB) error {
 		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "service_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "config", "TEXT NOT NULL DEFAULT '{}'"},
+		{"databases", "restore_from", "TEXT NOT NULL DEFAULT ''"},
+		{"databases", "skip_final", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		n, err := hasColumn(db, c.table, c.name)
 		if err != nil {
@@ -481,7 +483,7 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 // App or setting is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM databases)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM databases) OR EXISTS (SELECT 1 FROM backup_targets)`).Scan(&n)
 	return n == 1, err
 }
 

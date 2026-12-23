@@ -28,10 +28,20 @@ func TestDatabaseCommands(t *testing.T) {
 		"db set shop main --pids 0":                                                       `PATCH ` + p + `/databases/main {"pids":0}`,
 		"db delete shop main --confirm main":                                              "DELETE " + p + "/databases/main?confirm=main",
 		"db delete shop typed":                                                            "DELETE " + p + "/databases/typed?confirm=typed",
-		"db links shop --service jobs":                                                    "GET " + p + "/services/jobs/links",
-		"db link shop main DATABASE_URL":                                                  `PUT ` + p + `/services/web/links/DATABASE_URL {"database":"main","property":"url"}`,
-		"db link shop main PGHOST --service jobs --property host":                         `PUT ` + p + `/services/jobs/links/PGHOST {"database":"main","property":"host"}`,
-		"db unlink shop PGHOST":                                                           "DELETE " + p + "/services/web/links/PGHOST",
+		"db delete shop main --confirm main --skip-final-backup":                          "DELETE " + p + "/databases/main?confirm=main&skipFinalBackup=true",
+		"db create shop c --engine redis --from-backup bk_1 --backups 3":                  `POST ` + p + `/databases {"config":{"backups":3},"engine":"redis","name":"c","restoreFrom":"bk_1"}`,
+		"db backup shop main":                                                             "POST " + p + "/databases/main/backups",
+		"db backups shop":                                                                 "GET " + p + "/backups",
+		"db backups shop main":                                                            "GET " + p + "/databases/main/backups",
+		"db restore shop main bk_1 --confirm main":                                        `POST ` + p + `/databases/main/restore {"backup":"bk_1","confirm":"main"}`,
+		"db delete-backup shop bk_1":                                                      "DELETE " + p + "/backups/bk_1",
+		"db bucket shop":                                                                  "GET " + p + "/backup-target",
+		"db bucket shop --remove":                                                         "DELETE " + p + "/backup-target",
+		"db bucket shop --endpoint https://s3 --region r --bucket b --access-key AK --prefix x": `PUT ` + p + `/backup-target {"accessKey":"AK","bucket":"b","endpoint":"https://s3","prefix":"x","region":"r","secretKey":"typed"}`,
+		"db links shop --service jobs":                            "GET " + p + "/services/jobs/links",
+		"db link shop main DATABASE_URL":                          `PUT ` + p + `/services/web/links/DATABASE_URL {"database":"main","property":"url"}`,
+		"db link shop main PGHOST --service jobs --property host": `PUT ` + p + `/services/jobs/links/PGHOST {"database":"main","property":"host"}`,
+		"db unlink shop PGHOST":                                   "DELETE " + p + "/services/web/links/PGHOST",
 	} {
 		got = ""
 		if err := run(strings.Fields(args), strings.NewReader("typed\n"), io.Discard, io.Discard); err != nil || got != want {
@@ -39,12 +49,12 @@ func TestDatabaseCommands(t *testing.T) {
 		}
 	}
 	got = ""
-	for _, args := range []string{"db delete shop main", "db delete shop main --confirm other"} {
+	for _, args := range []string{"db delete shop main", "db delete shop main --confirm other", "db restore shop main bk_1"} {
 		if err := run(strings.Fields(args), strings.NewReader("yes\n"), io.Discard, io.Discard); err == nil || got != "" {
 			t.Errorf("%s: %v, sent %q", args, err, got)
 		}
 	}
-	for _, args := range []string{"db list", "db nope shop", "db create shop main", "db set shop main", "db delete shop main --pids 1", "db link shop main"} {
+	for _, args := range []string{"db list", "db nope shop", "db create shop main", "db set shop main", "db delete shop main --pids 1", "db link shop main", "db restore shop main", "db bucket shop --endpoint https://s3", "db bucket shop --remove --region r", "db backups shop main extra"} {
 		if err := run(strings.Fields(args), strings.NewReader(""), io.Discard, io.Discard); !errors.Is(err, errUsage) {
 			t.Errorf("%s: %v, want a usage error", args, err)
 		}

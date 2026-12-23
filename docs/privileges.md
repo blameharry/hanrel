@@ -108,6 +108,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic
 - `logs/` (0700): build logs (0600), with known secret values redacted
+- `backups/` (0700): database backups (0600). Not encrypted, so that they restore
+  without the master key; they hold whatever the apps store
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
   (0644, no secrets) and buildx's builder list
 
@@ -155,6 +157,17 @@ environment, never in an argument list, which every local user could read in
 `ps`. The Postgres superuser has no password, so it can log in only from inside
 its container. The password is in the container's environment, as every user
 env value is, readable by whoever holds the Docker socket: the `hanrel` user.
+
+A restore of Redis uses a second container of the same kind,
+`hanrel-<database ID>-load`, with no network, on a second volume that becomes
+the database's own once it has loaded. A restore of Postgres runs in the
+database's container as the app's role, never as the superuser, because a dump
+can run the app's own functions while it loads.
+
+Copies of backups go to an S3 compatible bucket a user names, straight from
+`hanrel serve`. It connects to https on public addresses only, checked on the
+address it dials, after DNS; it follows no redirect and uses no proxy
+(`internal/s3`). The bucket's secret key is sealed like an env value.
 
 ## Build checkouts
 

@@ -43,7 +43,7 @@ func live(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &Manager{Store: st, Runner: rt, Key: make([]byte, 32)}
+	m := &Manager{Store: st, Runner: rt, Key: make([]byte, 32), DataDir: t.TempDir()}
 	t.Cleanup(func() {
 		m.Wait()
 		dbs, err := st.ListDatabases("")
@@ -51,7 +51,7 @@ func live(t *testing.T) fixture {
 			t.Error(err)
 		}
 		for _, db := range dbs {
-			if err := m.Delete(tok, db); err != nil {
+			if err := m.Delete(tok, db, true); err != nil {
 				t.Error(err)
 			}
 		}

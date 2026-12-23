@@ -39,7 +39,7 @@ func setup(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	r := &datatest.Runner{}
-	m := &Manager{Store: st, Runner: r, Key: make([]byte, 32), ReadyTimeout: 50 * time.Millisecond}
+	m := &Manager{Store: st, Runner: r, Key: make([]byte, 32), ReadyTimeout: 50 * time.Millisecond, DataDir: t.TempDir()}
 	t.Cleanup(m.Wait)
 	return fixture{m: m, r: r, st: st, p: p, tok: tok}
 }
@@ -131,7 +131,7 @@ func TestDelete(t *testing.T) {
 	f := setup(t)
 	db := f.create(t, "main", store.Postgres)
 	f.r.Fail("RemoveVolume", errors.New("volume is in use"))
-	if err := f.m.Delete(f.tok, db); err != nil {
+	if err := f.m.Delete(f.tok, db, true); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()

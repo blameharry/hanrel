@@ -108,7 +108,41 @@ CREATE TABLE IF NOT EXISTS databases (
   error      TEXT NOT NULL DEFAULT '',
   managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
   created_at INTEGER NOT NULL,
+  restore_from TEXT NOT NULL DEFAULT '', -- the backup a new database is still to be filled from
+  skip_final   INTEGER NOT NULL DEFAULT 0, -- deleting: take no final backup
   UNIQUE (project_id, name)
+);
+
+-- Dumps, on this box (local) and in the project's bucket (remote, a URL).
+-- No foreign key to databases: a backup outlives its database.
+CREATE TABLE IF NOT EXISTS backups (
+  id            TEXT PRIMARY KEY,
+  project_id    TEXT NOT NULL REFERENCES projects(id),
+  database_id   TEXT NOT NULL,
+  database_name TEXT NOT NULL,
+  engine        TEXT NOT NULL,
+  version       TEXT NOT NULL,
+  kind          TEXT NOT NULL CHECK (kind IN ('scheduled', 'manual', 'final', 'restore')),
+  status        TEXT NOT NULL CHECK (status IN ('running', 'done', 'failed')),
+  error         TEXT NOT NULL DEFAULT '',
+  size          INTEGER NOT NULL DEFAULT 0,
+  sha256        TEXT NOT NULL DEFAULT '',
+  local         INTEGER NOT NULL DEFAULT 0,
+  remote        TEXT NOT NULL DEFAULT '',
+  started_at    INTEGER NOT NULL,
+  finished_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS backups_project ON backups(project_id, database_id, started_at);
+
+-- The bucket a project's backups are copied to. secret is sealed.
+CREATE TABLE IF NOT EXISTS backup_targets (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id),
+  endpoint   TEXT NOT NULL,
+  region     TEXT NOT NULL,
+  bucket     TEXT NOT NULL,
+  prefix     TEXT NOT NULL,
+  access_key TEXT NOT NULL,
+  secret     BLOB NOT NULL
 );
 
 -- Env var key of a service is property of a database, resolved at each deploy.

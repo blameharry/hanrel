@@ -13,7 +13,7 @@ import (
 )
 
 // An app reaches the databases linked to it, by name through the egress
-// policy, and finds its data again after serve restarted.
+// policy, and finds its data again after a restore and after serve restarted.
 func TestDatabases(t *testing.T) {
 	dir := t.TempDir()
 	h, out, stopServe := startServe(t, dir)
@@ -39,6 +39,30 @@ func TestDatabases(t *testing.T) {
 	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]any{})
 	expectVersion(t, h, "redis=1 postgres=true")
 
+	// Back up at one visit, make another, restore: the next is the second again.
+	backups := map[string]store.Backup{}
+	for _, name := range []string{"main", "cache"} {
+		var b store.Backup
+		h.call(t, "POST", base+"/"+name+"/backups", nil, &b)
+		for end := time.Now().Add(time.Minute); b.Status == store.BackupRunning && time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+			var all []store.Backup
+			h.call(t, "GET", base+"/"+name+"/backups", nil, &all)
+			b = all[0]
+		}
+		if b.Status != store.BackupDone {
+			t.Fatalf("backup of %s: %+v", name, b)
+		}
+		backups[name] = b
+	}
+	expectVersion(t, h, "redis=2 postgres=true")
+	for name, b := range backups {
+		h.call(t, "POST", base+"/"+name+"/restore", map[string]any{"backup": b.ID, "confirm": name}, nil)
+		if db := h.available(t, base+"/"+name); db.Error != "" {
+			t.Fatalf("restore of %s: %s", name, db.Error)
+		}
+	}
+	expectVersion(t, h, "redis=2 postgres=true")
+
 	if err := stopServe(); err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +70,7 @@ func TestDatabases(t *testing.T) {
 	stopServe = stop2 // the cleanups above stop whichever serve runs
 	h2.token = h.token
 	h2.available(t, base+"/main")
-	expectVersion(t, h2, "redis=2 postgres=true")
+	expectVersion(t, h2, "redis=3 postgres=true")
 
 	for _, name := range []string{"main", "cache"} {
 		h2.call(t, "DELETE", base+"/"+name+"?confirm="+name, nil, nil)
@@ -67,19 +91,20 @@ func TestDatabases(t *testing.T) {
 }
 
 // available waits until the database at path is.
-func (h harness) available(t *testing.T, path string) {
+func (h harness) available(t *testing.T, path string) store.Database {
 	t.Helper()
 	var db store.Database
 	for end := time.Now().Add(4 * time.Minute); time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
 		h.call(t, "GET", path, nil, &db)
 		switch db.Status {
 		case store.DBAvailable:
-			return
+			return db
 		case store.DBFailed:
 			t.Fatalf("database failed: %s", db.Error)
 		}
 	}
 	t.Fatalf("database still %s", db.Status)
+	return db
 }
 
 // removeDatabases removes what a failed test left. It runs after serve has

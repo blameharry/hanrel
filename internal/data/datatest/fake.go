@@ -20,7 +20,7 @@ type Exec struct {
 }
 
 // Runner records what a data.Manager asks of Docker. Every command succeeds
-// unless OnExec, called without a lock held, says otherwise.
+// and prints a line, unless OnExec, called without a lock held, is set.
 type Runner struct {
 	OnExec func(e Exec, stdout io.Writer) error
 
@@ -78,12 +78,13 @@ func (r *Runner) Exec(_ context.Context, name string, s runtime.ExecSpec) error 
 	r.mu.Lock()
 	r.execs = append(r.execs, e)
 	r.mu.Unlock()
-	if r.OnExec == nil {
-		return nil
-	}
 	out := s.Stdout
 	if out == nil {
 		out = io.Discard
+	}
+	if r.OnExec == nil {
+		_, err := io.WriteString(out, "a dump of "+name)
+		return err
 	}
 	return r.OnExec(e, out)
 }

@@ -3,41 +3,62 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/blameharry/hanrel/internal/store"
 )
 
 const dbUsage = `db list NAME
-  hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [limits]
-  hanrel db set NAME DB [limits]            (restarts the database)
-  hanrel db delete NAME DB [--confirm DB]
+  hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [--from-backup ID] [settings]
+  hanrel db set NAME DB [settings]          (a changed limit restarts the database)
+  hanrel db delete NAME DB [--confirm DB] [--skip-final-backup]
   hanrel db links NAME [--service S]
   hanrel db link NAME DB KEY [--service S] [--property url|host|port|user|password|database]
   hanrel db unlink NAME KEY [--service S]
-limits: --cpu-millis N --memory-mb N --pids N`
+  hanrel db backup NAME DB
+  hanrel db backups NAME [DB]
+  hanrel db restore NAME DB BACKUP_ID [--confirm DB]
+  hanrel db delete-backup NAME BACKUP_ID
+  hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]] (secret key on stdin)
+settings: --cpu-millis N --memory-mb N --pids N --backups N`
 
 // dbCommand runs hanrel db <verb>.
 func (c *client) dbCommand(verb string, args []string) error {
 	bad := fmt.Errorf("%w: hanrel %s", errUsage, dbUsage)
-	want, ok := map[string]int{"list": 1, "create": 2, "set": 2, "delete": 2, "links": 1, "link": 3, "unlink": 2}[verb]
+	want, ok := map[string]int{"list": 1, "create": 2, "set": 2, "delete": 2, "links": 1, "link": 3, "unlink": 2,
+		"backup": 2, "backups": 1, "restore": 3, "delete-backup": 2, "bucket": 1}[verb]
+	if verb == "backups" && len(args) == 2 {
+		want = 2
+	}
 	if !ok {
 		return bad
 	}
 	fs := newFlagSet("db " + verb)
 	config := map[string]any{}
 	limits := map[string]*int64{}
-	var engine, version, services, confirm, service, property string
+	var engine, version, services, fromBackup, confirm, service, property string
+	var skipFinal, remove bool
+	bucket := map[string]*string{}
 	switch verb {
 	case "create", "set":
-		limits = map[string]*int64{"cpu-millis": fs.Int64("cpu-millis", 0, ""), "memory-mb": fs.Int64("memory-mb", 0, ""), "pids": fs.Int64("pids", 0, "")}
+		limits = map[string]*int64{"cpu-millis": fs.Int64("cpu-millis", 0, ""), "memory-mb": fs.Int64("memory-mb", 0, ""), "pids": fs.Int64("pids", 0, ""), "backups": fs.Int64("backups", 0, "")}
 		if verb == "create" {
 			fs.StringVar(&engine, "engine", "", "")
 			fs.StringVar(&version, "version", "", "")
 			fs.StringVar(&services, "services", "", "")
+			fs.StringVar(&fromBackup, "from-backup", "", "")
 		}
-	case "delete":
+	case "delete", "restore":
 		fs.StringVar(&confirm, "confirm", "", "")
+		if verb == "delete" {
+			fs.BoolVar(&skipFinal, "skip-final-backup", false, "")
+		}
+	case "bucket":
+		fs.BoolVar(&remove, "remove", false, "")
+		for flag, field := range map[string]string{"endpoint": "endpoint", "region": "region", "bucket": "bucket", "prefix": "prefix", "access-key": "accessKey"} {
+			bucket[field] = fs.String(flag, "", "")
+		}
 	case "links", "link", "unlink":
 		fs.StringVar(&service, "service", store.PrimaryName, "")
 		if verb == "link" {
@@ -51,7 +72,7 @@ func (c *client) dbCommand(verb string, args []string) error {
 	if len(pos) != want {
 		return bad
 	}
-	fields := map[string]string{"cpu-millis": "cpuMillis", "memory-mb": "memoryMB", "pids": "pids"}
+	fields := map[string]string{"cpu-millis": "cpuMillis", "memory-mb": "memoryMB", "pids": "pids", "backups": "backups"}
 	fs.Visit(func(f *flag.Flag) { // only flags that were given: 0 is a value
 		if v := limits[f.Name]; v != nil {
 			config[fields[f.Name]] = *v
@@ -69,6 +90,9 @@ func (c *client) dbCommand(verb string, args []string) error {
 		in := map[string]any{"name": pos[1], "engine": engine, "config": config}
 		if version != "" {
 			in["version"] = version
+		}
+		if fromBackup != "" {
+			in["restoreFrom"] = fromBackup
 		}
 		switch services {
 		case "":
@@ -88,14 +112,34 @@ func (c *client) dbCommand(verb string, args []string) error {
 		}
 		return c.show("PATCH", base+"/databases/"+esc(pos[1]), config)
 	case "delete":
-		if confirm == "" {
-			_, _ = fmt.Fprintf(c.errOut, "This deletes database %s of %s and all its data for good.\nType its name to go on: ", pos[1], pos[0])
-			_, _ = fmt.Fscanln(c.in, &confirm) // no answer is a wrong answer
+		if err := c.confirmName(pos[1], &confirm, "deletes database "+pos[1]+" of "+pos[0]+" with its data"); err != nil {
+			return err
 		}
-		if confirm != pos[1] {
-			return fmt.Errorf("not deleted: %q was not confirmed", pos[1])
+		path := base + "/databases/" + esc(pos[1]) + "?confirm=" + esc(confirm)
+		if skipFinal {
+			path += "&skipFinalBackup=true"
 		}
-		return c.call("DELETE", base+"/databases/"+esc(pos[1])+"?confirm="+esc(confirm), nil, nil)
+		return c.call("DELETE", path, nil, nil)
+	case "backup":
+		return c.show("POST", base+"/databases/"+esc(pos[1])+"/backups", nil)
+	case "backups":
+		if len(pos) == 2 {
+			return c.show("GET", base+"/databases/"+esc(pos[1])+"/backups", nil)
+		}
+		return c.show("GET", base+"/backups", nil)
+	case "restore":
+		if err := c.confirmName(pos[1], &confirm, "replaces everything in database "+pos[1]+" of "+pos[0]+" with backup "+pos[2]); err != nil {
+			return err
+		}
+		if err := c.call("POST", base+"/databases/"+esc(pos[1])+"/restore", map[string]any{"backup": pos[2], "confirm": confirm}, nil); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(c.errOut, "restoring; hanrel db list %s shows how it went\n", pos[0])
+		return nil
+	case "delete-backup":
+		return c.call("DELETE", base+"/backups/"+esc(pos[1]), nil, nil)
+	case "bucket":
+		return c.bucketCommand(base+"/backup-target", bucket, remove, bad)
 	case "links":
 		return c.show("GET", links, nil)
 	case "link":
@@ -109,4 +153,43 @@ func (c *client) dbCommand(verb string, args []string) error {
 	}
 	_, _ = fmt.Fprintln(c.errOut, "applies at the next deploy")
 	return nil
+}
+
+// confirmName asks for a database's name on stdin unless --confirm gave it.
+func (c *client) confirmName(name string, confirm *string, what string) error {
+	if *confirm == "" {
+		_, _ = fmt.Fprintf(c.errOut, "This %s.\nType the database's name to go on: ", what)
+		_, _ = fmt.Fscanln(c.in, confirm) // no answer is a wrong answer
+	}
+	if *confirm != name {
+		return fmt.Errorf("nothing done: %q was not confirmed", name)
+	}
+	return nil
+}
+
+// bucketCommand shows, removes or sets a project's backup bucket.
+func (c *client) bucketCommand(path string, flags map[string]*string, remove bool, bad error) error {
+	in, given := map[string]string{}, false
+	for field, v := range flags {
+		in[field] = *v
+		given = given || *v != ""
+	}
+	switch {
+	case remove && given:
+		return bad
+	case remove:
+		return c.call("DELETE", path, nil, nil)
+	case !given:
+		return c.show("GET", path, nil)
+	case in["endpoint"] == "" || in["region"] == "" || in["bucket"] == "" || in["accessKey"] == "":
+		return bad
+	}
+	secret, err := io.ReadAll(io.LimitReader(c.in, 1<<10))
+	if err != nil {
+		return err
+	}
+	if in["secretKey"] = strings.TrimSpace(string(secret)); in["secretKey"] == "" {
+		return fmt.Errorf("%w: give the secret key on stdin, so it stays out of argv and shell history", errUsage)
+	}
+	return c.call("PUT", path, in, nil)
 }

@@ -123,7 +123,7 @@ hanrel db create myapp main --engine postgres             # or redis; the web se
 hanrel deploy myapp                                       # links apply from the next deploy
 hanrel db link myapp main DATABASE_URL --service jobs     # give another service the URL too
 hanrel db set myapp main --memory-mb 2048                 # restarts the database
-hanrel db delete myapp main                               # asks for the name; deletes the data for good
+hanrel db delete myapp main                               # asks for the name; takes a final backup first
 ```
 
 - Postgres 16, 17 and 18 (default), Redis 7 and 8 (default), chosen with `--version` and fixed from then on. Images are pinned by digest; a hanrel release that moves a pin restarts the databases of that version once, on the new minor version.
@@ -133,8 +133,25 @@ hanrel db delete myapp main                               # asks for the name; d
 - Redis keeps an append only file. Its data may use half the memory limit; past that it evicts keys that have a TTL, never others.
 - Defaults are 1 CPU, 1024 MB and 512 processes (`--cpu-millis`, `--memory-mb`, `--pids`).
 - `status` is `creating`, `available`, `restoring`, `failed` (with `error`) or `deleting`. Changing a limit or restarting hanrel tries a failed one again.
-- **There are no backups yet.** Deleting a database cannot be undone.
 - API: `GET` and `POST /api/projects/{name}/databases`, `GET`, `PATCH` and `DELETE /api/projects/{name}/databases/{db}` (`DELETE` needs `?confirm=<name>`), `GET /api/projects/{name}/services/{service}/links`, and `PUT` (`{"database", "property"}`) and `DELETE` on `links/{key}`. Create, change and delete answer 202 and finish in the background. Audited as `databases:create`, `databases:update`, `databases:delete`, `databases:link` and `databases:unlink`.
+
+### Backups
+
+```sh
+hanrel db backup myapp main                               # one now; one a night is automatic
+hanrel db backups myapp                                   # all of the project's, deleted databases included
+hanrel db restore myapp main bk_...                       # asks for the name
+hanrel db create myapp main2 --engine postgres --from-backup bk_...
+hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region eu-central-1 --bucket acme-backups --access-key AKIA... <secret.txt
+```
+
+- Every available database is backed up once a night after 03:00 UTC. A night missed while hanrel was down is made up, and a failed one is tried again after an hour. The newest 7 are kept (`--backups N`). Manual and final backups stay until you delete them.
+- Backups are files in `<data dir>/backups` (0600): `pg_dump` custom format for Postgres, RDB for Redis. **They are not encrypted**, so they restore with stock tools even when the box and its `master.key` are gone. They are on the same disk as the databases until you set a bucket.
+- With a bucket set, every backup is also copied there. Setting it writes and deletes a small object first. Use a private bucket and a key that can only write, read and delete under that prefix. The endpoint must be https on a public address: private ranges are refused, as for git URLs, so a MinIO inside your network does not work. One copy may hold 5 GiB; a larger backup stays on the box and its `error` says so.
+- **Restore** backs up the current contents first (kept like the nightly ones), then loads the backup beside them, and switches only when it has loaded completely. If anything fails before that, the database keeps its data and its `error` says what happened. Open connections are cut at the switch, and writes made while it loads are lost.
+- A backup restores into the same engine at the same or a newer major version. That is also how you upgrade: back up, create a database of the new version `--from-backup`, link it, deploy.
+- **Delete** takes a final backup first. If that fails nothing is deleted; repeat the delete, with `--skip-final-backup` to go on without one.
+- API: `GET` and `POST .../databases/{db}/backups`, `POST .../databases/{db}/restore` (`{"backup", "confirm": "<name>"}`), `GET /api/projects/{name}/backups`, `DELETE .../backups/{id}`, and `GET`, `PUT`, `DELETE /api/projects/{name}/backup-target`. Audited as `databases:backup`, `databases:restore`, `backups:delete` and `backups:target`.
 
 ## Private network egress
 
@@ -169,8 +186,8 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `previews:read` | list a project's previews |
 | `previews:approve` | approve a fork pull request's preview build |
 | `databases:read` | list databases and links (never credentials) |
-| `databases:write` | create databases, change their limits, link them to services |
-| `databases:delete` | delete databases with their data |
+| `databases:write` | create databases, change their limits, link them to services, take backups, set the backup bucket |
+| `databases:delete` | delete databases and backups, and restore over a database |
 
 - Tokens minted before an action existed do not hold it, and a token can never grant itself more. After an upgrade that adds an action (such as `projects:update`), revoke every token (`hanrel token revoke ID`) and restart `hanrel serve`: with no valid token left it prints a new admin token holding every action. A general way to extend existing admin tokens comes with the Phase 9 auth work.
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
