@@ -392,6 +392,9 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 	}
 	hc := &http.Client{
 		Timeout: time.Second,
+		// The answer comes from user code: headers are capped, the body is
+		// never read.
+		Transport: &http.Transport{MaxResponseHeaderBytes: 64 << 10, DisableKeepAlives: true},
 		// A redirect is already a healthy answer; never follow it off host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
