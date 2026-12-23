@@ -289,5 +289,5 @@ func unavailable(w http.ResponseWriter, code int, retry time.Duration, msg strin
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())))
 	w.WriteHeader(code)
-	_, _ = io.WriteString(w, msg) // client went away; nothing to do
+	_, _ = io.WriteString(w, msg) //nolint:gosec // G705: only hanrel's own texts, as text/plain with nosniff. An error is a client that went away
 }
