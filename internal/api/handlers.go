@@ -280,16 +280,36 @@ func (s *Server) listDeploys(w http.ResponseWriter, r *http.Request, tok store.T
 		internal(w, "list deploys", err)
 		return
 	}
-	if ds == nil {
-		ds = []store.Deploy{}
+	svcs, err := s.st.ListServices(p.ID)
+	if err != nil {
+		internal(w, "list services", err)
+		return
 	}
-	writeJSON(w, http.StatusOK, ds)
+	byID := map[string]*store.Service{}
+	for i := range svcs {
+		byID[svcs[i].ID] = &svcs[i]
+	}
+	out := []deployView{}
+	for _, d := range ds {
+		out = append(out, s.viewDeploy(p, byID[d.ServiceID], d))
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) getDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	if dep, _, ok := s.deploy(w, r, tok); ok {
-		writeJSON(w, http.StatusOK, dep)
+	dep, p, ok := s.deploy(w, r, tok)
+	if !ok {
+		return
 	}
+	view := s.viewDeploy(p, nil, dep)
+	svc, err := s.st.GetService(p.ID, dep.ServiceID)
+	if err == nil {
+		view = s.viewDeploy(p, &svc, dep)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		internal(w, "get service", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) rollback(w http.ResponseWriter, r *http.Request, tok store.Token) {

@@ -53,3 +53,7 @@ func (a Actor) check(q querier) error {
 	}
 	return nil
 }
+
+// Allowed checks an actor outside a write, for a handler that spent a while
+// on a call to GitHub since the request was authorized.
+func (s *Store) Allowed(a Actor) error { return a.check(s.db) }

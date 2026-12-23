@@ -79,7 +79,9 @@ CREATE TABLE IF NOT EXISTS deploys (
   created_at   INTEGER NOT NULL,
   preview_id   TEXT NOT NULL DEFAULT '', -- '' is production; migrate adds it to older databases
   service_id   TEXT NOT NULL DEFAULT '', -- kept after its service is deleted
-  config       TEXT NOT NULL DEFAULT '{}' -- the service's config when the deploy was made
+  config       TEXT NOT NULL DEFAULT '{}', -- the service's config when the deploy was made
+  built_at     INTEGER NOT NULL DEFAULT 0, -- when the build ended; 0: not built (yet, or a rollback)
+  finished_at  INTEGER NOT NULL DEFAULT 0  -- when it first went live or failed
 );
 CREATE INDEX IF NOT EXISTS deploys_project ON deploys(project_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_status ON deploys(status);

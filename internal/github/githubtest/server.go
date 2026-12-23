@@ -463,19 +463,20 @@ func (s *Server) accessToken(w http.ResponseWriter, r *http.Request) {
 		Repositories  []string          `json:"repositories"`
 		Permissions   map[string]string `json:"permissions"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Permissions) == 0 || len(req.RepositoryIDs)+len(req.Repositories) == 0 {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Permissions) == 0 || (len(req.RepositoryIDs)+len(req.Repositories) == 0 && !maps.Equal(req.Permissions, map[string]string{"metadata": "read"})) {
 		fail(w, http.StatusUnprocessableEntity, "the fake requires repository and permission scoping")
 		return
 	}
+	whole := len(req.RepositoryIDs)+len(req.Repositories) == 0 // metadata only, checked above
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := grant{inst: inst, perms: req.Permissions, expires: time.Now().Add(s.ttl).Truncate(time.Second)}
 	for _, x := range s.repos {
-		if x.Installation == inst && (slices.Contains(req.RepositoryIDs, x.ID) || slices.Contains(req.Repositories, x.Name)) {
+		if x.Installation == inst && (whole || slices.Contains(req.RepositoryIDs, x.ID) || slices.Contains(req.Repositories, x.Name)) {
 			g.repos = append(g.repos, x.ID)
 		}
 	}
-	if len(g.repos) != len(req.RepositoryIDs)+len(req.Repositories) {
+	if !whole && len(g.repos) != len(req.RepositoryIDs)+len(req.Repositories) {
 		fail(w, http.StatusUnprocessableEntity, "There is at least one repository that does not exist or is not accessible to the parent installation.")
 		return
 	}
@@ -510,7 +511,10 @@ func (s *Server) tokenRepos(w http.ResponseWriter, r *http.Request) {
 	var out []map[string]any
 	for _, id := range g.repos {
 		if x := s.repos[id]; x != nil {
-			out = append(out, map[string]any{"id": x.ID, "full_name": x.Owner + "/" + x.Name})
+			out = append(out, map[string]any{
+				"id": x.ID, "full_name": x.Owner + "/" + x.Name, "name": x.Name, "private": true,
+				"default_branch": x.DefaultBranch, "owner": map[string]string{"login": x.Owner},
+			})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"total_count": len(out), "repositories": out})

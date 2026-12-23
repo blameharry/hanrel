@@ -75,6 +75,11 @@ type Deploy struct {
 	// when the deploy was made. Both are set by CreateDeploy only.
 	ServiceID string        `json:"serviceId"`
 	Config    ServiceConfig `json:"config"`
+	// BuiltAt is when the build ended (nil for a rollback: nothing is built),
+	// FinishedAt when the deploy first went live or failed. The store sets
+	// both; nil also means the deploy predates them.
+	BuiltAt    *time.Time `json:"builtAt"`
+	FinishedAt *time.Time `json:"finishedAt"`
 }
 
 // Token.ProjectID "" means the token covers the whole team.
@@ -154,6 +159,8 @@ func migrate(db *sql.DB) error {
 		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "service_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "config", "TEXT NOT NULL DEFAULT '{}'"},
+		{"deploys", "built_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "finished_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"tokens", "name", "TEXT NOT NULL DEFAULT ''"},
 		{"tokens", "created_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"users", "totp_secret", "BLOB"},
@@ -259,6 +266,18 @@ func (s *Store) CreateTeam(name string) (string, error) {
 // subdomain, and creates the project with its primary service (p.Port, 3000
 // if 0). A name another service's host uses is ErrHostTaken.
 func (s *Store) CreateProject(p Project) (Project, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Project{}, err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if p, err = createProject(tx, p); err != nil {
+		return Project{}, err
+	}
+	return p, tx.Commit()
+}
+
+func createProject(tx *sql.Tx, p Project) (Project, error) {
 	if err := validate.ProjectName(p.Name); err != nil {
 		return Project{}, err
 	}
@@ -269,11 +288,6 @@ func (s *Store) CreateProject(p Project) (Project, error) {
 		return Project{}, err
 	}
 	p.ID, p.CreatedAt = newID("p_"), time.Now()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return Project{}, err
-	}
-	defer func() { _ = tx.Rollback() }() // no-op after Commit
 	if _, err := tx.Exec(`INSERT INTO projects (id, team_id, name, repo_url, branch, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		p.ID, p.TeamID, p.Name, p.RepoURL, p.Branch, p.CreatedAt.UnixNano()); err != nil {
 		return Project{}, fmt.Errorf("create project: %w", err)
@@ -283,7 +297,7 @@ func (s *Store) CreateProject(p Project) (Project, error) {
 		return Project{}, err
 	}
 	p.Port = svc.Config.Port
-	return p, tx.Commit()
+	return p, nil
 }
 
 const projectCols = `id, team_id, name, repo_url, branch, COALESCE((SELECT json_extract(config, '$.port') FROM services WHERE project_id = projects.id AND is_primary = 1), 0), private_egress, github_repo_id, github_repo, installation_id, fork_preview_env, created_at`
@@ -414,29 +428,34 @@ func (s *Store) PromoteDeploy(newID, prevID string) error {
 			return err
 		}
 	}
-	if err := mustAffect(tx.Exec(`UPDATE deploys SET status = 'live', error = '' WHERE id = ?`, newID)); err != nil {
+	if err := mustAffect(tx.Exec(`UPDATE deploys SET status = 'live', error = '', finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END WHERE id = ?`, now(), newID)); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 // UpdateDeploy overwrites every mutable field of the deploy with ID d.ID.
-// Env is not mutable.
+// Env is not mutable. The step from building to starting stamps built_at, and
+// the first live or failed one finished_at.
 func (s *Store) UpdateDeploy(d Deploy) error {
-	return mustAffect(s.db.Exec(`UPDATE deploys SET commit_sha = ?, image = ?, container_id = ?, addr = ?, status = ?, error = ? WHERE id = ?`,
-		d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
+	t := now()
+	return mustAffect(s.db.Exec(`UPDATE deploys SET
+  built_at = CASE WHEN status = 'building' AND ? = 'starting' THEN ? ELSE built_at END,
+  finished_at = CASE WHEN finished_at = 0 AND status IN ('building', 'starting') AND ? IN ('live', 'failed') THEN ? ELSE finished_at END,
+  commit_sha = ?, image = ?, container_id = ?, addr = ?, status = ?, error = ? WHERE id = ?`,
+		d.Status, t, d.Status, t, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config`
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, built_at, finished_at`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
-	var at int64
+	var at, built, finished int64
 	var env, cfg string
-	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg); err != nil {
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &built, &finished); err != nil {
 		return d, err
 	}
-	d.CreatedAt = time.Unix(0, at)
+	d.CreatedAt, d.BuiltAt, d.FinishedAt = time.Unix(0, at), optionalTime(built), optionalTime(finished)
 	if err := json.Unmarshal([]byte(env), &d.Env); err != nil {
 		return d, fmt.Errorf("deploy env snapshot: %w", err)
 	}
@@ -445,6 +464,15 @@ func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	}
 	d.Config = d.Config.withDefaults()
 	return d, nil
+}
+
+// optionalTime is a stored time, nil for 0.
+func optionalTime(ns int64) *time.Time {
+	if ns == 0 {
+		return nil
+	}
+	t := time.Unix(0, ns)
+	return &t
 }
 
 func (s *Store) deploys(query string, args ...any) ([]Deploy, error) {

@@ -319,10 +319,7 @@ ORDER BY t.created_at DESC, t.rowid DESC`, teamID, projectID, projectID, userID,
 			return nil, fmt.Errorf("token actions: %w", err)
 		}
 		t.ExpiresAt = time.Unix(0, exp)
-		if at != 0 {
-			c := time.Unix(0, at)
-			t.CreatedAt = &c
-		}
+		t.CreatedAt = optionalTime(at)
 		out = append(out, t)
 	}
 	return out, rows.Err()

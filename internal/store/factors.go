@@ -69,11 +69,7 @@ func (s *Store) Passkeys(userID string) ([]Passkey, error) {
 		if err := rows.Scan(&p.ID, &p.Name, &p.Credential, &at, &used); err != nil {
 			return nil, err
 		}
-		p.CreatedAt = time.Unix(0, at)
-		if used != 0 {
-			u := time.Unix(0, used)
-			p.UsedAt = &u
-		}
+		p.CreatedAt, p.UsedAt = time.Unix(0, at), optionalTime(used)
 		out = append(out, p)
 	}
 	return out, rows.Err()

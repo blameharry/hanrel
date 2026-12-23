@@ -166,3 +166,40 @@ func TestActor(t *testing.T) {
 	_, _, err = s.CreateTokenAs(owner, Token{TeamID: DefaultTeam, UserID: u.ID})
 	require(t, errors.Is(err, ErrActor), "a signed out session made a token: %v", err)
 }
+
+// Deploys from before the timing columns keep working, with no times.
+func TestDeployTimesMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hanrel.db")
+	old, err := sql.Open("sqlite", "file:"+path)
+	require(t, err == nil, "open raw: %v", err)
+	_, err = old.Exec(`CREATE TABLE teams (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE projects (id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id), name TEXT NOT NULL UNIQUE,
+  repo_url TEXT NOT NULL, branch TEXT NOT NULL, port INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE deploys (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), ref TEXT NOT NULL,
+  commit_sha TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '', container_id TEXT NOT NULL DEFAULT '', addr TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', env TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL);
+INSERT INTO teams VALUES ('default', 'default', 1);
+INSERT INTO projects VALUES ('p_old', 'default', 'old', 'https://github.com/a/b', 'main', 3000, 1);
+INSERT INTO deploys (id, project_id, ref, status, created_at) VALUES ('d_old', 'p_old', 'main', 'live', 1);`)
+	require(t, err == nil && old.Close() == nil, "old schema: %v", err)
+	s, err := Open(path)
+	require(t, err == nil, "open: %v", err)
+	t.Cleanup(func() { _ = s.Close() })
+	svc, err := s.PrimaryService("p_old")
+	require(t, err == nil, "primary service: %v", err)
+	d, err := s.LiveDeploy(svc.ID)
+	require(t, err == nil && d.BuiltAt == nil && d.FinishedAt == nil, "old deploy: %+v %v", d, err)
+	d.Status = "superseded"
+	require(t, s.UpdateDeploy(d) == nil, "update")
+	d, err = s.GetDeploy("d_old")
+	require(t, err == nil && d.FinishedAt == nil, "an old deploy's end is unknown, not now: %+v %v", d, err)
+
+	n, err := s.CreateDeploy(Deploy{ProjectID: "p_old", ServiceID: svc.ID, Ref: "main"})
+	require(t, err == nil && n.BuiltAt == nil, "create: %v", err)
+	n.Status = "starting"
+	require(t, s.UpdateDeploy(n) == nil && s.PromoteDeploy(n.ID, "") == nil, "go live")
+	n, err = s.GetDeploy(n.ID)
+	latest, lerr := s.LatestDeploy(svc.ID)
+	require(t, lerr == nil && latest.ID == n.ID, "latest: %+v %v", latest, lerr)
+	require(t, err == nil && n.BuiltAt != nil && n.FinishedAt != nil && !n.FinishedAt.Before(*n.BuiltAt), "times: %+v %v", n, err)
+}

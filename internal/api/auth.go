@@ -278,6 +278,20 @@ func accessChanged(w http.ResponseWriter) {
 	writeErr(w, http.StatusForbidden, "your access changed while this was running; reload and try again")
 }
 
+// stillAllowed checks the caller again after a slow call. role is as in actor.
+func (s *Server) stillAllowed(w http.ResponseWriter, r *http.Request, tok store.Token, role string) bool {
+	err := s.st.Allowed(actor(r, tok, role))
+	if errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return false
+	}
+	if err != nil {
+		internal(w, "auth", err)
+		return false
+	}
+	return true
+}
+
 // freshSession lets a session through only within reauthWindow of a re-auth,
 // so a stolen session cannot make itself permanent. The dashboard asks for
 // the password on code "reauth" and retries.

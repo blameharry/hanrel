@@ -54,6 +54,13 @@ func (s *Store) GitHubApp(key []byte) (app github.App, webhookSecret []byte, slu
 	return app, webhookSecret, slug, nil
 }
 
+// GitHubSlug returns the App's slug.
+func (s *Store) GitHubSlug() (string, error) {
+	var slug string
+	err := s.db.QueryRow(`SELECT slug FROM github_app WHERE id = 1`).Scan(&slug)
+	return slug, notFound(err)
+}
+
 // GitHubOAuth opens the App's client id and secret, for signing users in.
 func (s *Store) GitHubOAuth(key []byte) (clientID, clientSecret string, err error) {
 	var sealed []byte
@@ -74,14 +81,51 @@ func (s *Store) GitHubOAuth(key []byte) (clientID, clientSecret string, err erro
 // bound to another team, is ErrNotFound. A repo already linked to another
 // project is ErrExists.
 func (s *Store) LinkRepo(teamID, project string, r github.Repo, bindUnbound bool) (Project, error) {
-	if r.ID <= 0 || r.Installation <= 0 {
-		return Project{}, errors.New("link repo: repo and installation ids are required")
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return Project{}, err
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	p, err := linkRepo(tx, teamID, project, r, bindUnbound)
+	if err != nil {
+		return Project{}, err
+	}
+	return p, tx.Commit()
+}
+
+// ImportProject creates p in the actor's team linked to r and audits both
+// steps, all or nothing. The errors are CreateProject's and LinkRepo's.
+func (s *Store) ImportProject(a Actor, p Project, r github.Repo, bindUnbound bool, ip string) (Project, error) {
+	p.TeamID = a.TeamID
+	err := s.as(a, func(tx *sql.Tx) error {
+		created, err := createProject(tx, p)
+		if err != nil {
+			return err
+		}
+		if p, err = linkRepo(tx, a.TeamID, created.ID, r, bindUnbound); err != nil {
+			return err
+		}
+		who := a.TokenID
+		if who == "" {
+			who = a.UserID
+		}
+		for action, target := range map[string]string{
+			"projects:create": p.Name,
+			"projects:github": fmt.Sprintf("%s repo=%s id=%d installation=%d", p.Name, p.GitHubRepo, r.ID, r.Installation),
+		} {
+			if err := audit(tx, AuditEntry{TeamID: a.TeamID, Actor: who, Action: action, Target: target, IP: ip}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return p, err
+}
+
+func linkRepo(tx *sql.Tx, teamID, project string, r github.Repo, bindUnbound bool) (Project, error) {
+	if r.ID <= 0 || r.Installation <= 0 {
+		return Project{}, errors.New("link repo: repo and installation ids are required")
+	}
 	p, err := scanProject(tx.QueryRow(`SELECT `+projectCols+` FROM projects WHERE team_id = ? AND (id = ? OR name = ?)`, teamID, project, project))
 	if err != nil {
 		return Project{}, notFound(err)
@@ -116,7 +160,7 @@ func (s *Store) LinkRepo(teamID, project string, r github.Repo, bindUnbound bool
 		p.GitHubRepoID, p.GitHubRepo, p.InstallationID, p.ID, teamID)); err != nil {
 		return Project{}, fmt.Errorf("link repo: %w", err) // the unique index still guards a concurrent link
 	}
-	return p, tx.Commit()
+	return p, nil
 }
 
 // InstallationTeam returns the team an installation is bound to; unbound is
