@@ -54,7 +54,7 @@ func handler(fsys fs.FS) http.Handler {
 		}
 		var z bytes.Buffer
 		w, _ := gzip.NewWriterLevel(&z, gzip.BestCompression) // the level is valid
-		_, _ = w.Write(b)                                      // a buffer does not fail
+		_, _ = w.Write(b)                                     // a buffer does not fail
 		_ = w.Close()
 		if z.Len() < len(b)*9/10 {
 			f.gz = z.Bytes()

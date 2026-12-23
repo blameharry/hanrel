@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -414,6 +416,21 @@ func TestMemberRole(t *testing.T) {
 	b.reauth(t)
 	b.want(t, 403, "POST", "/api/tokens", `{"actions":["audit:read"]}`)
 	b.want(t, 403, "POST", "/api/tokens", `{"actions":["settings:admin"]}`)
+
+	// A member, by session or by token, revokes only tokens they made.
+	w := b.want(t, 201, "POST", "/api/tokens", `{"actions":["tokens:create","projects:read"]}`)
+	var mine struct{ ID, Token string }
+	if err := json.Unmarshal(w.Body.Bytes(), &mine); err != nil {
+		t.Fatal(err)
+	}
+	b.want(t, 404, "DELETE", "/api/tokens/"+f.tokAID, "")
+	if w := f.req(t, "DELETE", "/api/tokens/"+f.tokAID, mine.Token, ""); w.Code != 404 {
+		t.Fatalf("member's token revokes the admin token: %d", w.Code)
+	}
+	if w := f.req(t, "GET", "/api/projects", f.tokA, ""); w.Code != 200 {
+		t.Fatalf("admin token: %d", w.Code)
+	}
+	b.want(t, 204, "DELETE", "/api/tokens/"+mine.ID, "")
 }
 
 // A token a user made follows the user's role, and dies with the membership;
@@ -506,5 +523,146 @@ func TestLogStreamEndsWithSession(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("stream outlived the session")
+	}
+}
+
+// A login verified with a password that then changes gets no session.
+func TestLoginRacesPasswordChange(t *testing.T) {
+	f := setup(t)
+	b := f.setupOwner(t)
+	old, err := f.st.UserByEmail(ownerEmail) // what login holds once the old password checked out
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.reauth(t)
+	b.want(t, 204, "PUT", "/api/me/password", `{"password":"another good password"}`)
+
+	r := httptest.NewRequest("POST", "/api/auth/login", nil)
+	w := httptest.NewRecorder()
+	f.s.startSession(w, r, old, "password")
+	if w.Code != 401 || len(w.Result().Cookies()) != 0 {
+		t.Fatalf("%d %s %v", w.Code, w.Body, w.Result().Cookies())
+	}
+	if _, err := f.st.CreateSession(old.ID, old.PasswordHash, ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("session with the old hash: %v", err)
+	}
+	b.want(t, 200, "GET", "/api/me", "")
+}
+
+// A failed login leaves the same trace whether or not the account exists, and
+// an over-long password is refused before anyone looks.
+func TestFailedLoginsLookAlike(t *testing.T) {
+	f := setup(t)
+	b := f.setupOwner(t)
+	entries := func(email, pw string) (n int) {
+		before, _ := f.st.ListAudit(store.DefaultTeam, 100)
+		f.browser().want(t, 401, "POST", "/api/auth/login", loginBody(email, pw))
+		after, _ := f.st.ListAudit(store.DefaultTeam, 100)
+		return len(after) - len(before)
+	}
+	for _, email := range []string{ownerEmail, "nobody@example.test"} {
+		if n := entries(email, "wrong password here"); n != 1 {
+			t.Errorf("%s: %d entries", email, n)
+		}
+		if n := entries(email, strings.Repeat("a", maxPassword+1)); n != 0 {
+			t.Errorf("%s, over-long: %d entries", email, n)
+		}
+	}
+	if s := b.want(t, 200, "GET", "/api/audit", "").Body.String(); strings.Contains(s, "nobody@") {
+		t.Fatalf("typed address in the audit log: %s", s)
+	}
+}
+
+// A user in no team still leaves a trace, where the box owner sees it.
+func TestTeamlessLoginAudited(t *testing.T) {
+	f := setup(t)
+	f.setupOwner(t)
+	f.user(t, "gone@example.test", f.teamB, store.RoleMember)
+	f.sql(t, `DELETE FROM memberships WHERE user_id = 'u_gone@example.test'`)
+	f.browser().want(t, 200, "POST", "/api/auth/login", loginBody("gone@example.test", goodPass))
+	es, err := f.st.ListAudit(store.DefaultTeam, 1)
+	if err != nil || es[0].Actor != "u_gone@example.test" || es[0].Action != "auth:login" {
+		t.Fatalf("%+v %v", es, err)
+	}
+}
+
+// Using up the public login limit does not stop a signed in user's re-auth,
+// and signing out is never limited.
+func TestReauthHasItsOwnLimit(t *testing.T) {
+	f := setup(t)
+	b := f.setupOwner(t)
+	x := f.browser()
+	for x.do(t, "POST", "/api/auth/login", loginBody(ownerEmail, "wrong password here")).Code != 429 {
+	}
+	for range loginIPBurst + 1 {
+		x.do(t, "POST", "/api/auth/login", loginBody("a@example.test", "wrong password here"))
+	}
+	b.reauth(t)
+	b.want(t, 204, "POST", "/api/auth/logout", "")
+}
+
+// late opens a request on a real connection, sends its headers and half its
+// body, runs meanwhile, then sends the rest and returns the answer.
+func (b *browser) late(t *testing.T, method, path, body string, meanwhile func()) int {
+	t.Helper()
+	srv := httptest.NewServer(b.f.s)
+	defer srv.Close()
+	pr, pw := io.Pipe()
+	r, err := http.NewRequest(method, srv.URL+path, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(srv.URL)
+	r.Header.Set("Origin", "http://"+u.Host)
+	r.Header.Set("Cookie", sessionCookie+"="+b.cookie)
+	if b.team != "" {
+		r.Header.Set("X-Hanrel-Team", b.team)
+	}
+	code := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Error(err)
+			code <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		code <- resp.StatusCode
+	}()
+	_, _ = io.WriteString(pw, body[:len(body)/2])
+	time.Sleep(100 * time.Millisecond) // the server has read the headers and authenticated once
+	meanwhile()
+	_, _ = io.WriteString(pw, body[len(body)/2:])
+	_ = pw.Close()
+	return <-code
+}
+
+// Holding a request open does not keep the rights its caller had.
+func TestHeldRequestsAuthorizeLate(t *testing.T) {
+	f := setup(t)
+	f.setupOwner(t)
+	b := f.user(t, "o2@example.test", store.DefaultTeam, store.RoleOwner)
+	b.reauth(t)
+	if c := b.late(t, "PUT", "/api/projects/alpha/env/KEY", `{"value":"x"}`, func() {}); c != 204 {
+		t.Fatalf("a slow request: %d", c)
+	}
+	remove := func() { f.sql(t, `DELETE FROM memberships WHERE user_id = 'u_o2@example.test'`) }
+	if c := b.late(t, "PUT", "/api/projects/alpha/env/KEY", `{"value":"y"}`, remove); c != 404 {
+		t.Fatalf("env write after removal: %d", c)
+	}
+	signOut := func() { f.sql(t, `DELETE FROM sessions WHERE user_id = 'u_o2@example.test'`) }
+	if c := b.late(t, "PUT", "/api/me/password", `{"password":"attacker password"}`, signOut); c != 401 {
+		t.Fatalf("password change after the session ended: %d", c)
+	}
+	f.browser().want(t, 200, "POST", "/api/auth/login", loginBody("o2@example.test", goodPass))
+}
+
+func TestSlowBodyTimesOut(t *testing.T) {
+	defer func(d time.Duration) { bodyTimeout = d }(bodyTimeout)
+	bodyTimeout = 50 * time.Millisecond
+	f := setup(t)
+	b := f.setupOwner(t)
+	if c := b.late(t, "PUT", "/api/projects/alpha/env/KEY", `{"value":"x"}`, func() { time.Sleep(200 * time.Millisecond) }); c != 400 {
+		t.Fatalf("slow body: %d", c)
 	}
 }

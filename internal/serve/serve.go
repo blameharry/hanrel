@@ -99,7 +99,12 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = st.Close() }() // runs after every server and deploy has stopped
+	settled := true // false: a deploy outlived the shutdown wait and still writes
+	defer func() {  // runs after every server and deploy has stopped
+		if settled {
+			_ = st.Close()
+		}
+	}()
 	key, err := loadKey(st, filepath.Join(o.DataDir, "master.key"))
 	if err != nil {
 		return err
@@ -230,7 +235,7 @@ func Run(ctx context.Context, o Options) error {
 		close(pollDone)
 	}()
 	apiSrv := api.New(d, rt)
-	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull
+	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
 	apiSrv.Web = web.Handler()
 	apiSrv.AppURL = appURL(o.TLS, pc.HTTPListener.Addr().String(), o.HTTPSAddr)
 	apiLn := o.APIListener
@@ -257,22 +262,34 @@ func Run(ctx context.Context, o Options) error {
 	}
 	// Both servers are down: cancel in flight deploys and wait for them before
 	// the deferred store close. Restore fails any that did not finish.
-	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The controller's builds get longer: each stops its container, then has
+	// 30 s to finish its check run. The deadlines run side by side.
+	bctx, bcancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer bcancel()
+	sctx, cancel := context.WithTimeout(bctx, 30*time.Second)
 	defer cancel()
 	if err := apiSrv.Shutdown(sctx); err != nil {
 		slog.Warn("shutdown", "err", err)
+		settled = false
 	}
-	select { // the controller's builds, cancelled with ctx
-	case <-ctrlDone:
-	case <-sctx.Done():
+	if !finished(bctx, ctrlDone, pollDone) {
 		slog.Warn("shutdown: GitHub builds still running")
-	}
-	select { // the poll loop, before the store closes
-	case <-pollDone:
-	case <-sctx.Done():
+		settled = false
 	}
 	d.WaitDrains() // at most DrainDelay: no deploy can start a new drain now
 	return errors.Join(errs...)
+}
+
+// finished waits for every done channel to close; false if ctx ends first.
+func finished(ctx context.Context, done ...<-chan struct{}) bool {
+	for _, d := range done {
+		select {
+		case <-d:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
 }
 
 var domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)

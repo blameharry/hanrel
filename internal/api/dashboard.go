@@ -76,9 +76,24 @@ func (s *Server) viewDeploy(p store.Project, d store.Deploy) deployView {
 	return v
 }
 
+// lacks answers 403 and returns true if tok lacks one of actions, for routes
+// that need more than the one they are registered with.
+func lacks(w http.ResponseWriter, tok store.Token, actions ...string) bool {
+	for _, a := range actions {
+		if !slices.Contains(tok.Actions, a) {
+			writeErr(w, http.StatusForbidden, "token lacks "+a)
+			return true
+		}
+	}
+	return false
+}
+
 // overview lists the projects in tok's scope with what each serves now and
-// its newest production deploy.
+// its newest production deploy. It shows both, so it needs both actions.
 func (s *Server) overview(w http.ResponseWriter, _ *http.Request, tok store.Token) {
+	if lacks(w, tok, "projects:read") {
+		return
+	}
 	ps, err := s.st.ListProjects(tok.TeamID)
 	if err != nil {
 		internal(w, "overview", err)
@@ -174,18 +189,15 @@ func (s *Server) listRepos(w http.ResponseWriter, r *http.Request, tok store.Tok
 }
 
 // importRepo is one click deploy: it creates a project for a GitHub repo,
-// links it and starts its first production deploy. Everything that can be
-// refused is checked before the project is created.
+// links it and starts its first production deploy. A refused import leaves no
+// project behind.
 func (s *Server) importRepo(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	if tok.ProjectID != "" {
 		writeErr(w, http.StatusForbidden, "a project scoped token cannot create projects")
 		return
 	}
-	for _, a := range []string{"projects:update", "deploys:create"} {
-		if !slices.Contains(tok.Actions, a) {
-			writeErr(w, http.StatusForbidden, "token lacks "+a)
-			return
-		}
+	if lacks(w, tok, "projects:update", "deploys:create") {
+		return
 	}
 	var in struct {
 		Repo   string `json:"repo"`
@@ -223,18 +235,27 @@ func (s *Server) importRepo(w http.ResponseWriter, r *http.Request, tok store.To
 		writeErr(w, http.StatusBadRequest, "branch: "+err.Error())
 		return
 	}
-	if taken, err := s.st.RepoLinked(repo.ID); err != nil {
-		internal(w, "repo linked", err)
+	full := repo.Owner + "/" + repo.Name
+	need := store.RoleMember
+	if isOwner {
+		need = store.RoleOwner
+	}
+	p, err := s.st.ImportProject(actor(r, tok, need), store.Project{Name: in.Name, RepoURL: "https://github.com/" + full, Branch: in.Branch, Port: in.Port}, repo, isOwner, remoteIP(r))
+	switch {
+	case errors.Is(err, store.ErrActor):
+		accessChanged(w)
 		return
-	} else if taken {
+	case errors.Is(err, store.ErrNotFound):
+		repoNotCovered(w, full)
+		return
+	case errors.Is(err, store.ErrExists):
 		writeErr(w, http.StatusConflict, "repo: already linked to another project")
 		return
-	}
-	p, ok := s.newProject(w, r, tok, store.Project{TeamID: tok.TeamID, Name: in.Name, RepoURL: "https://github.com/" + repo.Owner + "/" + repo.Name, Branch: in.Branch, Port: in.Port})
-	if !ok {
+	case err != nil && strings.Contains(err.Error(), "UNIQUE"):
+		writeErr(w, http.StatusConflict, "name: already taken")
 		return
-	}
-	if p, ok = s.linkRepo(w, r, tok, p, repo, isOwner); !ok {
+	case err != nil:
+		internal(w, "import project", err)
 		return
 	}
 	dep, err := s.d.Prepare(p.ID, p.Branch)

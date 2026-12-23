@@ -118,8 +118,8 @@ func New(t *testing.T) *Server {
 	mux.HandleFunc("POST /app-manifests/{code}/conversions", s.conversion)
 	mux.HandleFunc("GET /app/installations", s.app(s.installations))
 	mux.HandleFunc("POST /app/installations/{id}/access_tokens", s.app(s.accessToken))
-	mux.HandleFunc("GET /installation/repositories", s.installationRepos)
 	mux.HandleFunc("GET /repos/{owner}/{name}/installation", s.app(s.repoInstallation))
+	mux.HandleFunc("GET /installation/repositories", s.tokenRepos)
 	mux.HandleFunc("GET /repos/{owner}/{name}", s.repo("metadata", "read", s.getRepo))
 	mux.HandleFunc("GET /repos/{owner}/{name}/branches", s.repo("contents", "read", s.listBranches))
 	mux.HandleFunc("GET /repos/{owner}/{name}/branches/{branch...}", s.repo("contents", "read", s.getBranch))
@@ -158,6 +158,14 @@ func (s *Server) AddRepo(owner, name string, id, inst int64) github.Repo {
 	r := github.Repo{ID: id, Owner: owner, Name: name, DefaultBranch: "main", Installation: inst}
 	s.repos[id] = &repo{Repo: r, branches: map[string]string{}, pulls: map[int]github.Pull{}, perms: map[string]string{}}
 	return r
+}
+
+// Rename renames r to owner/name; only the new name answers from now on.
+func (s *Server) Rename(r github.Repo, owner, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	x := s.get(r)
+	x.Owner, x.Name = owner, name
 }
 
 func (s *Server) get(r github.Repo) *repo {
@@ -444,25 +452,6 @@ func (s *Server) installations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// installationRepos lists the repos of the installation a token belongs to.
-func (s *Server) installationRepos(w http.ResponseWriter, r *http.Request) {
-	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	g, ok := s.tokens[tok]
-	if !ok || time.Now().After(g.expires) {
-		fail(w, http.StatusUnauthorized, "Bad credentials")
-		return
-	}
-	list := []map[string]any{}
-	for _, id := range slices.Sorted(maps.Keys(s.repos)) {
-		if x := s.repos[id]; x.Installation == g.inst {
-			list = append(list, map[string]any{"id": x.ID, "name": x.Name, "private": true, "default_branch": x.DefaultBranch, "owner": map[string]string{"login": x.Owner}})
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"total_count": len(list), "repositories": list})
-}
-
 func (s *Server) accessToken(w http.ResponseWriter, r *http.Request) {
 	inst, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -478,15 +467,16 @@ func (s *Server) accessToken(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnprocessableEntity, "the fake requires repository and permission scoping")
 		return
 	}
+	whole := len(req.RepositoryIDs)+len(req.Repositories) == 0 // metadata only, checked above
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := grant{inst: inst, perms: req.Permissions, expires: time.Now().Add(s.ttl).Truncate(time.Second)}
 	for _, x := range s.repos {
-		if x.Installation == inst && (slices.Contains(req.RepositoryIDs, x.ID) || slices.Contains(req.Repositories, x.Name)) {
+		if x.Installation == inst && (whole || slices.Contains(req.RepositoryIDs, x.ID) || slices.Contains(req.Repositories, x.Name)) {
 			g.repos = append(g.repos, x.ID)
 		}
 	}
-	if len(g.repos) != len(req.RepositoryIDs)+len(req.Repositories) {
+	if !whole && len(g.repos) != len(req.RepositoryIDs)+len(req.Repositories) {
 		fail(w, http.StatusUnprocessableEntity, "There is at least one repository that does not exist or is not accessible to the parent installation.")
 		return
 	}
@@ -506,6 +496,28 @@ func (s *Server) repoInstallation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": x.Installation})
+}
+
+// tokenRepos lists the repos the caller's installation token covers.
+func (s *Server) tokenRepos(w http.ResponseWriter, r *http.Request) {
+	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.tokens[tok]
+	if !ok || time.Now().After(g.expires) {
+		fail(w, http.StatusUnauthorized, "Bad credentials")
+		return
+	}
+	var out []map[string]any
+	for _, id := range g.repos {
+		if x := s.repos[id]; x != nil {
+			out = append(out, map[string]any{
+				"id": x.ID, "full_name": x.Owner + "/" + x.Name, "name": x.Name, "private": true,
+				"default_branch": x.DefaultBranch, "owner": map[string]string{"login": x.Owner},
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total_count": len(out), "repositories": out})
 }
 
 func (s *Server) getRepo(w http.ResponseWriter, r *http.Request, x *repo) {

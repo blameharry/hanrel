@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -40,6 +41,17 @@ func TestOverview(t *testing.T) {
 	}
 	if none := get(f.tokB); len(none) != 0 {
 		t.Fatalf("team B: %+v", none)
+	}
+
+	// It shows project settings and deploys, so it takes both actions.
+	for _, only := range []string{"deploys:read", "projects:read"} {
+		plain, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{only}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := f.req(t, "GET", "/api/overview", plain, ""); w.Code != 403 {
+			t.Fatalf("with only %s: %d %s", only, w.Code, w.Body)
+		}
 	}
 
 	// A second deploy makes the first one a rollback target; the rollback
@@ -83,8 +95,8 @@ func TestImport(t *testing.T) {
 		t.Fatalf("without an App: %d", w.Code)
 	}
 	f.req(t, "POST", "/api/github/app", f.tokA, `{"code":"c"}`)
-	if w := f.req(t, "PUT", "/api/github/installations/8/team", f.tokA, `{"team":"`+f.teamB+`"}`); w.Code != 200 {
-		t.Fatal(w.Body)
+	if _, _, err := f.st.AssignInstallation(8, f.teamB, "other"); err != nil {
+		t.Fatal(err)
 	}
 	list := func(tok string) string { return f.req(t, "GET", "/api/github/repos", tok, "").Body.String() }
 	if a, b := list(f.tokA), list(f.tokB); !strings.Contains(a, "acme/web") || strings.Contains(a, "secret") || strings.Contains(b, "acme") || !strings.Contains(b, "other/secret") {
@@ -128,8 +140,14 @@ func TestImport(t *testing.T) {
 	if err != nil || p.GitHubRepoID != 42 || p.Branch != "main" {
 		t.Fatalf("%+v %v", p, err)
 	}
+	if s := f.req(t, "GET", "/api/audit", f.tokA, "").Body.String(); !strings.Contains(s, "shop repo=acme/web id=42") || strings.Count(s, `"projects:create"`) != 1 {
+		t.Fatalf("audit: %s", s)
+	}
 	if w := f.req(t, "POST", "/api/import", f.tokA, `{"repo":"acme/web","name":"shop2"}`); w.Code != 409 {
 		t.Fatalf("second import: %d", w.Code)
+	}
+	if _, err := f.st.GetProject(store.DefaultTeam, "shop2"); err == nil {
+		t.Fatal("an import refused at the link left a project")
 	}
 	if s := list(f.tokA); !strings.Contains(s, `"project":"shop"`) {
 		t.Fatal(s)
@@ -157,5 +175,27 @@ func TestWebOutsideAPI(t *testing.T) {
 	}
 	if w := f.req(t, "GET", "/api/projects", "", ""); w.Code != 401 {
 		t.Fatalf("api: %d", w.Code)
+	}
+}
+
+// Someone removed while GitHub answers imports nothing.
+func TestImportChecksActorLate(t *testing.T) {
+	f := setup(t)
+	gh := githubtest.New(t)
+	f.s.GitHub = gh.Client()
+	r := gh.AddRepo("acme", "web", 42, 7)
+	f.req(t, "POST", "/api/github/app", f.tokA, `{"code":"c"}`)
+	if _, _, err := f.st.AssignInstallation(7, store.DefaultTeam, "acme"); err != nil {
+		t.Fatal(err)
+	}
+	f.setupOwner(t)
+	b := f.user(t, "m@example.test", store.DefaultTeam, store.RoleMember)
+	a := store.Actor{Session: b.cookie, UserID: "u_m@example.test", TeamID: store.DefaultTeam, Role: store.RoleMember}
+	f.sql(t, `DELETE FROM memberships WHERE user_id = 'u_m@example.test'`)
+	if _, err := f.st.ImportProject(a, store.Project{Name: "shop", RepoURL: "https://github.com/acme/web"}, r, false, ""); !errors.Is(err, store.ErrActor) {
+		t.Fatal(err)
+	}
+	if _, err := f.st.GetProject(store.DefaultTeam, "shop"); err == nil {
+		t.Fatal("project created")
 	}
 }

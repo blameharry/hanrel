@@ -341,3 +341,17 @@ func TestGitHubLogin(t *testing.T) {
 		t.Fatal("GitHub skipped TOTP")
 	}
 }
+
+// A login waiting for its code is void once the password changed.
+func TestTOTPLoginRacesPasswordChange(t *testing.T) {
+	f := setup(t)
+	own := f.setupOwner(t)
+	secret := enableTOTP(t, own)
+	b := f.browser()
+	b.want(t, 200, "POST", "/api/auth/login", loginBody(ownerEmail, goodPass))
+	own.want(t, 204, "PUT", "/api/me/password", `{"password":"another good password"}`)
+	b.want(t, 401, "POST", "/api/auth/login/totp", body("code", code(t, secret, time.Now())))
+	if b.cookie != "" {
+		t.Fatal("the old password still got a session")
+	}
+}
