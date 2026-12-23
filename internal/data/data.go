@@ -208,7 +208,7 @@ func (m *Manager) Create(by store.Actor, db store.Database, services []string) (
 	}
 	db.Version = v
 	if db.RestoreFrom != "" {
-		b, err := m.Store.GetBackup(db.ProjectID, db.RestoreFrom)
+		b, err := m.Store.BackupFor(db.ProjectID, db.RestoreFrom)
 		if err != nil {
 			return store.Database{}, err
 		}

@@ -65,6 +65,8 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel db restore NAME DB BACKUP_ID [--confirm DB]   (backs up what it replaces first)
   hanrel db restores NAME DB                (how each restore went)
   hanrel db delete-backup NAME BACKUP_ID
+  hanrel db kept                            (the backups of the team's deleted projects; --from-backup takes them too, owner only)
+  hanrel db delete-kept BACKUP_ID [--confirm BACKUP_ID] [--keep-copy]   (--keep-copy: not in the bucket, as when that is gone)
   hanrel db volumes NAME DB                 (volumes set aside: why, and how big)
   hanrel db delete-volume NAME DB VOLUME [--confirm DB]   (owner only)
   hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]]
