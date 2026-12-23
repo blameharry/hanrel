@@ -14,6 +14,8 @@ func TestStartError(t *testing.T) {
 		`unable to start container process: exec: "/app/run.sh": stat /app/run.sh: no such file or directory: unknown`:                                                                                                  `command not found: the image has no "/app/run.sh"`,
 		`unable to start container process: exec: "/etc/passwd": permission denied: unknown`:                                                                                                                            `the command "/etc/passwd" is not executable`,
 		"crun: open executable: Permission denied: OCI permission denied":                                                                                                                                               `the command is not executable`,
+		"OCI runtime create failed: the path `/etc/passwd` exists but it is not executable: unknown":                                                                                                                    `the command "/etc/passwd" is not executable`,
+		"OCI runtime create failed: the path /etc/passwd exists but it is not executable: unknown":                                                                                                                      `the command "/etc/passwd" is not executable`,
 		"no space left on device": "",
 	} {
 		err := startError(errors.New(in))

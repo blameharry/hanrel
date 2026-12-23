@@ -34,7 +34,7 @@ func (e *UnhealthyError) Error() string { return fmt.Sprintf("answered with stat
 var (
 	// What runc and crun say when the command is not there or cannot run.
 	notFoundRe = regexp.MustCompile("(?:exec: \"|executable file [`'\"]|stat |exec |open executable: )([^\"`':]+)[\"`']?:? .*(?:not found|no such file or directory|No such file or directory)")
-	notExecRe  = regexp.MustCompile("(?:exec: \"|exec |executable file [`'\"])([^\"`':]+)[\"`']?:? .*[Pp]ermission denied")
+	notExecRe  = regexp.MustCompile("the path [`'\"]?([^\"`' ]+)[`'\"]? exists but it is not executable|(?:exec: \"|exec |executable file [`'\"])([^\"`':]+)[\"`']?:? .*[Pp]ermission denied")
 )
 
 // startError turns Docker's error for a container that did not start into one
@@ -45,7 +45,7 @@ func startError(err error) error {
 		return &NotStartedError{Why: fmt.Sprintf("command not found: the image has no %q", clipName(m[1]))}
 	}
 	if m := notExecRe.FindStringSubmatch(msg); m != nil {
-		return &NotStartedError{Why: fmt.Sprintf("the command %q is not executable", clipName(m[1]))}
+		return &NotStartedError{Why: fmt.Sprintf("the command %q is not executable", clipName(m[1]+m[2]))}
 	}
 	if strings.Contains(msg, "open executable: Permission denied") { // crun does not name it
 		return &NotStartedError{Why: "the command is not executable"}
@@ -78,53 +78,69 @@ type Postmortem struct {
 	// OutOfMemory: the kernel ended one of its processes at the memory limit,
 	// the main one if it Exited.
 	OutOfMemory bool
+	// Unseen: the container could not be looked at, so nothing here is known.
+	Unseen bool
 	// Listening are its ports, when it runs. nil is unknown, empty is none.
 	Listening []Listener
 }
 
-// postmortemTime bounds a postmortem: the deploy has failed already and waits
-// for it.
-const postmortemTime = 15 * time.Second
+// The parts of a postmortem have their own time each, so that a slow one does
+// not cost another: finding the ports may have to pull the helper's image.
+const (
+	stateTime  = 10 * time.Second
+	outputTime = 10 * time.Second
+	portsTime  = 30 * time.Second
+)
 
 // Postmortem looks at container id, which is about to be removed, and copies
-// its last lines of output to log, unredacted. It reports what it could find;
-// a part it could not is left out.
+// its last lines of output to log, unredacted. An error is about the output,
+// which may then be incomplete; what else could not be found is left out.
 func (r *Runtime) Postmortem(ctx context.Context, id string, lines int, log io.Writer) (Postmortem, error) {
-	ctx, cancel := context.WithTimeout(ctx, postmortemTime)
+	// The output first: it is worth the most, and nothing else brings it back.
+	lost := r.lastLines(ctx, id, lines, log)
+
+	sctx, cancel := context.WithTimeout(ctx, stateTime)
 	defer cancel()
-	res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
-	if err != nil {
-		return Postmortem{}, fmt.Errorf("inspect container: %w", err)
+	res, err := r.cli.ContainerInspect(sctx, id, client.ContainerInspectOptions{})
+	if err != nil || res.Container.State == nil {
+		return Postmortem{Unseen: true}, lost
 	}
-	var p Postmortem
-	if st := res.Container.State; st != nil {
-		// The state forgets an exit, and why, as soon as Docker has restarted the
-		// container, a tenth of a second later. The daemon's events do not.
-		code, after, oom := r.firstExit(ctx, res.Container.ID, res.Container.Created)
-		p.OutOfMemory = oom || st.OOMKilled
-		switch {
-		case !st.Running || st.Restarting:
-			p.Exited, p.Code = true, st.ExitCode
-			start, serr := time.Parse(time.RFC3339Nano, st.StartedAt)
-			end, eerr := time.Parse(time.RFC3339Nano, st.FinishedAt)
-			if serr == nil && eerr == nil && end.After(start) {
-				p.After = end.Sub(start)
-			}
-		case res.Container.RestartCount > 0:
-			p.Exited, p.Code, p.After = true, code, after
-		default:
-			p.Listening = r.listening(ctx, res.Container.ID)
+	st := res.Container.State
+	// The state forgets an exit, and why, as soon as Docker has restarted the
+	// container, a tenth of a second later. The daemon's events do not.
+	code, after, oom := r.firstExit(sctx, res.Container.ID, res.Container.Created)
+	p := Postmortem{OutOfMemory: oom || st.OOMKilled}
+	switch {
+	case !st.Running || st.Restarting:
+		p.Exited, p.Code = true, st.ExitCode
+		start, serr := time.Parse(time.RFC3339Nano, st.StartedAt)
+		end, eerr := time.Parse(time.RFC3339Nano, st.FinishedAt)
+		if serr == nil && eerr == nil && end.After(start) {
+			p.After = end.Sub(start)
 		}
+	case res.Container.RestartCount > 0:
+		p.Exited, p.Code, p.After = true, code, after
+	default:
+		pctx, cancel := context.WithTimeout(ctx, portsTime)
+		defer cancel()
+		p.Listening = r.listening(pctx, res.Container.ID)
 	}
+	return p, lost
+}
+
+// lastLines copies the last lines of a container's output to w.
+func (r *Runtime) lastLines(ctx context.Context, id string, lines int, w io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, outputTime)
+	defer cancel()
 	rc, err := r.cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: strconv.Itoa(lines)})
 	if err != nil {
-		return p, fmt.Errorf("container logs: %w", err)
+		return fmt.Errorf("container logs: %w", err)
 	}
 	defer func() { _ = rc.Close() }()
-	if _, err := stdcopy.StdCopy(log, log, rc); err != nil {
-		return p, fmt.Errorf("container logs: %w", err)
+	if _, err := stdcopy.StdCopy(w, w, rc); err != nil {
+		return fmt.Errorf("container logs: %w", err)
 	}
-	return p, nil
+	return nil
 }
 
 // firstExit is the exit code of the container's first end (-1 is unknown), how

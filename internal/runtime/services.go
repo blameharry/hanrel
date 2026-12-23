@@ -33,6 +33,10 @@ const HelperImage = "alpine:3.23.8@sha256:469c9ea410b9215eaee7976ba6c0639039b444
 // helperImage is what helper runs; only a test changes it.
 var helperImage = HelperImage
 
+// PullHelper has HelperImage there before it is needed, when a pull would take
+// the time of a deploy.
+func (r *Runtime) PullHelper(ctx context.Context) error { return r.ensureImage(ctx, HelperImage) }
+
 // Capacity returns the daemon's CPUs in thousandths and its memory in MB.
 func (r *Runtime) Capacity() (cpuMillis, memoryMB int64) {
 	return int64(r.info.NCPU) * 1000, r.info.MemTotal >> 20

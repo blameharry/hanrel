@@ -173,6 +173,11 @@ func Run(ctx context.Context, o Options) error {
 		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
 	go builders.Run(ctx)
+	go func() {
+		if err := rt.PullHelper(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("pull the helper image; it is tried again when it is needed", "err", err)
+		}
+	}()
 	if has, err := st.HasValidToken(); err != nil {
 		return err
 	} else if !has {

@@ -49,6 +49,7 @@ func (d *Deployer) startFailure(ctx context.Context, s slot, dep store.Deploy, c
 		return cause
 	}
 	out := &lastOutput{}
+	lost := false
 	var why string
 	if c.ID == "" {
 		why = notStarted(cause)
@@ -56,25 +57,30 @@ func (d *Deployer) startFailure(ctx context.Context, s slot, dep store.Deploy, c
 		w := secrets.Redactor(out, vals)
 		p, err := d.Runner.Postmortem(ctx, c.ID, readLines, w)
 		if err := errors.Join(err, w.Close()); err != nil {
+			lost = true
 			slog.Warn("read the output of a failed deploy", "deploy", dep.ID, "err", redact(err.Error(), vals))
 		}
 		why = explain(s.svc.Type, dep.Config, p, cause)
 	}
 	why = loopbackRe.ReplaceAllString(why, "the container")
-	if err := d.keepOutput(dep.ID, out, redact(why, vals)); err != nil {
+	if err := d.keepOutput(dep.ID, out, lost, redact(why, vals)); err != nil {
 		slog.Warn("keep the output of a failed deploy", "deploy", dep.ID, "err", err)
 	}
 	return errors.New(why)
 }
 
 // keepOutput writes dep's runtime log: what the app printed, then why it failed.
-func (d *Deployer) keepOutput(deployID string, out *lastOutput, why string) error {
+// lost is whether some or all of what it printed could not be read.
+func (d *Deployer) keepOutput(deployID string, out *lastOutput, lost bool, why string) error {
 	path := RuntimeLogPath(d.DataDir, deployID)
 	if err := createLog(path); err != nil {
 		return err
 	}
 	text := out.String()
-	if text == "" {
+	switch {
+	case lost:
+		text += "hanrel: the app's output could not be read, so there may be more\n"
+	case text == "":
 		text = "hanrel: the app printed nothing\n"
 	}
 	return appendLog(path, text+"hanrel: "+why+"\n")
@@ -95,6 +101,12 @@ func notStarted(err error) string {
 // the health check's error.
 func explain(typ string, c store.ServiceConfig, p runtime.Postmortem, cause error) string {
 	port := c.Port
+	if p.Unseen {
+		if typ == store.TypeWorker {
+			return "the worker did not stay up; hanrel could not see why"
+		}
+		return fmt.Sprintf("the app did not answer on port %d; hanrel could not see why", port)
+	}
 	if p.Exited {
 		var b strings.Builder
 		switch {

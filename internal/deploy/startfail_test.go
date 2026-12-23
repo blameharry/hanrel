@@ -24,6 +24,8 @@ func TestExplain(t *testing.T) {
 		"the app exited with code 1 after 0.8 s, before it answered on port 3000":                                                                                    {store.TypeWeb, store.ServiceConfig{Port: 3000}, runtime.Postmortem{Exited: true, Code: 1, After: 800 * time.Millisecond}, slow},
 		"the app exited with code 0 after 12 s; it has to keep running and listen on port 3000":                                                                      {store.TypePrivate, store.ServiceConfig{Port: 3000}, runtime.Postmortem{Exited: true, After: 12 * time.Second}, slow},
 		"the app exited with code 0 after 0.1 s; a worker has to keep running":                                                                                       {store.TypeWorker, store.ServiceConfig{}, runtime.Postmortem{Exited: true, After: time.Millisecond}, slow},
+		"the app did not answer on port 80; hanrel could not see why":                                                                                                {store.TypeWeb, store.ServiceConfig{Port: 80}, runtime.Postmortem{Unseen: true}, slow},
+		"the worker did not stay up; hanrel could not see why":                                                                                                       {store.TypeWorker, store.ServiceConfig{}, runtime.Postmortem{Unseen: true}, slow},
 		"the app exited with code 2 after 3.0 s":                                                                                                                     {store.TypeWorker, store.ServiceConfig{}, runtime.Postmortem{Exited: true, Code: 2, After: 3 * time.Second}, slow},
 		"command not found: the app exited with code 127 after 0.1 s, before it answered on port 80":                                                                 {store.TypeWeb, store.ServiceConfig{Port: 80}, runtime.Postmortem{Exited: true, Code: 127, After: 50 * time.Millisecond}, slow},
 		"the app exited, before it answered on port 80":                                                                                                              {store.TypeWeb, store.ServiceConfig{Port: 80}, runtime.Postmortem{Exited: true, Code: -1}, slow},
@@ -107,6 +109,17 @@ func TestFailedStartKeepsOutput(t *testing.T) {
 	if n := len(e.r.Running()); n != 0 {
 		t.Errorf("%d containers left", n)
 	}
+
+	// Output that could not be read is not output that was not there.
+	for part, want := range map[string]string{"": "", "half of it\n": "half of it\n"} {
+		e.r.SetOutput(part, runtime.Postmortem{Exited: true, Code: 1})
+		e.r.SetOutputErr(errors.New("deadline exceeded"))
+		dep, _ = e.d.Deploy(context.Background(), e.p.ID, "main")
+		if log := runtimeLog(t, e, dep.ID); !strings.HasPrefix(log, want+"hanrel: the app's output could not be read") || strings.Contains(log, "printed nothing") {
+			t.Errorf("log: %q", log)
+		}
+	}
+	e.r.SetOutputErr(nil)
 
 	e.r.SetRunErr(&runtime.NotStartedError{Why: `command not found: the image has no "nope"`})
 	dep, err = e.d.Deploy(context.Background(), e.p.ID, "main")
