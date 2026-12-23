@@ -56,6 +56,9 @@ func (s *Server) network(w http.ResponseWriter, r *http.Request, tok store.Token
 				if x.Low {
 					n.Disk = "low"
 				}
+				if x.Unknown {
+					n.DiskFreeBytes = nil
+				}
 			}
 		}
 		if !boxOwner(tok) {

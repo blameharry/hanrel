@@ -51,6 +51,7 @@ type diskState struct {
 // it is not low.
 type DiskStatus struct {
 	Low         bool
+	Unknown     bool // Free could not be read, which counts as low
 	Free, Floor uint64
 	Detail      string
 }
@@ -65,7 +66,7 @@ func (d *Deployer) Disk() (s DiskStatus, ok bool) {
 	s.Floor = cmp.Or(d.DiskFloor, DiskFloor)
 	enough := s.Floor + s.Floor/5
 	free, err := d.DiskFree()
-	s.Free = free
+	s.Free, s.Unknown = free, err != nil
 	d.disk.mu.Lock()
 	was := d.disk.low
 	s.Low = err != nil || free < s.Floor || (was && free < enough)
