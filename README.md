@@ -38,6 +38,8 @@ It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed
 
 If the install is interrupted, run the same command again.
 
+**Use a server with an encrypted disk** (LUKS, or your provider's volume encryption). hanrel encrypts the secrets it stores, but Docker keeps the environment of every existing container, env values and database passwords included, in plain text in its own files, and database backups are not encrypted either. Only the `hanrel` user and root can read them on a running server; disk encryption covers a stolen disk or a copy of it. Details: `docs/privileges.md`, Managed databases.
+
 Nothing from a release runs before it is verified: cosign is pinned by sha256, `checksums.txt` must be signed by this repository's release workflow for that exact version, and the archive must match it. To check the script itself before running it:
 
 ```sh
@@ -101,7 +103,7 @@ Apps are then reachable through the proxy by Host header, for example `curl -H '
 
 The API address also serves the dashboard: `https://api.<base-domain>`, or `http://localhost:7070` without TLS (use Chrome or Firefox there: Safari can refuse `Secure` cookies on plain http). The first visit asks for the admin token and creates the owner.
 
-It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, services (web, private, worker, cron and static, with limits and disks), databases with their links, backups and restores, cron runs with their logs and Run Now, sleep, functions, previews, variables, custom domains, team, tokens, audit log and account security. **Deploy** on a project is a full release, like `hanrel deploy NAME --all`: it applies `hanrel.yaml` if the repo has one. What that file declares is read only here. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
+It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, services (web, private, worker, cron and static, with limits and disks), databases with their links, backups (also those of deleted projects) and restores, cron runs with their logs and Run Now, sleep, functions, previews, variables, custom domains, team, tokens, audit log and account security. **Deploy** on a project is a full release, like `hanrel deploy NAME --all`: it applies `hanrel.yaml` if the repo has one. What that file declares is read only here. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
 
 The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
 
@@ -170,6 +172,8 @@ printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard 
 ```
 
 `env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
+
+**When a deploy does not come up,** its error says why: the app exited, with which code and after how long; the command does not exist; or it runs and nothing answers on its port, and then which port it does listen on. The last 100 lines it printed (16 KB at most, with known secret values redacted) are kept as the deploy's runtime log: `hanrel logs DEPLOY_ID`, or Runtime on its page in the dashboard. A preview's check run on GitHub shows the error and a link, never what the app printed.
 
 `deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on its service's port, which is also passed in as `PORT`.
 
@@ -316,7 +320,7 @@ services:
 
 - While `deleting` is true, a request that changes the project answers 409, and pushes are ignored.
 - The name, hosts, domains and repo are free once the project is gone, not before.
-- **All backups of its databases stay**, on this server and in the bucket, with the bucket settings, until an owner deletes them. The audit log stays too.
+- **All backups of its databases stay**, on this server and in the bucket, until an owner deletes them ([Backups of a deleted project](#backups-of-a-deleted-project)). The audit log stays too.
 - hanrel does not touch the repo, except for its own comment on open pull requests.
 - The team's production build cache is shared, so layers of the project age out of it. It is removed with the team's last project.
 
@@ -376,6 +380,8 @@ hanrel db backup myapp main                               # one now; one a night
 hanrel db backups myapp                                   # all of the project's, deleted databases included
 hanrel db restore myapp main bk_...                       # asks for the name
 hanrel db create myapp main2 --engine postgres --from-backup bk_...
+hanrel db kept                                            # backups of deleted projects
+hanrel db delete-kept bk_...
 hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region eu-central-1 --bucket acme-backups --access-key AKIA... <secret.txt
 ```
 
@@ -389,6 +395,13 @@ hanrel db bucket myapp --endpoint https://s3.eu-central-1.amazonaws.com --region
 - **Delete** takes a final backup first. If that fails nothing is deleted; repeat the delete, with `--skip-final-backup` to go on without one.
 - A Redis restore leaves the volume it replaced on the disk, until the next restore or the deletion of the database.
 - A restore into a database whose volume is lost checks the backup first. If it fails, the database stays `failed` and waits for its volume as before: nothing empty takes its place.
+
+#### Backups of a deleted project
+
+- They stay until an owner deletes them. `hanrel db kept` (`GET /api/backups`, `databases:read`) lists the team's, with the project's old name. A token made for one project sees none.
+- An owner can make a new database from one in any project of the same team: `hanrel db create other main --engine postgres --from-backup bk_...` (`databases:delete`, audited with the old project's name). Not over a database that exists.
+- hanrel keeps the bucket settings, sealed, as long as the deleted project has a backup, so copies in the bucket can still be used.
+- `hanrel db delete-kept bk_...` (`DELETE /api/backups/{id}`, `databases:delete`) deletes one here and in the bucket. If the bucket is gone or refuses the key, `--keep-copy` (`?keepCopy=true`) leaves the copy there and deletes the rest.
 
 #### Moving to a new box
 
@@ -461,7 +474,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `previews:approve` | approve a fork pull request's preview build |
 | `databases:read` | list databases and links (never credentials) |
 | `databases:write` | create databases, change their limits, link them to services, take backups. Showing previews production's data and keeping fewer backups need `databases:delete` too |
-| `databases:delete` | delete databases and backups, and restore over a database; owners only, and someone signed in confirms their password first |
+| `databases:delete` | delete databases and backups, restore over a database, and use the backups of a deleted project; owners only, and someone signed in confirms their password first |
 | `backups:target` | set or remove the bucket a project's backups are copied to; its holder can send all of the data anywhere. Owners only, with the same confirmation |
 
 - A token made with `hanrel token create` holds the actions it was given and never grants itself more: after an upgrade that adds an action (such as `projects:update`), create a new token for it. Admin tokens hold new actions at once (see [Running serve locally](#running-serve-locally)).

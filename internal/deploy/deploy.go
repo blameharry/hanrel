@@ -68,6 +68,7 @@ type Runner interface {
 	WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error
 	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
 	WaitUp(ctx context.Context, id string, d time.Duration) error
+	Postmortem(ctx context.Context, id string, lines int, log io.Writer) (runtime.Postmortem, error)
 	Capacity() (cpuMillis, memoryMB int64)
 	VolumeExists(ctx context.Context, name string) (bool, error)
 	Volumes(ctx context.Context) ([]string, error)
@@ -535,9 +536,14 @@ func secretsHash(key []byte, projectID string, env map[string]string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// fail marks dep failed with a redacted error and returns that error.
+// fail marks dep failed with a redacted error and returns that error. step says
+// what failed, "" when err does.
 func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte) (store.Deploy, error) {
-	msg := redact(step+": "+err.Error(), vals)
+	msg := err.Error()
+	if step != "" {
+		msg = step + ": " + msg
+	}
+	msg = redact(msg, vals)
 	if errors.Is(err, ErrPaused) {
 		msg = ErrPaused.Error()
 	}
@@ -717,8 +723,9 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 	}
 	c, err := d.run(ctx, s, dep) // Run removes its own container on error
 	if err != nil {
+		err = d.startFailure(ctx, s, dep, runtime.Container{}, vals, err)
 		revive()
-		return d.fail(dep, "start", err, vals)
+		return d.fail(dep, "", err, vals)
 	}
 	stopNew := func() {
 		if err := d.Runner.Stop(context.WithoutCancel(ctx), c.ID); err != nil {
@@ -733,8 +740,9 @@ func (d *Deployer) release(ctx context.Context, s slot, dep store.Deploy, vals [
 		return d.fail(dep, "record", err, vals)
 	}
 	if err := d.waitHealthy(ctx, s, dep, c); err != nil {
+		err = d.startFailure(ctx, s, dep, c, vals, err) // before the container goes
 		stopNew()
-		return d.fail(dep, "health check", err, vals)
+		return d.fail(dep, "", err, vals)
 	}
 
 	prevAsleep := false

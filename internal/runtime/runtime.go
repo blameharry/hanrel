@@ -305,9 +305,9 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 	return cfg, hc, nc, nil
 }
 
-// Run creates and starts a hardened container. If the container dies before
-// its port can be read, Run removes it and returns an error. Run never leaves
-// a container behind on any error path.
+// Run creates and starts a hardened container. One that has died already by
+// the time Run returns is no error: its health check fails. Run never leaves a
+// container behind on any error path.
 func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 	cfg, hc, nc, err := r.userContainer(ctx, s)
 	if err != nil {
@@ -351,20 +351,22 @@ func (r *Runtime) Run(ctx context.Context, s RunSpec) (c Container, err error) {
 		}
 		r.discard(ctx, id)
 		if s.Port == 0 || attempt == 5 || !portClash(err) {
-			return Container{}, fmt.Errorf("start container: %w", err)
+			return Container{}, startError(err)
 		}
 	}
 	if s.Port == 0 {
 		return Container{ID: id}, nil
 	}
-	got, _, ierr := r.Inspect(ctx, id)
-	if err = ierr; err == nil && got.Addr == "" {
-		err = errors.New("container exited before its port was published")
-	}
+	got, _, err := r.Inspect(ctx, id)
 	if err != nil {
-		// No log tail in the error: logs are unredacted here and errors get logged.
 		r.discard(ctx, id)
 		return Container{}, err
+	}
+	if got.Addr == "" {
+		// It exited already. The caller's health check says so, while the
+		// container and its output are still there to tell why.
+		b := hc.PortBindings[port][0]
+		got.Addr = net.JoinHostPort(b.HostIP.String(), b.HostPort)
 	}
 	r.mu.Lock()
 	r.addrs[got.Addr] = id
@@ -510,6 +512,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 	}
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
+	status := 0
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
 		if err != nil {
@@ -518,16 +521,19 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 		resp, err := hc.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
-			if resp.StatusCode < limit {
+			if status = resp.StatusCode; status < limit {
 				return nil
 			}
 		}
 		if r.exited(ctx, addr) {
-			return fmt.Errorf("container at %s exited before becoming healthy", addr)
+			return errExited
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("container at %s not healthy after %v", addr, timeout)
+			if status != 0 {
+				return &UnhealthyError{Status: status}
+			}
+			return fmt.Errorf("not healthy after %v", timeout)
 		case <-tick.C:
 		}
 	}

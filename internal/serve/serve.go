@@ -190,6 +190,11 @@ func Run(ctx context.Context, o Options) error {
 		return fmt.Errorf("remove leftover fork build containers: %w", err)
 	}
 	go builders.Run(ctx)
+	go func() {
+		if err := rt.PullHelper(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("pull the helper image; it is tried again when it is needed", "err", err)
+		}
+	}()
 	if err := auditServer(st, key, o.running()); err != nil {
 		return fmt.Errorf("audit log: %w", err)
 	}
@@ -220,6 +225,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 	// Builds of linked repos fetch with a token from the project's stored installation.
 	ctrl := &ghsync.Controller{Store: st, Deployer: d, GitHub: gh, PreviewDomain: d.PreviewDomainName(), MaxBuilds: 2, MaxLive: 10, IdleStop: 7 * 24 * time.Hour}
+	if o.TLS { // without it the dashboard is on loopback only
+		ctrl.DashboardURL = appURL(true, "", o.HTTPSAddr)("api." + o.BaseDomain)
+	}
 	d.Tokens = ctrl.Token
 
 	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA, Internal: o.Internal, APIHost: "api." + o.BaseDomain}

@@ -37,7 +37,7 @@ export function DeployPage({ name, id }: { name: string; id: string }) {
             <div className="row facts"><Status status={d.status} sleep={d.sleep} /><span className="muted">{d.previewId ? 'Preview' : 'Production'}{project && project.services.length > 1 && <> of {service ? <Link href={`/projects/${name}/services/${service.name}`} translate="no">{service.name}</Link> : 'a deleted service'}</>}, started <Ago at={d.createdAt} /></span></div>
           </div>
           <Napping deploy={d} type={type} />
-          <Problem>{d.status === 'failed' && (d.error || 'This deploy failed. The build log below has the reason.')}</Problem>
+          <Problem>{d.status === 'failed' && (d.error || 'This deploy failed. The log below has the reason.')}</Problem>
           <Timeline deploy={d} type={type} />
           {type === 'web' && <FunctionList deploy={d} />}
           <DeployLogs deploy={d} type={type} />
@@ -75,8 +75,8 @@ function Timeline({ deploy: d, type }: { deploy: Deploy; type: ServiceType }) {
 
 function DeployLogs({ deploy: d, type: kind }: { deploy: Deploy; type: ServiceType }) {
   const [picked, pick] = useState<'build' | 'runtime' | null>(null)
-  // While it builds you want the build; once it is live, the app.
-  const type = picked ?? (d.status === 'live' && kind !== 'cron' ? 'runtime' : 'build')
+  // While it builds you want the build; once it is live, or if it did not come up, the app.
+  const type = picked ?? ((d.status === 'live' || d.runtimeLog) && kind !== 'cron' ? 'runtime' : 'build')
   return (
     <Section title="Logs" side={
       <div className="row" role="group" aria-label="Which log">

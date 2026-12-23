@@ -162,7 +162,8 @@ Owned by `hanrel`, mode 0700, created on first start. It holds:
   missing later, `serve` refuses to start until it is restored from backup.
 - `certs/` (0700): ACME account and TLS certificates managed by certmagic. The
   certificates and keys of a deleted project's hosts are deleted with it
-- `logs/` (0700): build and cron run logs (0600), with known secret values redacted
+- `logs/` (0700): build and cron run logs, and the last output of apps that did not
+  come up (0600), with known secret values redacted
 - `backups/` (0700): database backups (0600). Not encrypted, so that they restore
   without the master key; they hold whatever the apps store
 - `buildkit/` (0700): the builders' `buildkitd.toml`, `subuid` and `subgid`
@@ -246,10 +247,13 @@ running process, for a deletion that has begun, which nothing takes back, or for
 what the volume or its server says itself, never because a row says so at a
 start: `hanrel.db` can be older than the volumes.
 
-hanrel runs two short lived helper containers of its own, from an alpine image
+hanrel runs three short lived helper containers of its own, from an alpine image
 pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
-network), and one checks the health of a private service from inside the
-project network, so its port is never published on the host. Both have
+network), one checks the health of a private service from inside the
+project network, so its port is never published on the host, and one joins the
+network namespace of a container that failed its health check, to read from
+`/proc/net/tcp` which ports it listens on. That one sees no process, file or
+variable of the app. All have
 `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a read-only
 rootfs and limits of half a CPU, 64 MiB and 32 PIDs, get no env, and are
 removed as soon as they are done. The probe runs as uid 65534. Commands are
@@ -285,6 +289,24 @@ environment, never in an argument list, which every local user could read in
 `ps`. The Postgres superuser has no password, so it can log in only from inside
 its container. The password is in the container's environment, as every user
 env value is, readable by whoever holds the Docker socket: the `hanrel` user.
+
+**Accepted exception (Harshit): the environment of existing containers is on
+the disk in plain text.** Docker writes the environment of every container,
+an app's env values and a database's password included, to its own
+`containers/<id>/config.v2.json` under the `hanrel` user's home (0700). This is
+the one place where the rule "encrypt all secrets at rest" does not hold for a
+value hanrel seals itself.
+
+- Why: Docker has to be able to start the container again after a crash or a
+  reboot, and has no way to encrypt that file. An app expects its settings in
+  its environment.
+- Who can read it: the `hanrel` user and root on the server, and whoever gets
+  hold of the disk or a copy of it. No app, build or other user can.
+- How long: as long as the container exists. The file goes with it, when a
+  deploy replaces it or its service, preview, database or project is deleted.
+- What to do: **encrypt the server's disk** (LUKS, or your provider's volume
+  encryption). That protects a stolen or discarded disk and its snapshots, not
+  a server that is running.
 
 Previews never reach a server that holds production's data. A project's
 previews share a Postgres container of their own (`hanrel-ps_<id>`), built like
