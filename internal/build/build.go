@@ -464,7 +464,7 @@ func buildx(ctx context.Context, log io.Writer, env, args []string) error {
 	once := func() (raced bool, err error) {
 		last := &lastLines{w: log}
 		err = buildxOnce(ctx, last, env, args)
-		return err != nil && ctx.Err() == nil && unpackFailed.Match(last.tail) && runtime.IsUnpackRace(string(last.tail)), err
+		return err != nil && ctx.Err() == nil && unpackFailed.MatchString(last.line()), err
 	}
 	raced, err := once()
 	if !raced {
@@ -480,22 +480,34 @@ func buildx(ctx context.Context, log io.Writer, env, args []string) error {
 	return err
 }
 
-// unpackFailed is buildx's own last word. A build step's output has a "#n "
-// prefix, so a repo cannot print it.
-var unpackFailed = regexp.MustCompile(`(?m)^ERROR: .*failed to prepare extraction snapshot `)
+// unpackFailed is all of the line buildx ends with after an unpack race (see
+// runtime.IsUnpackRace). Nothing less will do: that line quotes the command of
+// a step that failed, which is the repo's.
+var unpackFailed = regexp.MustCompile(`^ERROR: (failed to build: )?failed to solve: failed to prepare extraction snapshot "extract-[^" ]+ sha256:[0-9a-f]{64}": (NotFound: )?parent snapshot sha256:[0-9a-f]{64} does not exist: not found$`)
 
 // lastLines passes writes on to w and keeps the last few KB.
 type lastLines struct {
 	w    io.Writer
 	tail []byte
+	cut  bool // something before tail was dropped
 }
 
 func (l *lastLines) Write(p []byte) (int, error) {
 	l.tail = append(l.tail, p...)
 	if n := len(l.tail) - 4<<10; n > 0 {
-		l.tail = append(l.tail[:0], l.tail[n:]...)
+		l.tail, l.cut = append(l.tail[:0], l.tail[n:]...), true
 	}
 	return l.w.Write(p)
+}
+
+// line is the last line written, "" if its start is no longer kept.
+func (l *lastLines) line() string {
+	s := strings.TrimRight(string(l.tail), "\r\n")
+	i := strings.LastIndexByte(s, '\n')
+	if i < 0 && l.cut {
+		return ""
+	}
+	return s[i+1:]
 }
 
 func buildxOnce(ctx context.Context, log io.Writer, env, args []string) error {

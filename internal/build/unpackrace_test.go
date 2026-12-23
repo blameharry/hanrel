@@ -15,6 +15,13 @@ import (
 
 const raceError = `failed to prepare extraction snapshot "extract-660212292-Ixk0 sha256:81e850765017901c142c058a958dd3946ea8231fb82d50ae37699235e53d631d": parent snapshot sha256:0340c7f2eb2b2aed372a46d0635e93befa27741bce6c261d6f489b92c4d7f868 does not exist: not found`
 
+// cutToTail makes the id in raceError so long that the kept end of the output
+// starts exactly with the line, though the line began long before.
+func cutToTail() string {
+	s := "ERROR: failed to solve: " + raceError
+	return strings.Replace(s, "extract-", "extract-"+strings.Repeat("y", 4<<10-len(s)-1), 1) // 1 for the newline
+}
+
 // A build that fails only because a layer was collected while its image was
 // unpacked runs once more, and never for anything else: not for a step that
 // prints that error, and not twice.
@@ -25,10 +32,15 @@ func TestBuildxUnpackRace(t *testing.T) {
 		runs   int
 		ok     bool
 	}{
-		"once":                 {"#24 ERROR: " + raceError + "\nERROR: failed to build: failed to solve: " + raceError, 1, 2, true},
-		"again and again":      {"ERROR: failed to solve: " + raceError, 9, 2, false},
-		"another error":        {"ERROR: failed to solve: process \"/bin/sh -c false\" did not complete successfully: exit code: 1", 9, 1, false},
-		"printed by a step":    {"#7 0.123 ERROR: " + raceError + "\nERROR: failed to solve: exit code: 1", 9, 1, false},
+		"once":              {"#24 ERROR: " + raceError + "\nERROR: failed to build: failed to solve: " + raceError, 1, 2, true},
+		"again and again":   {"ERROR: failed to solve: " + raceError, 9, 2, false},
+		"another error":     {"ERROR: failed to solve: process \"/bin/sh -c false\" did not complete successfully: exit code: 1", 9, 1, false},
+		"printed by a step": {"#7 0.123 ERROR: " + raceError + "\nERROR: failed to solve: exit code: 1", 9, 1, false},
+		// buildx ends with the command of the step that failed, as the repo wrote it.
+		"quoted by buildx":     {"ERROR: failed to build: failed to solve: process \"/bin/sh -c echo '" + raceError + "'; false\" did not complete successfully: exit code: 1", 9, 1, false},
+		"quoted at the end":    {"ERROR: failed to build: failed to solve: process \"/bin/sh -c false\" did not complete successfully: " + raceError, 9, 1, false},
+		"not the last line":    {"ERROR: failed to solve: " + raceError + "\nERROR: failed to solve: exit code: 1", 9, 1, false},
+		"cut to look like it":  {"ERROR: failed to solve: process \"" + strings.Repeat("x", 5000) + cutToTail(), 9, 1, false},
 		"long log before that": {strings.Repeat("#5 0.1 line\n", 2000) + "ERROR: failed to solve: " + raceError, 1, 2, true},
 	} {
 		dir := t.TempDir()
