@@ -25,7 +25,7 @@ func (e env) setPreviewEnv(t *testing.T, k, v string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.d.Store.SetEnv(e.p.ID, store.EnvPreview, k, sealed); err != nil {
+	if err := e.d.Store.SetEnv(primary(t, e.d.Store, e.p.ID), store.EnvPreview, k, sealed); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -127,7 +127,7 @@ func TestPreviewDeployRoutes(t *testing.T) {
 	if s := status(t, e, d1.ID); s.Status != "superseded" || s.PreviewID == "" {
 		t.Fatalf("d1 = %+v", s)
 	}
-	if live, err := e.d.Store.LiveDeploy(e.p.ID); err != nil || live.ID != prod.ID {
+	if live, err := e.d.Store.LiveDeploy(primary(t, e.d.Store, e.p.ID)); err != nil || live.ID != prod.ID {
 		t.Fatalf("production live = %+v %v", live, err)
 	}
 	if run := e.r.Running(); len(run) != 2 {
