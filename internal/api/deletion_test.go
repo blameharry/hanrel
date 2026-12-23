@@ -56,23 +56,37 @@ func full(t *testing.T, f fixture, p store.Project) store.Database {
 // ids returns the ID of everything p has a row for.
 func ids(t *testing.T, f fixture, p store.Project) []string {
 	t.Helper()
+	got := pairs(t, f, `SELECT 'services', id FROM services WHERE project_id = ?1 UNION ALL SELECT 'deploys', id FROM deploys WHERE project_id = ?1
+UNION ALL SELECT 'previews', id FROM previews WHERE project_id = ?1 UNION ALL SELECT 'databases', id FROM databases WHERE project_id = ?1
+UNION ALL SELECT 'tokens', id FROM tokens WHERE project_id = ?1`, p.ID)
+	if len(got) != 5 {
+		t.Fatalf("the project lacks something: %v", got)
+	}
 	out := []string{p.ID}
-	for _, q := range []string{"services", "deploys", "previews", "databases", "tokens"} {
-		rows, err := raw(t, f).Query(`SELECT id FROM `+q+` WHERE project_id = ?`, p.ID)
-		if err != nil {
+	for _, x := range got {
+		out = append(out, x...)
+	}
+	return out
+}
+
+// pairs runs a query of two columns and groups the second by the first.
+func pairs(t *testing.T, f fixture, query string, args ...any) map[string][]string {
+	t.Helper()
+	rows, err := raw(t, f).Query(query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string][]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
 			t.Fatal(err)
 		}
-		n := len(out)
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				t.Fatal(err)
-			}
-			out = append(out, id)
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(out) == n {
-			t.Fatalf("the project has no %s: %v", q, err)
-		}
+		out[k] = append(out[k], v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	return out
 }
@@ -93,20 +107,9 @@ func raw(t *testing.T, f fixture) *sql.DB {
 func mentions(t *testing.T, f fixture, ids []string) []string {
 	t.Helper()
 	db := raw(t, f)
-	cols := map[string][]string{}
-	rows, err := db.Query(`SELECT m.name, c.name FROM sqlite_schema m, pragma_table_info(m.name) c WHERE m.type = 'table' AND m.name NOT IN ('audit', 'backups', 'backup_targets', 'sqlite_sequence')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var table, col string
-		if err := rows.Scan(&table, &col); err != nil {
-			t.Fatal(err)
-		}
-		cols[table] = append(cols[table], col)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil || len(cols) < 25 {
-		t.Fatalf("%d tables: %v", len(cols), err)
+	cols := pairs(t, f, `SELECT m.name, c.name FROM sqlite_schema m, pragma_table_info(m.name) c WHERE m.type = 'table' AND m.name NOT IN ('audit', 'backups', 'backup_targets', 'sqlite_sequence')`)
+	if len(cols) < 25 {
+		t.Fatalf("only %d tables", len(cols))
 	}
 	var out []string
 	for table, cs := range cols {
