@@ -11,8 +11,8 @@ export interface Network {
   /** 'failing' while hanrel refuses builds and deploys; egressError says what to do on the server. */
   egress?: 'enforced' | 'failing' | 'off'; egressError?: string
 }
-/** Of something that sleeps while nobody requests it. failed: the last request could not wake it. */
-export type Sleep = 'asleep' | 'waking' | 'failed'
+/** Of something that sleeps while nobody requests it. failed: the last request could not wake it. parked: stopped to free memory. */
+export type Sleep = 'asleep' | 'waking' | 'failed' | 'parked'
 export type DeployStatus = 'building' | 'starting' | 'live' | 'failed' | 'superseded'
 export interface Deploy {
   id: string; projectId: string; serviceId: string; ref: string; commit: string; status: DeployStatus; error: string

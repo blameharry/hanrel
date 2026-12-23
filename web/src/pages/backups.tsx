@@ -5,6 +5,7 @@ import { bytes, when } from '../format.ts'
 import { fieldProblem, problem, unfinished, useAction, useBackups, useBackupTarget, useDatabases, useOwner, usePreviewServers, usePutDatabase, useRestores, useVolumes } from '../queries.ts'
 import type { AsideVolume, Backup, BackupTarget, Database, Overview } from '../types.ts'
 import { Button, Confirm, Dialog, Field, Loaded, Problem, Section } from '../ui.tsx'
+import { useUnsaved } from '../unsaved.ts'
 import { useShowRefusal } from './service.tsx'
 
 const base = (project: string) => `/projects/${enc(project)}`
@@ -104,6 +105,7 @@ export function Retention({ project, db }: { project: Overview; db: Database }) 
   const [asking, setAsking] = useState(false)
   const next = Number(typed ?? kept)
   const fewer = next < kept
+  useUnsaved(next !== kept)
   const old = useBackups(project.name).data?.filter((b) => b.databaseId === db.id && b.status === 'done')
   const lost = old && (['scheduled', 'restore'] as const).reduce((n, k) => n + Math.max(old.filter((b) => b.kind === k).length - next, 0), 0)
   const save = useAction(() => call<Database>('PATCH', `${base(project.name)}/databases/${enc(db.name)}`, { backups: next }), {

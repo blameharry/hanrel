@@ -254,6 +254,21 @@ func TestParkedPreviewComesBack(t *testing.T) {
 	if n := len(e.r.Running()); n != 1 {
 		t.Fatalf("%d running, want production alone", n)
 	}
+	naps := func(want string) bool {
+		for _, dep := range deps {
+			svc, err := e.d.Store.GetService(e.p.ID, dep.ServiceID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.d.Nap(e.p, svc, dep) != want {
+				return false
+			}
+		}
+		return true
+	}
+	if !naps(NapParked) {
+		t.Fatal("a service of the stopped preview does not say so")
+	}
 	e.idle(time.Second) // still no memory: 8 used and production
 	if n := len(e.r.Running()); n != 1 {
 		t.Fatalf("%d running", n)
@@ -261,6 +276,7 @@ func TestParkedPreviewComesBack(t *testing.T) {
 	e.memory(0)
 	e.idle(time.Second)
 	waitUntil(t, "the preview to come back", func() bool { return len(e.r.Running()) == 1+len(deps) })
+	waitUntil(t, "it to be shown as up", func() bool { return naps("") })
 }
 
 // A preview's Redis stops with it when production needs the memory. What

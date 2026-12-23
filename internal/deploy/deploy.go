@@ -759,7 +759,8 @@ func (d *Deployer) switchTo(s slot, dep, prev store.Deploy) (store.Deploy, bool,
 	for _, h := range d.hosts(s, dep) {
 		d.Router.Set(h, dep.Addr)
 	}
-	g.asleep, g.halted, g.parked = false, false, false
+	g.asleep, g.halted = false, false
+	g.parked.Store(false)
 	if prev.ID != "" {
 		// Its per-push URL goes on being served by its container, until
 		// stopReplaced; without one, from now on by the next request's wake.

@@ -5,6 +5,7 @@ import { joinArgv, megabytes, parseArgv, scheduleWords, seconds, shortSha } from
 import { fieldProblem, problem, useAction, usePutService } from '../queries.ts'
 import type { Overview, Service, ServiceConfig, ServiceType } from '../types.ts'
 import { Button, Dialog, Empty, External, Field, Problem, Section, Status, useTitle } from '../ui.tsx'
+import { useUnsaved } from '../unsaved.ts'
 import { DeployButton } from './project.tsx'
 import { FunctionList, Napping } from './sleep.tsx'
 import { Runs } from './run.tsx'
@@ -20,7 +21,7 @@ export const kinds: Record<ServiceType, { name: string; what: string }> = {
 export function ServicePage({ project, name }: { project: Overview; name: string }) {
   const s = project.services.find((x) => x.name === name)
   useTitle(`${name} · ${project.name}`)
-  if (!s) return <Empty title="No such service"><p>{project.name} has no service called {name}.</p><Link className="button" href={`/projects/${project.name}`}>Back to {project.name}</Link></Empty>
+  if (!s) return <Empty page title="No such service"><p>{project.name} has no service called {name}.</p><Link className="button" href={`/projects/${project.name}`}>Back to {project.name}</Link></Empty>
   const live = s.live ?? s.latest
   return (
     <>
@@ -263,6 +264,7 @@ function Settings({ project, service: s }: { project: Overview; service: Service
   const config = configOf(s.type, draft)
   const changed = config && Object.fromEntries(Object.entries(config).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(s.config[k as FieldName])))
   const dirty = !config || Object.keys(changed!).length > 0
+  useUnsaved(dirty)
   const save = useAction(() => call<Service>('PATCH', `/projects/${enc(project.name)}/services/${enc(s.name)}`, changed), {
     inline: true, refresh: ['overview'], done: 'Saved. It applies at the next deploy.', onDone: (saved) => { put(saved); setEdits({}) },
   })

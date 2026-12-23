@@ -6,6 +6,7 @@ import { fieldProblem, problem, useAction, useAllLinks, useBackups, useDatabases
 import { useReachable } from '../reach.ts'
 import type { Database, DatabaseConfig, DatabaseStatus, Engine, LinkProperty, Overview } from '../types.ts'
 import { Ago, Button, Copy, Dialog, Empty, Field, Loaded, Problem, Section, toast, useTitle } from '../ui.tsx'
+import { useUnsaved } from '../unsaved.ts'
 import { Backups, Bucket, Leftovers, OldVolumes, PreviewData, PreviewServers, Retention } from './backups.tsx'
 import { SizeField, useShowRefusal, type Size } from './service.tsx'
 
@@ -62,7 +63,7 @@ export function DatabasesTab({ project }: { project: Overview }) {
 export function ProjectDatabase({ name, db }: { name: string; db: string }) {
   const q = useOverview()
   const { data: p } = useProject(name)
-  if (q.data && !p) return <Empty title="No such project"><Link className="button" href="/">Go to projects</Link></Empty>
+  if (q.data && !p) return <Empty page title="No such project"><Link className="button" href="/">Go to projects</Link></Empty>
   return <Loaded q={{ ...q, data: p }}>{(project) => <DatabasePage project={project} name={db} />}</Loaded>
 }
 
@@ -72,7 +73,7 @@ function DatabasePage({ project, name }: { project: Overview; name: string }) {
   return (
     <Loaded q={q}>{(all) => {
       const db = all.find((d) => d.name === name)
-      if (!db) return <Empty title="No such database"><p>{project.name} has no database called {name}.</p><Link className="button" href={`/projects/${project.name}/databases`}>All databases of {project.name}</Link></Empty>
+      if (!db) return <Empty page title="No such database"><p>{project.name} has no database called {name}.</p><Link className="button" href={`/projects/${project.name}/databases`}>All databases of {project.name}</Link></Empty>
       const going = db.status === 'deleting'
       return (
         <>
@@ -191,6 +192,7 @@ function DatabaseSettings({ project, db }: { project: Overview; db: Database }) 
   const size = { ...base, ...edits }
   const changed = Object.fromEntries(Object.entries(limitsOf(size)).filter(([k, v]) => k in edits && v !== db.config[k as keyof Size]))
   const dirty = Object.keys(changed).length > 0
+  useUnsaved(dirty)
   const save = useAction(() => call<Database>('PATCH', at(project.name, db.name), changed), {
     inline: true, refresh: ['databases'], done: 'Saved. The database restarts with its new size.', onDone: (d) => { put(d); setEdits({}) },
   })

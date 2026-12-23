@@ -648,7 +648,7 @@ test('a cron deploy does not talk about traffic', async () => {
 
 test('a cron service shows its runs, when it runs next, and starts one by hand', async () => {
   const digest = { ...api, id: 's_c', name: 'digest', type: 'cron', live: deploy('d9', { serviceId: 's_c' }), nextRun: new Date(Date.now() + 3 * 3600_000 + 60_000).toISOString() }
-  const run = { id: 'r_1', projectId: 'p_1', serviceId: 's_c', deployId: 'd9', previewId: '', trigger: 'schedule', status: 'failed', exitCode: 3, error: 'exit code 3', startedAt: '2026-12-23T06:00:00Z', finishedAt: '2026-12-23T06:01:05Z' }
+  const run = { id: 'r_1', projectId: project.id, serviceId: 's_c', deployId: 'd9', previewId: '', trigger: 'schedule', status: 'failed', exitCode: 3, error: 'exit code 3', startedAt: '2026-12-23T06:00:00Z', finishedAt: '2026-12-23T06:01:05Z' }
   routes['GET /overview'] = [{ ...project, services: [service, digest] }]
   routes['GET /projects/web/services/digest/runs'] = [run]
   routes['POST /projects/web/services/digest/runs'] = { ...run, id: 'r_2', trigger: 'manual', status: 'running', exitCode: null, finishedAt: null }
@@ -803,6 +803,7 @@ test.each([
 ])('a server that starts nothing says so to %s', async (_, boxOwner, egressError, command) => {
   routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress: 'failing', egressError }
   routes['GET /box'] = { ...(routes['GET /box'] as object), boxOwner }
+  if (!boxOwner) routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], role: 'member' }] }
   open('/projects/web')
   await screen.findByText('Deploys are paused.')
   if (command) {
@@ -1182,4 +1183,89 @@ test('keeping fewer backups never says that nothing goes while the list is not t
   fireEvent.change(await screen.findByLabelText('Nightly backups'), { target: { value: '2' } })
   await userEvent.click(screen.getByRole('button', { name: 'Save' }))
   expect(within(await screen.findByRole('dialog')).getByText(/What is older is deleted then/)).toBeTruthy()
+})
+
+// ---- leaving, wrong addresses, lists that end ----
+
+test('leaving with unsaved edits asks first: links, the palette, and closing the tab', async () => {
+  const ask = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  const closing = () => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented }
+  open('/projects/web/services/web')
+  const port = await screen.findByLabelText('Port')
+  expect(closing()).toBe(false)
+  fireEvent.change(port, { target: { value: '4000' } })
+  expect(closing()).toBe(true)
+  await userEvent.click(screen.getByRole('link', { name: 'All services of web' }))
+  expect(location.pathname).toBe('/projects/web/services/web')
+  expect(port).toHaveProperty('value', '4000')
+  expect(ask).toHaveBeenCalledTimes(1)
+  await userEvent.click(screen.getByRole('button', { name: 'Deploy web' }))
+  expect(ask.mock.calls[1]![0]).toMatch(/this deploy would not have them/)
+  expect(sent).toEqual([])
+  ask.mockReturnValue(true)
+  await userEvent.click(screen.getByRole('link', { name: 'All services of web' }))
+  await waitFor(() => expect(location.pathname).toBe('/projects/web'))
+  await userEvent.click(await screen.findByRole('link', { name: 'Variables' })) // nothing left to lose
+  expect(ask).toHaveBeenCalledTimes(3)
+  expect(closing()).toBe(false)
+  ask.mockRestore()
+})
+
+test('undoing or saving the edits ends the question', async () => {
+  const ask = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  open('/projects/web/services/web')
+  fireEvent.change(await screen.findByLabelText('Port'), { target: { value: '4000' } })
+  await userEvent.click(screen.getByRole('button', { name: 'Undo Changes' }))
+  await userEvent.click(screen.getByRole('link', { name: 'All services of web' }))
+  await waitFor(() => expect(location.pathname).toBe('/projects/web'))
+  expect(ask).not.toHaveBeenCalled()
+  ask.mockRestore()
+})
+
+test('a run or a deploy is not shown under the name of another project', async () => {
+  routes['GET /overview'] = [project, { ...project, id: 'p_2', name: 'other' }]
+  routes['GET /runs/r_1'] = { id: 'r_1', projectId: project.id, serviceId: 's', deployId: 'd', previewId: '', trigger: 'manual', status: 'succeeded', exitCode: 0, error: '', startedAt: '2026-12-23T06:00:00Z', finishedAt: '2026-12-23T06:01:00Z' }
+  routes['GET /deploys/d3'] = deploy('d3', { projectId: project.id })
+  let page = open('/projects/other/runs/r_1')
+  await screen.findByText('Run not found')
+  page.unmount()
+  page = open('/projects/other/deploys/d3')
+  await screen.findByText('Deploy not found')
+  page.unmount()
+  open('/projects/web/runs/r_1')
+  await screen.findByText(/Started by hand/)
+})
+
+test('a full list of runs says that it is the newest 50', async () => {
+  const digest = { ...api, id: 's_c', name: 'digest', type: 'cron', live: deploy('d9', {}) }
+  const run = (i: number) => ({ id: `r_${i}`, projectId: 'p_1', serviceId: 's_c', deployId: 'd9', previewId: '', trigger: 'schedule', status: 'succeeded', exitCode: 0, error: '', startedAt: '2026-12-23T06:00:00Z', finishedAt: '2026-12-23T06:01:05Z' })
+  routes['GET /overview'] = [{ ...project, services: [service, digest] }]
+  for (const n of [49, 50]) {
+    routes['GET /projects/web/services/digest/runs'] = [...Array(n)].map((_, i) => run(i))
+    const page = open('/projects/web/services/digest')
+    await screen.findAllByText('1m 5s')
+    expect(!!screen.queryByText('These are the newest 50.')).toBe(n === 50)
+    page.unmount()
+  }
+})
+
+test('what was stopped to free memory says that no visit is missing', async () => {
+  const d = deploy('d1', { status: 'live', previewId: 'pv', sleep: 'parked' })
+  routes['GET /overview'] = [{ ...project, services: [service, { ...api, type: 'worker' }] }]
+  for (const [serviceId, more] of [[service.id, true], [api.id, false]] as const) {
+    routes['GET /deploys/d1'] = { ...d, serviceId }
+    const page = open('/projects/web/deploys/d1')
+    await screen.findByText('Stopped for now')
+    expect(screen.getByText(/to free memory for production/).textContent!.includes('or on the next visit')).toBe(more)
+    page.unmount()
+  }
+})
+
+test('an owner of the box in another team is told where the repair is', async () => {
+  routes['GET /network'] = { mode: 'public', tls: true, dnsProvider: '', github: 'webhook', egress: 'failing' }
+  routes['GET /box'] = { ...(routes['GET /box'] as object), boxOwner: false }
+  routes['GET /me'] = { ...me, teams: [{ id: 'team_2', name: 'Side', role: 'owner' }, { id: 'default', name: 'Acme', role: 'owner' }] }
+  open('/projects/web')
+  await screen.findByText(/Switch to the team Acme to see how/)
+  expect(screen.queryByText(/ask an owner/)).toBeNull()
 })

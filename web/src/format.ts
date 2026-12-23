@@ -150,8 +150,11 @@ export function projectName(repo: string) {
 }
 
 // eslint-disable-next-line no-control-regex
-const ansi = /\x1b\[[0-9;?]*[A-Za-z]/g
-export const plain = (s: string) => s.replace(ansi, '')
+// Colors and cursor moves; titles, links and other strings, up to their end or
+// that of the line; any other escape. Then what is left of control characters,
+// and those that turn the direction of text: they can make a name read as another.
+const codes = [/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, /(?:\x1b[\]PX^_]|[\x9d\x90\x98\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?/g, /\x1b[ -/]*[0-~]?/g, /[\0-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g]
+export const plain = (s: string) => codes.reduce((t, c) => t.replace(c, ''), s)
 
 /**
  * Splits a command as typed into its arguments, with a shell's quotes and
