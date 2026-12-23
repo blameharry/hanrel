@@ -120,16 +120,40 @@ func (s Schedule) possible() bool {
 	return false
 }
 
-// Matches reports whether the schedule fires in t's minute, in UTC.
-func (s Schedule) Matches(t time.Time) bool {
-	t = t.UTC()
-	has := func(set uint64, v int) bool { return set&(1<<v) != 0 }
-	if !has(s.minute, t.Minute()) || !has(s.hour, t.Hour()) || !has(s.month, int(t.Month())) {
-		return false
-	}
+func has(set uint64, v int) bool { return set&(1<<v) != 0 }
+
+// day reports whether the schedule fires on t's day, if its month allows it.
+func (s Schedule) day(t time.Time) bool {
 	dom, dow := has(s.dom, t.Day()), has(s.dow, int(t.Weekday()))
 	if s.anyDom || s.anyDow {
 		return dom && dow
 	}
 	return dom || dow
+}
+
+// Matches reports whether the schedule fires in t's minute, in UTC.
+func (s Schedule) Matches(t time.Time) bool {
+	t = t.UTC()
+	return has(s.minute, t.Minute()) && has(s.hour, t.Hour()) && has(s.month, int(t.Month())) && s.day(t)
+}
+
+// Next is the first minute after t's in which the schedule fires, in UTC, or
+// the zero time if that is over 40 years away.
+func (s Schedule) Next(t time.Time) time.Time {
+	t = t.UTC().Truncate(time.Minute).Add(time.Minute)
+	for end := t.AddDate(40, 0, 0); t.Before(end); {
+		switch y, m, d := t.Date(); {
+		case !has(s.month, int(m)):
+			t = time.Date(y, m+1, 1, 0, 0, 0, 0, time.UTC)
+		case !s.day(t):
+			t = time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
+		case !has(s.hour, t.Hour()):
+			t = t.Truncate(time.Hour).Add(time.Hour)
+		case !has(s.minute, t.Minute()):
+			t = t.Add(time.Minute)
+		default:
+			return t
+		}
+	}
+	return time.Time{}
 }

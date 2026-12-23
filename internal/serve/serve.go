@@ -187,6 +187,7 @@ func Run(ctx context.Context, o Options) error {
 		DataDir:    o.DataDir,
 		DrainDelay: 2 * time.Second,
 		Egress:     egressCheck,
+		Memory:     deploy.MemInfo,
 	}
 	d.PreviewDomain = previewDomain
 	gh := o.GitHubAPI
@@ -213,7 +214,7 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
-	dom := &domains.Manager{Store: st, Router: router, BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, LookupTXT: net.DefaultResolver.LookupTXT}
+	dom := &domains.Manager{Store: st, Router: router, BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, LookupTXT: net.DefaultResolver.LookupTXT, LookupHost: net.DefaultResolver.LookupHost}
 	dom.Internal = o.Internal
 	if certs != nil {
 		dom.Certs, dom.DNS = certs, dns != nil
@@ -252,6 +253,7 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 
+	go d.RunSleep() // WaitDrains ends it and waits
 	cronDone := make(chan struct{})
 	go func() {
 		d.RunCron(ctx)

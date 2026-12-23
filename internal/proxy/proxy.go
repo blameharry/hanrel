@@ -6,6 +6,8 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"html"
@@ -23,6 +25,7 @@ import (
 	"time"
 
 	"github.com/caddyserver/certmagic"
+	"github.com/mholt/acmez/v3/acme"
 )
 
 const hsts = "max-age=31536000"
@@ -35,18 +38,24 @@ const RetiredBody = "This deploy was replaced. The branch URL serves the latest 
 
 // Router maps normalized hosts to upstream addresses ("127.0.0.1:<port>"),
 // or marks them retired. A route to "" is down: its service is restarting.
+// A sleeping host's requests are held until it is awake (sleep.go).
 type Router struct {
 	mu       sync.RWMutex
 	routes   map[string]string
 	active   map[string]int // requests in flight by upstream address
 	retired  map[string]bool
-	aliases  map[string]string       // custom domain to the host whose route it serves
+	used     map[string]time.Time    // by host: its last request, or Set
+	naps     map[string]*nap         // hosts whose route is asleepRoute
+	held     [2]int                  // requests waiting for a wake: production, previews
 	handlers map[string]http.Handler // hosts hanrel answers itself (the API and the dashboard)
+	aliases  map[string]string       // custom domain to the host whose route it serves
 	rp       *httputil.ReverseProxy
+
+	holdTimeout, leaveGrace time.Duration
 }
 
 func NewRouter() *Router {
-	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}}
+	r := &Router{routes: map[string]string{}, active: map[string]int{}, retired: map[string]bool{}, used: map[string]time.Time{}, naps: map[string]*nap{}, aliases: map[string]string{}, handlers: map[string]http.Handler{}, holdTimeout: holdTimeout, leaveGrace: leaveGrace}
 	r.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Never trust client supplied forwarding or client IP headers.
@@ -84,13 +93,18 @@ type upstreamKey struct{}
 func (r *Router) begin(host string) (up string, end func(), ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	up, ok = r.routes[r.target(host)]
-	if !ok || up == "" {
+	host = r.target(host)
+	up, ok = r.routes[host]
+	if !ok || up == "" || up == asleepRoute {
 		return up, func() {}, ok
 	}
 	r.active[up]++
+	r.used[host] = time.Now()
 	return up, func() {
 		r.mu.Lock()
+		if _, ok := r.routes[host]; ok {
+			r.used[host] = time.Now()
+		}
 		if r.active[up]--; r.active[up] <= 0 {
 			delete(r.active, up)
 		}
@@ -132,8 +146,11 @@ func normalize(host string) string {
 
 func (r *Router) Set(host, upstreamAddr string) {
 	r.mu.Lock()
-	r.routes[normalize(host)] = upstreamAddr
-	delete(r.retired, normalize(host))
+	host = normalize(host)
+	r.routes[host] = upstreamAddr
+	r.used[host] = time.Now()
+	r.endNap(host)
+	delete(r.retired, host)
 	r.mu.Unlock()
 }
 
@@ -183,20 +200,26 @@ func (r *Router) isAlias(host string) bool {
 }
 
 // SetRetired makes host answer 410 with RetiredBody and no upstream.
-// ponytail: per-push URLs of replaced deploys are retired, not served; Phase 6
-// wakes them from their kept image.
+// It is the end of a per-push URL whose image is gone, or that has a disk.
 func (r *Router) SetRetired(host string) {
 	r.mu.Lock()
-	delete(r.routes, normalize(host))
+	r.unroute(host)
 	r.retired[normalize(host)] = true
 	r.mu.Unlock()
 }
 
 func (r *Router) Delete(host string) {
 	r.mu.Lock()
-	delete(r.routes, normalize(host))
+	r.unroute(host)
 	delete(r.retired, normalize(host))
 	r.mu.Unlock()
+}
+
+func (r *Router) unroute(host string) {
+	host = normalize(host)
+	delete(r.routes, host)
+	delete(r.used, host)
+	r.endNap(host)
 }
 
 // Has reports whether host is routed, retired or answered by a handler: all
@@ -228,6 +251,15 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	up, end, ok := r.begin(req.Host)
+	if up == asleepRoute {
+		if !r.hold(w, req) {
+			return
+		}
+		if up, end, ok = r.begin(req.Host); up == asleepRoute {
+			wakeFailed(w)
+			return
+		}
+	}
 	defer end()
 	if ok && up == "" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -288,6 +320,7 @@ type Certs struct {
 
 	mu     sync.Mutex
 	custom map[string]context.CancelFunc // custom domains on DNS-01, by host; cancel stops issuance
+	failed map[string]string             // why the newest attempt for a host failed, see failure
 }
 
 // NewCerts sets up certificate storage under c.DataDir and the certmagic
@@ -304,7 +337,7 @@ func NewCerts(r *Router, c Config) (*Certs, error) {
 	if ca == "" {
 		ca = certmagic.LetsEncryptProductionCA
 	}
-	m := &Certs{wildcards: c.Wildcards, custom: map[string]context.CancelFunc{}}
+	m := &Certs{wildcards: c.Wildcards, custom: map[string]context.CancelFunc{}, failed: map[string]string{}}
 	m.cache = certmagic.NewCache(certmagic.CacheOptions{
 		GetConfigForCert: func(cert certmagic.Certificate) (*certmagic.Config, error) {
 			if m.wild != nil && slices.ContainsFunc(cert.Names, func(n string) bool { return slices.Contains(m.wildcards, n) || m.isCustom(n) }) {
@@ -317,6 +350,7 @@ func NewCerts(r *Router, c Config) (*Certs, error) {
 	storage := &certmagic.FileStorage{Path: certDir}
 	m.demand = certmagic.New(m.cache, certmagic.Config{
 		Storage: storage,
+		OnEvent: m.event,
 		OnDemand: &certmagic.OnDemandConfig{DecisionFunc: func(ctx context.Context, name string) error {
 			if m.isCustom(name) {
 				return errors.New("this custom domain uses DNS-01 only")
@@ -328,7 +362,7 @@ func NewCerts(r *Router, c Config) (*Certs, error) {
 	m.demand.Issuers = []certmagic.Issuer{m.http}
 	if c.DNS != nil {
 		// No OnDemand: the wildcard config never issues during a handshake.
-		m.wild = certmagic.New(m.cache, certmagic.Config{Storage: storage})
+		m.wild = certmagic.New(m.cache, certmagic.Config{Storage: storage, OnEvent: m.event})
 		m.wild.Issuers = []certmagic.Issuer{certmagic.NewACMEIssuer(m.wild, certmagic.ACMEIssuer{
 			CA: ca, Email: c.Email, Agreed: true,
 			DNS01Solver:             &certmagic.DNS01Solver{DNSManager: certmagic.DNSManager{DNSProvider: c.DNS}},
@@ -371,11 +405,72 @@ func (m *Certs) Forget(host string) {
 	m.mu.Lock()
 	cancel, ok := m.custom[host]
 	delete(m.custom, host)
+	delete(m.failed, host)
 	m.mu.Unlock()
 	if ok {
 		cancel()
 	}
 	m.cache.RemoveManaged([]certmagic.SubjectIssuer{{Subject: host}})
+}
+
+// event keeps why a certificate could not be obtained, until one is.
+func (m *Certs) event(_ context.Context, name string, data map[string]any) error {
+	host, _ := data["identifier"].(string)
+	err, _ := data["error"].(error)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch name {
+	case "cert_failed":
+		m.failed[normalize(host)] = failure(err)
+	case "cert_obtained":
+		delete(m.failed, normalize(host))
+	}
+	return nil
+}
+
+// failure sorts err into the reasons a domain's owner can act on. The error
+// itself stays in the log: it can name the box's DNS provider and its zones.
+func failure(err error) string {
+	p, ok := errors.AsType[acme.Problem](err)
+	if !ok {
+		return "other"
+	}
+	switch p.Type {
+	case acme.ProblemTypeDNS:
+		return "dns"
+	case acme.ProblemTypeConnection, acme.ProblemTypeTLS:
+		return "connection"
+	case acme.ProblemTypeUnauthorized, acme.ProblemTypeIncorrectResponse:
+		return "unauthorized"
+	case acme.ProblemTypeCAA:
+		return "caa"
+	case acme.ProblemTypeRateLimited:
+		return "rateLimited"
+	}
+	return "other"
+}
+
+// Certificate reports until when host's own certificate is valid (the zero
+// time without one) and why the newest attempt to get or renew it failed (""
+// if it did not): dns, connection, unauthorized, caa, rateLimited or other.
+func (m *Certs) Certificate(ctx context.Context, host string) (expires time.Time, failed string) {
+	host = normalize(host)
+	m.mu.Lock()
+	failed = m.failed[host]
+	m.mu.Unlock()
+	// From storage: an on demand certificate is only in memory once used.
+	for _, iss := range m.demand.Issuers { // the wildcard config has the same CA and storage
+		raw, err := m.demand.Storage.Load(ctx, certmagic.StorageKeys.SiteCert(iss.IssuerKey(), host))
+		if err != nil {
+			continue
+		}
+		if b, _ := pem.Decode(raw); b != nil {
+			if c, err := x509.ParseCertificate(b.Bytes); err == nil && time.Now().Before(c.NotAfter) {
+				return c.NotAfter, failed
+			}
+		}
+	}
+	return time.Time{}, failed
 }
 
 func (m *Certs) isCustom(host string) bool {

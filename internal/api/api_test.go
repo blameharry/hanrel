@@ -59,7 +59,8 @@ func setup(t *testing.T) fixture {
 	t.Cleanup(r.Close)
 	d := &deploy.Deployer{Store: st, Builder: &deploytest.Builder{}, Runner: r, Router: proxy.NewRouter(), Key: make([]byte, 32), BaseDomain: "example.test", DataDir: dir}
 	s := New(d, fakeLogs{})
-	s.Domains = &domains.Manager{Store: st, Router: d.Router, BaseDomain: d.BaseDomain, LookupTXT: func(context.Context, string) ([]string, error) { return nil, nil }}
+	s.Domains = &domains.Manager{Store: st, Router: d.Router, BaseDomain: d.BaseDomain, LookupTXT: func(context.Context, string) ([]string, error) { return nil, nil },
+		LookupHost: func(context.Context, string) ([]string, error) { return []string{"203.0.113.7"}, nil }}
 	t.Cleanup(s.Wait) // runs before the store closes
 
 	f := fixture{s: s, st: st, d: d}

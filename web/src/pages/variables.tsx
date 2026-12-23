@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useSearchParams } from 'wouter'
 import { ApiError, call, enc } from '../api.ts'
 import { parseEnv } from '../format.ts'
 import { problem, useAction, useEnv } from '../queries.ts'
@@ -13,7 +14,9 @@ const path = (of: Of, key: string, e: Environment, more = '') => `/projects/${en
 
 export function VariablesTab({ project }: { project: Overview }) {
   useTitle(`Variables · ${project.name}`)
-  const [service, setService] = useState(project.services[0]!.name)
+  const [params, setParams] = useSearchParams()
+  const wanted = params.get('service')
+  const service = (project.services.find((s) => s.name === wanted) ?? project.services[0]!).name
   const of = { project: project.name, service }
   const q = useEnv(project.name, service)
   const [adding, setAdding] = useState<{ key: string; env: Environment } | null>(null)
@@ -22,7 +25,7 @@ export function VariablesTab({ project }: { project: Overview }) {
     <Section title="Variables" side={<div className="row"><Button busy={redeploy.isPending} onClick={() => redeploy.mutate()}>Redeploy</Button><Button kind="main" onClick={() => setAdding({ key: '', env: 'production' })}>Add Variable</Button></div>}>
       {project.services.length > 1 && <div className="field narrow" style={{ marginBottom: 14 }}>
         <label htmlFor="env-service">Service</label>
-        <select id="env-service" value={service} onChange={(e) => setService(e.target.value)}>{project.services.map((s) => <option key={s.id}>{s.name}</option>)}</select>
+        <select id="env-service" value={service} onChange={(e) => setParams({ service: e.target.value }, { replace: true })}>{project.services.map((s) => <option key={s.id}>{s.name}</option>)}</select>
       </div>}
       <p className="muted" style={{ marginBottom: 14 }}>Encrypted on this box. A change reaches your app on its next deploy.</p>
       <Loaded q={q}>{(list) => {
