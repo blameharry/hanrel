@@ -30,3 +30,32 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md` (Networking, Security
 
 - The first tag. Until then `install.sh` has nothing to download.
 - Updates started from the dashboard (see above).
+
+## Still untested, and how to test it without publishing
+
+"To confirm" marks what was not checked when this was written.
+
+### Tested since this list was first written
+
+- **A reboot after install:** workflow `reboot`, a real VM (Ubuntu's cloud image and kernel under QEMU with KVM, x86_64). A clean reboot, and a power cut with `ufw` and `nftables.service` enabled, both bring back the app, its disk and both egress layers with nobody logging in; the first run served the app about 12 s after boot. Without the egress table neither Docker, nor a container, nor hanrel starts. Not covered: arm64, whose runners were not checked for KVM.
+- **DNS-01:** the `acme` job issues the wildcard and a custom domain against Pebble with an in-memory DNS server. Not covered: Cloudflare's real API, which takes a real zone, a token limited to it and Let's Encrypt's staging CA (`serve.Options.CA`), so a go-ahead.
+
+**Found by the reboot test, and fixed:** without the host egress floor (Layer 2) hanrel stayed down, but rootless Docker started and brought the app containers back behind Layer 1 alone. hanrel's user manager now requires the floor at boot. A floor that root removes later is still noticed by nothing until the next boot (docs/privileges.md).
+
+### 1. A power cut during an update
+
+The README says it is not reverted. The VM of the `reboot` workflow can kill itself at each step of the switch and record what boots. It needs a decision only if the result is worse than "the new version starts".
+
+### 2. Keyless signing, publishing, and installing from GitHub
+
+Three separate gaps. Dry runs sign with a throwaway key, stop before **publish**, and install with `--from DIR`:
+
+- **Signing:** the `sign` job's OIDC token, Fulcio and Rekor. Sigstore has a public staging instance for this: a manual job with `id-token: write` could sign there and verify with the staging trust root. The identity would name a branch, not a tag, so it shows that the flow and the flags work, not that `install.sh` accepts the result. To confirm: the pinned cosign's flags for staging. It writes an entry to a public test log.
+- **Publishing:** the `gh release create` and `edit` calls, only in a throwaway repository, which has to be created and so needs a go-ahead.
+- **Downloading:** `install.sh` without `--from`, and finding the latest version. Nothing here tests it before a release exists.
+
+The first tag is the only complete test, and it is built to fail safely: if signing is wrong, **try** fails and nothing is published. So make it a pre-release, `v0.1.0-rc.1`: `latest` skips it, but `install.sh --version v0.1.0-rc.1` and then an update to `rc.2` cover all three gaps for real. The cost: release tags cannot be deleted, and each one is in Sigstore's public log for good.
+
+### 3. Detection against the real staging CA
+
+`detect-mode` is tested against Pebble only. It needs a machine on the internet with a real DNS name: run it once with port 443 open and once with it blocked in the cloud firewall. Let's Encrypt's staging CA publishes nothing that browsers trust. Needs a VM and a DNS record, so a go-ahead; the first real install covers half of it.

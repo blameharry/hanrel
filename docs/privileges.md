@@ -567,7 +567,23 @@ code (containers and build steps have their own netns, no `CAP_NET_ADMIN`,
 and no handle on this one), not a compromised hanrel process, which owns the
 namespace and its own systemd drop-ins and could flush the table. Layer 2 is
 root owned and holds even then, but only for the destinations that are never
-opt-in.
+opt-in. It is also the only layer that knows the host's own addresses: without
+it a container can reach whatever listens on a public address of the host,
+and an opted-in project the host's private ones.
+
+**Layer 2 is required at boot, and only checked there.** A drop-in for
+hanrel's user manager, `user@<uid of hanrel>.service` and no other user's,
+runs `require-host-floor` as root first. If the floor is not loaded, the user
+manager does not start, and with it neither rootless Docker nor any
+container; `hanrel.service` needs `hanrel-egress.service` anyway. The journal
+(`journalctl -u user@<uid>`) says what is missing and how to repair it.
+Nothing notices a floor removed later: `hanrel serve` checks Layer 1 before
+every build and container start, but cannot see Layer 2, because listing the
+host's tables takes root. Only root can remove it, and it is back at the next
+boot, or after `systemctl reload hanrel-egress`. The drop-in
+uses `Wants=`, not `Requires=`: systemd would otherwise stop every app
+whenever `nftables.service` restarts. An update installs the drop-in on
+servers that lack it, without restarting anything for it.
 
 **Files** (shipped in `install/egress/`, installed by the installer as root,
 once):
@@ -579,6 +595,8 @@ once):
 | `hanrel-egress.conf` | `~hanrel/.config/systemd/user/docker.service.d/hanrel-egress.conf` | hanrel 0644 |
 | `daemon.json` | `~hanrel/.config/docker/daemon.json` | hanrel 0644 |
 | `host-egress.nft` | `/etc/hanrel/host-egress.nft`, loaded by `hanrel-egress.service` | root:root 0644 |
+| `require-host-floor` | `/usr/local/libexec/hanrel/require-host-floor` | root:root 0755 |
+| `../systemd/hanrel-user-floor.conf` | `/etc/systemd/system/user@<uid>.service.d/hanrel-floor.conf` | root:root 0644 |
 
 What the installer does as root, once: installs the `nftables`,
 `slirp4netns` and `util-linux` (`nsenter`) packages; writes the files above;

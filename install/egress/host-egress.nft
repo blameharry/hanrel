@@ -1,6 +1,6 @@
 #!/usr/sbin/nft -f
 # hanrel Layer 2 egress floor on the host, root owned 0644 at
-# /etc/hanrel/host-egress.nft, included from /etc/nftables.conf. It holds
+# /etc/hanrel/host-egress.nft, loaded by hanrel-egress.service. It holds
 # even if the hanrel uid is compromised: every socket uid hanrel opens
 # (slirp4netns for all container and build traffic, dockerd, hanrel serve)
 # cannot reach metadata, Azure WireServer, or the host's own non-loopback

@@ -1,9 +1,9 @@
 import { useState } from 'react'
 import { call, enc } from '../api.ts'
 import { when } from '../format.ts'
-import { problem, useAction, useAudit, useBox, useInvites, useMembers, useOverview, useTokens } from '../queries.ts'
+import { problem, useAction, useAudit, useBox, useInvites, useMembers, useNetwork, useOverview, useTokens } from '../queries.ts'
 import type { AuditEntry, Me, Member, Team } from '../types.ts'
-import { Ago, Button, Confirm, Dialog, Empty, Field, Loaded, Once, Problem, Section, Tabs, useTitle } from '../ui.tsx'
+import { Ago, Button, Confirm, Copy, Dialog, Empty, Field, Loaded, Once, Problem, Section, Tabs, useTitle } from '../ui.tsx'
 import { GitHubSettings } from './github.tsx'
 
 export function SettingsPage({ tab, team, me }: { tab: string; team: Team; me: Me }) {
@@ -167,6 +167,25 @@ function Audit() {
 
 const who = (e: AuditEntry) => e.actorName || (e.action === 'auth:failed' && !e.actor ? 'Unknown account' : '') || (e.actor.startsWith('t_') ? 'API token' : e.actor === 'local' ? 'Someone on the box' : e.actor || 'hanrel')
 
+/** The installed release and how the box is reached. Updating is for the box's admin, in a shell: hanrel cannot do it for them. */
+function About() {
+  const net = useNetwork()
+  const update = 'sudo hanrel update'
+  return (
+    <Section title="This box">
+      <Loaded q={net} rows={3}>{(n) => (
+        <ul className="ledger plain-rows">
+          <li><p>Version</p><div className="end"><code translate="no">{n.version || 'Unknown'}</code></div></li>
+          <li><div><p>Update</p><p className="note">Run this on the box. It installs the newest release, and goes back by itself if that one is not healthy.</p></div><div className="end row"><code translate="no">{update}</code><Copy text={update} /></div></li>
+          <li><div><p>Network</p><p className="note">{n.mode === 'internal' ? 'For a box that the internet cannot reach. Certificates come through DNS.' : 'For a box that the internet can reach.'}</p></div><div className="end">{n.mode === 'internal' ? 'Internal' : 'Public'}</div></li>
+          <li><div><p>GitHub</p><p className="note">{n.github === 'poll' ? 'hanrel asks GitHub for new pushes, so a deploy can start a little later.' : 'GitHub tells hanrel about each push.'}</p></div><div className="end">{n.github === 'poll' ? 'Polling' : 'Webhooks'}</div></li>
+          <li><p>HTTPS</p><div className="end">{n.tls ? 'On' : 'Off'}</div></li>
+        </ul>
+      )}</Loaded>
+    </Section>
+  )
+}
+
 function BoxSettings({ me }: { me: Me }) {
   const box = useBox()
   const [token, setToken] = useState('')
@@ -178,6 +197,7 @@ function BoxSettings({ me }: { me: Me }) {
   if (box.data && !box.data.boxOwner) return <p>Only owners of the box’s first team can change these, from that team.</p>
   return (
     <>
+      <About />
       <Section title="Certificates">
         <form className="narrow" onSubmit={(e) => { e.preventDefault(); dns.mutate() }}>
           <p>{box.data?.dns ? 'A Cloudflare token is set, so previews get HTTPS.' : 'Previews need a Cloudflare token to get HTTPS.'} It must be able to edit DNS for <strong translate="no">{box.data?.baseDomain}</strong>.</p>

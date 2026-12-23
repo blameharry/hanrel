@@ -55,6 +55,8 @@ type Options struct {
 	// Internal is for a box the internet cannot reach: certificates by
 	// DNS-01 only, and GitHub is polled whatever GitHubPoll says.
 	Internal bool
+	// Version is the release the dashboard shows.
+	Version string
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
 	PreviewDomain string
 	// PreviewPostgresGB is how much disk the Postgres a project's previews
@@ -392,7 +394,7 @@ func noDNSWarning(o Options) string {
 
 // network describes how o makes the box reachable.
 func network(o Options, previewDomain string, dns bool) api.Network {
-	n := api.Network{Mode: "public", BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, TLS: o.TLS, GitHub: "webhook"}
+	n := api.Network{Mode: "public", BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, TLS: o.TLS, GitHub: "webhook", Version: o.Version}
 	if o.Internal {
 		n.Mode = "internal"
 	}

@@ -1,0 +1,62 @@
+name: reboot
+
+# An installed box must come back from a reboot by itself, and must not start
+# anything without its egress policy. A real VM: containers cannot show the
+# boot order, kernel modules or AppArmor. Separate from ci because only
+# changes to what runs at boot can break it.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - 'install/**'
+      - 'internal/serve/**'
+      - 'internal/egress/**'
+      - 'scripts/build-release.sh'
+      - '.github/scripts/reboot-*.sh'
+      - '.github/scripts/sign-*.sh'
+      - '.github/workflows/reboot.yml'
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reboot-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img
+  IMAGE_SHA256: ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
+
+jobs:
+  reboot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: KVM on this runner
+        run: ls -l /dev/kvm; grep -m1 'model name' /proc/cpuinfo; nproc; free -g | sed -n 2p; df -h /tmp | tail -1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/noble.img
+          key: noble-${{ env.IMAGE_SHA256 }}
+      - name: Cloud image and QEMU
+        run: |
+          [ -e /tmp/noble.img ] || curl -fsSL --retry 5 -o /tmp/noble.img "$IMAGE"
+          echo "$IMAGE_SHA256  /tmp/noble.img" | sha256sum -c -
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+      - name: Build a release and sign it with a throwaway key
+        run: .github/scripts/sign-test-release.sh /tmp/release v0.0.1
+      - name: Install, reboot, cut the power, boot without the egress policy
+        run: sudo .github/scripts/reboot-test.sh /tmp/noble.img /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
