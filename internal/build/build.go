@@ -207,6 +207,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		}
 		if d.Kind == KindNext {
 			r = r.withActionKey()
+			d.Branches = r.Scope.Kind == ScopePreview
 		}
 		if dockerfile, extra, err = writeGenerated(gen, src, d, r); err != nil {
 			return Result{}, err

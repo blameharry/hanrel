@@ -214,9 +214,9 @@ the service and preview ID), so every service and preview has its own and it
 says nothing about the master key. The build gets it as a BuildKit secret and
 Next.js writes it into the server files of the image, as it does with the key
 it would otherwise make itself. hanrel redacts it from logs, and removes Next's
-copy from the build cache that the branches of a project share. That cache also
-holds Next's draft mode keys (`.previewinfo`, 14 days), so the previews of a
-project's own branches share those; production and forks have other builders.
+copy from the build cache, and in branch previews, which share that cache, also
+Next's draft mode keys (`.previewinfo`). So a draft cookie of a preview ends with
+its next deploy. Production, with a builder of its own, keeps them for 14 days.
 
 For each `VOLUME` an image declares, hanrel mounts an empty named volume
 (`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an

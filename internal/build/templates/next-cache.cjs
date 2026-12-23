@@ -345,12 +345,11 @@ class Store {
 // x-prerender-revalidate header of its own res.revalidate() requests.
 let secret;
 function revalidateSecret(serverDistDir) {
-  if (secret === undefined) {
+  if (secret === undefined && serverDistDir) { // Next 16 also makes a handler for proxy.js, without one
     try {
       secret = JSON.parse(fs.readFileSync(path.join(serverDistDir, "..", "prerender-manifest.json"), "utf8")).preview.previewModeId;
     } catch (err) {
       warn("no revalidation secret", err);
-      secret = null;
     }
   }
   return secret;
@@ -373,7 +372,7 @@ function incrementalCache({ store, tags, build, NextCache }) {
   return class HanrelIncrementalCache {
     constructor(ctx) {
       this.next = NextCache && new NextCache({ ...ctx, flushToDisk: false });
-      this.onDemand = isRevalidation(ctx._requestHeaders, ctx._requestHeaders && revalidateSecret(ctx.serverDistDir));
+      this.onDemand = ctx._requestHeaders?.["x-prerender-revalidate"] !== undefined && isRevalidation(ctx._requestHeaders, revalidateSecret(ctx.serverDistDir));
     }
 
     async get(key, ctx = {}) {
