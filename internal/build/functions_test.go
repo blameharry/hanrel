@@ -157,7 +157,7 @@ func TestFunctionsLabelBound(t *testing.T) {
 	}
 	raw := functionsLabel(filepath.Join(writeFiles(t, files), "api"))
 	var got Functions
-	if err := json.Unmarshal([]byte(strings.TrimPrefix(raw, FunctionsLabel+"=")), &got); err != nil || got.Total != 600 || len(got.Files) == 0 || len(got.Files) == 600 || len(raw) > 2*maxFunctionsLabel {
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(raw, FunctionsLabel+"=")), &got); err != nil || got.Total != 600 || len(got.Files) == 0 || len(got.Files) == 600 || len(raw)-len(FunctionsLabel+"=") > MaxFunctionsLabel {
 		t.Fatalf("%d bytes, %d of %d files, %v", len(raw), len(got.Files), got.Total, err)
 	}
 }

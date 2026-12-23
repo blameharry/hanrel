@@ -72,11 +72,12 @@ func (d *Deployer) Functions(ctx context.Context, dep store.Deploy) ([]Function,
 		return out, 0, nil
 	}
 	raw, err := d.Runner.ImageLabel(ctx, dep.Image, build.FunctionsLabel)
-	if err != nil || raw == "" {
+	// A repo with its own Dockerfile can write this label too, and a few lines
+	// of it make one of megabytes. What is longer than hanrel writes is ignored;
+	// the rest is only ever shown to the repo's own team, as text.
+	if err != nil || raw == "" || len(raw) > build.MaxFunctionsLabel {
 		return out, 0, err
 	}
-	// A repo with its own Dockerfile can write this label too. It is only
-	// ever shown to the repo's own team, as text.
 	var f build.Functions
 	if json.Unmarshal([]byte(raw), &f) != nil {
 		return out, 0, nil

@@ -105,8 +105,9 @@ func walkFunctions(api string, visit func(rel string) bool) {
 // dashboard: the build log does not have them when the build was cached.
 const FunctionsLabel = "hanrel.functions"
 
-// The label is one argument of docker, and Linux takes at most 128 KiB.
-const maxFunctionsLabel = 64 << 10
+// MaxFunctionsLabel bounds the label's value. It is one argument of docker, and
+// Linux takes at most 128 KiB.
+const MaxFunctionsLabel = 64 << 10
 
 // Functions is what the label holds. Files is cut short if they do not fit.
 type Functions struct {
@@ -125,7 +126,7 @@ func functionsLabel(api string) string {
 			return true
 		}
 		f.Total++
-		if size += 6*len(rel) + 8; size < maxFunctionsLabel { // 6: the longest JSON escape of a byte
+		if size += 6*len(rel) + 8; size < MaxFunctionsLabel-100 { // 6: the longest JSON escape of a byte; 100: what is around the list
 			f.Files = append(f.Files, "api/"+rel)
 		}
 		return true

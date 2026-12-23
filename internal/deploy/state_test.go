@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,13 +100,14 @@ func TestFunctionsOfImage(t *testing.T) {
 		"": "[] 0",
 		`{"total":3,"files":["api/index.ts","api/users/[id].ts","api/users/index.js"]}`: "[{/api api/index.ts} {/api/users/[id] api/users/[id].ts} {/api/users api/users/index.js}] 3",
 		`{"total":900,"files":["api/a.js"]}`:                                            "[{/api/a api/a.js}] 900",
-		`{"total":-1,"files":["/etc/hosts","api/a.js"]}`:                               "[{/api/a api/a.js}] 1", // from a repo's own Dockerfile
+		`{"total":-1,"files":["/etc/hosts","api/a.js"]}`:                                "[{/api/a api/a.js}] 1", // from a repo's own Dockerfile
 		"<script>": "[] 0",
+		`{"total":1,"files":["api/a.js"` + strings.Repeat(`,"api/a.js"`, 6000) + `]}`: "[] 0", // more than hanrel writes
 	} {
 		e.r.SetImageLabel(dep.Image, label)
 		fs, total, err := e.d.Functions(context.Background(), dep)
 		if got := fmt.Sprint(fs, total); err != nil || got != want {
-			t.Errorf("%s: %s %v, want %s", label, got, err, want)
+			t.Errorf("%.80s: %.80s %v, want %s", label, got, err, want)
 		}
 	}
 	if fs, total, err := e.d.Functions(context.Background(), store.Deploy{}); err != nil || len(fs) != 0 || total != 0 {
