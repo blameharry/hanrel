@@ -36,10 +36,11 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel project list
   hanrel project set NAME [--private-egress=true|false] [--fork-preview-env=true|false]
   hanrel service list NAME
-  hanrel service create NAME SERVICE [settings] [-- COMMAND ARG...]
+  hanrel service create NAME SERVICE [--type web|private|worker] [settings] [-- COMMAND ARG...]
   hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]   (applies at the next deploy)
       settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N (0 is the default)
-  hanrel service delete NAME SERVICE
+                --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
+  hanrel service delete NAME SERVICE [--delete-disk]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
   hanrel deploys NAME [--service S]
   hanrel rollback DEPLOY_ID

@@ -113,6 +113,35 @@ func TestBuildLocalRepo(t *testing.T) {
 	run(t, "", "docker", "image", "inspect", img)
 }
 
+// RootDir is the whole build context, and Dockerfile a path below it.
+func TestBuildRootDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "apps", "api"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"Dockerfile":          "FROM scratch\nCOPY missing /\n",
+		"apps/api/api.txt":    "api",
+		"apps/api/Containers": "FROM scratch\nCOPY api.txt /\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(t, dir, "git", "init", "-q", "-b", "main")
+	commit(t, dir)
+	b := &build.Builder{AllowLocal: true}
+	var log bytes.Buffer
+	req := build.Request{RepoURL: dir, Ref: "main", ImageTag: tag(t), CacheKey: "t-" + randHex(t), SecretsHash: randHex(t), RootDir: "apps/api", Dockerfile: "Containers", Log: &log}
+	if _, err := b.Build(t.Context(), req); err != nil {
+		t.Fatalf("Build: %v\n%s", err, log.String())
+	}
+	req.RootDir = "../x"
+	if _, err := b.Build(t.Context(), req); !errors.Is(err, validate.ErrInvalid) {
+		t.Fatalf("rootDir outside the repo: %v", err)
+	}
+}
+
 func TestBuildNoDockerfile(t *testing.T) {
 	dir, _ := repo(t, map[string][]byte{"README": []byte("hi\n")})
 	emptyTmp(t)

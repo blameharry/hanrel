@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -98,6 +99,11 @@ type Runner struct {
 	removed    []string
 	healthErr  error
 	runErr     error
+	volumes    map[string]bool
+	stopErr    error
+	stopSkip   int // with stopOnce: stops that still work before the failing one
+	stopOnce   bool
+	shared     bool // two running containers had the same volume
 
 	healthDelay           time.Duration
 	inHealth, maxInHealth int
@@ -131,6 +137,15 @@ func (r *Runner) Run(_ context.Context, s runtime.RunSpec) (runtime.Container, e
 	if r.containers == nil {
 		r.containers = map[string]*container{}
 	}
+	if s.Volume != nil {
+		if r.volumes == nil {
+			r.volumes = map[string]bool{}
+		}
+		r.volumes[s.Volume.Name] = true
+		for _, c := range r.containers {
+			r.shared = r.shared || (c.running && c.spec.Volume != nil && c.spec.Volume.Name == s.Volume.Name)
+		}
+	}
 	r.n++
 	id := fmt.Sprintf("c%d", r.n)
 	name := s.Name
@@ -138,7 +153,15 @@ func (r *Runner) Run(_ context.Context, s runtime.RunSpec) (runtime.Container, e
 		_, _ = io.WriteString(w, name)
 	}))
 	r.containers[id] = &container{spec: s, srv: srv, running: true}
-	return runtime.Container{ID: id, Addr: srv.Listener.Addr().String()}, nil
+	return runtime.Container{ID: id, Addr: r.containers[id].addr()}, nil
+}
+
+// addr is the published address, "" without a published port.
+func (c *container) addr() string {
+	if c.spec.Port == 0 {
+		return ""
+	}
+	return c.srv.Listener.Addr().String()
 }
 
 func (r *Runner) Inspect(_ context.Context, id string) (runtime.Container, bool, error) {
@@ -148,7 +171,7 @@ func (r *Runner) Inspect(_ context.Context, id string) (runtime.Container, bool,
 	if !ok {
 		return runtime.Container{}, false, nil
 	}
-	return runtime.Container{ID: id, Addr: c.srv.Listener.Addr().String()}, c.running, nil
+	return runtime.Container{ID: id, Addr: c.addr()}, c.running, nil
 }
 
 // WaitHealthy returns the error set by SetHealthErr, else nil if a running
@@ -174,6 +197,71 @@ func (r *Runner) WaitHealthy(_ context.Context, addr, _ string, _ time.Duration)
 	return errors.New("no running container at " + addr)
 }
 
+// WaitPort is healthy like WaitHealthy, for a container that publishes no port.
+func (r *Runner) WaitPort(_ context.Context, id, _ string, _ int, _ string, _ time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.up(id)
+}
+
+// WaitUp is healthy at once if the container runs and no health error is set.
+func (r *Runner) WaitUp(_ context.Context, id string, _ time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.up(id)
+}
+
+func (r *Runner) up(id string) error {
+	if r.healthErr != nil {
+		return r.healthErr
+	}
+	if c, ok := r.containers[id]; !ok || !c.running {
+		return errors.New("container is not running")
+	}
+	return nil
+}
+
+func (r *Runner) VolumeExists(_ context.Context, name string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.volumes[name], nil
+}
+
+func (r *Runner) Volumes(context.Context) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Sorted(maps.Keys(r.volumes)), nil
+}
+
+func (r *Runner) RemoveVolume(_ context.Context, name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.volumes, name)
+	return nil
+}
+
+// SharedDisk reports whether two running containers ever mounted one volume.
+func (r *Runner) SharedDisk() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.shared
+}
+
+// SetStopErr makes every Stop fail with err (nil restores it).
+func (r *Runner) SetStopErr(err error) {
+	r.mu.Lock()
+	r.stopErr, r.stopOnce, r.stopSkip = err, false, 0
+	r.mu.Unlock()
+}
+
+// SetStopErrOnce makes one Stop of a running container fail with err, after
+// skip that work.
+func (r *Runner) SetStopErrOnce(err error, skip int) {
+	r.mu.Lock()
+	r.stopErr, r.stopOnce, r.stopSkip = err, true, skip
+	r.mu.Unlock()
+}
+
 // Stop removes the container, found by ID or, like Docker, by name. A
 // missing container is not an error.
 func (r *Runner) Stop(_ context.Context, id string) error {
@@ -184,6 +272,17 @@ func (r *Runner) Stop(_ context.Context, id string) error {
 		}
 	}
 	c, ok := r.containers[id]
+	if err := r.stopErr; ok && err != nil {
+		if r.stopOnce && r.stopSkip > 0 {
+			r.stopSkip--
+		} else {
+			if r.stopOnce {
+				r.stopErr = nil
+			}
+			r.mu.Unlock()
+			return err
+		}
+	}
 	delete(r.containers, id)
 	r.mu.Unlock()
 	if ok && c.running {

@@ -42,7 +42,9 @@ user. All Docker calls live in `internal/runtime`, and every user container
 gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
 limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others
 (a container always has all three limits). A service's command is an argument
-list passed to the Docker API as the entrypoint, never a shell string. `crun` is used when the daemon has
+list passed to the Docker API as the entrypoint, never a shell string. The
+only mounts a user container can have are its own service's disk and empty
+volumes for its image's `VOLUME`s (see Service disks and helper containers). `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
 `.github/scripts/install-crun.sh` does) and registers it in `daemon.json`,
@@ -117,6 +119,32 @@ owning the database (it refuses any other user, root included, whose WAL files
 would lock serve out), writes only the token's hash and an audit entry, and
 prints the token to its own stdout. `hanrel serve` never prints one, because
 its output goes to journald.
+
+## Service disks and helper containers
+
+A service with a disk mounts one named volume, `hanrel-disk-<service ID>` (or
+`hanrel-disk-<service ID>-<preview ID>` in a preview, so preview code never
+sees production data). hanrel names it, labels it `hanrel=1`, and refuses to
+mount or remove a volume without that label. The mount path must be absolute
+and clean, and may not be `/` or under `/proc`, `/sys` or `/dev`. No host path
+is ever mounted into a user container. The volume's root is world writable
+inside it, so an image can run as any user; only its own service mounts it.
+Before a container starts with a disk, hanrel asks Docker whether any other
+container that runs or may restart mounts it, and refuses to start if so.
+
+For each `VOLUME` an image declares, hanrel mounts an empty named volume
+(`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
+anonymous one: Docker's copy of the image's files into it fails in rootless
+mode. It is removed with its container, or at the next start of `serve`.
+
+hanrel runs two short lived helper containers of its own, from an alpine image
+pinned by digest (`runtime.HelperImage`): one makes a new volume writable (no
+network), and one checks the health of a private service from inside the
+project network, so its port is never published on the host. Both have
+`CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, a read-only
+rootfs and limits of half a CPU, 64 MiB and 32 PIDs, get no env, and are
+removed as soon as they are done. The probe runs as uid 65534. Commands are
+argument lists, never a shell string.
 
 ## Build checkouts
 

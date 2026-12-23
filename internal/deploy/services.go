@@ -4,23 +4,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/blameharry/hanrel/internal/store"
 )
+
+// ErrHasDisk means a service's disk would be deleted with it.
+var ErrHasDisk = errors.New("the service has a disk, and deleting it deletes the disk's data")
 
 // DeleteService deletes a non primary service. It is marked first, so no
 // deploy of it can go live from here on; a deploy in flight is cancelled and
 // waited for; then its route, containers and images go; and only then its row,
 // which frees its name and host for others. If a step fails the row stays
-// marked and the next Restore finishes the job.
-func (d *Deployer) DeleteService(ctx context.Context, svc store.Service) error {
+// marked and the next Restore finishes the job. A service with a disk is
+// refused with ErrHasDisk unless deleteDisk, which deletes the disk too.
+func (d *Deployer) DeleteService(ctx context.Context, svc store.Service, deleteDisk bool) error {
+	if !deleteDisk {
+		if has, err := d.Runner.VolumeExists(ctx, slot{svc: svc}.disk()); err != nil {
+			return err
+		} else if has || svc.Config.DiskPath != "" {
+			return ErrHasDisk
+		}
+	}
 	if err := d.Store.MarkServiceDeleting(svc.ID); err != nil {
 		return err
 	}
 	return d.finishDelete(ctx, svc)
 }
 
-// finishDelete does everything of DeleteService after the mark.
+// finishDelete does everything of DeleteService after the mark. The disk goes
+// too: a service that has one is only ever marked with deleteDisk.
 func (d *Deployer) finishDelete(ctx context.Context, svc store.Service) error {
 	p, err := d.Store.ProjectByID(svc.ProjectID)
 	if err != nil {
@@ -72,7 +85,37 @@ func (d *Deployer) finishDelete(ctx context.Context, svc store.Service) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
+	if err := d.Runner.RemoveVolume(ctx, s.disk()); err != nil {
+		return err
+	}
 	return d.Store.DeleteService(svc.ID)
+}
+
+// sweepDisks removes the disks of closed previews that a failed teardown left.
+// Only a preview this database knows to be closed counts: the volume of an
+// unknown one may belong to another hanrel on the same daemon.
+func (d *Deployer) sweepDisks(ctx context.Context) error {
+	names, err := d.Runner.Volumes(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range names {
+		rest, ok := strings.CutPrefix(name, "hanrel-disk-")
+		_, previewID, inPreview := strings.Cut(rest, "-")
+		if !ok || !inPreview {
+			continue
+		}
+		pv, err := d.Store.PreviewByID(previewID)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && pv.State != "closed") {
+			continue
+		}
+		if err == nil {
+			err = d.Runner.RemoveVolume(ctx, name)
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // resumeDeletes finishes the deletions a crash or an error cut off.

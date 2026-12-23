@@ -12,7 +12,7 @@ import (
 	"github.com/blameharry/hanrel/internal/validate"
 )
 
-// Service types. Only web can be created so far.
+// Service types. Cron and static cannot be created yet.
 const (
 	TypeWeb     = "web"
 	TypePrivate = "private"
@@ -64,13 +64,32 @@ type ServiceConfig struct {
 	CPUMillis int64 `json:"cpuMillis"`
 	MemoryMB  int64 `json:"memoryMB"`
 	PIDs      int64 `json:"pids"`
+	// RootDir is the build context, a directory of the repo; "" is its root.
+	RootDir string `json:"rootDir"`
+	// Dockerfile is a path below RootDir. "" detects how to build.
+	Dockerfile string `json:"dockerfile"`
+	// DrainSeconds is how long a replaced container gets to finish its open
+	// requests, and then again after SIGTERM. 0 is 30 s, then 10 s.
+	DrainSeconds int `json:"drainSeconds"`
+	// DiskPath mounts the service's persistent disk there; "" is no disk.
+	DiskPath string `json:"diskPath"`
 }
+
+// Public reports whether services of type typ are served on a host.
+func Public(typ string) bool { return typ == TypeWeb || typ == TypeStatic }
+
+// listens reports whether services of type typ have a port.
+func listens(typ string) bool { return Public(typ) || typ == TypePrivate }
 
 var healthPathRe = regexp.MustCompile(`^/([A-Za-z0-9._~-][A-Za-z0-9._~/-]{0,254})?$`)
 
-// Validate checks every field against its allowlist. Zero values pass.
-func (c ServiceConfig) Validate() error {
+// Validate checks every field of a service of type typ against its
+// allowlist. Zero values pass.
+func (c ServiceConfig) Validate(typ string) error {
 	bad := func(field, why string) error { return fmt.Errorf("%w: %s: %s", validate.ErrInvalid, field, why) }
+	if !listens(typ) && (c.Port != 0 || c.HealthPath != "") {
+		return bad("port", "a "+typ+" listens on no port, so it takes no port or healthPath")
+	}
 	if c.Port < 0 || c.Port > 65535 {
 		return bad("port", "must be 1 to 65535")
 	}
@@ -85,6 +104,22 @@ func (c ServiceConfig) Validate() error {
 			return bad("command", "each argument is at most 4096 bytes, without NUL")
 		}
 	}
+	for field, p := range map[string]string{"rootDir": c.RootDir, "dockerfile": c.Dockerfile} {
+		if p == "" {
+			continue
+		}
+		if err := validate.RepoPath(p); err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+	}
+	if c.DrainSeconds < 0 || c.DrainSeconds > 300 {
+		return bad("drainSeconds", "must be 1 to 300, or 0 for the default")
+	}
+	if c.DiskPath != "" {
+		if err := validate.MountPath(c.DiskPath); err != nil {
+			return fmt.Errorf("diskPath: %w", err)
+		}
+	}
 	for _, l := range []struct {
 		field    string
 		v        int64
@@ -97,11 +132,17 @@ func (c ServiceConfig) Validate() error {
 	return nil
 }
 
-// withDefaults fills what every stored config has explicitly.
-func (c ServiceConfig) withDefaults() ServiceConfig {
-	if c.Port == 0 {
+// withDefaults fills what a stored config of a service of type typ has
+// explicitly.
+func (c ServiceConfig) withDefaults(typ string) ServiceConfig {
+	if c.Port == 0 && listens(typ) {
 		c.Port = defaultPort
 	}
+	return c.normalize()
+}
+
+// normalize makes the JSON form uniform.
+func (c ServiceConfig) normalize() ServiceConfig {
 	if c.Command == nil {
 		c.Command = []string{}
 	}
@@ -121,16 +162,16 @@ func scanService(row interface{ Scan(...any) error }) (Service, error) {
 	if err := json.Unmarshal([]byte(cfg), &s.Config); err != nil {
 		return s, fmt.Errorf("service config: %w", err)
 	}
-	s.Config = s.Config.withDefaults()
+	s.Config = s.Config.normalize()
 	return s, nil
 }
 
 // insertService validates and inserts svc with a new ID.
 func insertService(q querier, svc Service) (Service, error) {
-	if err := svc.Config.Validate(); err != nil {
+	if err := svc.Config.Validate(svc.Type); err != nil {
 		return Service{}, err
 	}
-	svc.Config = svc.Config.withDefaults()
+	svc.Config = svc.Config.withDefaults(svc.Type)
 	cfg, err := json.Marshal(svc.Config)
 	if err != nil {
 		return Service{}, err
@@ -164,7 +205,7 @@ func (s *Store) CreateService(svc Service) (Service, error) {
 		return Service{}, ErrExists // else a taken name reads as a taken host
 	}
 	svc.Primary, svc.Host = false, ""
-	if svc.Type == TypeWeb || svc.Type == TypeStatic {
+	if Public(svc.Type) {
 		svc.Host = p.Name + "-" + svc.Name
 		// The project name rules also keep a service off every preview host:
 		// service "git-x" of "shop" would be the preview of shop's branch x.
@@ -210,16 +251,16 @@ func queryServices(q interface {
 	return out, rows.Err()
 }
 
-// SetServiceConfig replaces a service's config; it applies to later deploys.
-func (s *Store) SetServiceConfig(id string, c ServiceConfig) error {
-	if err := c.Validate(); err != nil {
+// SetServiceConfig replaces svc's config with c; it applies to later deploys.
+func (s *Store) SetServiceConfig(svc Service, c ServiceConfig) error {
+	if err := c.Validate(svc.Type); err != nil {
 		return err
 	}
-	b, err := json.Marshal(c.withDefaults())
+	b, err := json.Marshal(c.withDefaults(svc.Type))
 	if err != nil {
 		return err
 	}
-	return mustAffect(s.db.Exec(`UPDATE services SET config = ? WHERE id = ?`, string(b), id))
+	return mustAffect(s.db.Exec(`UPDATE services SET config = ? WHERE id = ?`, string(b), svc.ID))
 }
 
 // MarkServiceDeleting starts the deletion of a service: it is not found any

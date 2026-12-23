@@ -37,13 +37,14 @@ projects: - port (moved into the primary service's config)
   "host": "shop", "primary": true, "managedBy": "",
   "config": {
     "port": 3000, "healthPath": "", "command": [],
-    "cpuMillis": 0, "memoryMB": 0, "pids": 0
+    "cpuMillis": 0, "memoryMB": 0, "pids": 0,
+    "rootDir": "", "dockerfile": "", "drainSeconds": 0, "diskPath": ""
   },
   "createdAt": "..."
 }
 ```
 
-0 or empty means the default (port 3000, any answer under 500 on `/`, the image's own command, 1 CPU, 1024 MB, 512 PIDs). Later PRs add `rootDir`, `dockerfile`, `drainSeconds`, `disk`, `schedule`, `publishPath` and `previews` to `config`. Deploy JSON gains `serviceId` and `config`. Project JSON keeps `port` (the primary service's).
+0 or empty means the default (port 3000, any answer under 500 on `/`, the image's own command, 1 CPU, 1024 MB, 512 PIDs). The last four arrive with PR 2; PRs 3 and 4 add `schedule`, `publishPath` and `previews`. Deploy JSON gains `serviceId` and `config`. Project JSON keeps `port` (the primary service's).
 
 ### Routes
 
@@ -85,7 +86,8 @@ Runs once, in one transaction, when `projects.port` still exists: each project g
 | Host `<project>-<service>`, first come first served | Readable; the wildcard needs one label | A project and a service of another project can want the same label; the second gets a 409 |
 | No new token actions; services use `projects:read` and `projects:update` | Existing tokens keep working after an upgrade | Coarser grants; split later |
 | One build per service per push | Simplest; BuildKit cache makes the repeat cheap | A few seconds per extra service for `--load`; PR 4 shares one checkout |
-| Private service overlap: the new container joins the network under the service name only once healthy | Clients never resolve to a container that is still booting | It is reconnected to the network once at that moment, so connections it opened while booting reset |
+| Private service overlap: both containers carry the service name while they overlap | The alternative, reconnecting the new one under the name once healthy, silently kills the database pools it opened while booting | A client that never tries a second address can see one refused connection per deploy |
+| A private service is probed from a helper container on its network | Its port is never published on the host, not even on loopback | About half a second per deploy |
 | A service with a disk stops the old container before starting the new one | Two writers corrupt data | Seconds of downtime per deploy, stated in the docs; a failed deploy starts the old one again |
 | Cron expressions parsed by hand (5 fields, UTC) | About 80 lines, no dependency | No `@daily` or seconds until asked for |
 | One bridge network per preview | Services find each other by name, and two previews must not share the name `api` | One /24 per live preview, out of 512 in `daemon.json` |

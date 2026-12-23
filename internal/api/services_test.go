@@ -78,6 +78,33 @@ func TestServiceAuthz(t *testing.T) {
 	}
 }
 
+// A member uses services as they use projects, another team's owner not at
+// all, and rights lost while a request is held open are gone when it
+// finishes: on every service route.
+func TestServiceRoles(t *testing.T) {
+	f := setup(t)
+	f.setupOwner(t)
+	mine := mkService(t, f, f.a, "side")
+	m := f.user(t, "m@example.test", store.DefaultTeam, store.RoleMember)
+	other := f.user(t, "b@example.test", f.teamB, store.RoleOwner)
+	late := f.user(t, "late@example.test", store.DefaultTeam, store.RoleOwner)
+	for _, rt := range serviceRoutesOf(f.a, mine.ID) {
+		other.want(t, 404, rt.method, rt.path, rt.body)
+		if rt.body == "" {
+			continue
+		}
+		f.sql(t, `INSERT OR IGNORE INTO memberships (user_id, team_id, role, created_at) VALUES ('u_late@example.test', ?, 'owner', 1)`, store.DefaultTeam)
+		if c := late.late(t, rt.method, rt.path, rt.body, func() { f.sql(t, `DELETE FROM memberships WHERE user_id = 'u_late@example.test'`) }); c != 404 {
+			t.Errorf("removed during %s %s: %d", rt.method, rt.path, c)
+		}
+	}
+	for _, rt := range serviceRoutesOf(f.a, mine.ID) {
+		if w := m.do(t, rt.method, rt.path, rt.body); w.Code >= 300 {
+			t.Errorf("member: %s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
+		}
+	}
+}
+
 func TestServiceAPI(t *testing.T) {
 	f := setup(t)
 	runner := f.d.Runner.(*deploytest.Runner)
@@ -88,7 +115,8 @@ func TestServiceAPI(t *testing.T) {
 	}
 	for body, code := range map[string]int{
 		`{"name":"api","type":"web"}`:                               409, // the name
-		`{"name":"x","type":"worker"}`:                              400, // not yet
+		`{"name":"x","type":"cron"}`:                                400, // not yet
+		`{"name":"x","type":"worker","config":{"port":80}}`:         400, // it listens on nothing
 		`{"name":"X","type":"web"}`:                                 400,
 		`{"name":"git-x","type":"web"}`:                             400, // a preview host of alpha
 		`{"name":"x","type":"web","config":{"port":-1}}`:            400,
@@ -176,5 +204,38 @@ func TestManagedServiceReadOnly(t *testing.T) {
 	}
 	if _, err := f.d.Deploy(context.Background(), f.a.ID, "main"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Deleting a service with a disk needs an explicit deleteDisk=true.
+func TestDeleteServiceWithDisk(t *testing.T) {
+	f := setup(t)
+	runner := f.d.Runner.(*deploytest.Runner)
+	const path = "/api/projects/alpha/services/jobs"
+	w := f.req(t, "POST", "/api/projects/alpha/services", f.tokA, `{"name":"jobs","type":"worker","config":{"diskPath":"/data"}}`)
+	if w.Code != 201 {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "POST", path+"/deploys", f.tokA, `{}`); w.Code != 202 {
+		t.Fatalf("deploy: %d %s", w.Code, w.Body)
+	}
+	f.s.Wait()
+	specs := runner.Specs()
+	vol := specs[len(specs)-1].Volume
+	// Dropping the path from the settings does not make the data disposable.
+	if w := f.req(t, "PATCH", path, f.tokA, `{"diskPath":""}`); w.Code != 200 {
+		t.Fatalf("patch: %d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "DELETE", path, f.tokA, ""); w.Code != 409 || !strings.Contains(w.Body.String(), "deleteDisk") {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if has, _ := runner.VolumeExists(context.Background(), vol.Name); !has || len(runner.Running()) != 2 {
+		t.Fatal("a refused delete touched the service")
+	}
+	if w := f.req(t, "DELETE", path+"?deleteDisk=true", f.tokA, ""); w.Code != 204 {
+		t.Fatalf("delete with its disk: %d %s", w.Code, w.Body)
+	}
+	if has, _ := runner.VolumeExists(context.Background(), vol.Name); has {
+		t.Fatal("the disk survived")
 	}
 }

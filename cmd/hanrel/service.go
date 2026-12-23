@@ -7,10 +7,11 @@ import (
 )
 
 const serviceUsage = `service list NAME
-  hanrel service create NAME SERVICE [settings] [-- COMMAND ARG...]
+  hanrel service create NAME SERVICE [--type web|private|worker] [settings] [-- COMMAND ARG...]
   hanrel service set NAME SERVICE [settings] [-- COMMAND ARG...]
-  hanrel service delete NAME SERVICE
-settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N`
+  hanrel service delete NAME SERVICE [--delete-disk]
+settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N
+          --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH`
 
 // serviceCommand runs hanrel service <verb>. Everything after "--" is the
 // command, one argument each; a bare "--" goes back to the image's own.
@@ -27,6 +28,17 @@ func (c *client) serviceCommand(verb string, args []string) error {
 	cpu := fs.Int64("cpu-millis", 0, "")
 	memory := fs.Int64("memory-mb", 0, "")
 	pids := fs.Int64("pids", 0, "")
+	root := fs.String("root-dir", "", "")
+	dockerfile := fs.String("dockerfile", "", "")
+	drain := fs.Int("drain-seconds", 0, "")
+	disk := fs.String("disk-path", "", "")
+	typ, deleteDisk := "web", false
+	if verb == "create" {
+		fs.StringVar(&typ, "type", typ, "")
+	}
+	if verb == "delete" {
+		fs.BoolVar(&deleteDisk, "delete-disk", false, "")
+	}
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return err
@@ -34,9 +46,14 @@ func (c *client) serviceCommand(verb string, args []string) error {
 	values := map[string]struct {
 		field string
 		value any
-	}{"port": {"port", *port}, "health-path": {"healthPath", *health}, "cpu-millis": {"cpuMillis", *cpu}, "memory-mb": {"memoryMB", *memory}, "pids": {"pids", *pids}}
+	}{"port": {"port", *port}, "health-path": {"healthPath", *health}, "cpu-millis": {"cpuMillis", *cpu}, "memory-mb": {"memoryMB", *memory}, "pids": {"pids", *pids},
+		"root-dir": {"rootDir", *root}, "dockerfile": {"dockerfile", *dockerfile}, "drain-seconds": {"drainSeconds", *drain}, "disk-path": {"diskPath", *disk}}
 	// Only flags that were given: 0 is a value (back to the default).
-	fs.Visit(func(f *flag.Flag) { config[values[f.Name].field] = values[f.Name].value })
+	fs.Visit(func(f *flag.Flag) {
+		if v, ok := values[f.Name]; ok {
+			config[v.field] = v.value
+		}
+	})
 	want := 2
 	if verb == "list" {
 		want = 1
@@ -50,7 +67,7 @@ func (c *client) serviceCommand(verb string, args []string) error {
 	case "list":
 		return c.show("GET", path, nil)
 	case "create":
-		return c.show("POST", path, map[string]any{"name": pos[1], "type": "web", "config": config})
+		return c.show("POST", path, map[string]any{"name": pos[1], "type": typ, "config": config})
 	case "set":
 		if err := c.show("PATCH", path+"/"+esc(pos[1]), config); err != nil {
 			return err
@@ -58,7 +75,11 @@ func (c *client) serviceCommand(verb string, args []string) error {
 		_, _ = fmt.Fprintln(c.errOut, "applies at the next deploy")
 		return nil
 	case "delete":
-		return c.call("DELETE", path+"/"+esc(pos[1]), nil, nil)
+		path += "/" + esc(pos[1])
+		if deleteDisk {
+			path += "?deleteDisk=true"
+		}
+		return c.call("DELETE", path, nil, nil)
 	}
 	return bad()
 }
