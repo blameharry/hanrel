@@ -65,7 +65,9 @@ func (r *Runner) StartDatabase(_ context.Context, s runtime.DatabaseSpec) error 
 		r.containers, r.volumes = map[string]runtime.DatabaseSpec{}, map[string]bool{}
 	}
 	r.containers[s.Name] = s
-	r.volumes[s.Volume.Name] = r.volumes[s.Volume.Name]
+	if _, ok := r.volumes[s.Volume.Name]; !ok {
+		r.volumes[s.Volume.Name] = false
+	}
 	r.starts++
 	return nil
 }
