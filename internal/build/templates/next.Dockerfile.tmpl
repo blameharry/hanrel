@@ -23,18 +23,26 @@ COPY --from=bun /bun /usr/local/bin/bun
 {{- end}}
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-COPY --from=hanrel wrap-next.mjs /hanrel/
+COPY --from=hanrel wrap-next.mjs next-*.cjs /hanrel/
+# Before the wrapper, which draws the build id: another env is another build.
+ARG HANREL_SECRETS_HASH
 RUN node /hanrel/wrap-next.mjs
 RUN mkdir -p public
-ARG HANREL_SECRETS_HASH
+# fetch-cache goes first: it never hears of revalidateTag in the running app,
+# so an earlier build's data could bring back what was invalidated since.
+# .rscinfo holds the action key, which the next branch to use this cache must
+# not read.
 RUN {{range .Secrets}}--mount=type=secret,id={{.}},env={{.}} {{end}}--mount=type=cache,id={{.CacheKey}}-next,target=/app/.next/cache,sharing=locked{{if .Corepack}} --mount=type=cache,id={{.CacheKey}}-corepack,target=/root/.cache/node/corepack,sharing=shared{{end}} \
-    {{.BuildCmd}}
+    rm -rf .next/cache/fetch-cache .next/cache/.rscinfo && {{.BuildCmd}} && rm -f .next/cache/.rscinfo
 
 FROM {{.Image}} AS run
 WORKDIR /app
 ENV NODE_ENV=production HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1
+# Asks hanrel for the service's cache volume (runtime.NextCacheLabel).
+LABEL hanrel.next-cache=1
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/.next/static ./.next/static
 COPY --from=build --chown=node:node /app/public ./public
+COPY --from=build --chown=node:node /app/.hanrel ./.hanrel
 USER node
-CMD ["node","server.js"]
+CMD ["node",".hanrel/next-start.cjs"]

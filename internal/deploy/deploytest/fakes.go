@@ -198,10 +198,13 @@ func (r *Runner) Run(_ context.Context, s runtime.RunSpec) (runtime.Container, e
 	if r.containers == nil {
 		r.containers = map[string]*container{}
 	}
+	if r.volumes == nil {
+		r.volumes = map[string]bool{}
+	}
+	if s.CacheVolume != "" { // as if every image were a Next.js one
+		r.volumes[s.CacheVolume] = true
+	}
 	if s.Volume != nil {
-		if r.volumes == nil {
-			r.volumes = map[string]bool{}
-		}
 		r.volumes[s.Volume.Name] = true
 		for _, c := range r.containers {
 			r.shared = r.shared || (c.running && c.spec.Volume != nil && c.spec.Volume.Name == s.Volume.Name)

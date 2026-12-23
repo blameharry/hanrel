@@ -94,10 +94,10 @@ func (d *Deployer) deleteSlot(ctx context.Context, s slot) error {
 			return err
 		}
 	}
-	return d.Runner.RemoveVolume(ctx, s.disk())
+	return errors.Join(d.Runner.RemoveVolume(ctx, s.disk()), d.Runner.RemoveVolume(ctx, s.nextCache()))
 }
 
-// sweepDisks removes the disks of closed previews that a failed teardown left.
+// sweepDisks removes the disks and Next.js caches of closed previews that a failed teardown left.
 // Only a preview this database knows to be closed counts: the volume of an
 // unknown one may belong to another hanrel on the same daemon.
 func (d *Deployer) sweepDisks(ctx context.Context) error {
@@ -107,7 +107,10 @@ func (d *Deployer) sweepDisks(ctx context.Context) error {
 	}
 	var errs []error
 	for _, name := range names {
-		rest, ok := strings.CutPrefix(name, "hanrel-disk-")
+		rest, ok := strings.CutPrefix(name, diskPrefix)
+		if !ok {
+			rest, ok = strings.CutPrefix(name, nextCachePrefix)
+		}
 		_, previewID, inPreview := strings.Cut(rest, "-")
 		if !ok || !inPreview {
 			continue

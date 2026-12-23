@@ -71,6 +71,7 @@ type Request struct {
 	Env         map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
 	CacheKey    string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
 	SecretsHash string            // hex HMAC from deploy, changes when any env value changes
+	ActionKey   string            // base64 of 32 bytes; Next.js builds get it as NEXT_SERVER_ACTIONS_ENCRYPTION_KEY unless Env sets that
 	Scope       Scope             // whose builder runs the build (used when Builder.Builders is set)
 	Log         io.Writer
 }
@@ -196,6 +197,9 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		gen := filepath.Join(tmp, "gen")
 		if err := os.Mkdir(gen, 0o700); err != nil {
 			return Result{}, err
+		}
+		if d.Kind == KindNext {
+			r = r.withActionKey()
 		}
 		if dockerfile, extra, err = writeGenerated(gen, src, d, r); err != nil {
 			return Result{}, err

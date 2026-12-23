@@ -50,8 +50,8 @@ gets `CapDrop: ALL`, `no-new-privileges`, the default seccomp profile, and
 limits of 1 CPU, 1 GiB memory and 512 PIDs unless its service sets others
 (a container always has all three limits). A service's command is an argument
 list passed to the Docker API as the entrypoint, never a shell string. The
-only mounts a user container can have are its own service's disk and empty
-volumes for its image's `VOLUME`s (see Service disks and helper containers). `crun` is used when the daemon has
+only mounts a user container can have are its own service's disk, its own
+service's Next.js cache and empty volumes for its image's `VOLUME`s (see Service disks and helper containers). `crun` is used when the daemon has
 it registered: the installer ships crun 1.31 at `/usr/local/bin/crun`
 (release binary checked against its sha256, as
 `install/crun.sh` does) and registers it in `daemon.json`,
@@ -190,6 +190,26 @@ is ever mounted into a user container. The volume's root is world writable
 inside it, so an image can run as any user; only its own service mounts it.
 Before a container starts with a disk, hanrel asks Docker whether any other
 container that runs or may restart mounts it, and refuses to start if so.
+
+An image with the label `hanrel.next-cache=1`, which hanrel's Next.js template
+sets, also gets the volume `hanrel-next-<service ID>` (in a preview
+`hanrel-next-<service ID>-<preview ID>`) at `/hanrel-cache`, made and checked
+like a disk. A Dockerfile that sets the label gets its own service's volume and
+nothing else. Unlike a disk it is shared by the containers of that one slot
+while a deploy overlaps; no other service, preview or project ever mounts it.
+It goes with its preview or service. hanrel's handler in the image keeps it
+under about 650 MB, whatever visitors ask for, but like a disk it has no quota: the app's own code can
+write to it.
+
+The key a Next.js app encrypts server action arguments with is derived from the
+master key (HKDF-SHA256, info `hanrel next action key v1`, then HMAC-SHA256 over
+the service and preview ID), so every service and preview has its own and it
+says nothing about the master key. The build gets it as a BuildKit secret and
+Next.js writes it into the server files of the image, as it does with the key
+it would otherwise make itself. hanrel redacts it from logs, and removes Next's
+copy from the build cache that the branches of a project share. That cache also
+holds Next's draft mode keys (`.previewinfo`, 14 days), so the previews of a
+project's own branches share those; production and forks have other builders.
 
 For each `VOLUME` an image declares, hanrel mounts an empty named volume
 (`<container>-v<n>`, label `hanrel.scratch`) instead of letting Docker make an
