@@ -154,7 +154,7 @@ func TestForkApproveReadUserDenied(t *testing.T) {
 	if pv.ApprovedSHA != sha("a") || pv.ApprovedBy != "github:writer" {
 		t.Fatalf("preview = %+v", pv)
 	}
-	if a := f.audits(t); a[0] != "github:writer web pr=6 sha="+sha("a")+" by=github:writer" {
+	if a := f.audits(t); !strings.HasPrefix(a[0], "github:writer web pr=6 sha="+sha("a")+" by=github:writer deploys=d_") {
 		t.Fatalf("audit = %q", a)
 	}
 	if got := f.lastRun(t, sha("a")); got.Conclusion != "success" || got.DetailsURL != "https://web-git-pr-6.preview.test" {

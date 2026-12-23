@@ -81,7 +81,8 @@ func containerSpec(db store.Database, network, password string) (runtime.Databas
 	s.ShmBytes = l.MemoryBytes / 4 // parallel queries; Docker's 64 MB default fails them
 	s.Cmd = []string{"postgres", "-c", fmt.Sprintf("shared_buffers=%dMB", l.MemoryBytes>>20/4),
 		// A failed statement and its parameters hold an app's data, of any size.
-		"-c", "log_min_error_statement=panic", "-c", "log_parameter_max_length=0", "-c", "log_parameter_max_length_on_error=0"}
+		"-c", "log_min_error_statement=panic", "-c", "log_parameter_max_length=0", "-c", "log_parameter_max_length_on_error=0",
+		"-c", "log_error_verbosity=terse"} // no DETAIL, QUERY or CONTEXT, which quote rows and statements
 	// POSTGRES_PASSWORD is the superuser's only until setup removes it. PGDATA
 	// is below the mount, because initdb wants a directory it owns.
 	s.Env = []string{"POSTGRES_PASSWORD=" + password, "PGDATA=" + v.volume + "/pgdata"}

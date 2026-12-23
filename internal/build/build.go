@@ -19,8 +19,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/runtime"
@@ -74,7 +76,7 @@ type Request struct {
 	// PublishDir, a path below RootDir ("" is found, see detectStatic).
 	Static      bool
 	PublishDir  string
-	Env         map[string]string // decrypted; keys pass validate.EnvKey; only ever written to 0600 secret files
+	Env         map[string]string // decrypted; keys pass validate.EnvKey; never written to disk
 	CacheKey    string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
 	SecretsHash string            // hex HMAC from deploy, changes when any env value changes
 	ActionKey   string            // base64 of 32 bytes; Next.js builds get it as NEXT_SERVER_ACTIONS_ENCRYPTION_KEY unless Env sets that
@@ -148,9 +150,10 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	}()
 	// HOME is an empty sibling of the checkout, never the checkout itself:
 	// a repo shipping its own .gitconfig must not become git's global config.
-	// secrets is outside src, so it is never part of the build context.
-	home, src, secretDir := filepath.Join(tmp, "home"), filepath.Join(tmp, "src"), filepath.Join(tmp, "secrets")
-	for _, d := range []string{home, src, secretDir} {
+	// No secret is ever written here: hanrel can be killed at any moment, and
+	// then nothing removes tmp before the next start (SweepWorkDir).
+	home, src := filepath.Join(tmp, "home"), filepath.Join(tmp, "src")
+	for _, d := range []string{home, src} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			return Result{}, err
 		}
@@ -219,7 +222,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	default:
 		return Result{}, ErrNoBuildPlan
 	}
-	files, err := writeSecrets(secretDir, buildEnv(d.Kind, r.Env, log))
+	ids, values, err := secretEnv(buildEnv(d.Kind, r.Env, log))
 	if err != nil {
 		return Result{}, err
 	}
@@ -232,7 +235,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		defer release()
 		builder, env = name, b.Builders.env()
 	}
-	if err := buildx(ctx, log, env, buildxArgs(builder, r.ImageTag, dockerfile, src, files, extra...)); err != nil {
+	if err := buildx(ctx, log, append(slices.Clip(env), values...), buildxArgs(builder, r.ImageTag, dockerfile, src, ids, extra...)); err != nil {
 		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: commit}, nil
@@ -452,42 +455,69 @@ func (b *Builder) mkTemp(pattern string) (string, error) {
 	return os.MkdirTemp(b.WorkDir, pattern)
 }
 
+// SweepWorkDir removes what builds left under dir when hanrel was killed: repo
+// checkouts, and from versions before this one env values in plain text. Call
+// it before the first build of a process, never while builds run. Anything not
+// named hanrel- is not a build's and stays: dir may be a link to somewhere else.
+func SweepWorkDir(dir string) (removed int, err error) {
+	left, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var errs []error
+	for _, e := range left {
+		if !strings.HasPrefix(e.Name(), "hanrel-") {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(errs...)
+}
+
 // buildxArgs is the one docker argv every path uses. Env reaches the build
-// only as --secret files; never build args, --allow or --network.
-func buildxArgs(builder, tag, dockerfile, ctxDir string, secretFiles map[string]string, extra ...string) []string {
+// only as --secret, by the name of buildx's own variable that holds the value
+// (secretEnv); never build args, --allow or --network.
+func buildxArgs(builder, tag, dockerfile, ctxDir string, secretVars map[string]string, extra ...string) []string {
 	args := []string{"buildx", "build", "--builder", builder, "--provenance=false", "--load", "-t", tag, "-f", dockerfile}
-	for _, k := range slices.Sorted(maps.Keys(secretFiles)) {
-		args = append(args, "--secret", "id="+k+",src="+secretFiles[k])
+	for _, k := range slices.Sorted(maps.Keys(secretVars)) {
+		args = append(args, "--secret", "id="+k+",env="+secretVars[k])
 	}
 	args = append(args, extra...)
 	return append(args, ctxDir)
 }
 
-// writeSecrets writes each value to dir/<KEY> (0600) and returns KEY -> path.
-// The paths land in a CSV --secret value, so dir must not contain ',' or '"'.
-func writeSecrets(dir string, env map[string]string) (map[string]string, error) {
-	if strings.ContainsAny(dir, ",\"") {
-		return nil, fmt.Errorf("%w: secret dir: must not contain ',' or '\"'", validate.ErrInvalid)
-	}
-	files := make(map[string]string, len(env))
-	for k, v := range env {
+// maxEnvVar is Linux's limit for one NAME=value and its NUL (MAX_ARG_STRLEN).
+const maxEnvVar = 128 << 10
+
+// secretEnv puts env into variables for the buildx process: vars are its
+// NAME=value entries, ids which NAME holds each key. In memory only, never a
+// file: not even a tmpfs one, which could be swapped out or outlive a kill.
+// The names are hanrel's own, so a key such as PATH or DOCKER_HOST cannot
+// change what buildx itself does.
+func secretEnv(env map[string]string) (ids map[string]string, vars []string, err error) {
+	ids = make(map[string]string, len(env))
+	for i, k := range slices.Sorted(maps.Keys(env)) {
 		if err := validate.EnvKey(k); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		p := filepath.Join(dir, k)
-		// O_EXCL: two keys that collide on a case-insensitive filesystem fail
-		// instead of one silently replacing the other.
-		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: dir is hanrel's temp dir, k passed validate.EnvKey.
-		if err != nil {
-			return nil, fmt.Errorf("write secret %s: %w", k, err)
+		name := "HANREL_SECRET_" + strconv.Itoa(i)
+		if strings.ContainsRune(env[k], 0) {
+			return nil, nil, fmt.Errorf("env var %s holds a NUL byte, which no process can be given", k)
 		}
-		_, err = io.WriteString(f, v)
-		if err = errors.Join(err, f.Close()); err != nil {
-			return nil, fmt.Errorf("write secret %s: %w", k, err)
+		if len(name)+len(env[k])+2 > maxEnvVar {
+			return nil, nil, fmt.Errorf("env var %s is too large (Linux allows 128 KiB for one); the app's own container could not start with it either", k)
 		}
-		files[k] = p
+		ids[k] = name
+		vars = append(vars, name+"="+env[k])
 	}
-	return files, nil
+	return ids, vars, nil
 }
 
 // buildx runs docker with args and env (childEnv, plus BUILDX_CONFIG for a
@@ -549,7 +579,11 @@ func buildxOnce(ctx context.Context, log io.Writer, env, args []string) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = env, log, log, waitDelay
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if errors.Is(err, syscall.E2BIG) {
+		return errors.New("docker buildx build: the env vars are too large together (Linux allows about 2 MiB); the app's own container could not start with them either")
+	}
+	if err != nil {
 		return fmt.Errorf("docker buildx build: %w", err)
 	}
 	return nil

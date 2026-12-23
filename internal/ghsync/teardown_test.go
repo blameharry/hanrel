@@ -90,7 +90,7 @@ func TestBranchDeleteTeardown(t *testing.T) {
 	if got := f.preview(t, "feat"); got.State != "closed" {
 		t.Fatalf("state = %q", got.State)
 	}
-	if !f.audited(t, "github", "previews:teardown", "web preview=web-git-feat reason=branch deleted") {
+	if !f.audited(t, "github:unknown", "previews:teardown", "web preview=web-git-feat reason=branch deleted") {
 		t.Fatal("teardown not audited")
 	}
 
@@ -322,7 +322,7 @@ func TestInstallationRemoved(t *testing.T) {
 			if _, err := f.c.Store.LiveDeploy(primary(t, f.c.Store, f.p.ID)); err != nil {
 				t.Fatalf("production touched: %v", err)
 			}
-			if !f.audited(t, "github", "previews:teardown", "web preview=web-git-feat") || !f.audited(t, "github", "github:unlink", "web repo=acme/web") {
+			if !f.audited(t, "github:unknown", "previews:teardown", "web preview=web-git-feat") || !f.audited(t, "github:unknown", "github:unlink", "web repo=acme/web") {
 				t.Fatal("teardown or unlink not audited")
 			}
 		})
@@ -373,7 +373,7 @@ func TestInstallationSuspended(t *testing.T) {
 	if n := len(f.b.Requests()); n != 1 {
 		t.Fatalf("%d builds after unsuspend", n)
 	}
-	if !f.audited(t, "github", "github:suspend", "installation=7") || !f.audited(t, "github", "github:unsuspend", "installation=7") {
+	if !f.audited(t, "github:unknown", "github:suspend", "installation=7") || !f.audited(t, "github:unknown", "github:unsuspend", "installation=7") {
 		t.Fatal("suspension not audited")
 	}
 }
@@ -398,7 +398,7 @@ func TestBranchDeleteConfirmed(t *testing.T) {
 	if _, err := f.c.Store.LivePreviewDeploy(pv.ID); err != nil {
 		t.Fatalf("not live: %v", err)
 	}
-	if f.audited(t, "github", "previews:teardown", "web-git-feat") {
+	if f.audited(t, "github:unknown", "previews:teardown", "web-git-feat") {
 		t.Fatal("teardown audited")
 	}
 }

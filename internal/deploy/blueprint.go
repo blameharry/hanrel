@@ -245,7 +245,8 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 	}
 	var svcs []store.Service
 	need := map[string][]string{} // by service ID, the sync: false keys production must have
-	entry := store.AuditEntry{TeamID: p.TeamID, Actor: "hanrel", Action: "blueprint:apply", Target: p.Name + " commit=" + got}
+	by := startedBy(ctx)
+	entry := store.AuditEntry{TeamID: p.TeamID, Actor: by.Actor, IP: by.IP, Action: "blueprint:apply", Target: p.Name + " commit=" + got}
 	if f == nil {
 		if slices.ContainsFunc(before, func(s store.Service) bool { return s.ManagedBy == store.ManagedBlueprint }) {
 			if _, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, nil, &entry); err != nil {
@@ -280,7 +281,9 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 		if err != nil {
 			return out, err
 		}
-		if svcs, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, decl, &entry, dbs...); err != nil {
+		if svcs, out.Left, err = d.Store.ApplyBlueprint(p.ID, got, decl, &entry, dbs...); errors.Is(err, store.ErrAudit) {
+			return out, err // nothing is wrong with the file
+		} else if err != nil {
 			return refuse(got, fmt.Errorf("%s: %w", blueprint.Name, err))
 		}
 		if d.Data != nil {

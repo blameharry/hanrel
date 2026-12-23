@@ -67,6 +67,7 @@ type Server struct {
 	poll     int
 	suspend  map[int64]bool
 	nextID   int64
+	author   string
 	repos    map[int64]*repo
 	tokens   map[string]grant
 	calls    []Call
@@ -181,6 +182,13 @@ func (s *Server) SetBranch(r github.Repo, name, sha string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.get(r).branches[name] = sha
+}
+
+// SetAuthor makes every branch's head name its author so.
+func (s *Server) SetAuthor(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.author = name
 }
 
 // DeleteBranch removes branch name.
@@ -572,12 +580,13 @@ func (s *Server) listBranches(w http.ResponseWriter, r *http.Request, x *repo) {
 func (s *Server) getBranch(w http.ResponseWriter, r *http.Request, x *repo) {
 	s.mu.Lock()
 	sha, ok := x.branches[r.PathValue("branch")]
+	author := s.author
 	s.mu.Unlock()
 	if !ok {
 		fail(w, http.StatusNotFound, "Branch not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"name": r.PathValue("branch"), "commit": map[string]string{"sha": sha}})
+	writeJSON(w, http.StatusOK, map[string]any{"name": r.PathValue("branch"), "commit": map[string]any{"sha": sha, "commit": map[string]any{"author": map[string]string{"name": author}}}})
 }
 
 func (s *Server) listPulls(w http.ResponseWriter, r *http.Request, x *repo) {
