@@ -361,9 +361,6 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 		errs = append(errs, func() error {
 			s := slot{p: p, svc: svc, pv: pv}
 			defer d.lock(s.lockKey())()
-			if s.pv, err = d.Store.PreviewByID(pv.ID); err != nil {
-				return err
-			}
 			return d.shutdown(ctx, s)
 		}())
 	}
@@ -391,19 +388,19 @@ func (d *Deployer) cancelRetired(previewID string) error {
 }
 
 // shutdown cleans up s, one service of a preview, after a state change; the
-// caller holds the slot lock. A stopped or closed preview is retired in the
-// store again (a deploy that passed its state check before the change has
-// gone live by now), the service's hosts are unrouted, its cron run and
+// caller holds the slot lock. What went live in a stopped or closed preview
+// since it was retired (a deploy that passed its state check before the
+// change) is retired as well, the service's hosts are unrouted, its cron run and
 // containers stopped and, when closed, its images and disk removed. A preview
 // a push made active again meanwhile keeps its live deploy and, if it has
 // one, its branch host (routed to it); only the retired deploys' leftovers go.
 func (d *Deployer) shutdown(ctx context.Context, s slot) error {
-	revived := s.pv.State == "active"
-	if !revived {
-		if err := d.Store.RetirePreview(s.pv.ID, s.pv.State); err != nil {
-			return err
-		}
+	// The state now, whatever s says: a push may have revived the preview.
+	state, err := d.Store.SettleRetired(s.pv.ID)
+	if err != nil {
+		return err
 	}
+	revived := state == "active"
 	deps, err := d.Store.ListServiceDeploys(s.svc.ID, s.pv.ID)
 	if err != nil {
 		return err
@@ -414,7 +411,7 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 	if !live {
 		d.stopRun(s.lockKey())
 	}
-	closed := s.pv.State == "closed"
+	closed := state == "closed"
 	errs := d.clean(ctx, s, deps, closed, live)
 	if closed && len(errs) == 0 {
 		errs = append(errs, d.Runner.RemoveVolume(ctx, s.disk()))
