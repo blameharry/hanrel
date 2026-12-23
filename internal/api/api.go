@@ -87,6 +87,9 @@ type Server struct {
 	// Egress is the last egress check's result for GET /api/network; nil is
 	// "off".
 	Egress func() (status, detail string)
+	// Disk is the free disk space for GET /api/network; nil or not ok leaves it
+	// out.
+	Disk func() (s deploy.DiskStatus, ok bool)
 	// Leftovers lists the volumes no row has, for GET /api/leftovers; nil is none.
 	Leftovers func(context.Context) ([]Leftover, error)
 	// Domains manages custom domains; nil answers 503 on their routes.

@@ -257,6 +257,8 @@ func Run(ctx context.Context, o Options) error {
 
 	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: d.CheckEgress, DataDir: o.DataDir, VolumesDir: rt.VolumesDir(), PreviewDisk: o.PreviewPostgresGB << 30}
 	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
+	d.DiskFree = dbs.FreeDisk
+	go d.RunDisk() // like RunSleep; from before anything is restored
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
 	if _, err := dbs.Restore(); err != nil {
@@ -305,6 +307,7 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv.Domains = dom
 	apiSrv.Network = network(o, previewDomain, dns != nil)
 	apiSrv.Egress = egressNow.get
+	apiSrv.Disk = d.Disk
 	apiSrv.Leftovers = listLeftovers
 	if o.TLS {
 		// Over HTTPS only (port 80 redirects), so a token never crosses the

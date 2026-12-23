@@ -143,6 +143,7 @@ type Runner struct {
 	networks   []string
 	removed    []string
 	lost       map[string]bool
+	sizes      map[string]int64
 	healthErr  error
 	health     func(ctx context.Context, name string) error
 	runErr     error
@@ -533,6 +534,23 @@ func (r *Runner) SetImageLabel(ref, value string) {
 		r.labels = map[string]string{}
 	}
 	r.labels[ref] = value
+}
+
+// ContainerSizes returns what SetSizes set, by container name, 0 for others.
+func (r *Runner) ContainerSizes(context.Context) (map[string]int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]int64{}
+	for id, c := range r.containers {
+		out[id] = r.sizes[c.spec.Name]
+	}
+	return out, nil
+}
+
+func (r *Runner) SetSizes(byName map[string]int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sizes = byName
 }
 
 // ImageExists is true for every image that was not removed (RemoveImage, LoseImage).

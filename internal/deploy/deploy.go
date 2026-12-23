@@ -80,6 +80,7 @@ type Runner interface {
 	RemoveImage(ctx context.Context, ref string) error
 	ImageExists(ctx context.Context, ref string) (bool, error)
 	ImageLabel(ctx context.Context, ref, key string) (string, error)
+	ContainerSizes(ctx context.Context) (map[string]int64, error)
 }
 
 // Deployer runs deploys. Deploys of one service in production, or in one
@@ -113,6 +114,11 @@ type Deployer struct {
 	// Memory returns the box's available and total memory in bytes; a wake
 	// starts nothing while under a tenth is free (memory.go). nil skips the check.
 	Memory func() (avail, total uint64)
+	// DiskFree returns the bytes free where Docker and hanrel keep their data;
+	// see disk.go. nil skips every check of it. DiskFloor is what is kept free
+	// for production; 0 is the constant DiskFloor.
+	DiskFree  func() (uint64, error)
+	DiskFloor uint64
 	// Companions returns the containers of a preview that are not services of
 	// its project, such as its own Redis. They sleep and wake with it (see
 	// Companion). It is never called for production, whose databases never
@@ -123,6 +129,7 @@ type Deployer struct {
 	// there is nothing.
 	StopIdle func(ctx context.Context) bool
 
+	disk      diskState
 	mu        sync.Mutex
 	locks     map[string]*sync.Mutex
 	builds    map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID
@@ -394,12 +401,29 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	if err != nil {
 		return d.fail(dep, "deploy", err, nil)
 	}
-	p := s.p
 	defer d.lock(s.lockKey())()
 	// Registered before the state is read, so a stop, teardown or service
 	// delete either sees this deploy to cancel it or this deploy sees its state.
 	ctx, done := d.track(ctx, s)
 	defer done()
+	if dep.Status == "building" {
+		defer d.pruneBuildLogs(s)
+	}
+	if s.pv.ID == "" {
+		return d.execute(ctx, s, dep)
+	}
+	ctx, release := d.writes(ctx, true)
+	defer release()
+	dep, err = d.execute(ctx, s, dep)
+	if err != nil && cutOff(ctx) {
+		return d.fail(dep, "deploy", ErrDiskLow, nil)
+	}
+	return dep, err
+}
+
+// execute is Execute with the slot's lock held.
+func (d *Deployer) execute(ctx context.Context, s slot, dep store.Deploy) (store.Deploy, error) {
+	p := s.p
 	if err := d.active(s); err != nil {
 		return d.fail(dep, "deploy", err, nil)
 	}
@@ -414,6 +438,9 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 		// fail it, or watch the table while BuildKit runs.
 		if err := d.CheckEgress(ctx); err != nil {
 			return d.fail(dep, "egress", err, vals)
+		}
+		if d.diskLow() {
+			return d.fail(dep, "disk", ErrDiskLow, vals)
 		}
 		tok, err := d.token(ctx, p)
 		if err != nil {
@@ -460,9 +487,11 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	if err != nil {
 		return build.Result{}, errors.Join(err, f.Close())
 	}
+	ctx, release := d.writes(ctx, s.pv.ID != "")
+	defer release()
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	w := secrets.Redactor(f, vals)
+	w := secrets.Redactor(&cappedWriter{w: f, left: maxBuildLog}, vals)
 	if name := dep.Config.NextCacheRedis; name != "" && env[nextRedisKey] == "" {
 		_, _ = fmt.Fprintf(w, "hanrel: nextCacheRedis: the service has no link to a Redis %s with its URL or password, so the Next.js cache stays on disk\n", name)
 	}
@@ -486,6 +515,9 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	})
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
+	}
+	if err != nil && cutOff(ctx) {
+		err = ErrDiskLow
 	}
 	return res, errors.Join(err, w.Close(), f.Close())
 }
@@ -538,8 +570,10 @@ func secretsHash(key []byte, projectID string, env map[string]string) string {
 // fail marks dep failed with a redacted error and returns that error.
 func (d *Deployer) fail(dep store.Deploy, step string, err error, vals [][]byte) (store.Deploy, error) {
 	msg := redact(step+": "+err.Error(), vals)
-	if errors.Is(err, ErrPaused) {
-		msg = ErrPaused.Error()
+	for _, whole := range []error{ErrPaused, ErrDiskLow} {
+		if errors.Is(err, whole) {
+			msg = whole.Error()
+		}
 	}
 	dep.Status, dep.Error = "failed", msg
 	if uerr := d.Store.UpdateDeploy(dep); uerr != nil {
@@ -593,6 +627,9 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 		return runtime.RunSpec{}, err
 	}
 	if err := d.CheckEgress(ctx); err != nil {
+		return runtime.RunSpec{}, err
+	}
+	if err := d.diskFor(s.pv.ID); err != nil {
 		return runtime.RunSpec{}, err
 	}
 	// CapAdd stays unset: the runtime drops every capability.

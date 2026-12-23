@@ -156,11 +156,19 @@ func (d *Deployer) ExecuteRun(ctx context.Context, run store.Run) store.Run {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(j.ctx, cancel)()
+	if run.PreviewID != "" {
+		var release func()
+		ctx, release = d.writes(ctx, true)
+		defer release()
+	}
 
 	exit, ran, err := 0, false, errCancelled
 	if free, ok := d.takeJobSlot(ctx, run.PreviewID != ""); ok {
 		exit, ran, err = d.runJob(ctx, run)
 		free()
+	}
+	if err != nil && cutOff(ctx) {
+		err = ErrDiskLow
 	}
 	run.Status = store.RunSucceeded
 	if ran {

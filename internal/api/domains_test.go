@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/domains"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -293,5 +294,45 @@ func TestDomainStatusAPI(t *testing.T) {
 	}
 	if w := f.req(t, "GET", "/api/projects/alpha2/domains/www.shop.org/status", f.tokA, ""); w.Code != 404 {
 		t.Errorf("through a project that does not hold it: %d", w.Code)
+	}
+}
+
+// Whether the disk is low is for signed in users, how low and what to do about
+// it for the box owner.
+func TestNetworkDiskVisibility(t *testing.T) {
+	f := setup(t)
+	boss := f.setupOwner(t)
+	if w := boss.want(t, 200, "GET", "/api/network", ""); strings.Contains(w.Body.String(), "disk") {
+		t.Fatalf("not measured: %s", w.Body)
+	}
+	low := deploy.DiskStatus{Low: true, Free: 0, Floor: 5 << 30, Detail: "make room"}
+	f.s.Disk = func() (deploy.DiskStatus, bool) { return low, true }
+	const state = `"disk":"low"`
+	numbers := []string{`"diskFreeBytes":0`, `"diskFloorBytes":5368709120`, `"diskError":"make room"`}
+	check := func(who, body string, all bool) {
+		t.Helper()
+		if !strings.Contains(body, state) || strings.Contains(body, "diskF") != all || strings.Contains(body, "make room") != all {
+			t.Errorf("%s: %s", who, body)
+		}
+		for _, n := range numbers {
+			if strings.Contains(body, n) != all {
+				t.Errorf("%s: %s", who, body)
+			}
+		}
+	}
+	check("box owner", boss.want(t, 200, "GET", "/api/network", "").Body.String(), true)
+	check("box owner's token", f.req(t, "GET", "/api/network", f.tokA, "").Body.String(), true)
+	for _, u := range []struct{ team, role string }{{store.DefaultTeam, store.RoleMember}, {f.teamB, store.RoleOwner}, {f.teamB, store.RoleMember}} {
+		b := f.user(t, "disk-"+u.team+"-"+u.role+"@example.test", u.team, u.role)
+		check(u.role+" of "+u.team, b.want(t, 200, "GET", "/api/network", "").Body.String(), false)
+	}
+	for _, tok := range []string{f.tokB, f.tokScop, ""} {
+		if w := f.req(t, "GET", "/api/network", tok, ""); strings.Contains(w.Body.String(), "disk") {
+			t.Errorf("another token: %s", w.Body)
+		}
+	}
+	low = deploy.DiskStatus{Free: 9 << 30, Floor: 5 << 30}
+	if w := boss.want(t, 200, "GET", "/api/network", ""); !strings.Contains(w.Body.String(), `"disk":"ok"`) || strings.Contains(w.Body.String(), "diskError") {
+		t.Errorf("enough: %s", w.Body)
 	}
 }

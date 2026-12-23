@@ -523,7 +523,12 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 		d.stopRun(s.lockKey())
 	}
 	closed := state == "closed"
-	errs := d.clean(ctx, s, deps, closed, live)
+	// Only a push brings a stopped preview back, and it builds, so its images go
+	// too: ten stopped previews would hold thirty.
+	errs := d.clean(ctx, s, deps, !revived, live)
+	if closed {
+		d.removeBuildLogs(deps)
+	}
 	if closed && len(errs) == 0 {
 		errs = append(errs, d.Runner.RemoveVolume(ctx, s.disk()), d.Runner.RemoveVolume(ctx, s.nextCache()))
 	}

@@ -353,13 +353,16 @@ func TestStopAndTeardownPreview(t *testing.T) {
 	gone()
 	untouched()
 	pv, _ := e.d.Store.PreviewByID(d2.PreviewID)
-	if pv.State != "stopped" || len(e.r.RemovedImages()) != 0 {
+	if pv.State != "stopped" || !slices.Contains(e.r.RemovedImages(), d2.Image) || slices.Contains(e.r.RemovedImages(), prod.Image) {
 		t.Fatalf("state %q, removed %v", pv.State, e.r.RemovedImages())
 	}
-	if status(t, e, d2.ID).Image == "" {
-		t.Fatal("stop dropped the image")
+	if status(t, e, d2.ID).Image != "" {
+		t.Fatal("stop kept the image")
 	}
-	if _, err := e.d.Rollback(context.Background(), d2.ID); err == nil || !strings.Contains(err.Error(), "preview stopped") {
+	if _, err := os.Stat(BuildLogPath(e.dataDir, d2.ID)); err != nil {
+		t.Fatalf("stop dropped the build log: %v", err)
+	}
+	if _, err := e.d.Rollback(context.Background(), d2.ID); !errors.Is(err, ErrImagePruned) {
 		t.Fatalf("rollback of a stopped preview: %v", err)
 	}
 	gone()
@@ -377,6 +380,14 @@ func TestStopAndTeardownPreview(t *testing.T) {
 	untouched()
 	if code, _ := fetch(e.d.Router, PreviewHost(must(DeployLabel("app", d3.ID)), "example.test")); code != http.StatusNotFound {
 		t.Fatalf("newest per-push host answers %d", code)
+	}
+	for _, id := range []string{d2.ID, d3.ID} {
+		if _, err := os.Stat(BuildLogPath(e.dataDir, id)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("build log of a closed preview: %v", err)
+		}
+	}
+	if _, err := os.Stat(BuildLogPath(e.dataDir, prod.ID)); err != nil {
+		t.Fatalf("production's build log: %v", err)
 	}
 	pv, _ = e.d.Store.PreviewByID(d3.PreviewID)
 	removed := e.r.RemovedImages()

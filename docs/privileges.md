@@ -249,6 +249,18 @@ A cron run is a user container like any other (same hardening, limits,
 network and egress policy), except that Docker never restarts it. Its output
 is redacted before it is written to `logs/<run ID>.run.log` (0600).
 
+## Disk space
+
+There is no size limit per container, volume or build, and hanrel does not
+pretend there is one. `docker run --storage-opt size=` works only with the
+`overlay2` driver on XFS mounted with `pquota`. hanrel needs the containerd image
+store (Railpack's merged layers), whose `overlayfs` snapshotter accepts the
+option and ignores it (tried: 60 MB written under `size=20m`). Project quotas
+also need root, which hanrel does not have. A file system per container, or a
+root helper that sets quotas, would be a new privilege. Instead hanrel watches
+the free space and stops previews and builds, which needs none (README, Disk
+space).
+
 ## Managed databases
 
 Each managed Postgres or Redis is one container, `hanrel-<database ID>`, with

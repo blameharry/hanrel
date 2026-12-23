@@ -724,6 +724,20 @@ func (r *Runtime) ImageID(ctx context.Context, ref string) (string, error) {
 	return res.ID, nil
 }
 
+// ContainerSizes returns how much each of hanrel's containers has written to its
+// own file system, by ID. Volumes do not count.
+func (r *Runtime) ContainerSizes(ctx context.Context) (map[string]int64, error) {
+	res, err := r.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Size: true, Filters: client.Filters{}.Add("label", "hanrel=1")})
+	if err != nil {
+		return nil, fmt.Errorf("size of containers: %w", err)
+	}
+	out := make(map[string]int64, len(res.Items))
+	for _, c := range res.Items {
+		out[c.ID] = c.SizeRw
+	}
+	return out, nil
+}
+
 // ImageExists reports whether the image ref is on this server.
 func (r *Runtime) ImageExists(ctx context.Context, ref string) (bool, error) {
 	_, err := r.cli.ImageInspect(ctx, ref)

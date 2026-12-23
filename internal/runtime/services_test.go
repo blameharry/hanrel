@@ -381,3 +381,26 @@ func TestWaitPortEndlessAnswer(t *testing.T) {
 		t.Fatalf("the probe allocated %d MiB", used>>20)
 	}
 }
+
+// What a container writes to its own file system counts, and goes with it.
+func TestContainerSizes(t *testing.T) {
+	r, id := setup(t, alpineImage)
+	ctx := context.Background()
+	s := spec(id, alpineImage)
+	s.Port, s.StopGrace, s.Entrypoint = 0, time.Second, []string{"sh", "-c", "dd if=/dev/zero of=/tmp/x bs=1M count=8; sleep 60"}
+	c, err := r.Run(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		sizes, err := r.ContainerSizes(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := sizes[c.ID]; n >= 8<<20 && n < 16<<20 {
+			return
+		} else if time.Now().After(end) {
+			t.Fatalf("%d bytes, want about 8 MiB", n)
+		}
+	}
+}

@@ -85,6 +85,7 @@ func (d *Deployer) deleteSlot(ctx context.Context, s slot) error {
 	if errs := d.clean(ctx, s, deps, true, false); len(errs) > 0 {
 		return errors.Join(errs...)
 	}
+	d.removeBuildLogs(deps)
 	if s.pv.ID != "" && store.Public(s.svc.Type) {
 		l, err := BranchLabel(s.p, s.svc, s.pv)
 		if err == nil {

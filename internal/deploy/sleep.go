@@ -295,7 +295,7 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 	if g.busy > 0 {
 		return nil
 	}
-	if g.parked.Load() && d.free(5) {
+	if g.parked.Load() && d.free(5) && !d.diskLow() {
 		go d.waker(k)(context.Background()) //nolint:gosec // G118: it outlives this tick on purpose (WaitDrains ends it); takes g.mu once this returns
 		return nil
 	}

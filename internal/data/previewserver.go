@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -24,9 +26,6 @@ import (
 const (
 	// DefaultPreviewDisk is how much disk a preview server may use.
 	DefaultPreviewDisk = 10 << 30
-	// previewDiskFloor is what preview servers leave free on the box: filling it
-	// would stop production. It is more than one can write between two checks.
-	previewDiskFloor = 5 << 30
 
 	diskEvery        = 10 * time.Second
 	diskTimeout      = 5 * time.Second  // of one try, on a server that may be busy
@@ -110,22 +109,35 @@ func (m *Manager) checkDisk(ctx context.Context, id string) error {
 	return nil
 }
 
+// FreeDisk is how many bytes are free where Docker keeps volumes, or where
+// hanrel keeps its own data if that is less.
+func (m *Manager) FreeDisk() (uint64, error) {
+	least := uint64(math.MaxUint64)
+	for _, path := range []string{cmp.Or(m.VolumesDir, m.DataDir), m.DataDir} {
+		free, err := m.free(path)
+		// A rootful Docker's directory is closed to others, and Docker Desktop's is
+		// on another machine: what holds it is the best there is.
+		for (errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist)) && path != filepath.Dir(path) {
+			path = filepath.Dir(path)
+			free, err = m.free(path)
+		}
+		if err != nil {
+			return 0, err
+		}
+		least = min(least, free)
+	}
+	return least, nil
+}
+
 // lowDisk says why no preview server may run now, "" if nothing speaks against
 // it. It asks the file system and no container, so no preview can delay it.
 func (m *Manager) lowDisk() string {
-	path := cmp.Or(m.VolumesDir, m.DataDir)
-	free, err := m.free(path)
-	// A rootful Docker's directory is closed to others, and Docker Desktop's is
-	// on another machine: what holds it is the best there is.
-	for (errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist)) && path != filepath.Dir(path) {
-		path = filepath.Dir(path)
-		free, err = m.free(path)
-	}
+	free, err := m.FreeDisk()
 	switch {
 	case err != nil:
 		return "the Postgres this project's previews share is stopped: how much disk the box has left could not be read: " + err.Error()
-	case free < previewDiskFloor:
-		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box has %.1f GiB of disk left, and previews leave %.0f GiB for production", float64(free)/(1<<30), gib(previewDiskFloor))
+	case free < deploy.DiskFloor:
+		return fmt.Sprintf("the Postgres this project's previews share is stopped: the box has %.1f GiB of disk left, and previews leave %.0f GiB for production", float64(free)/(1<<30), gib(deploy.DiskFloor))
 	}
 	return ""
 }

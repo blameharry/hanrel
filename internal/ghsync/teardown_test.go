@@ -215,8 +215,8 @@ func TestMaxLivePreviews(t *testing.T) {
 	}
 	f.gone(t, first)
 	deps, _ := f.c.Store.ListSlotDeploys(f.p.ID, first.ID)
-	if len(deps) != 1 || deps[0].Image == "" {
-		t.Fatalf("stopped preview lost its deploy or image: %+v", deps)
+	if len(deps) != 1 || deps[0].Image != "" {
+		t.Fatalf("stopped preview lost its deploy or kept its image: %+v", deps)
 	}
 	for _, b := range []string{"two", "three"} {
 		pv := f.preview(t, b)
