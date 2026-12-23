@@ -68,8 +68,9 @@ interrupted 'hanrel: starting hanrel'
 
 log=$(mktemp)
 sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" --trust-key "$key" 2>&1 | tee "$log"
-token=$(tail -n 1 "$log")
-[[ $token =~ ^[0-9a-f]{64}$ ]] || fail "the installer did not end with a token"
+if grep -qE '[0-9a-f]{64}' "$log"; then fail "an unattended install wrote a token to its log"; fi
+token=$(runuser -u hanrel -- hanrel token bootstrap --data /var/lib/hanrel)
+[[ $token =~ ^[0-9a-f]{64}$ ]] || fail "no admin token"
 [ "$(hanrel version)" = "$version" ] || fail "hanrel version"
 systemctl is-active --quiet hanrel || fail "hanrel is not running"
 systemctl is-enabled --quiet hanrel hanrel-egress || fail "units not enabled"
@@ -87,6 +88,28 @@ grep -qE '^NoNewPrivs:\s*1$' "/proc/$pid/status" || fail "no_new_privs is off"
 [ "$(stat -c '%U %a' /var/lib/hanrel)" = "hanrel 700" ] || fail "data directory: $(stat -c '%U %a' /var/lib/hanrel)"
 [ "$(stat -c '%U %a' /usr/local/lib/hanrel/current/hanrel)" = "root 755" ] || fail "hanrel can replace its own binary"
 pass "runs as hanrel with CAP_NET_BIND_SERVICE only"
+
+# A hanrel that was taken over points the files setup.sh needs from it at a
+# secret of root's. Running setup.sh again, as an update does, must neither
+# read it nor pass it on.
+secret=$(head -c 24 /dev/urandom | base64 | tr -d '+/=')
+echo "$secret" >/root/only-root
+chmod 600 /root/only-root
+uid=$(id -u hanrel)
+state=/run/user/$uid/dockerd-rootless
+pidfile=$(runuser -u hanrel -- cat "$state/child_pid")
+runuser -u hanrel -- ln -sf /root/only-root "$state/child_pid"
+# Every command line on the host while it runs: hanrel can read them all.
+: >/run/seen
+(while [ ! -e /run/seen.stop ]; do cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' '; echo; done >/run/seen) &
+if out=$(/usr/local/lib/hanrel/current/install/setup.sh --offline 2>&1); then fail "setup.sh accepted a planted child_pid"; fi
+touch /run/seen.stop
+wait
+if grep -q "$secret" /run/seen || grep -q "$secret" <<<"$out"; then fail "setup.sh read a root only file for hanrel"; fi
+grep -q 'nsenter\|docker info' /run/seen || fail "the watcher saw nothing"
+runuser -u hanrel -- sh -c 'rm -f "$1" && printf %s "$2" >"$1"' sh "$state/child_pid" "$pidfile"
+/usr/local/lib/hanrel/current/install/setup.sh --offline >/dev/null
+pass "setup.sh reads nothing for hanrel that hanrel cannot read"
 
 # A real build and container under the unit (PrivateTmp, ProtectSystem):
 # GitHub's own static demo page.

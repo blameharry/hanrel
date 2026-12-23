@@ -52,7 +52,7 @@ preflight() {
 	# Private to root. The system's temp cleanup removes it; only the DNS
 	# token is removed at once.
 	work=$(mktemp -d)
-	trap 'rm -f "$work/dns-token"' EXIT
+	trap 'rm -f "$work/dns-token"; [ -z "${noecho:-}" ] || stty echo </dev/tty' EXIT
 }
 
 check_version() {
@@ -156,9 +156,11 @@ read_dns_token() {
 		(umask 077 && cat "$dns_token_file" >"$work/dns-token")
 	elif [ "$tls" = 1 ] && (exec </dev/tty) 2>/dev/null; then
 		printf "Cloudflare API token for the zone of %s (Zone, DNS, Edit; empty to skip): " "$domain" >/dev/tty
+		noecho=1
 		stty -echo </dev/tty
 		IFS= read -r token </dev/tty || true
 		stty echo </dev/tty
+		noecho=''
 		echo >/dev/tty
 		(umask 077 && printf %s "$token" >"$work/dns-token")
 		unset token
@@ -235,16 +237,21 @@ install_cmd() {
 	chmod 0644 /etc/hanrel/serve.env
 
 	say "starting hanrel"
-	systemctl restart hanrel.service || { journalctl --no-pager -n 50 -u hanrel >&2; die "hanrel did not start"; }
+	systemctl restart hanrel.service || {
+		journalctl --no-pager -n 50 -u hanrel >&2
+		systemctl stop hanrel.service # or it would keep retrying behind a failed install
+		die "hanrel did not start; fix the cause and run the installer again"
+	}
 	systemctl enable --quiet hanrel.service
 	url=http://127.0.0.1:7070
 	[ "$tls" = 0 ] || url=https://api.$domain
 	echo
 	say "hanrel $version is running. API: $url"
 	[ "$tls" = 0 ] || say "point *.$domain${preview:+ and *.$preview} at this server if you have not yet"
-	# Straight to this terminal: never to a file or the journal.
-	runuser -u hanrel -- /usr/local/bin/hanrel token bootstrap --data /var/lib/hanrel ||
-		say "create an admin token with: sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel --force"
+	# Only ever to a terminal: an unattended install's output is a log file
+	# (cloud-init keeps one).
+	if [ -t 1 ] && setsid --wait runuser -u hanrel -- /usr/local/bin/hanrel token bootstrap --data /var/lib/hanrel; then return; fi
+	say "create the admin token with: sudo -u hanrel hanrel token bootstrap --data /var/lib/hanrel"
 }
 
 # start_healthy starts hanrel and succeeds only if it reports ready (see

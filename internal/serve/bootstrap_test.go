@@ -107,3 +107,22 @@ func TestSetDNSOffline(t *testing.T) {
 		t.Fatalf("data dir: %v %v", fi.Mode(), err)
 	}
 }
+
+// Root (or anybody else) never leaves files in the data directory that serve
+// cannot open.
+func TestCheckCreator(t *testing.T) {
+	dir, me := t.TempDir(), os.Geteuid()
+	if err := checkCreator(dir, me); err != nil {
+		t.Fatalf("owner refused: %v", err)
+	}
+	if checkCreator(dir, me+1) == nil {
+		t.Fatal("another user may create the database in my directory")
+	}
+	missing := filepath.Join(dir, "data")
+	if checkCreator(missing, 0) == nil {
+		t.Fatal("root may create the data directory")
+	}
+	if err := checkCreator(missing, 1000); err != nil {
+		t.Fatalf("a normal user may not create its data directory: %v", err)
+	}
+}

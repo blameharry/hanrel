@@ -85,6 +85,9 @@ It puts each release in its own root owned directory under
 that touch hanrel's data (`detect-mode`, `dns set`, `token bootstrap`) run
 as `hanrel`; `detect-mode` gets `CAP_NET_BIND_SERVICE` to answer on port 443
 once. It refuses a host with another Docker version already installed.
+`setup.sh` runs again on every update, so it never opens a path hanrel can
+change (`/home/hanrel`, `/run/user/<uid>`, `/var/lib/hanrel`) as root: it
+reads and writes there as `hanrel`, in a session of its own.
 
 `curl | sudo sh` trusts GitHub over HTTPS for the script itself. To check it
 first, download `install.sh`, `checksums.txt` and

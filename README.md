@@ -31,7 +31,7 @@ curl -fsSL https://github.com/blameharry/hanrel/releases/latest/download/install
 
 > There is no published release yet, so this command has nothing to download until the first one.
 
-It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed for preview certificates and in internal mode), finds out whether the internet can reach the box (see [Public and internal mode](#public-and-internal-mode)), sets up rootless Docker, crun, the egress policy and the `hanrel` systemd service, and ends with the API's URL and an admin token, printed once. `install.sh --help` lists the options: a DNS token file, a separate preview domain, a fixed mode or version.
+It asks for a Cloudflare API token (Zone, DNS, Edit on the domain's zone; needed for preview certificates and in internal mode), finds out whether the internet can reach the box (see [Public and internal mode](#public-and-internal-mode)), sets up rootless Docker, crun, the egress policy and the `hanrel` systemd service, and ends with the API's URL and an admin token, printed once. An unattended install (output not a terminal, such as cloud-init) prints the command that creates the token instead, so that no log holds it. `install.sh --help` lists the options: a DNS token file, a separate preview domain, a fixed mode or version.
 
 If the install is interrupted, run the same command again.
 

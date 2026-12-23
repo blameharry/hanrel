@@ -57,6 +57,10 @@ func SetDNS(dataDir, provider, token string) error {
 	}
 	st, err := openOwned(dataDir)
 	if errors.Is(err, os.ErrNotExist) {
+		// Whatever is created here must belong to the user serve runs as.
+		if err := checkCreator(dataDir, os.Geteuid()); err != nil {
+			return err
+		}
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
 			return err
 		}
@@ -86,8 +90,32 @@ func openOwned(dataDir string) (*store.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s, ok := fi.Sys().(*syscall.Stat_t); ok && int(s.Uid) != os.Geteuid() {
-		return nil, fmt.Errorf("%s belongs to uid %d: run this as that user (sudo -u hanrel hanrel ...)", path, s.Uid)
+	if err := checkOwner(path, fi, os.Geteuid()); err != nil {
+		return nil, err
 	}
 	return store.Open(path)
+}
+
+func checkOwner(path string, fi os.FileInfo, euid int) error {
+	if s, ok := fi.Sys().(*syscall.Stat_t); ok && int(s.Uid) != euid {
+		return fmt.Errorf("%s belongs to uid %d: run this as that user (sudo -u hanrel hanrel ...)", path, s.Uid)
+	}
+	return nil
+}
+
+// checkCreator reports whether euid may create the database in dataDir: only
+// the directory's owner, and never root in a directory that does not exist
+// yet. serve would be locked out of root's files.
+func checkCreator(dataDir string, euid int) error {
+	fi, err := os.Stat(dataDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if euid == 0 {
+			return fmt.Errorf("%s does not exist, and root would own it: run this as the user hanrel serve runs as", dataDir)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return checkOwner(dataDir, fi, euid)
 }
