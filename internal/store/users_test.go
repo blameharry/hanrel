@@ -80,20 +80,29 @@ func TestFactorsStore(t *testing.T) {
 	s, _ := open(t)
 	u, err := s.CreateOwner("a@example.test", "A", "h")
 	require(t, err == nil, "owner: %v", err)
-	token, _, err := s.CreateInvite(Invite{TeamID: DefaultTeam, Email: "b@example.test", Role: RoleMember, CreatedBy: u.ID})
+	as := func(u User) Actor { // signed in, with whatever password hash the user has now
+		plain, err := s.CreateSession(u.ID, u.PasswordHash, "")
+		require(t, err == nil, "session: %v", err)
+		return Actor{Session: plain, UserID: u.ID}
+	}
+	ua := as(u)
+	owner := ua
+	owner.TeamID, owner.Role = DefaultTeam, RoleOwner
+	token, _, err := s.CreateInvite(owner, "b@example.test", RoleMember)
 	require(t, err == nil, "invite: %v", err)
-	b, _, err := s.AcceptInvite(token, "", "B", "h")
+	b, _, err := s.AcceptInvite(token, "", "B", "h", "")
 	require(t, err == nil, "accept: %v", err)
+	ba := as(b)
 
-	require(t, s.SetGitHub(u.ID, 7, "a") == nil, "link")
-	require(t, errors.Is(s.SetGitHub(b.ID, 7, "a"), ErrExists), "one GitHub account, two users")
-	require(t, s.SetGitHub(b.ID, 0, "") == nil && s.SetGitHub(u.ID, 7, "a2") == nil, "unlinked users do not collide")
+	require(t, s.SetGitHub(ua, 7, "a") == nil, "link")
+	require(t, errors.Is(s.SetGitHub(ba, 7, "a"), ErrExists), "one GitHub account, two users")
+	require(t, s.SetGitHub(ba, 0, "") == nil && s.SetGitHub(ua, 7, "a2") == nil, "unlinked users do not collide")
 	_, err = s.UserByGitHub(0)
 	require(t, errors.Is(err, ErrNotFound), "github id 0 matched a user: %v", err)
 
 	has, err := s.HasSealedData()
 	require(t, err == nil && !has, "sealed: %v %v", has, err)
-	require(t, s.SetTOTP(u.ID, []byte{1}, 10) == nil, "totp")
+	require(t, s.SetTOTP(ua, []byte{1}, 10) == nil, "totp")
 	has, err = s.HasSealedData()
 	require(t, err == nil && has, "a TOTP secret is sealed data: %v %v", has, err)
 	for step, want := range map[int64]bool{10: false, 9: false} {
@@ -103,16 +112,57 @@ func TestFactorsStore(t *testing.T) {
 	ok, err := s.UseTOTPStep(u.ID, 11)
 	require(t, err == nil && ok, "next step: %v %v", ok, err)
 
-	require(t, s.AddPasskey(u.ID, "k", []byte{1}, []byte("{}")) == nil, "passkey")
-	require(t, errors.Is(s.AddPasskey(b.ID, "k", []byte{1}, []byte("{}")), ErrExists), "one credential, two users")
+	require(t, s.AddPasskey(ua, "k", []byte{1}, []byte("{}")) == nil, "passkey")
+	require(t, errors.Is(s.AddPasskey(ba, "k", []byte{1}, []byte("{}")), ErrExists), "one credential, two users")
 	ps, err := s.Passkeys(u.ID)
 	require(t, err == nil && len(ps) == 1, "passkeys: %v %v", ps, err)
-	require(t, errors.Is(s.DeletePasskey(b.ID, ps[0].ID), ErrNotFound), "deleted someone else's passkey")
+	require(t, errors.Is(s.DeletePasskey(ba, ps[0].ID), ErrNotFound), "deleted someone else's passkey")
 
-	reset, _, err := s.CreateReset(u.ID)
+	reset, _, err := s.CreateReset(owner, u.ID)
 	require(t, err == nil && s.UseReset(reset, "h2") == nil, "reset: %v", err)
 	u, err = s.UserByID(u.ID)
 	require(t, err == nil && !u.TOTP && u.GitHubLogin == "" && u.PasswordHash == "h2", "after reset: %+v %v", u, err)
 	ps, err = s.Passkeys(u.ID)
 	require(t, err == nil && len(ps) == 0, "passkeys after reset: %v %v", ps, err)
+	for name, err := range map[string]error{ // the reset ended the session
+		"github": s.SetGitHub(ua, 9, "x"), "totp": s.SetTOTP(ua, []byte{1}, 1),
+		"passkey": s.AddPasskey(ua, "k", []byte{9}, []byte("{}")), "remove": s.DeletePasskey(ua, "pk_x"),
+	} {
+		require(t, errors.Is(err, ErrActor), "%s after sign out: %v", name, err)
+	}
+}
+
+// The write checks its actor in its own transaction.
+func TestActor(t *testing.T) {
+	s, _ := open(t)
+	u, err := s.CreateOwner("a@example.test", "A", "h")
+	require(t, err == nil, "owner: %v", err)
+	sess, err := s.CreateSession(u.ID, "h", "")
+	require(t, err == nil, "session: %v", err)
+	_, tok, err := s.CreateToken(Token{TeamID: DefaultTeam, Actions: []string{AdminAction}})
+	require(t, err == nil, "token: %v", err)
+	owner := Actor{Session: sess, UserID: u.ID, TeamID: DefaultTeam, Role: RoleOwner}
+	admin := Actor{TokenID: tok.ID, TeamID: DefaultTeam, Role: RoleOwner}
+	require(t, owner.check(s.db) == nil && admin.check(s.db) == nil, "valid actors refused")
+	for name, a := range map[string]Actor{
+		"nobody":          {},
+		"no session":      {Session: "x", UserID: u.ID},
+		"other user":      {Session: sess, UserID: "u_x"},
+		"other team":      {Session: sess, UserID: u.ID, TeamID: "tm_x", Role: RoleMember},
+		"user as a token": {TokenID: tok.ID, UserID: u.ID},
+	} {
+		require(t, errors.Is(a.check(s.db), ErrActor), "%s passed", name)
+	}
+	_, err = s.db.Exec(`UPDATE memberships SET role = 'member'`)
+	require(t, err == nil, "demote: %v", err)
+	require(t, errors.Is(owner.check(s.db), ErrActor), "a demoted owner passed")
+	owner.Role = RoleMember
+	require(t, owner.check(s.db) == nil, "a member refused")
+	_, _, err = s.CreateTokenAs(owner, Token{TeamID: DefaultTeam, UserID: u.ID})
+	require(t, err == nil, "token as a member: %v", err)
+	require(t, s.RevokeToken(DefaultTeam, "", tok.ID) == nil && errors.Is(admin.check(s.db), ErrActor), "a revoked token passed")
+	require(t, s.EndSession(sess) == nil, "end")
+	require(t, errors.Is(s.SetPassword(owner, "h2"), ErrActor), "a signed out session set a password")
+	_, _, err = s.CreateTokenAs(owner, Token{TeamID: DefaultTeam, UserID: u.ID})
+	require(t, errors.Is(err, ErrActor), "a signed out session made a token: %v", err)
 }

@@ -36,6 +36,8 @@ Every PR leaves the product working. New code goes in new files; `store.go`, `ap
 | Admin tokens store the action `*`, expanded when used. The API refuses to grant `*`. Bootstrap tokens from older releases are upgraded once, recognised by having no `tokens:create` audit entry and holding every Phase 1 action | New actions reach admin tokens; a token still cannot grant itself anything | A bootstrap token someone kept narrow on purpose cannot exist: bootstrap always minted every action |
 | Member management, reveal and account changes need a signed in user; no token can do them, `*` included | A token that can invite an owner can grant itself everything | Scripts cannot manage members |
 | Login attempts are limited per IP and per account | Password guessing from many addresses | Someone who knows an email can slow that account's password login; passkeys and GitHub still work |
+| A request is authorized again after its body arrived, and privileged writes check their actor in their own transaction | Someone demoted or signed out could otherwise finish a request they had held open | Two session lookups on requests with a body |
+| Failed logins to unknown addresses are audited in the default team, without the address | A login must take the same work whether or not the account exists | Guessing grows the append-only log, by at most 30 entries a minute per client |
 
 ## New dependencies
 

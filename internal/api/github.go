@@ -289,8 +289,8 @@ func (s *Server) appClient(w http.ResponseWriter) (*github.Client, bool) {
 }
 
 // assignInstallation binds an installation of the App to a team (box owner
-// only), replacing any earlier binding and unlinking the previous team's
-// projects from its repos.
+// only), replacing any earlier binding, unlinking the previous team's projects
+// from its repos and tearing down their previews.
 func (s *Server) assignInstallation(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -305,6 +305,10 @@ func (s *Server) assignInstallation(w http.ResponseWriter, r *http.Request, tok 
 	}
 	if !printable(in.Team, 64) {
 		writeErr(w, http.StatusBadRequest, "team: required, a team id")
+		return
+	}
+	if s.Assign == nil {
+		writeErr(w, http.StatusServiceUnavailable, "GitHub is not enabled on this server")
 		return
 	}
 	gh, ok := s.appClient(w)
@@ -322,7 +326,8 @@ func (s *Server) assignInstallation(w http.ResponseWriter, r *http.Request, tok 
 		writeErr(w, http.StatusNotFound, "installation not found: install the App first (see hanrel github setup's install URL)")
 		return
 	}
-	prev, unlinked, err := s.st.AssignInstallation(id, in.Team, insts[i].Account)
+	// A client that goes away must not leave the teardown half done.
+	prev, unlinked, err := s.Assign(context.WithoutCancel(r.Context()), id, in.Team, insts[i].Account)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusBadRequest, "team: not found")
 		return
@@ -347,6 +352,40 @@ var deliveryID = regexp.MustCompile(`^[0-9a-f-]{36}$`)
 // webhookReadTimeout bounds the body read, so slow senders cannot pin 5 MiB
 // buffers.
 const webhookReadTimeout = 30 * time.Second
+
+// Nobody is authenticated until the whole body is read, so the memory senders
+// can pin is bounded: 8 bodies over 64 KiB at once, box wide. Smaller ones
+// (almost every real delivery) need no slot, so stalled large ones cannot
+// shut them out.
+const smallHook = 64 << 10
+
+var (
+	hookSlotFor  = 5 * time.Second // wait for a slot; GitHub gives up after 10 s
+	largeHooks   = make(chan struct{}, 8)
+	errHooksBusy = errors.New("too many large webhook bodies")
+)
+
+// readHook reads all of body. The caller calls release, never nil, when done
+// with it.
+func readHook(ctx context.Context, body io.Reader) (b []byte, release func(), err error) {
+	release = func() {}
+	b, err = io.ReadAll(io.LimitReader(body, smallHook))
+	if err != nil || len(b) < smallHook {
+		return b, release, err
+	}
+	t := time.NewTimer(hookSlotFor)
+	defer t.Stop()
+	select {
+	case largeHooks <- struct{}{}:
+		release = func() { <-largeHooks }
+	case <-t.C:
+		return nil, release, errHooksBusy
+	case <-ctx.Done():
+		return nil, release, ctx.Err()
+	}
+	rest, err := io.ReadAll(body)
+	return append(b, rest...), release, err
+}
 
 // webhook receives GitHub's deliveries. It authenticates by HMAC over the raw
 // body before parsing anything, drops duplicate delivery ids, applies
@@ -376,7 +415,12 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	}
 	// httptest's recorder cannot set deadlines; a real connection can.
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(webhookReadTimeout))
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, github.MaxWebhookBody))
+	body, release, err := readHook(r.Context(), http.MaxBytesReader(w, r.Body, github.MaxWebhookBody))
+	defer release()
+	if errors.Is(err, errHooksBusy) {
+		writeErr(w, http.StatusServiceUnavailable, "too many large webhook bodies at once; redeliver later")
+		return
+	}
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		writeErr(w, http.StatusRequestEntityTooLarge, "webhook body over 5 MiB")
 		return
@@ -589,12 +633,17 @@ func (s *Server) approvePreview(w http.ResponseWriter, r *http.Request, tok stor
 		return
 	}
 	by := "token:" + tok.ID
+	if _, ok := sessionOf(r); ok {
+		by = "user:" + tok.UserID
+	}
 	sha, err := s.Approve(ghsync.WithIP(r.Context(), remoteIP(r)), p, pr, in.SHA, by)
 	switch {
 	case errors.Is(err, ghsync.ErrNotHead):
 		writeErr(w, http.StatusConflict, "sha: not the pull request's current head commit; a newer push needs its own review and approval")
 	case errors.Is(err, ghsync.ErrClosed):
 		writeErr(w, http.StatusConflict, "the pull request is closed; closed pull requests are not built")
+	case errors.Is(err, ghsync.ErrUnlinked):
+		writeErr(w, http.StatusConflict, "project is not linked to a GitHub repo, or its installation is suspended")
 	case errors.Is(err, ghsync.ErrNotFork):
 		writeErr(w, http.StatusNotFound, "pull request not found or not from a fork (same repo branches build on push)")
 	case errors.Is(err, validate.ErrInvalid):

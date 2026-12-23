@@ -144,6 +144,9 @@ func (c *Controller) installation(ctx context.Context, team string, ev github.Ev
 	default:
 		return nil
 	}
+	// Serialized with Approve, which then finds the project unlinked.
+	c.forkMu.Lock()
+	defer c.forkMu.Unlock()
 	ps, err := c.Store.InstallationProjects(ev.InstallationID)
 	if err != nil {
 		return err
@@ -153,22 +156,55 @@ func (c *Controller) installation(ctx context.Context, team string, ev github.Ev
 		if ev.Kind == github.EventReposRemoved && !slices.Contains(ev.RepoIDs, p.GitHubRepoID) {
 			continue
 		}
-		pvs, err := c.Store.ListPreviews(p.ID)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		for _, pv := range pvs {
-			if pv.State != "closed" {
-				errs = append(errs, c.teardown(ctx, p, pv, string(ev.Kind)))
-			}
-		}
+		errs = append(errs, c.teardownAll(ctx, p, string(ev.Kind)))
 		// Unlinked even if a teardown failed: the state is closed already,
 		// so nothing routes it again, and Restore stops what is left.
 		errs = append(errs, c.Store.UnlinkProject(p.ID),
 			c.record(p.TeamID, "github", "github:unlink", fmt.Sprintf("%s repo=%s reason=%s", p.Name, p.GitHubRepo, ev.Kind)))
 	}
 	return errors.Join(errs...)
+}
+
+// teardownAll tears down every preview of p that is not closed yet.
+func (c *Controller) teardownAll(ctx context.Context, p store.Project, reason string) error {
+	pvs, err := c.Store.ListPreviews(p.ID)
+	errs := []error{err}
+	for _, pv := range pvs {
+		if pv.State != "closed" {
+			errs = append(errs, c.teardown(ctx, p, pv, reason))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Reassign is Store.AssignInstallation (the box owner's call) that also tears
+// down the previews of the projects it unlinks, which no event of theirs
+// could any more. It runs between events and approvals, so none in progress
+// brings a preview back.
+func (c *Controller) Reassign(ctx context.Context, id int64, team, account string) (prevTeam string, unlinked int64, err error) {
+	c.evMu.Lock()
+	defer c.evMu.Unlock()
+	c.forkMu.Lock()
+	defer c.forkMu.Unlock()
+	ps, err := c.Store.InstallationProjects(id)
+	if err != nil {
+		return "", 0, err
+	}
+	if prevTeam, unlinked, err = c.Store.AssignInstallation(id, team, account); err != nil {
+		return "", 0, err
+	}
+	for _, p := range ps {
+		if p.TeamID == team {
+			continue
+		}
+		// The assignment stands even if a teardown failed: the state is
+		// closed already, and Restore stops what is left.
+		if err := errors.Join(c.teardownAll(ctx, p, "installation reassigned"),
+			c.record(p.TeamID, "github", "github:unlink", fmt.Sprintf("%s repo=%s reason=installation reassigned", p.Name, p.GitHubRepo))); err != nil {
+			slog.Warn("installation reassigned", "project", p.Name, "err", err)
+		}
+	}
+	return prevTeam, unlinked, nil
 }
 
 // limit stops p's live previews beyond MaxLive, the oldest push first. It

@@ -2,7 +2,6 @@ package api
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -192,7 +191,11 @@ func (s *Server) createTeam(w http.ResponseWriter, r *http.Request, tok store.To
 		internal(w, "audit", err)
 		return
 	}
-	m, err := s.st.CreateTeamWithOwner(name, tok.UserID)
+	m, err := s.st.CreateTeamWithOwner(actor(r, tok, store.RoleOwner), name)
+	if errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return
+	}
 	if err != nil {
 		internal(w, "create team", err)
 		return
@@ -209,7 +212,10 @@ func (s *Server) renameTeam(w http.ResponseWriter, r *http.Request, tok store.To
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.RenameTeam(tok.TeamID, name); err != nil {
+	if err := s.st.RenameTeam(actor(r, tok, store.RoleOwner), name); errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return
+	} else if err != nil {
 		internal(w, "rename team", err)
 		return
 	}
@@ -255,16 +261,19 @@ func (s *Server) setRole(w http.ResponseWriter, r *http.Request, tok store.Token
 		return
 	}
 	id := r.PathValue("user")
-	s.changeMember(w, r, tok, "members:role", id, " role="+in.Role, func() error { return s.st.SetRole(tok.TeamID, id, in.Role) })
+	s.changeMember(w, r, tok, "members:role", id, " role="+in.Role, func() error { return s.st.SetRole(actor(r, tok, store.RoleOwner), id, in.Role) })
 }
 
 func (s *Server) removeMember(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	id := r.PathValue("user")
-	if tok.Role != store.RoleOwner && id != tok.UserID {
+	need := store.RoleOwner
+	if id == tok.UserID { // anyone may leave
+		need = store.RoleMember
+	} else if tok.Role != store.RoleOwner {
 		writeErr(w, http.StatusForbidden, "needs an owner of this team")
 		return
 	}
-	s.changeMember(w, r, tok, "members:remove", id, "", func() error { return s.st.RemoveMember(tok.TeamID, id) })
+	s.changeMember(w, r, tok, "members:remove", id, "", func() error { return s.st.RemoveMember(actor(r, tok, need), id) })
 }
 
 func (s *Server) changeMember(w http.ResponseWriter, r *http.Request, tok store.Token, action, id, detail string, change func() error) {
@@ -283,6 +292,8 @@ func (s *Server) changeMember(w http.ResponseWriter, r *http.Request, tok store.
 		return
 	}
 	switch err := change(); {
+	case errors.Is(err, store.ErrActor):
+		accessChanged(w)
 	case errors.Is(err, store.ErrLastOwner):
 		writeErr(w, http.StatusConflict, "a team needs at least one owner")
 	case errors.Is(err, store.ErrNotFound):
@@ -324,7 +335,11 @@ func (s *Server) createInvite(w http.ResponseWriter, r *http.Request, tok store.
 		internal(w, "audit", err)
 		return
 	}
-	plain, i, err := s.st.CreateInvite(store.Invite{TeamID: tok.TeamID, Email: email, Role: in.Role, CreatedBy: tok.UserID})
+	plain, i, err := s.st.CreateInvite(actor(r, tok, store.RoleOwner), email, in.Role)
+	if errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return
+	}
 	if errors.Is(err, store.ErrExists) {
 		writeErr(w, http.StatusConflict, "email: already in this team")
 		return
@@ -338,7 +353,11 @@ func (s *Server) createInvite(w http.ResponseWriter, r *http.Request, tok store.
 
 func (s *Server) revokeInvite(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	id := r.PathValue("id")
-	err := s.st.DeleteInvite(tok.TeamID, id)
+	err := s.st.DeleteInvite(actor(r, tok, store.RoleOwner), id)
+	if errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "invite not found")
 		return
@@ -358,9 +377,8 @@ func badLink(w http.ResponseWriter) {
 	writeErr(w, http.StatusNotFound, "this link has expired or was already used; ask for a new one")
 }
 
-// showInvite tells whoever holds an invite link what it is for. account says
-// the address already has one, so the page asks for a sign in, not a new
-// password.
+// showInvite tells whoever holds an invite link what it is for. It does not
+// say whether the address has an account: the inviter could open the link too.
 func (s *Server) showInvite(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Token string `json:"token"`
@@ -368,25 +386,28 @@ func (s *Server) showInvite(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in, false) {
 		return
 	}
-	i, err := s.st.InviteByToken(in.Token)
+	if i, ok := s.invite(w, in.Token); ok {
+		writeJSON(w, http.StatusOK, map[string]string{"team": i.TeamName, "email": i.Email, "role": i.Role})
+	}
+}
+
+func (s *Server) invite(w http.ResponseWriter, token string) (store.Invite, bool) {
+	i, err := s.st.InviteByToken(token)
 	if errors.Is(err, store.ErrNotFound) {
 		badLink(w)
-		return
+		return i, false
 	}
 	if err != nil {
 		internal(w, "invite", err)
-		return
+		return i, false
 	}
-	_, err = s.st.UserByEmail(i.Email)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		internal(w, "invite", err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"team": i.TeamName, "email": i.Email, "role": i.Role, "account": err == nil})
+	return i, true
 }
 
-// acceptInvite joins the team: as a new user with a name and password, or as
-// the signed in user the invite is for.
+// acceptInvite joins the team: as the signed in user the invite is for, or
+// else as a new user with a name and password. An address that has an account
+// is only found out by the attempt to create it, after every other check, and
+// the account itself is never touched.
 func (s *Server) acceptInvite(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Token    string `json:"token"`
@@ -396,33 +417,27 @@ func (s *Server) acceptInvite(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in, false) {
 		return
 	}
-	i, err := s.st.InviteByToken(in.Token)
-	if errors.Is(err, store.ErrNotFound) {
-		badLink(w)
-		return
-	}
-	if err != nil {
-		internal(w, "invite", err)
+	i, ok := s.invite(w, in.Token)
+	if !ok {
 		return
 	}
 	userID, hash := "", ""
-	existing, err := s.st.UserByEmail(i.Email)
-	switch {
-	case err == nil:
-		x, serr := s.readSession(r, true)
-		if serr != nil && !errors.Is(serr, store.ErrNotFound) {
-			internal(w, "auth", serr)
-			return
-		}
-		if serr != nil || x.UserID != existing.ID {
-			writeErr(w, http.StatusUnauthorized, "sign in as "+i.Email+" to accept this invite")
-			return
-		}
-		userID = existing.ID
-	case !errors.Is(err, store.ErrNotFound):
-		internal(w, "invite", err)
+	x, err := s.readSession(r, true)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		internal(w, "auth", err)
 		return
-	default:
+	}
+	if err == nil {
+		u, err := s.st.UserByID(x.UserID)
+		if err != nil {
+			internal(w, "auth", err)
+			return
+		}
+		if u.Email == i.Email {
+			userID = u.ID
+		}
+	}
+	if userID == "" {
 		if in.Name = strings.TrimSpace(in.Name); !validName(in.Name) {
 			writeErr(w, http.StatusBadRequest, "name: 1 to 100 characters")
 			return
@@ -435,16 +450,12 @@ func (s *Server) acceptInvite(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.st.Audit(store.AuditEntry{TeamID: i.TeamID, Actor: i.Email, Action: "members:join", Target: i.Email + " role=" + i.Role + " invited_by=" + i.CreatedBy, IP: remoteIP(r)}); err != nil {
-		internal(w, "audit", err)
-		return
-	}
-	u, _, err := s.st.AcceptInvite(in.Token, userID, in.Name, hash)
+	u, _, err := s.st.AcceptInvite(in.Token, userID, in.Name, hash, remoteIP(r))
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		badLink(w)
 	case errors.Is(err, store.ErrExists):
-		writeErr(w, http.StatusConflict, "this address already has an account or is in the team; sign in and open the link again")
+		writeErr(w, http.StatusConflict, "this address already has an account or is in the team; sign in with it, then open the link again")
 	case err != nil:
 		internal(w, "accept invite", err)
 	case userID != "":
@@ -484,11 +495,15 @@ func (s *Server) createReset(w http.ResponseWriter, r *http.Request, tok store.T
 		internal(w, "reset", err)
 		return
 	}
-	if err := errors.Join(s.audit(r, tok, "resets:create", u.Email), s.auditUser(r, u.ID, "auth:reset_link", fmt.Sprintf("%s by %s", u.Email, tok.ID))); err != nil {
+	if err := errors.Join(s.audit(r, tok, "resets:create", u.Email), s.auditAccount(r, tok.ID, u.ID, "auth:reset_link", u.Email)); err != nil {
 		internal(w, "audit", err)
 		return
 	}
-	plain, exp, err := s.st.CreateReset(u.ID)
+	plain, exp, err := s.st.CreateReset(actor(r, tok, store.RoleOwner), u.ID)
+	if errors.Is(err, store.ErrActor) {
+		accessChanged(w)
+		return
+	}
 	if err != nil {
 		internal(w, "reset", err)
 		return
