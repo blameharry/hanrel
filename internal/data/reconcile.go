@@ -110,20 +110,24 @@ func (m *Manager) repairServer(ctx context.Context, ps store.PreviewServer, now 
 	if err != nil {
 		return
 	}
+	// All of its awake previews in one try: the first starts the server, the
+	// others only get their network back.
 	var seen []string
 	for _, p := range on {
 		if slices.Contains(seen, p.PreviewID) || (m.Awake != nil && !m.Awake(ps.ProjectID, p.PreviewID)) {
 			continue
 		}
 		seen = append(seen, p.PreviewID)
-		pv, err := m.Store.PreviewByID(p.PreviewID)
-		if err == nil && pv.State == "active" {
+		var pv store.Preview
+		if pv, err = m.Store.PreviewByID(p.PreviewID); err == nil && pv.State == "active" {
 			err = m.turn(ctx, ps.ProjectID, pv.ID, func(ctx context.Context) error { return m.wakePostgres(ctx, ps.ID, pv) })
-			m.repaired(ctx, now, "the Postgres a project's previews share", ps.ProjectID, ps.ID, err)
-			if err != nil {
-				return
-			}
 		}
+		if err != nil {
+			break
+		}
+	}
+	if len(seen) > 0 {
+		m.repaired(ctx, now, "the Postgres a project's previews share", ps.ProjectID, ps.ID, err)
 	}
 }
 

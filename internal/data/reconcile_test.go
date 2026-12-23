@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,5 +135,33 @@ func TestRefusedDatabaseDoesNotWait(t *testing.T) {
 	f.reconcileAt(70 * time.Minute)
 	if !f.runs(db) {
 		t.Fatal("still down a look later")
+	}
+}
+
+// A server is one thing to repair, however many previews are awake on it: one
+// good repair does not make the next wait an hour.
+func TestServerRepairIsOneTry(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	for i := range 8 {
+		if _, err := f.ready(f.preview(t, f.p, fmt.Sprintf("b%d", i), false), db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := f.server(t)
+	id := strings.TrimPrefix(srv, "hanrel-")
+	for n, want := range []time.Duration{time.Minute, 2 * time.Minute} {
+		if err := f.r.Stop(context.Background(), srv); err != nil {
+			t.Fatal(err)
+		}
+		f.reconcileAt(time.Duration(n) * time.Minute)
+		if got := f.m.repairs.Wait(id); f.r.State(srv) != "running" || got != want {
+			t.Fatalf("repair %d: %s, the next one waits %v, want %v", n+1, f.r.State(srv), got, want)
+		}
+	}
+	for i := range 8 {
+		if net := fmt.Sprintf("net-b%d", i); f.r.Connected(srv, net) != "main" {
+			t.Fatalf("not on %s", net)
+		}
 	}
 }
