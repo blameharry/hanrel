@@ -168,7 +168,7 @@ done
 # the control must pass. The local box has none: the control is skipped
 # and the tests still require a fast reject from containers and builds.
 metadata=0
-if curl -sf -m 5 -o /dev/null -H Metadata:true 'http://169.254.169.254/metadata/instance?api-version=2021-02-01'; then
+if curl -sf -m 5 --retry 5 --retry-delay 3 --retry-all-errors -o /dev/null -H Metadata:true 'http://169.254.169.254/metadata/instance?api-version=2021-02-01'; then
 	metadata=1
 	echo "positive control: metadata endpoint reachable from the host"
 elif [ "${GITHUB_ACTIONS:-}" = true ]; then
