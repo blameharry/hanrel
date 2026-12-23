@@ -198,10 +198,15 @@ func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
 	}
 	var vals [][]byte
 	seen := map[string]bool{}
-	for _, sealed := range envs {
+	for i, sealed := range envs {
 		env, err := d.open(sealed)
 		if err != nil {
 			return nil, err
+		}
+		if i == 0 {
+			if err := d.dropPublic(dep, env); err != nil {
+				return nil, err
+			}
 		}
 		for _, v := range env {
 			if !seen[v] {

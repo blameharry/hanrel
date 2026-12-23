@@ -167,7 +167,9 @@ write. `runtime.StartDatabase` refuses a root user. Each container has:
 - Its project's bridge network only. No port is published, not even on
   loopback.
 - Its volume mounted where the image declares its `VOLUME`, without Docker's
-  copy-up. No host path is mounted.
+  copy-up. No host path is mounted. Its root holds `.hanrel-initialized` once
+  the database has answered; a short lived helper container without a network
+  reads it, on a read-only mount, when `hanrel.db` says otherwise.
 - An image pinned by digest (`internal/data/engines.go`).
 
 hanrel administers a database by running the image's own client inside the
@@ -178,8 +180,9 @@ its container. The password is in the container's environment, as every user
 env value is, readable by whoever holds the Docker socket: the `hanrel` user.
 
 A restore of Redis uses a second container of the same kind,
-`hanrel-<database ID>-load`, with no network, on a second volume that becomes
-the database's own once it has loaded. A restore of Postgres runs in the
+`hanrel-<database ID>-load`, with no network, on a new volume that becomes
+the database's own once it has loaded. The old one stays until the database is
+deleted. A restore of Postgres runs in the
 database's container as the app's role, never as the superuser, because a dump
 can run the app's own functions while it loads.
 

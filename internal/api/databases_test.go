@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -36,6 +37,7 @@ func databaseRoutesOf(p store.Project, db string) []route {
 		{"DELETE", base + "/services/web/links/KEY", ""},
 		{"POST", base + "/databases/" + db + "/backups", ""},
 		{"GET", base + "/databases/" + db + "/backups", ""},
+		{"GET", base + "/databases/" + db + "/restores", ""},
 		{"GET", base + "/backups", ""},
 		{"POST", base + "/databases/" + db + "/restore", `{"backup":"BACKUP","confirm":"main"}`},
 		{"DELETE", base + "/backups/BACKUP", ""},
@@ -94,6 +96,9 @@ func TestDatabaseAuthz(t *testing.T) {
 		}
 		if strings.Contains(rt.path, "confirm") || strings.Contains(rt.path, "BACKUP") || strings.HasSuffix(rt.path, "/restore") {
 			need = "databases:delete"
+		}
+		if strings.HasSuffix(rt.path, "/backup-target") && rt.method != "GET" {
+			need = "backups:target" // whoever sets it receives all data
 		}
 		var others []string
 		for _, a := range AllActions() {
@@ -163,6 +168,24 @@ func TestDatabaseAPI(t *testing.T) {
 	}
 	f.s.Data.Wait()
 
+	// A service that does not get the URL is named, with the reason.
+	if w := f.req(t, "PUT", "/api/projects/alpha/env/REDIS_URL", f.tokA, `{"value":"redis://mine"}`); w.Code != 204 {
+		t.Fatal(w.Code)
+	}
+	for _, c := range [][2]string{{`{"name":"second","engine":"postgres"}`, "web: DATABASE_URL is linked to database main"}, {`{"name":"third","engine":"redis"}`, "web: its env has a REDIS_URL set by hand"}} {
+		w := f.req(t, "POST", "/api/projects/alpha/databases", f.tokA, c[0])
+		if w.Code != 202 || !strings.Contains(w.Body.String(), c[1]) || strings.Contains(w.Body.String(), "redis://mine") {
+			t.Fatalf("%s: %d %s", c[0], w.Code, w.Body)
+		}
+	}
+	f.s.Data.Wait()
+	for _, name := range []string{"second", "third"} {
+		if w := f.req(t, "DELETE", "/api/projects/alpha/databases/"+name+"?confirm="+name, f.tokA, ""); w.Code != 202 {
+			t.Fatal(w.Code)
+		}
+	}
+	f.s.Data.Wait()
+
 	// The primary service is linked to the first, and nothing to the second.
 	raw, err := f.st.GetDatabase(f.a.ID, "main")
 	if err != nil {
@@ -199,15 +222,15 @@ func TestDatabaseAPI(t *testing.T) {
 			t.Fatalf("delete%s: %d", q, w.Code)
 		}
 	}
-	if len(r.Volumes()) != 2 {
-		t.Fatalf("volumes %v", r.Volumes())
+	if len(volumes(r)) != 2 {
+		t.Fatalf("volumes %v", volumes(r))
 	}
 	if w := f.req(t, "DELETE", "/api/projects/alpha/databases/main?confirm=main", f.tokA, ""); w.Code != 202 {
 		t.Fatalf("delete: %d %s", w.Code, w.Body)
 	}
 	f.s.Data.Wait()
-	if w := f.req(t, "GET", "/api/projects/alpha/databases/main", f.tokA, ""); w.Code != 404 || len(r.Volumes()) != 1 {
-		t.Fatalf("after delete: %d, volumes %v", w.Code, r.Volumes())
+	if w := f.req(t, "GET", "/api/projects/alpha/databases/main", f.tokA, ""); w.Code != 404 || len(volumes(r)) != 1 {
+		t.Fatalf("after delete: %d, volumes %v", w.Code, volumes(r))
 	}
 }
 
@@ -304,6 +327,11 @@ func TestBackupAPI(t *testing.T) {
 		t.Fatalf("read back: %d %s", w.Code, w.Body)
 	}
 
+	entries, err := f.st.ListAudit(store.DefaultTeam, 1)
+	if err != nil || entries[0].Action != "backups:target" || !strings.Contains(entries[0].Target, "endpoint=https://s3.example.com bucket=bucket") {
+		t.Fatalf("audit: %+v %v", entries, err)
+	}
+
 	w := f.req(t, "POST", p+"/databases/main/backups", f.tokA, "")
 	var b store.Backup
 	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &b) != nil || b.Kind != store.BackupManual {
@@ -329,4 +357,9 @@ func TestBackupAPI(t *testing.T) {
 	if w := f.req(t, "POST", p+"/databases", f.tokA, `{"name":"x","engine":"postgres","version":"16","restoreFrom":"`+b.ID+`"}`); w.Code != 400 {
 		t.Errorf("a backup of 18 into 16: %d", w.Code)
 	}
+}
+
+func volumes(r *datatest.Runner) []string {
+	names, _ := r.Volumes(context.Background()) // the fake never fails
+	return names
 }

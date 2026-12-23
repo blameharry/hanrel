@@ -223,15 +223,10 @@ func Run(ctx context.Context, o Options) error {
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir}
-	if done, err := dbs.Restore(); err != nil {
+	// In the background: one broken database must not hold up anyone's apps or
+	// the API. An app that needs one that is still starting tries again.
+	if _, err := dbs.Restore(); err != nil {
 		slog.Warn("restore databases", "err", err)
-	} else {
-		select { // before the services that use them, but one broken database must not hold up every app
-		case <-done:
-		case <-ctx.Done():
-		case <-time.After(20 * time.Second):
-			slog.Warn("databases are still starting; restoring the services now")
-		}
 	}
 	if err := d.Restore(ctx); err != nil {
 		slog.Warn("restore", "err", err)

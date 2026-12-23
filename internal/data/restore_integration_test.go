@@ -18,43 +18,6 @@ import (
 	"github.com/blameharry/hanrel/internal/store"
 )
 
-// put and all write and read one value the way an app does: over the network,
-// with the app's credentials.
-func (f fixture) put(t *testing.T, db store.Database, v string) {
-	t.Helper()
-	c, err := deploy.ProductionConn(f.m.Key, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out string
-	if db.Engine == store.Postgres {
-		out, err = client(db, deploy.Network(f.p), nil, "psql", "-XAtqw", c.URL(), "-c", "CREATE TABLE IF NOT EXISTS t (v text UNIQUE); INSERT INTO t VALUES ('"+v+"')")
-	} else {
-		out, err = client(db, deploy.Network(f.p), []string{"REDISCLI_AUTH=" + c.Password}, "redis-cli", "-e", "-h", db.Name, "RPUSH", "t", v)
-	}
-	if err != nil {
-		t.Fatalf("put %s: %s", v, out)
-	}
-}
-
-func (f fixture) all(t *testing.T, db store.Database) string {
-	t.Helper()
-	c, err := deploy.ProductionConn(f.m.Key, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out string
-	if db.Engine == store.Postgres {
-		out, err = client(db, deploy.Network(f.p), nil, "psql", "-XAtqw", c.URL(), "-c", "SELECT string_agg(v, ' ' ORDER BY v) FROM t")
-	} else {
-		out, err = client(db, deploy.Network(f.p), []string{"REDISCLI_AUTH=" + c.Password}, "redis-cli", "-e", "-h", db.Name, "LRANGE", "t", "0", "-1")
-	}
-	if err != nil {
-		t.Fatalf("read: %s", out)
-	}
-	return strings.Join(strings.Fields(out), " ")
-}
-
 func (f fixture) mk(t *testing.T, name, engine, version, from string) store.Database {
 	t.Helper()
 	db, err := f.m.Create(f.tok, store.Database{ProjectID: f.p.ID, Name: name, Engine: engine, Version: version, RestoreFrom: from, Config: store.DatabaseConfig{MemoryMB: 256}}, nil)
@@ -62,7 +25,7 @@ func (f fixture) mk(t *testing.T, name, engine, version, from string) store.Data
 		t.Fatal(err)
 	}
 	f.m.Wait()
-	if db = f.get(t, db.ID); db.Status != store.DBAvailable || db.RestoreFrom != "" {
+	if db = f.get(t, db.ID); db.Status != store.DBAvailable || db.Error != "" {
 		t.Fatalf("%s: %s %s", name, db.Status, db.Error)
 	}
 	return db
@@ -83,7 +46,7 @@ func (f fixture) backup(t *testing.T, db store.Database) store.Backup {
 
 func (f fixture) restore(t *testing.T, db store.Database, b store.Backup) store.Database {
 	t.Helper()
-	if err := f.m.RestoreBackup(f.tok, db, b); err != nil {
+	if _, err := f.m.RestoreBackup(f.tok, db, b); err != nil {
 		t.Fatal(err)
 	}
 	f.m.Wait()
@@ -104,7 +67,7 @@ func TestBackupRestore(t *testing.T) {
 				if engine == store.Postgres { // what a plain role could not dump, or a superuser would have to restore
 					c, _ := deploy.ProductionConn(f.m.Key, db)
 					if out, err := client(db, deploy.Network(f.p), nil, "psql", "-Xw", "-v", "ON_ERROR_STOP=1", c.URL(), "-c",
-						"CREATE EXTENSION pg_trgm; CREATE INDEX ON t USING gin (v gin_trgm_ops); ALTER TABLE t ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (true)"); err != nil {
+						"ALTER DATABASE app SET timezone = 'Asia/Kolkata'; ALTER DATABASE app SET search_path = \"$user\", public, extra; CREATE EXTENSION pg_trgm; CREATE INDEX ON t USING gin (v gin_trgm_ops); ALTER TABLE t ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (true)"); err != nil {
 						t.Fatal(out)
 					}
 				}
@@ -113,6 +76,12 @@ func TestBackupRestore(t *testing.T) {
 					t.Fatalf("file: %v %v", fi, err)
 				}
 				f.put(t, db, "zlater")
+				if engine == store.Postgres { // changed since the backup: the restore keeps the newer setting
+					c, _ := deploy.ProductionConn(f.m.Key, db)
+					if out, err := client(db, deploy.Network(f.p), nil, "psql", "-Xw", c.URL(), "-c", "ALTER DATABASE app SET timezone = 'Asia/Tokyo'"); err != nil {
+						t.Fatal(out)
+					}
+				}
 
 				if engine == store.Postgres { // an app that holds a connection does not stop a restore
 					c, _ := deploy.ProductionConn(f.m.Key, db)
@@ -128,6 +97,7 @@ func TestBackupRestore(t *testing.T) {
 				if got := f.all(t, db); got != "one two" {
 					t.Fatalf("restored %q", got)
 				}
+				f.settings(t, db)
 				f.put(t, db, "zthree") // it takes writes again
 				bs, err := f.st.ListBackups(f.p.ID, db.ID)
 				if err != nil || len(bs) != 2 || bs[0].Kind != store.BackupRestore || bs[0].Status != store.BackupDone {
@@ -150,6 +120,9 @@ func TestBackupRestore(t *testing.T) {
 				sum := sha256.Sum256(cut)
 				short := b
 				short.Size, short.SHA256 = int64(len(cut)), hex.EncodeToString(sum[:])
+				if err := f.st.FinishBackup(short); err != nil {
+					t.Fatal(err)
+				}
 				if db = f.restore(t, db, short); db.Status != store.DBAvailable || !strings.Contains(db.Error, "unchanged") {
 					t.Fatalf("cut short: %s %s", db.Status, db.Error)
 				}
@@ -163,6 +136,7 @@ func TestBackupRestore(t *testing.T) {
 				if got := f.all(t, undo); got != "one two zlater" {
 					t.Fatalf("from the backup before the restore: %q", got)
 				}
+				f.settings(t, undo) // they come with the dump, too
 
 				// Deleting leaves a final backup that brings the data back.
 				if err := f.m.Delete(f.tok, db, false); err != nil {
@@ -189,6 +163,75 @@ func TestBackupRestore(t *testing.T) {
 
 // s3Image is Versity's S3 gateway over a directory: a server not written by us.
 const s3Image = "ghcr.io/versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158"
+
+// settings checks that the ALTER DATABASE settings TestBackupRestore made are
+// in force for a new connection.
+func (f fixture) settings(t *testing.T, db store.Database) {
+	t.Helper()
+	if db.Engine != store.Postgres {
+		return
+	}
+	c, err := deploy.ProductionConn(f.m.Key, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := client(db, deploy.Network(f.p), nil, "psql", "-XAtw", c.URL(), "-c", "SHOW timezone", "-c", "SHOW search_path")
+	if err != nil || out != "Asia/Tokyo\n\"$user\", public, extra" {
+		t.Fatalf("ALTER DATABASE settings: %q %v", out, err)
+	}
+}
+
+// hanrel.db, master.key and the backups are brought to a new box, where no
+// volume exists: nothing starts empty, and a restore of each database brings
+// its data back under the same address and password.
+func TestNewBox(t *testing.T) {
+	for _, engine := range []string{store.Postgres, store.Redis} {
+		t.Run(engine, func(t *testing.T) {
+			t.Parallel()
+			f := live(t)
+			db := f.mk(t, "main", engine, "", "")
+			f.put(t, db, "one")
+			b := f.backup(t, db)
+			for _, args := range [][]string{{"rm", "-f", Container(db.ID)}, {"volume", "rm", db.Volume}} {
+				if out, err := docker(args...); err != nil {
+					t.Fatal(out)
+				}
+			}
+			f.restart(t)
+			if db = f.get(t, db.ID); db.Status != store.DBFailed || !strings.Contains(db.Error, "hanrel db restore") {
+				t.Fatalf("on the new box: %s %s", db.Status, db.Error)
+			}
+			if db = f.restore(t, db, b); db.Status != store.DBAvailable || db.Error != "" || f.all(t, db) != "one" {
+				t.Fatalf("restored: %s %s", db.Status, db.Error)
+			}
+			f.put(t, db, "two")
+			f.restart(t)
+			if got := f.all(t, db); got != "one two" {
+				t.Fatalf("after another start: %q", got)
+			}
+		})
+	}
+}
+
+// A row that cannot be loaded back shows as its error code, never as itself.
+func TestNoRowsFromEngine(t *testing.T) {
+	t.Parallel()
+	f := live(t)
+	db := f.mk(t, "main", store.Postgres, "", "")
+	c, err := deploy.ProductionConn(f.m.Key, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The check passes for the row now, and not when the dump is loaded.
+	if out, err := client(db, deploy.Network(f.p), nil, "psql", "-Xw", "-v", "ON_ERROR_STOP=1", c.URL(), "-c",
+		"CREATE FUNCTION ok(v text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'; CREATE TABLE t (v text CHECK (ok(v))); INSERT INTO t VALUES ('alice@customer.example'); CREATE OR REPLACE FUNCTION ok(v text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT false'"); err != nil {
+		t.Fatal(out)
+	}
+	db = f.restore(t, db, f.backup(t, db))
+	if !strings.Contains(db.Error, "23514") || strings.Contains(db.Error, "customer") || f.all(t, db) != "alice@customer.example" {
+		t.Fatalf("%s %q", db.Status, db.Error)
+	}
+}
 
 // A real S3 server accepts our signatures, and a backup that is only in the
 // bucket restores.
@@ -236,17 +279,14 @@ func TestBucket(t *testing.T) {
 		t.Fatalf("with a wrong secret: %+v", b)
 	}
 	set("not-a-secret")
-	f.m.scheduled(context.Background(), time.Now()) // makes up for the failed copy
+	f.m.scheduled(time.Now()) // makes up for the failed copy
+	f.m.Wait()
 	if b, err = f.st.GetBackup(f.p.ID, b.ID); err != nil || !strings.HasPrefix(b.Remote, endpoint+"/bucket/team/a/main-"+db.ID+"/") || b.Error != "" {
 		t.Fatalf("copied: %+v %v", b, err)
 	}
 
 	f.put(t, db, "two")
 	if err := os.Remove(f.m.backupPath(b.ID)); err != nil {
-		t.Fatal(err)
-	}
-	b.Local = false
-	if err := f.st.FinishBackup(b); err != nil {
 		t.Fatal(err)
 	}
 	if db = f.restore(t, db, b); db.Error != "" || f.all(t, db) != "one" {

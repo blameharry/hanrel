@@ -147,7 +147,6 @@ func migrate(db *sql.DB) error {
 		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "service_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "config", "TEXT NOT NULL DEFAULT '{}'"},
-		{"databases", "restore_from", "TEXT NOT NULL DEFAULT ''"},
 		{"databases", "skip_final", "INTEGER NOT NULL DEFAULT 0"},
 	}); err != nil {
 		return err

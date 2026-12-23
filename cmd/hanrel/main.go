@@ -51,6 +51,7 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel db backup NAME DB
   hanrel db backups NAME [DB]
   hanrel db restore NAME DB BACKUP_ID [--confirm DB]   (backs up what it replaces first)
+  hanrel db restores NAME DB                (how each restore went)
   hanrel db delete-backup NAME BACKUP_ID
   hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]]
       copies every backup to an S3 compatible bucket; the secret key is read from stdin

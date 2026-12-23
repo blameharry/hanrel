@@ -149,11 +149,11 @@ CREATE TABLE IF NOT EXISTS databases (
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.DatabaseConfig
   password   BLOB NOT NULL,              -- sealed
   volume     TEXT NOT NULL,              -- the Docker volume that holds the data now
+  initialized INTEGER NOT NULL DEFAULT 0, -- it has answered once: from then on a missing volume is lost data
   status     TEXT NOT NULL CHECK (status IN ('creating', 'available', 'restoring', 'failed', 'deleting')),
   error      TEXT NOT NULL DEFAULT '',
   managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
   created_at INTEGER NOT NULL,
-  restore_from TEXT NOT NULL DEFAULT '', -- the backup a new database is still to be filled from
   skip_final   INTEGER NOT NULL DEFAULT 0, -- deleting: take no final backup
   UNIQUE (project_id, name)
 );
@@ -178,6 +178,22 @@ CREATE TABLE IF NOT EXISTS backups (
   finished_at   INTEGER
 );
 CREATE INDEX IF NOT EXISTS backups_project ON backups(project_id, database_id, started_at);
+
+-- Requests to put a backup into a database, each consumed once.
+CREATE TABLE IF NOT EXISTS restores (
+  id          TEXT PRIMARY KEY,
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  database_id TEXT NOT NULL,
+  backup_id   TEXT NOT NULL,
+  status      TEXT NOT NULL CHECK (status IN ('pending', 'running', 'switched', 'done', 'failed')),
+  error       TEXT NOT NULL DEFAULT '',
+  fresh       INTEGER NOT NULL DEFAULT 0,  -- into the database created for it
+  tries       INTEGER NOT NULL DEFAULT 0,
+  old_volume  TEXT NOT NULL DEFAULT '',    -- where the data was before the switch
+  created_at  INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS restores_database ON restores(database_id, created_at);
 
 -- The bucket a project's backups are copied to. secret is sealed.
 CREATE TABLE IF NOT EXISTS backup_targets (

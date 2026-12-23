@@ -41,7 +41,7 @@ var allActions = []string{
 	"deploys:create", "deploys:read", "deploys:rollback",
 	"env:write", "logs:read", "tokens:create", "audit:read",
 	"settings:admin", "previews:read", "previews:approve",
-	"databases:read", "databases:write", "databases:delete",
+	"databases:read", "databases:write", "databases:delete", "backups:target",
 }
 
 // AllActions returns every action a token can hold.

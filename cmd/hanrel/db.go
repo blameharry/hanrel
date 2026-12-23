@@ -19,6 +19,7 @@ const dbUsage = `db list NAME
   hanrel db backup NAME DB
   hanrel db backups NAME [DB]
   hanrel db restore NAME DB BACKUP_ID [--confirm DB]
+  hanrel db restores NAME DB
   hanrel db delete-backup NAME BACKUP_ID
   hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]] (secret key on stdin)
 settings: --cpu-millis N --memory-mb N --pids N --backups N`
@@ -27,7 +28,7 @@ settings: --cpu-millis N --memory-mb N --pids N --backups N`
 func (c *client) dbCommand(verb string, args []string) error {
 	bad := fmt.Errorf("%w: hanrel %s", errUsage, dbUsage)
 	want, ok := map[string]int{"list": 1, "create": 2, "set": 2, "delete": 2, "links": 1, "link": 3, "unlink": 2,
-		"backup": 2, "backups": 1, "restore": 3, "delete-backup": 2, "bucket": 1}[verb]
+		"backup": 2, "backups": 1, "restore": 3, "restores": 2, "delete-backup": 2, "bucket": 1}[verb]
 	if verb == "backups" && len(args) == 2 {
 		want = 2
 	}
@@ -136,6 +137,8 @@ func (c *client) dbCommand(verb string, args []string) error {
 		}
 		_, _ = fmt.Fprintf(c.errOut, "restoring; hanrel db list %s shows how it went\n", pos[0])
 		return nil
+	case "restores":
+		return c.show("GET", base+"/databases/"+esc(pos[1])+"/restores", nil)
 	case "delete-backup":
 		return c.call("DELETE", base+"/backups/"+esc(pos[1]), nil, nil)
 	case "bucket":

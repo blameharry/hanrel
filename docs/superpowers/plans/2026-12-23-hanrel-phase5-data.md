@@ -33,13 +33,18 @@ CREATE TABLE database_links (
   property    TEXT NOT NULL,             -- url, host, port, user, password or database
   PRIMARY KEY (service_id, key)
 );
--- PR 2 (databases also gains restore_from and skip_final)
+-- PR 2 (databases also gains skip_final)
 CREATE TABLE backups (
   id TEXT PRIMARY KEY, project_id, database_id, database_name, engine, version,
   kind   TEXT,                           -- scheduled, manual, final or restore (taken just before one)
   status TEXT,                           -- running, done or failed
   error TEXT, size INTEGER, sha256 TEXT, local INTEGER, remote TEXT, started_at, finished_at
 );                                       -- no foreign key to databases: a final backup outlives its database
+CREATE TABLE restores (                  -- one row per request, consumed once
+  id TEXT PRIMARY KEY, project_id, database_id, backup_id,
+  status TEXT,                           -- pending, running, switched, done or failed
+  error TEXT, fresh INTEGER, tries INTEGER, old_volume TEXT, created_at, finished_at
+);
 CREATE TABLE backup_targets (project_id PRIMARY KEY, endpoint, region, bucket, prefix, access_key, secret BLOB /* sealed */);
 -- PR 3
 CREATE TABLE preview_databases (preview_id, database_id, password BLOB /* sealed */, seeded, PRIMARY KEY (preview_id, database_id));
@@ -57,7 +62,7 @@ CREATE TABLE preview_databases (preview_id, database_id, password BLOB /* sealed
 | `PUT, DELETE .../services/{service}/links/{key}` (`database`, `property`) | `databases:write` |
 | PR 2: `GET, POST .../databases/{db}/backups`, `GET .../backups` | `databases:read`, `databases:write` |
 | PR 2: `POST .../databases/{db}/restore` (`backup`, `confirm`), `DELETE .../backups/{id}` | `databases:delete` |
-| PR 2: `GET, PUT, DELETE .../backup-target` | `databases:read`, `databases:write` |
+| PR 2: `GET, PUT, DELETE .../backup-target` | `databases:read`, `backups:target` |
 
 The API never returns a password or a URL. Every write rechecks, inside its transaction, that the token is still valid and still covers the project.
 
@@ -80,8 +85,10 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 - Scheduled once a day after 03:00 UTC. A missed night runs when hanrel is back. Retention is 7 scheduled backups by default; manual and final ones stay until deleted.
 - S3: one request per object, signed with Signature V4. https only, redirects refused, and the address is checked at dial time against the same non-public ranges as git URLs, so DNS cannot be swapped between check and use.
 - Restore, Postgres: into a new database beside the current one, in one transaction with exit on first error. Only then are the two renamed, also in one transaction. Until that commit the current data is untouched.
-- Restore, Redis: into a new volume, loaded by a server that is not on any network. Only then does the database switch volumes. The old one is removed after the new server answers.
+- Restore, Redis: into a new volume, loaded by a server that is not on any network. Only then does the database switch volumes. The old one is kept until the database is deleted.
 - A restore first takes a backup of what it replaces.
+- A restore is a job row, claimed once. Starting a database never loads a backup. After a restart, what the server holds decides: a swap that is in place is finished, anything else is failed with the old data untouched; only a database still being filled from a backup is run again, after a backup of what it has.
+- Errors carry the engine's error code only. Client output quotes rows.
 
 ## Decisions
 
@@ -93,6 +100,8 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 | New actions `databases:read`, `databases:write`, `databases:delete` | Deleting and overwriting data deserve their own grant | Tokens made before the upgrade need replacing to manage databases |
 | Major version fixed at creation; move with a backup and a new database | A major upgrade in place can lose data | Upgrades take minutes of downtime by hand |
 | Minor versions change only when hanrel's pins do; the container is recreated at the next start | Pinned digests; security fixes arrive with hanrel releases | A restart of each database per hanrel upgrade that moves a pin |
+| Volumes that held data are only removed with their database | `hanrel.db` can go back in time and point at any of them | Each Redis restore leaves one volume behind |
+| `backups:target` is an action of its own, for owners | Whoever sets the bucket receives all data | Members ask an owner |
 | Backups are not encrypted | They must restore with stock tools when the box and its master key are gone | Anyone who reads the bucket reads the data; the README says to use a private bucket |
 | Signature V4 by hand | About 80 lines over `crypto/hmac`; the SDKs are dozens of modules | No multipart upload, so one object is at most 5 GiB; a larger backup stays local and says so |
 | S3 on a private address is refused | `SECURITY-RULES.md`, SSRF | A company's internal MinIO cannot be a target until there is an owner level allowance |

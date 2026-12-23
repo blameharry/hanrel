@@ -5,11 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
+	"strings"
 
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/runtime"
-	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -22,7 +21,7 @@ func dumpCommand(db store.Database, password string) runtime.ExecSpec {
 	}
 	// As the superuser, so row level security the app forces on itself does
 	// not cut rows out of the dump.
-	return runtime.ExecSpec{Cmd: []string{"pg_dump", "-w", "-U", deploy.PostgresAdmin, "-d", deploy.PostgresApp, "-Fc", "--no-owner", "--no-acl"}}
+	return runtime.ExecSpec{Cmd: []string{"pg_dump", "-w", "-U", deploy.PostgresAdmin, "-d", deploy.PostgresApp, "-Fc", "--no-owner", "--no-acl", "--lock-wait-timeout=60s"}}
 }
 
 // redisDump streams a snapshot. Diskless sync, the default, would end it with
@@ -31,27 +30,57 @@ func dumpCommand(db store.Database, password string) runtime.ExecSpec {
 // replicas. It is constant text.
 const redisDump = `redis-cli -e CONFIG SET repl-diskless-sync no >/dev/null && exec redis-cli -e --rdb -`
 
-// loadPostgres restores a dump into a new database beside the current one, in
-// one transaction, and only then swaps their names, in another. Until that
-// one commits the current data is untouched.
-func (m *Manager) loadPostgres(ctx context.Context, db store.Database, dump io.Reader) error {
+// restoreScript loads a dump from stdin into database app_restore as the app's
+// role, never the superuser: a dump runs the app's own functions while it
+// loads. psql, unlike pg_restore, can report an error by its code alone.
+// A dump that is cut short fails pg_restore, and so the script, even though
+// psql has committed what came before: app_restore is then dropped.
+const restoreScript = `set -o pipefail
+pg_restore --no-owner --no-acl -f - | psql -X -q -w -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -U app -d app_restore --single-transaction -f - >/dev/null`
+
+// settingsScript applies the settings ALTER DATABASE gave the dumped database
+// (timezone, search_path and the like) to app_restore, as the app's role. One
+// that role may not set is left out.
+const settingsScript = `{ pg_restore -C -s -f - 2>/dev/null; cat >/dev/null; } | grep '^ALTER DATABASE app SET ' | sed 's/^ALTER DATABASE app SET /ALTER DATABASE app_restore SET /' | psql -X -q -w -U app -d app_restore -f - >/dev/null 2>&1
+exit 0`
+
+// keepSettings gives app_restore the settings app has now, exactly, and leaves
+// those of the dump if app has none.
+const keepSettings = `DELETE FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = 'app_restore')
+  AND EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = 'app'));
+INSERT INTO pg_db_role_setting (setdatabase, setrole, setconfig)
+  SELECT (SELECT oid FROM pg_database WHERE datname = 'app_restore'), setrole, setconfig
+  FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = 'app');
+`
+
+// loadPostgres restores a dump into a new database beside the current one, and
+// only then swaps their names, in one transaction. Until that commits the
+// current data is untouched.
+func (m *Manager) loadPostgres(ctx context.Context, r store.Restore, db store.Database, dump io.ReadSeeker) error {
 	name := Container(db.ID)
-	err := m.Runner.Exec(ctx, name, psql(`DROP DATABASE IF EXISTS app_restore WITH (FORCE);
+	wctx, moved, stop := m.watch(ctx, dumpTimeout)
+	defer stop()
+	err := m.exec(wctx, name, psql(`DROP DATABASE IF EXISTS app_old WITH (FORCE);
+DROP DATABASE IF EXISTS app_restore WITH (FORCE);
 CREATE DATABASE app_restore OWNER app;
 REVOKE ALL ON DATABASE app_restore FROM PUBLIC;
 `))
 	if err == nil {
-		// As the app's role, never the superuser: a dump runs the app's own
-		// functions while it loads.
-		err = m.Runner.Exec(ctx, name, runtime.ExecSpec{
-			Cmd:   []string{"pg_restore", "-w", "-U", deploy.PostgresApp, "-d", "app_restore", "--no-owner", "--no-acl", "--exit-on-error", "--single-transaction"},
-			Stdin: dump,
-		})
+		err = m.exec(wctx, name, runtime.ExecSpec{Cmd: []string{"sh", "-c", restoreScript}, Stdin: movingReader{dump, moved}})
+	}
+	if err == nil {
+		_, err = dump.Seek(0, io.SeekStart)
+	}
+	if err == nil {
+		err = m.exec(wctx, name, runtime.ExecSpec{Cmd: []string{"sh", "-c", settingsScript}, Stdin: movingReader{dump, moved}})
+	}
+	if err == nil {
+		err = m.exec(wctx, name, psql(keepSettings))
 	}
 	if err == nil {
 		// A rename needs the database without connections, so new ones are
 		// refused until the swap is done.
-		err = m.Runner.Exec(ctx, name, psql(`ALTER DATABASE app WITH ALLOW_CONNECTIONS false;
+		err = m.exec(wctx, name, psql(`ALTER DATABASE app WITH ALLOW_CONNECTIONS false;
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'app';
 BEGIN;
 ALTER DATABASE app RENAME TO app_old;
@@ -59,41 +88,67 @@ ALTER DATABASE app_restore RENAME TO app;
 COMMIT;
 `))
 	}
-	// Either way: let connections in again and drop whichever database is not
-	// in use. The swap may have committed even if its answer was lost.
-	raw, oerr := secrets.Open(m.Key, db.Password)
-	if oerr != nil {
-		return oerr
+	err = cause(wctx, err)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if serr := m.setupPostgres(ctx, db, string(raw)); serr != nil {
-		return errors.Join(err, fmt.Errorf("set up after the restore: %w", serr))
+	// Whatever the answer was, or if it was lost, the server knows.
+	swapped, serr := m.settlePostgres(ctx, db)
+	switch {
+	case serr != nil:
+		return errors.Join(err, fmt.Errorf("after the restore: %w", serr))
+	case !swapped && err == nil:
+		return errUnchanged{errors.New("the restored data did not take the old data's place")}
+	case !swapped:
+		return errUnchanged{err}
 	}
-	if err != nil {
-		return errUnchanged{errors.New(redact(err.Error(), string(raw)))}
+	return m.Store.SwitchRestore(r, db.Volume)
+}
+
+// settlePostgres reports whether a restore's swap is in place, lets
+// connections in again and drops whichever of the two databases is not in
+// use: app_old exists only between a swap and this. It does nothing for Redis,
+// whose switch is recorded with the volume.
+func (m *Manager) settlePostgres(ctx context.Context, db store.Database) (swapped bool, err error) {
+	if db.Engine != store.Postgres {
+		return false, nil
 	}
-	return nil
+	name := Container(db.ID)
+	var out strings.Builder
+	q := psql(`\pset format unaligned
+\pset tuples_only on
+SELECT 'swapped' FROM pg_database WHERE datname = 'app_old';
+`)
+	q.Stdout = &out
+	if err := m.exec(ctx, name, q); err != nil {
+		return false, err
+	}
+	return strings.Contains(out.String(), "swapped"), m.exec(ctx, name, psql(`ALTER DATABASE app WITH ALLOW_CONNECTIONS true;
+DROP DATABASE IF EXISTS app_restore WITH (FORCE);
+DROP DATABASE IF EXISTS app_old WITH (FORCE);
+`))
 }
 
 // redisLoad fills an empty /data from an RDB file on stdin, the way a server
 // with an append only file needs it: such a server ignores an RDB file, so
 // one without loads it and then turns the append only file on. It listens on
-// a socket only and is constant text.
+// a socket only, prints nothing and is constant text. Exit code 4: the server
+// refused the file. 5: it could not write the append only file.
 const redisLoad = `set -e
 umask 077
 cat > /data/dump.rdb
-redis-server --dir /data --port 0 --unixsocket /tmp/load.sock --appendonly no --save '' > /tmp/load.log 2>&1 &
+redis-server --dir /data --port 0 --unixsocket /tmp/load.sock --appendonly no --save '' > /dev/null 2>&1 &
 pid=$!
 r() { redis-cli -e -s /tmp/load.sock "$@"; }
-alive() { kill -0 $pid 2>/dev/null || { tail -n 5 /tmp/load.log >&2; exit 1; }; }
-until r PING >/dev/null 2>&1; do alive; sleep 0.1; done
+until r PING >/dev/null 2>&1; do kill -0 $pid 2>/dev/null || exit 4; sleep 0.1; done
 r CONFIG SET appendonly yes >/dev/null
 while :; do
-  alive
+  kill -0 $pid 2>/dev/null || exit 5
   info=$(r INFO persistence | tr -d '\r')
   case "$info" in *aof_rewrite_in_progress:0*) case "$info" in *aof_rewrite_scheduled:0*) break ;; esac ;; esac
   sleep 0.1
 done
-case "$info" in *aof_last_bgrewrite_status:ok*) ;; *) tail -n 5 /tmp/load.log >&2; exit 1 ;; esac
+case "$info" in *aof_last_bgrewrite_status:ok*) ;; *) exit 5 ;; esac
 r SHUTDOWN NOSAVE >/dev/null 2>&1 || true
 wait $pid
 rm /data/dump.rdb
@@ -101,65 +156,51 @@ ls /data/appendonlydir >/dev/null`
 
 func loaderContainer(databaseID string) string { return Container(databaseID) + "-load" }
 
-// spareVolume is the volume db's data is not in. A database alternates between
-// two names, so a volume a crash left behind is always found again.
-func spareVolume(db store.Database) string {
-	first := Container(db.ID)
-	if db.Volume == first {
-		return first + "-b"
-	}
-	return first
-}
-
-// clearSpare removes what a restore left behind.
-func (m *Manager) clearSpare(ctx context.Context, db store.Database) error {
-	if err := m.Runner.Stop(ctx, loaderContainer(db.ID)); err != nil {
-		return err
-	}
-	return m.Runner.RemoveVolume(ctx, spareVolume(db))
-}
-
 // loadRedis loads an RDB file into a new volume, in a container without a
 // network, and only then moves the database to that volume. If the server does
-// not come up on it, the database goes back to its old volume.
-func (m *Manager) loadRedis(ctx context.Context, db store.Database, dump io.Reader) error {
-	if err := m.clearSpare(ctx, db); err != nil {
-		return errUnchanged{err}
-	}
-	old, next := db.Volume, spareVolume(db)
-	db.Volume = next
+// not come up on it, the database goes back. The old volume is left aside: a
+// volume that holds a database's data goes only when the database is deleted.
+func (m *Manager) loadRedis(ctx context.Context, r store.Restore, db store.Database, dump io.Reader) error {
+	old := db.Volume
+	db.Volume = newVolume(db.ID)
 	spec, err := containerSpec(db, "", "")
 	if err != nil {
 		return errUnchanged{err}
 	}
-	spec.Name, spec.Alias, spec.Env, spec.StopGrace = loaderContainer(db.ID), "", nil, 0
+	spec.Name, spec.Alias, spec.Env, spec.StopGrace, spec.NewVolume = loaderContainer(db.ID), "", nil, 0, true
 	spec.Entrypoint = []string{"sleep", "86400"}
-	err = m.Runner.StartDatabase(ctx, spec)
-	if err == nil {
-		err = m.Runner.Exec(ctx, spec.Name, runtime.ExecSpec{Cmd: []string{"sh", "-c", redisLoad}, Stdin: dump})
+	wctx, moved, stop := m.watch(ctx, dumpTimeout)
+	defer stop()
+	if err = m.Runner.Stop(ctx, spec.Name); err == nil { // of a restore a crash cut off
+		err = m.Runner.StartDatabase(wctx, spec)
 	}
-	if serr := m.Runner.Stop(context.WithoutCancel(ctx), spec.Name); err == nil {
+	if err == nil {
+		err = m.exec(wctx, spec.Name, runtime.ExecSpec{Cmd: []string{"sh", "-c", redisLoad}, Stdin: movingReader{dump, moved}})
+		if x := (*EngineError)(nil); errors.As(err, &x) && x.Exit == 4 {
+			err = errors.New("Redis refused the backup file") //nolint:staticcheck // ST1005: a name
+		}
+	}
+	err = cause(wctx, err)
+	bg := context.WithoutCancel(ctx)
+	if serr := m.Runner.Stop(bg, spec.Name); err == nil {
 		err = serr // it still has the volume
 	}
 	if err == nil {
-		err = m.Store.SetDatabaseVolume(db.ID, next)
+		err = m.Store.SwitchRestore(r, db.Volume)
 	}
 	if err != nil {
-		db.Volume = old
-		return errUnchanged{errors.Join(err, m.clearSpare(context.WithoutCancel(ctx), db))}
+		// Made here a moment ago, never used by the database.
+		return errUnchanged{errors.Join(err, m.Runner.RemoveVolume(bg, db.Volume))}
 	}
 	if err := m.start(ctx, db); err != nil {
 		if ctx.Err() != nil {
-			return err // the row names the loaded volume, and so does the next start
+			return err // the row names the loaded volume; resume takes it from there
 		}
 		db.Volume = old
 		if berr := errors.Join(m.Store.SetDatabaseVolume(db.ID, old), m.start(ctx, db)); berr != nil {
 			return errors.Join(err, fmt.Errorf("go back to the old data: %w", berr))
 		}
-		return errUnchanged{errors.Join(err, m.clearSpare(ctx, db))}
-	}
-	if err := m.clearSpare(ctx, db); err != nil {
-		slog.Warn("remove the volume a restore replaced", "database", db.ID, "err", err) // the next start tries again
+		return errUnchanged{err}
 	}
 	return nil
 }
