@@ -275,7 +275,7 @@ func TestStillRunning(t *testing.T) {
 // forget puts back what an older hanrel.db says of a database.
 func (f fixture) forget(t *testing.T, db store.Database) {
 	t.Helper()
-	raw, err := sql.Open("sqlite", "file:"+f.file)
+	raw, err := sql.Open("sqlite", "file:"+f.file+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
