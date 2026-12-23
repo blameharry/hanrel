@@ -195,6 +195,14 @@ test("static files", async () => {
   assert.equal((await none("/")).status, 404);
 });
 
+test("a source directory called build is not the site", async () => {
+  const get = await serve({ "api/x.js": echo("x"), "build/webpack.prod.js": "source", "dist/notes.txt": "source", "public/index.html": "home" }, { built: true });
+  for (const p of ["/", "/webpack.prod.js", "/notes.txt"]) assert.equal((await get(p)).text, "home", p);
+  const b = build({ "api/x.js": echo("x"), "build/webpack.prod.js": "source" }, { built: true });
+  assert.equal(b.status, 1);
+  assert.match(b.log, /with an index.html/);
+});
+
 test("the repo root is never published", () => {
   const source = { "api/x.js": echo("x"), "lib/db.js": "secret" };
   for (const [files, opts, want] of [

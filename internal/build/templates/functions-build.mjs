@@ -100,11 +100,13 @@ for (const [to, format] of [[".hanrel.mjs", ["--format=esm", `--banner:js=${bann
 }
 
 // The static part: what the build made, else public/. Never the repo root:
-// next to functions it holds their source and config.
+// next to functions it holds their source and config. A build directory counts
+// only with an index.html: a repo may keep its build scripts in build/.
 const statics = {};
-const site = [...(built ? ["out", "dist", "build"] : []), "public"].find((d) => isDir(join(app, d)));
+const isFile = (p) => lstatSync(p, { throwIfNoEntry: false })?.isFile() ?? false;
+const site = (built ? ["out", "dist", "build"] : []).find((d) => isDir(join(app, d)) && isFile(join(app, d, "index.html"))) ?? (isDir(join(app, "public")) ? "public" : undefined);
 if (!site && built) {
-  fail("the build script made no out, dist or build directory, and there is no public directory. hanrel serves nothing else next to api/: write the site to one of them, or remove the build script if api/ is all there is");
+  fail("the build script made no out, dist or build directory with an index.html, and there is no public directory. hanrel serves nothing else next to api/: write the site to one of them, or remove the build script if api/ is all there is");
 }
 if (!site && lstatSync(join(app, "index.html"), { throwIfNoEntry: false })) {
   fail("index.html is in the repo root, next to the source of the functions. hanrel does not publish the root when there is an api/. Move index.html and its assets to public/; api/ stays where it is");
