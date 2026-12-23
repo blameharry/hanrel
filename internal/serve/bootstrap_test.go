@@ -74,3 +74,55 @@ func TestBootstrapToken(t *testing.T) {
 		t.Fatalf("no recovery token once every token is revoked: %v", err)
 	}
 }
+
+// The installer stores the DNS token before the first start; serve then
+// finds it, and the master key it was sealed under.
+func TestSetDNSOffline(t *testing.T) {
+	const token = "cf-token-1234567890abcdef"
+	dir := filepath.Join(t.TempDir(), "data")
+	if err := SetDNS(dir, "cloudflare", "short"); err == nil || strings.Contains(err.Error(), "short") {
+		t.Fatalf("bad token = %v", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a refused token left a data directory behind")
+	}
+	for range 2 { // a second run replaces it
+		if err := SetDNS(dir, "cloudflare", token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.Open(filepath.Join(dir, "hanrel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	key, err := loadKey(st, filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, got, err := dnsProvider(st, key); err != nil || p == nil || got != token {
+		t.Fatalf("serve reads %q, %v", got, err)
+	}
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("data dir: %v %v", fi.Mode(), err)
+	}
+}
+
+// Root (or anybody else) never leaves files in the data directory that serve
+// cannot open.
+func TestCheckCreator(t *testing.T) {
+	dir, me := t.TempDir(), os.Geteuid()
+	if err := checkCreator(dir, me); err != nil {
+		t.Fatalf("owner refused: %v", err)
+	}
+	if checkCreator(dir, me+1) == nil {
+		t.Fatal("another user may create the database in my directory")
+	}
+	missing := filepath.Join(dir, "data")
+	if checkCreator(missing, 0) == nil {
+		t.Fatal("root may create the data directory")
+	}
+	if err := checkCreator(missing, 1000); err != nil {
+		t.Fatalf("a normal user may not create its data directory: %v", err)
+	}
+}

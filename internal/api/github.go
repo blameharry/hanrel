@@ -155,6 +155,20 @@ func printable(s string, max int) bool {
 	return true
 }
 
+// DNSSetting checks a DNS provider and its token and returns the value of
+// store.SettingDNS. Its errors never hold the token.
+func DNSSetting(provider, token string) ([]byte, error) {
+	if provider != "cloudflare" {
+		return nil, errors.New("provider: must be cloudflare")
+	}
+	// At least 20: the log redactor skips very short values (Cloudflare
+	// tokens are 40).
+	if len(token) < 20 || !printable(token, 256) {
+		return nil, errors.New("token: 20 to 256 printable ASCII characters")
+	}
+	return json.Marshal(map[string]string{"provider": provider, "token": token})
+}
+
 // setDNS stores the DNS provider token for wildcard certificates, sealed.
 // The token never appears in a response, the audit log or a log line.
 // ponytail: applies on the next serve start; hot reload of the certmagic
@@ -167,19 +181,9 @@ func (s *Server) setDNS(w http.ResponseWriter, r *http.Request, tok store.Token)
 	if !decode(w, r, &in, false) {
 		return
 	}
-	if in.Provider != "cloudflare" {
-		writeErr(w, http.StatusBadRequest, "provider: must be cloudflare")
-		return
-	}
-	// At least 20: the log redactor skips very short values (Cloudflare
-	// tokens are 40).
-	if len(in.Token) < 20 || !printable(in.Token, 256) {
-		writeErr(w, http.StatusBadRequest, "token: 20 to 256 printable ASCII characters")
-		return
-	}
-	b, err := json.Marshal(in)
+	b, err := DNSSetting(in.Provider, in.Token)
 	if err != nil {
-		internal(w, "dns setting", err)
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := s.audit(r, tok, "settings:dns", in.Provider); err != nil {

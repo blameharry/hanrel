@@ -178,3 +178,21 @@ func TestVerifyDomainChecksCallerAfterLookup(t *testing.T) {
 		})
 	}
 }
+
+func TestNetworkAPI(t *testing.T) {
+	f := setup(t)
+	f.s.Network = Network{Mode: "internal", BaseDomain: "example.test", GitHub: "poll"}
+	if w := f.req(t, "GET", "/api/network", f.tokB, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"mode":"internal"`) {
+		t.Fatalf("any team reads the mode: %d %s", w.Code, w.Body)
+	}
+	none, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"deploys:read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.req(t, "GET", "/api/network", none, ""); w.Code != 403 {
+		t.Fatalf("without projects:read: %d", w.Code)
+	}
+	if w := f.req(t, "GET", "/api/network", "", ""); w.Code != 401 {
+		t.Fatalf("without a token: %d", w.Code)
+	}
+}

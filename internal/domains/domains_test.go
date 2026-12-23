@@ -102,7 +102,7 @@ func TestReservedAndChallenge(t *testing.T) {
 			t.Errorf("%s: %v", h, err)
 		}
 	}
-	for _, c := range []string{"", "tls-alpn-01", store.ChallengeDNS} { // dns-01: no provider here
+	for _, c := range []string{"tls-alpn-01", store.ChallengeDNS} { // dns-01: no provider here
 		if _, err := m.Add(a, "www.shop.org", c); !errors.Is(err, validate.ErrInvalid) {
 			t.Errorf("challenge %q: %v", c, err)
 		}
@@ -162,3 +162,29 @@ func TestVerifyHidesResolver(t *testing.T) {
 
 // allowed is a caller who may still verify when the lookup is done.
 func allowed() error { return nil }
+
+// Internal mode uses DNS-01 for everything, domains added before the switch
+// included.
+func TestInternalMode(t *testing.T) {
+	m, _, txt, a, _ := fixture(t)
+	certs := &fakeCerts{}
+	m.Certs, m.DNS = certs, true
+	d, err := m.Add(a, "old.shop.org", "")
+	if err != nil || d.Challenge != store.ChallengeHTTP {
+		t.Fatalf("public default = %+v, %v", d, err)
+	}
+	prove(txt, d)
+	if _, err := m.Verify(context.Background(), a, d.Host, allowed); err != nil || len(certs.managed) != 0 {
+		t.Fatalf("public: %v, managed %v", err, certs.managed)
+	}
+	m.Internal = true
+	if err := m.Load(); err != nil || !slices.Equal(certs.managed, []string{"old.shop.org"}) {
+		t.Fatalf("load: %v, managed %v", err, certs.managed)
+	}
+	if _, err := m.Add(a, "new.shop.org", store.ChallengeHTTP); !errors.Is(err, validate.ErrInvalid) {
+		t.Fatalf("http-01 in internal mode = %v", err)
+	}
+	if d, err := m.Add(a, "new.shop.org", ""); err != nil || d.Challenge != store.ChallengeDNS {
+		t.Fatalf("internal default = %+v, %v", d, err)
+	}
+}

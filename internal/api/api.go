@@ -78,6 +78,8 @@ type Server struct {
 	// the projects that unlinks (ghsync.Controller.Reassign); nil answers 503
 	// on the assign route.
 	Assign func(ctx context.Context, id int64, team, account string) (prevTeam string, unlinked int64, err error)
+	// Network answers GET /api/network.
+	Network Network
 	// Domains manages custom domains; nil answers 503 on their routes.
 	Domains *domains.Manager
 
@@ -143,6 +145,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("POST /api/projects/{name}/domains/{host}/verify", "projects:update", s.verifyDomain)
 	s.route("DELETE /api/domains/{host}", "settings:admin", owner(s.releaseDomain))
 	s.route("DELETE /api/projects/{name}/domains/{host}", "projects:update", s.removeDomain)
+	s.route("GET /api/network", "projects:read", s.network)
 	s.authRoutes()
 	s.teamRoutes()
 	s.dashboardRoutes()

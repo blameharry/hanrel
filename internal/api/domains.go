@@ -83,9 +83,6 @@ func (s *Server) addDomain(w http.ResponseWriter, r *http.Request, tok store.Tok
 	if !decode(w, r, &in, false) {
 		return
 	}
-	if in.Challenge == "" {
-		in.Challenge = store.ChallengeHTTP
-	}
 	d, err := s.Domains.Add(p, domainHost(in.Host), in.Challenge)
 	if err != nil {
 		s.domainErr(w, "add domain", err)

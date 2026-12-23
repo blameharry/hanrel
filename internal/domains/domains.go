@@ -41,6 +41,7 @@ type Manager struct {
 	BaseDomain, PreviewDomain string
 	Certs                     Certs // nil without TLS
 	DNS                       bool  // there is a DNS provider: DNS-01 works
+	Internal                  bool  // HTTP-01 cannot work: every domain uses DNS-01
 	// LookupTXT is net.DefaultResolver.LookupTXT outside tests.
 	LookupTXT func(ctx context.Context, name string) ([]string, error)
 
@@ -67,12 +68,21 @@ func (m *Manager) allowed(host string) error {
 	return nil
 }
 
-// Add claims host for p, pending until Verify.
+// Add claims host for p, pending until Verify. challenge "" picks the
+// mode's default.
 func (m *Manager) Add(p store.Project, host, challenge string) (store.Domain, error) {
 	if err := m.allowed(host); err != nil {
 		return store.Domain{}, err
 	}
+	if challenge == "" {
+		challenge = store.ChallengeHTTP
+		if m.Internal {
+			challenge = store.ChallengeDNS
+		}
+	}
 	switch {
+	case challenge == store.ChallengeHTTP && m.Internal:
+		return store.Domain{}, fmt.Errorf("%w: challenge: this server runs in internal mode, where only %s works", validate.ErrInvalid, store.ChallengeDNS)
 	case challenge != store.ChallengeHTTP && challenge != store.ChallengeDNS:
 		return store.Domain{}, fmt.Errorf("%w: challenge: must be %s or %s", validate.ErrInvalid, store.ChallengeHTTP, store.ChallengeDNS)
 	case challenge == store.ChallengeDNS && (m.Certs == nil || !m.DNS):
@@ -200,7 +210,7 @@ func (m *Manager) Load() error {
 // up routes d to p's production host, whatever deploy that serves.
 func (m *Manager) up(p store.Project, d store.Domain) {
 	m.Router.SetAlias(d.Host, deploy.Host(p, m.BaseDomain))
-	if d.Challenge != store.ChallengeDNS {
+	if d.Challenge != store.ChallengeDNS && !m.Internal {
 		return // HTTP-01: issued on the first request
 	}
 	if m.Certs == nil {
