@@ -43,36 +43,45 @@ refused "signature missing" "$d" "$version" "has no valid signature" "${trust[@]
 [ $# -lt 3 ] || refused "signed by someone other than hanrel's release workflow" "$dist" "$version" "has no valid signature"
 refused "shell in an argument" "$dist" "$version" "must be a lowercase domain name" "${trust[@]}" --preview-domain 'a.com;id'
 
-# interrupted WHEN: runs the installer until its output matches WHEN, then
-# kills it with everything it started, as a power cut or a lost VM would.
+# interrupted NAME STATE...: runs the installer until the command STATE
+# succeeds, then kills it with everything it started, as a power cut or a lost
+# VM would. It looks at the host, not at the output, which can come late.
 interrupted() {
-	local out=/run/interrupted.log i=0 ended
+	local name=$1 out=/run/interrupted.log unit=hanrel-interrupted end=$((SECONDS + 1200)) why=''
+	shift
 	: >"$out"
-	systemd-run --quiet --unit hanrel-interrupted -p StandardOutput="append:$out" -p StandardError="append:$out" \
+	systemd-run --quiet --unit "$unit" -p StandardOutput="append:$out" -p StandardError="append:$out" \
 		sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" "${trust[@]}"
-	until grep -q "$1" "$out"; do
-		i=$((i + 1))
+	until "$@"; do
 		# Only a definite answer counts: systemctl gets none for a moment
 		# while an upgrade re-executes systemd.
-		case $(systemctl show -p ActiveState --value hanrel-interrupted 2>/dev/null || true) in
-		inactive | failed) ended=1 ;;
-		*) ended=0 ;;
+		case $(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true) in
+		inactive | failed) why="the installer ended by itself, $(systemctl show -p Result -p ExecMainStatus "$unit" | paste -sd ' ' -)," ;;
 		esac
-		if [ "$ended" = 1 ] || [ "$i" -gt 6000 ]; then
-			tail -n 30 "$out"
-			fail "the install ended before: $1"
+		[ "$SECONDS" -lt "$end" ] || why="the installer was still running after 20 minutes"
+		if [ -n "$why" ]; then
+			tail -n 200 "$out"
+			fail "$why before: $name"
 		fi
 		sleep 0.05
 	done
-	systemctl kill --signal=KILL hanrel-interrupted
-	while systemctl is-active --quiet hanrel-interrupted; do sleep 0.1; done
-	systemctl reset-failed hanrel-interrupted 2>/dev/null || true
+	systemctl kill --signal=KILL "$unit" || fail "the installer was over at: $name"
+	while systemctl is-active --quiet "$unit"; do sleep 0.1; done
+	systemctl reset-failed "$unit" 2>/dev/null || true
 	if systemctl is-enabled --quiet hanrel 2>/dev/null; then fail "an interrupted install counts as installed"; fi
-	pass "killed at: $1"
+	pass "killed at: $name"
 }
-interrupted 'Unpacking docker-ce '
-interrupted 'starting rootless Docker'
-interrupted 'hanrel: starting hanrel'
+unpacking() { [[ $(dpkg-query -W -f '${db:Status-Status}' docker-ce 2>/dev/null) =~ ^(half-installed|unpacked|half-configured|triggers-awaited|triggers-pending|installed)$ ]]; }
+starting() { [[ $(systemctl show -p ActiveState --value hanrel 2>/dev/null) =~ ^(activating|active)$ ]]; }
+unit=/home/hanrel/.config/systemd/user/docker.service
+
+interrupted "dpkg unpacks Docker" unpacking
+# What a kill inside useradd leaves: the user, without a home.
+useradd --system --user-group --no-create-home --home-dir /home/hanrel --shell /usr/sbin/nologin hanrel
+interrupted "Docker's unit file is there" test -e "$unit"
+# What a kill or a power cut at that moment can leave: the file, but empty.
+runuser -u hanrel -- truncate -s 0 "$unit"
+interrupted "hanrel starts" starting
 
 log=$(mktemp)
 sh "$dist/install.sh" --domain $domain --no-tls --from "$dist" --version "$version" "${trust[@]}" 2>&1 | tee "$log"
