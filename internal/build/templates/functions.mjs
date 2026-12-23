@@ -53,6 +53,15 @@ function decode(s) {
   }
 }
 
+// apiParts splits a function's path into decoded segments. One that is, or
+// contains once decoded, a ".." is refused: a function may well join its
+// parameters into a file path or an upstream URL.
+function apiParts(path) {
+  const parts = path.replace(/(.)\/$/, "$1").slice(1).split("/").map(decode);
+  if (parts.some((p) => p.split(/[\\/]/).includes(".."))) throw new HTTPError(400, "malformed path");
+  return parts;
+}
+
 function sendText(res, status, text, headers = {}) {
   res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff", ...headers });
   res.end(text);
@@ -259,7 +268,7 @@ export function handler(app, out) {
     try {
       const path = req.url.split("?")[0];
       if (path !== "/api" && !path.startsWith("/api/")) return await serveStatic(files, join(out, "public"), path, req, res);
-      const f = match(functions, path.replace(/(.)\/$/, "$1").slice(1).split("/").map(decode));
+      const f = match(functions, apiParts(path));
       if (!f) return sendText(res, 404, "no such function");
       await call(await import(pathToFileURL(join(app, f.file)).href), req, res, f.params);
     } catch (err) {

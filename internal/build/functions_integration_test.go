@@ -22,7 +22,7 @@ func TestBuildFunctions(t *testing.T) {
 		"api/hello.ts":        "import { VercelRequest, VercelResponse } from '@vercel/node';\nimport isNumber from 'is-number';\nexport default (req: VercelRequest, res: VercelResponse) => res.json({ n: isNumber(req.query.n), env: process.env.RUNTIME ?? null });",
 		"api/users/[id].ts":   "import { greet, Who } from '../../lib/greet';\nexport function GET(request: Request) { const who: Who = { name: new URL(request.url).searchParams.get('id')! }; return new Response(greet(who)); }",
 		"api/_private/key.js": "export default (req, res) => res.end('ESCAPED');",
-		"secret.js":           "export default (req, res) => res.end('ESCAPED');",
+		"private.js":          "export default (req, res) => res.end('ESCAPED');",
 		".env":                "ESCAPED",
 	} {
 		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o750); err != nil {
@@ -45,16 +45,16 @@ func TestBuildFunctions(t *testing.T) {
 	}
 	get := serveImage(t, img, "")
 	for path, want := range map[string]string{
-		"/":                    "HOME B1",
-		"/client/route":        "HOME B1",
-		"/api/hello?n=5":       `{"n":true,"env":null}`,
-		"/api/users/ann":       "hi ann",
-		"/api/nope":            "no such function",
-		"/api/_private/key":    "no such function",
-		"/api/..%2fsecret":     "no such function",
-		"/api/%2e%2e%2fsecret": "no such function",
-		"/.env":                "HOME B1",
-		"/secret.js":           "HOME B1",
+		"/":                     "HOME B1",
+		"/client/route":         "HOME B1",
+		"/api/hello?n=5":        `{"n":true,"env":null}`,
+		"/api/users/ann":        "hi ann",
+		"/api/nope":             "no such function",
+		"/api/_private/key":     "no such function",
+		"/api/..%2fprivate":     "malformed path",
+		"/api/%2e%2e%2fprivate": "malformed path",
+		"/.env":                 "HOME B1",
+		"/private.js":           "HOME B1",
 	} {
 		if code, body := get(path); strings.TrimSpace(body) != want {
 			t.Errorf("%s: %d %q, want %q", path, code, body, want)

@@ -94,10 +94,20 @@ test("nothing outside api/ can run or be read", async () => {
   ]) {
     const r = await get(path);
     assert.ok(!r.text.includes("ESCAPED"), `${path}: ${r.status} ${r.text}`);
-    assert.ok(path.startsWith("/api") ? r.status === 404 : r.text === "home", `${path}: ${r.status} ${r.text}`);
+    assert.ok(path.startsWith("/api") ? r.status === (/\.\.|%2e%2e/.test(path) ? 400 : 404) : r.text === "home", `${path}: ${r.status} ${r.text}`);
   }
   assert.equal((await get("/api/%zz")).status, 400);
   assert.equal((await get("/%zz")).status, 400);
+});
+
+test("no .. reaches a function's parameters", async () => {
+  const get = await serve({ "api/files/[...path].js": echo("files"), "api/one/[id].js": echo("one") });
+  for (const p of ["..", "%2e%2e", ".%2E", "a/../b", "a/%2e%2e/b", "..%2fetc", "a%2f..%2fb", "..%5cetc", "a/.."]) {
+    assert.equal((await get(`/api/files/${p}`)).status, 400, p);
+  }
+  assert.equal((await get("/api/one/..%2fx")).status, 400);
+  const r = await get("/api/files/v1..v2/a%2Fb/.well-known/...");
+  assert.deepEqual(JSON.parse(r.text).query.path, ["v1..v2", "a/b", ".well-known", "..."]);
 });
 
 test("a symlinked api/ is not api/", () => {
@@ -179,10 +189,24 @@ test("static files", async () => {
   assert.equal((await get("/", { method: "POST" })).status, 405);
   assert.equal((await get("//evil.test/%2e%2e")).status, 200);
 
-  const plain = build({ "api/x.js": echo("x"), "index.html": "home", "lib.ts": "", "app.js": "1", "node_modules/m/i.js": "", ".env": "" });
-  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(plain.out, "routes.json"))).statics), ["/app.js", "/index.html"]);
+  const pub = build({ "api/x.js": echo("x"), "public/index.html": "home", "public/a.js": "1", "lib/db.js": "", ".env": "" });
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(pub.out, "routes.json"))).statics), ["/a.js", "/index.html"]);
   const none = await serve({ "api/x.js": echo("x") });
   assert.equal((await none("/")).status, 404);
+});
+
+test("the repo root is never published", () => {
+  const source = { "api/x.js": echo("x"), "lib/db.js": "secret" };
+  for (const [files, opts, want] of [
+    [{ ...source, "index.html": "home" }, {}, /move the site's files to public/],
+    [{ ...source, "index.html": "home", "_site/index.html": "built" }, { built: true }, /made no out, dist or build/],
+    [source, { built: true }, /made no out, dist or build/],
+  ]) {
+    const b = build(files, opts);
+    assert.equal(b.status, 1);
+    assert.match(b.log, want);
+  }
+  assert.equal(build(source).status, 0, "functions alone need no site");
 });
 
 test("ambiguous or invalid paths fail the build", () => {

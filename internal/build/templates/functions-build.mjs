@@ -99,19 +99,19 @@ for (const [to, format] of [[".hanrel.mjs", ["--format=esm", `--banner:js=${bann
   }
 }
 
-// The static part: what the build made, else public/, else a repo with an
-// index.html, without its sources and package files.
+// The static part: what the build made, else public/. Never the repo root:
+// next to functions it holds their source and config.
 const statics = {};
-let site = [...(built ? ["out", "dist", "build"] : []), "public"].find((d) => isDir(join(app, d)));
-let skip = (name) => name.startsWith(".");
-if (!site && lstatSync(join(app, "index.html"), { throwIfNoEntry: false })?.isFile()) {
-  site = ".";
-  const drop = new Set(["api", "node_modules", "package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock", "bun.lock", "bun.lockb", "tsconfig.json", "vercel.json", "hanrel.yaml"]);
-  skip = (name, rel) => name.startsWith(".") || name === "node_modules" || drop.has(rel) || /\.[cm]?tsx?$/.test(name);
+const site = [...(built ? ["out", "dist", "build"] : []), "public"].find((d) => isDir(join(app, d)));
+if (!site && built) {
+  fail("the build script made no out, dist or build directory, and there is no public directory. hanrel serves nothing else next to api/: write the site to one of them, or remove the build script if api/ is all there is");
+}
+if (!site && lstatSync(join(app, "index.html"), { throwIfNoEntry: false })) {
+  fail("index.html is in the repo root, next to the source of the functions. hanrel does not publish the root when there is an api/: move the site's files to public/");
 }
 mkdirSync(join(out, "public"), { recursive: true });
 if (site) {
-  for (const rel of walk(join(app, site), skip)) {
+  for (const rel of walk(join(app, site), (name) => name.startsWith("."))) {
     const to = join(out, "public", rel);
     mkdirSync(dirname(to), { recursive: true });
     copyFileSync(join(app, site, rel), to);

@@ -261,7 +261,8 @@ export default function handler(req: VercelRequest, res: VercelResponse) {
 - Function files are `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.jsx` and `.tsx`. Files and directories starting with `_` or `.`, `*.d.ts`, `*.test.*` and `*.spec.*`, and symlinks are not functions. A literal path beats `[param]`, which beats `[...rest]`. Two files for one path fail the build.
 - **Only files under `api/` can run.** The routes are a table made while the image builds, and a request is only looked up in it. Code a function imports from elsewhere in the repo is part of that function, not a route.
 - The build installs dependencies, runs the `build` script if there is one, and bundles each function with esbuild (pinned and checked against a recorded sha256; packages stay in `node_modules`). Types are not checked.
-- The static part is the first of `out`, `dist` or `build` after a build, else `public`, else the repo root when it has an `index.html`, without dotfiles, TypeScript sources, package files and `api/`.
+- The static part is the first of `out`, `dist` or `build` after a build, else `public`, without dotfiles. **The repo root is never published**, since it holds the functions' source: an `index.html` there fails the build and asks you to move the site to `public`, and so does a `build` script that makes none of these directories. A repo with functions only needs no site.
+- A path with a `..` segment, encoded or not, gets `400` before any function runs.
 - Env vars are in `process.env` at run time. The build step sees them as BuildKit secrets, as for static sites.
 - All functions of a deploy share one Node process: one that blocks the CPU slows the others, and an uncaught exception restarts them all. There is no time limit per request. A `(req, res)` function gets bodies up to 4.5 MB.
 - Not supported yet: `vercel.json` (rewrites, headers, crons, function settings) and functions in other languages.
