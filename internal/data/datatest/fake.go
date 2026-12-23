@@ -30,6 +30,7 @@ type Runner struct {
 	execs      []Exec
 	networks   []string
 	starts     int
+	connected  map[string]string // "container network" to alias
 	err        map[string]error
 }
 
@@ -140,4 +141,28 @@ func (r *Runner) Execs(word string) []Exec {
 		}
 	}
 	return out
+}
+
+func (r *Runner) ConnectNetwork(_ context.Context, name, network, alias string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.connected == nil {
+		r.connected = map[string]string{}
+	}
+	r.connected[name+" "+network] = alias
+	return nil
+}
+
+func (r *Runner) DisconnectNetwork(_ context.Context, name, network string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.connected, name+" "+network)
+	return nil
+}
+
+// Connected is the alias a container has on a network it was connected to.
+func (r *Runner) Connected(name, network string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.connected[name+" "+network]
 }

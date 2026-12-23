@@ -41,12 +41,7 @@ CREATE DATABASE app_restore OWNER app;
 REVOKE ALL ON DATABASE app_restore FROM PUBLIC;
 `))
 	if err == nil {
-		// As the app's role, never the superuser: a dump runs the app's own
-		// functions while it loads.
-		err = m.Runner.Exec(ctx, name, runtime.ExecSpec{
-			Cmd:   []string{"pg_restore", "-w", "-U", deploy.PostgresApp, "-d", "app_restore", "--no-owner", "--no-acl", "--exit-on-error", "--single-transaction"},
-			Stdin: dump,
-		})
+		err = m.Runner.Exec(ctx, name, restoreCommand(deploy.PostgresApp, "app_restore", dump))
 	}
 	if err == nil {
 		// A rename needs the database without connections, so new ones are
