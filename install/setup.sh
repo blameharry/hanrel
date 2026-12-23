@@ -30,6 +30,37 @@ buildx_version='0.30.1-1~ubuntu.24.04~noble'
 say() { echo "hanrel setup: $*"; }
 die() { echo "hanrel setup: $*" >&2; exit 1; }
 
+# keep FILE: writes stdin to FILE whole or not at all, and to the disk. For
+# files a rerun takes as done because they are there: a kill or a power cut
+# must not leave one empty.
+keep() {
+	cat >"$1.new"
+	sync "$1.new"
+	mv "$1.new" "$1"
+	sync "$(dirname "$1")"
+}
+
+# download APT_ARGS: an apt step that only fetches, with a limit. Killing apt
+# there is harmless, and the next run goes on with what it got.
+download() {
+	code=0
+	# shellcheck disable=SC2086 # a command and its options
+	timeout --kill-after=30 "$apt_limit" $apt "$@" || code=$?
+	[ "$code" != 0 ] || return 0
+	# Hosts only: a source can hold a password.
+	mirrors=$(cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | grep -v '^ *#' | grep -oE 'https?://[^/ ]+' | sed 's|.*[/@]||' | sort -u | paste -sd ' ' -)
+	case $code in
+	124 | 137) die "apt got no further with its package servers for $((apt_limit / 60)) minutes ($mirrors). Check the network or try another mirror, then run this again: it goes on where it stopped" ;;
+	*) die "apt could not get what it needs (exit code $code; the lines above say what) from its package servers ($mirrors)" ;;
+	esac
+}
+# apt_install APT_ARGS: fetches with the limit, then installs without one, for
+# dpkg must not be killed halfway.
+apt_install() {
+	download install -y --download-only "$@"
+	$apt install -y "$@"
+}
+
 install -d -o root -g root -m 0755 /etc/hanrel
 # Docker packages. Docker that somebody else installed is not ours to change:
 # another version is refused unless HANREL_REPLACE_DOCKER=1 (CI runners).
@@ -39,32 +70,33 @@ packages() {
 	if [ -n "$have" ] && [ "$have" != "$docker_version" ] && [ ! -e "$ours" ] && [ "${HANREL_REPLACE_DOCKER:-}" != 1 ]; then
 		die "this host already has docker-ce $have and hanrel needs $docker_version. Use a fresh VM, or set HANREL_REPLACE_DOCKER=1 to replace it"
 	fi
+	apt_limit=900
 	apt="apt-get -q -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=300"
 	# Recorded before apt runs, so that a rerun after an interruption still knows
 	# whose Docker this is: "fresh" is ours alone, "replaced" was here before.
 	if [ -z "$have" ] && [ ! -e "$ours" ]; then
-		echo fresh >"$ours"
+		echo fresh | keep "$ours"
 	elif [ "$have" != "$docker_version" ] && [ ! -e "$ours" ]; then
-		echo replaced >"$ours"
+		echo replaced | keep "$ours"
 	fi
 	say "installing packages"
 	dpkg --configure -a # finishes what an interrupted run left
-	$apt update
-	$apt install -y --fix-broken
-	$apt install -y --no-install-recommends ca-certificates curl gnupg git uidmap slirp4netns nftables iproute2 iptables kmod util-linux apparmor dbus-user-session
+	download update
+	apt_install --fix-broken
+	apt_install --no-install-recommends ca-certificates curl gnupg git uidmap slirp4netns nftables iproute2 iptables kmod util-linux apparmor dbus-user-session
 	if ! grep -rqs download.docker.com/linux/ubuntu /etc/apt/sources.list.d; then
 		# apt checks the repo's signature; the key is checked against Docker's
 		# published fingerprint.
 		install -d -m 0755 /etc/apt/keyrings
-		curl -fsSL --retry 5 -o /etc/apt/keyrings/docker.asc https://download.docker.com/linux/ubuntu/gpg
+		curl -fsSL --retry 5 --connect-timeout 30 --max-time 120 https://download.docker.com/linux/ubuntu/gpg | keep /etc/apt/keyrings/docker.asc
 		keys=$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc)
 		[ "$(echo "$keys" | grep -c '^pub:')" = 1 ] || die "the Docker apt key file does not hold exactly one key"
 		echo "$keys" | grep -q '^fpr:::::::::9DC858229FC7DD38854AE2D88D81803C0EBFCD88:$' || die "the Docker apt key does not have Docker's fingerprint"
-		echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" >/etc/apt/sources.list.d/docker.list
-		$apt update
+		echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" | keep /etc/apt/sources.list.d/docker.list
+		download update
 	fi
 	# Every version is named on reruns too: apt would upgrade an unnamed one.
-	$apt install -y --no-install-recommends --allow-downgrades "docker-ce=$docker_version" "docker-ce-cli=$docker_version" \
+	apt_install --no-install-recommends --allow-downgrades "docker-ce=$docker_version" "docker-ce-cli=$docker_version" \
 		"docker-ce-rootless-extras=$docker_version" "containerd.io=$containerd_version" "docker-buildx-plugin=$buildx_version"
 	if [ "$(cat "$ours" 2>/dev/null)" = fresh ]; then
 		# The package starts a rootful daemon, which hanrel never uses. One that
@@ -84,6 +116,8 @@ if ! id hanrel >/dev/null 2>&1; then
 	say "creating user hanrel"
 	useradd --system --user-group --create-home --home-dir /home/hanrel --shell /usr/sbin/nologin hanrel
 fi
+# Apart from the user: a kill inside useradd leaves one without the other.
+install -d -o hanrel -g hanrel -m 0700 /home/hanrel
 touch /etc/subuid /etc/subgid
 for kind in uid gid; do
 	if grep -q '^hanrel:' "/etc/sub$kind"; then continue; fi
@@ -140,7 +174,13 @@ as_hanrel tee "$dropin/hanrel-egress.conf" <"$here/egress/hanrel-egress.conf" >/
 as_hanrel tee /home/hanrel/.config/docker/daemon.json <"$here/egress/daemon.json" >/dev/null
 as_hanrel systemctl --user daemon-reload
 
-trap '[ $? -eq 0 ] || journalctl --no-pager -n 80 _UID="$uid" >&2' EXIT
+stopped() {
+	[ "$1" != 0 ] || return 0
+	echo "hanrel setup: the log of hanrel's user session:" >&2
+	journalctl --no-pager -n 80 _UID="$uid" >&2
+	echo "hanrel setup: stopped with exit code $1; the error is above that log" >&2
+}
+trap 'stopped $?' EXIT
 # Restarting Docker interrupts every app, so only when it would read
 # something new: these files, not all of egress/.
 stamp=$( (echo "$docker_version $containerd_version"; cat "$here/crun.sh" "$here/egress/egress.nft" "$here/egress/dockerd-egress" "$here/egress/hanrel-egress.conf" "$here/egress/daemon.json" "$here/rootless/apparmor-rootlesskit") | sha256sum)
@@ -149,6 +189,11 @@ if [ "$(cat /etc/hanrel/docker.stamp 2>/dev/null)" != "$stamp" ] || ! as_hanrel 
 	# No stamp until Docker is known to run with these files: if this fails,
 	# whoever runs next (a revert, for one) has to restart it again.
 	rm -f /etc/hanrel/docker.stamp
+	# Docker's tool writes this file in place and skips it if it is there. One
+	# that a kill or a power cut left empty is "masked" to systemd, and Docker
+	# would never start again. The tool makes it anew; a running Docker does
+	# not mind.
+	as_hanrel rm -f /home/hanrel/.config/systemd/user/docker.service
 	as_hanrel dockerd-rootless-setuptool.sh install
 	as_hanrel systemctl --user restart docker
 	echo "$stamp" >/etc/hanrel/docker.stamp

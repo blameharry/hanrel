@@ -93,6 +93,14 @@ once. It refuses a host with another Docker version already installed.
 change (`/home/hanrel`, `/run/user/<uid>`, `/var/lib/hanrel`) as root: it
 reads and writes there as `hanrel`, in a session of its own.
 
+Either script can be cut off at any point and run again. Files a rerun takes as
+done because they are there (which Docker this is, Docker's apt key and source)
+are written under another name, flushed and renamed. Docker's own setup tool
+writes its unit file in place, so `setup.sh` has it made anew whenever it sets
+Docker up. The `hanrel` user's home is 0700. Fetching packages stops after 15
+minutes per step and names the package servers; installing them is never cut
+off.
+
 `curl | sudo sh` trusts GitHub over HTTPS for the script itself. To check it
 first, download `install.sh`, `checksums.txt` and
 `checksums.txt.sigstore.json` from the release and verify them with cosign

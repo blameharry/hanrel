@@ -122,6 +122,7 @@ unpack() {
 	release=$(basename "$(mktemp -d "$root/$version.XXXXXX")")
 	chmod 0755 "$root/$release"
 	tar -xzf "$work/release.tar.gz" -C "$root/$release" --no-same-owner --no-same-permissions
+	sync -f "$root" # before anything points at it: a power cut must not leave it empty
 }
 
 # Makes $1, a directory in $root, the release that runs: its host setup, then
@@ -244,6 +245,7 @@ install_cmd() {
 		systemctl stop hanrel.service # or it would keep retrying behind a failed install
 		die "hanrel did not start; fix the cause and run the installer again"
 	}
+	sync # enabled means installed, to a rerun too: so everything else is on the disk first
 	systemctl enable --quiet hanrel.service
 	url=http://localhost:7070
 	[ "$tls" = 0 ] || url=https://api.$domain
