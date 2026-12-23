@@ -4,7 +4,8 @@
 #   install DIST VERSION KEY   install hanrel, deploy an app with a disk
 #   back WHAT                  after a boot nobody touched: everything is up
 #   no-table                   after a boot without Layer 1's table: nothing is
-#   no-floor                   after a boot without the host floor
+#   no-floor                   after a boot without the host floor: nothing is
+#   fix-floor                  repair it the way the journal says
 set -euo pipefail
 fail() {
 	echo "FAIL: $*" >&2
@@ -81,8 +82,21 @@ no_table() {
 no_floor() {
 	still_down "no host floor"
 	systemctl is-failed --quiet hanrel-egress || fail "hanrel-egress did not fail"
-	pass "without the host floor hanrel does not start"
-	echo "containers Docker itself brought back behind Layer 1: $(as_hanrel docker ps -q --filter label=hanrel.deploy | wc -l)"
+	if pgrep -u hanrel -x dockerd; then fail "dockerd runs without the host floor"; fi
+	if pgrep -f containerd-shim; then fail "a container runs without the host floor"; fi
+	if pgrep -u hanrel; then fail "something of hanrel's runs without the host floor"; fi
+	systemctl is-active --quiet user@0 || fail "root's own user manager is down too"
+	journalctl -b --no-pager -u "user@$(uid)" | grep 'the host egress floor .* is not loaded' || fail "the journal does not say why"
+	pass "without the host floor neither Docker, nor a container, nor hanrel starts"
+}
+
+# fix_floor follows the journal's advice for a missing file, to the letter.
+fix_floor() {
+	local cmd
+	cmd=$(journalctl -b --no-pager -o cat -u "user@$(uid)" | sed -n 's/.*is gone, run: \(.*\)\. Then: \(.*\)$/\1 \&\& \2/p' | tail -n 1)
+	[ -n "$cmd" ] || fail "no advice in the journal"
+	echo "advice: $cmd"
+	bash -c "$cmd" || fail "the journal's advice does not work"
 }
 
 case $1 in
@@ -90,5 +104,6 @@ install) shift; install_phase "$@" ;;
 back) back "$2" ;;
 no-table) no_table ;;
 no-floor) no_floor ;;
+fix-floor) fix_floor ;;
 *) fail "unknown phase $1" ;;
 esac

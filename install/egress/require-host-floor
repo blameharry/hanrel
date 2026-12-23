@@ -1,0 +1,9 @@
+#!/bin/sh
+# Root owned 0755 at /usr/local/libexec/hanrel/require-host-floor. systemd
+# runs it as root before hanrel's user manager (hanrel-user-floor.conf), which
+# starts rootless Docker and so every container: without the host egress floor
+# (Layer 2) none of them starts.
+/usr/sbin/nft list table inet hanrel_host_egress >/dev/null 2>&1 && exit 0
+uid=$(id -u hanrel)
+echo "the host egress floor (nftables table inet hanrel_host_egress) is not loaded, so hanrel's Docker, every app and hanrel itself stay off. See: systemctl status hanrel-egress. It loads /etc/hanrel/host-egress.nft; if that file is gone, run: sh /usr/local/lib/hanrel/current/install/setup.sh --offline. Then: systemctl restart hanrel-egress user@$uid hanrel" >&2
+exit 1

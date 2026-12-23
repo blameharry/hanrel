@@ -93,10 +93,13 @@ done
 uid=$(id -u hanrel)
 
 # Egress policy, all root owned: Layer 1 is loaded by the Docker wrapper,
-# Layer 2 by hanrel-egress.service.
+# Layer 2 by hanrel-egress.service. Without Layer 2 hanrel's user manager,
+# so Docker and every container, does not start.
 install -D -o root -g root -m 0644 "$here/egress/egress.nft" /etc/hanrel/egress.nft
 install -D -o root -g root -m 0755 "$here/egress/dockerd-egress" /usr/local/libexec/hanrel/dockerd-egress
 install -D -o root -g root -m 0644 "$here/egress/host-egress.nft" /etc/hanrel/host-egress.nft
+install -D -o root -g root -m 0755 "$here/egress/require-host-floor" /usr/local/libexec/hanrel/require-host-floor
+install -D -o root -g root -m 0644 "$here/systemd/hanrel-user-floor.conf" "/etc/systemd/system/user@$uid.service.d/hanrel-floor.conf"
 for unit in hanrel.service hanrel-egress.service; do
 	sed "s/@UID@/$uid/g" "$here/systemd/$unit" >"/etc/systemd/system/$unit"
 	chmod 0644 "/etc/systemd/system/$unit"
@@ -119,6 +122,7 @@ as_hanrel() {
 }
 # hanrel's user manager runs from boot, without a login.
 loginctl enable-linger hanrel
+systemctl start "user@$uid.service" # down if it once lacked the host floor
 i=0
 until systemctl is-active --quiet "user@$uid.service" && as_hanrel test -S "/run/user/$uid/bus"; do
 	i=$((i + 1))
@@ -137,8 +141,8 @@ as_hanrel systemctl --user daemon-reload
 
 trap '[ $? -eq 0 ] || journalctl --no-pager -n 80 _UID="$uid" >&2' EXIT
 # Restarting Docker interrupts every app, so only when it would read
-# something new.
-stamp=$( (echo "$docker_version $containerd_version"; cat "$here/crun.sh" "$here"/egress/* "$here/rootless/apparmor-rootlesskit") | sha256sum)
+# something new: these files, not all of egress/.
+stamp=$( (echo "$docker_version $containerd_version"; cat "$here/crun.sh" "$here/egress/egress.nft" "$here/egress/dockerd-egress" "$here/egress/hanrel-egress.conf" "$here/egress/daemon.json" "$here/rootless/apparmor-rootlesskit") | sha256sum)
 if [ "$(cat /etc/hanrel/docker.stamp 2>/dev/null)" != "$stamp" ] || ! as_hanrel systemctl --user is-active --quiet docker; then
 	say "starting rootless Docker"
 	as_hanrel dockerd-rootless-setuptool.sh install

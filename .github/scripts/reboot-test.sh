@@ -92,6 +92,5 @@ guest back "after putting the egress table back and restarting Docker"
 vm 'mv /etc/hanrel/host-egress.nft /root/ && sync'
 reboot_vm
 guest no-floor
-vm 'mv /root/host-egress.nft /etc/hanrel/ && sync'
-reboot_vm
-guest back "after putting the host floor back and a reboot"
+guest fix-floor
+guest back "after following the journal's advice"
