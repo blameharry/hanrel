@@ -15,19 +15,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/caddyserver/certmagic"
 )
 
 // TestACME runs the real issuance paths against Pebble, Let's Encrypt's test
 // CA, which connects back to ports 80 and 443 of this machine: run it as
-// root on Linux with pebble and pebble-challtestsrv in PATH, in a network
+// root on Linux with pebble in PATH, in a network
 // namespace of its own so that nothing else holds those ports (CI job acme).
 //
-// It checks that Reachable tells a reachable host from a firewalled one, and
-// that a custom domain gets a certificate and its project's app on the first
-// request, while a host nobody verified gets neither.
+// It checks that Reachable tells a reachable host from a firewalled one, that
+// a custom domain gets a certificate and its project's app on the first
+// request, while a host nobody verified gets neither, and that DNS-01 alone
+// issues the wildcard and a custom domain's certificate.
 func TestACME(t *testing.T) {
 	dir := t.TempDir()
 	c, k := selfSigned(t, "localhost")
@@ -61,8 +64,8 @@ func TestACME(t *testing.T) {
 			}
 		})
 	}
-	start("pebble-challtestsrv", "-defaultIPv4", "127.0.0.1", "-defaultIPv6", "", "-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", "")
-	start("pebble", "-config", write("pebble.json", conf), "-dnsserver", "127.0.0.1:8053")
+	records, resolver := startDNS(t)
+	start("pebble", "-config", write("pebble.json", conf), "-dnsserver", resolver)
 	const ca = "https://localhost:14000/dir"
 	roots := x509.NewCertPool()
 	waitFor(t, "pebble", func() bool {
@@ -74,18 +77,11 @@ func TestACME(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return roots.AppendCertsFromPEM(b)
 	})
-	waitFor(t, "challtestsrv", func() bool {
-		// Every name resolves to 127.0.0.1 but this one, which nothing answers.
-		resp, err := http.Post("http://127.0.0.1:8055/add-a", "application/json", strings.NewReader(`{"host":"api.fw.test.","addresses":["203.0.113.1"]}`))
-		if err != nil {
-			return false
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
-	})
-
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	// First, while nothing listens on 80 or 443: no other challenge can work.
+	t.Run("dns-01", func(t *testing.T) { testDNS01(ctx, t, records, resolver, ca, roots) })
+
 	if err := Reachable(ctx, "api.ex.test", "a@ex.test", ca); err != nil {
 		t.Fatalf("reachable host: %v", err)
 	}
@@ -143,6 +139,59 @@ func TestACME(t *testing.T) {
 	if resp, err := client.Get("https://unverified.test/"); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("an unverified host got a certificate")
+	}
+}
+
+// testDNS01 issues what an internal box needs: the wildcard, and a custom
+// domain in a zone of its own.
+func testDNS01(ctx context.Context, t *testing.T, records *testDNS, resolver, ca string, roots *x509.CertPool) {
+	certs, err := NewCerts(NewRouter(), Config{Email: "a@ex.test", DataDir: t.TempDir(), CA: ca, Internal: true, Wildcards: []string{"*.ex.test"}, DNS: records})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer certs.Stop()
+	// serve uses the box's resolvers; .test exists only on this one.
+	certs.wild.Issuers[0].(*certmagic.ACMEIssuer).DNS01Solver.(*certmagic.DNS01Solver).Resolvers = []string{resolver}
+	if err := certs.Manage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := certs.ManageDNS(ctx, "www.shop.test"); err != nil {
+		t.Fatal(err)
+	}
+	tc := certs.TLSConfig()
+	conn, peer := net.Pipe() // certmagic logs the remote address
+	defer func() { _, _ = conn.Close(), peer.Close() }()
+	for host, want := range map[string]string{"web.ex.test": "*.ex.test", "api.ex.test": "*.ex.test", "web-git-x.ex.test": "*.ex.test", "www.shop.test": "www.shop.test"} {
+		var cert *tls.Certificate
+		for range 300 {
+			if cert, err = tc.GetCertificate(&tls.ClientHelloInfo{ServerName: host, Conn: conn}); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err != nil {
+			t.Fatalf("%s: no certificate: %v", host, err)
+		}
+		mid := x509.NewCertPool()
+		for _, der := range cert.Certificate[1:] {
+			c, err := x509.ParseCertificate(der)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mid.AddCert(c)
+		}
+		if _, err := cert.Leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: roots, Intermediates: mid}); err != nil || !slices.Equal(cert.Leaf.DNSNames, []string{want}) {
+			t.Errorf("%s: served %v: %v", host, cert.Leaf.DNSNames, err)
+		}
+	}
+	for _, host := range []string{"other.shop.test", "shop.test", "unverified.test"} {
+		if _, err := tc.GetCertificate(&tls.ClientHelloInfo{ServerName: host, Conn: conn}); err == nil {
+			t.Errorf("%s got a certificate", host)
+		}
+	}
+	left, written := records.state()
+	if len(left) != 0 || !slices.Equal(written, []string{"_acme-challenge.ex.test.", "_acme-challenge.www.shop.test."}) {
+		t.Errorf("TXT records written %v, left behind %v", written, left)
 	}
 }
 
