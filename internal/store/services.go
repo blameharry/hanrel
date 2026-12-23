@@ -22,6 +22,12 @@ const (
 	TypeStatic  = "static"
 )
 
+// Values of ServiceConfig.Sleep besides "".
+const (
+	SleepOn  = "on"
+	SleepOff = "off"
+)
+
 // PrimaryName is the name of the service every project is created with.
 const PrimaryName = "web"
 
@@ -85,6 +91,9 @@ type ServiceConfig struct {
 	// Previews runs a cron service in previews too; every other type always
 	// runs there.
 	Previews bool `json:"previews"`
+	// Sleep is when the service sleeps while nobody requests it: "" in
+	// previews only, "on" in production too, "off" never.
+	Sleep string `json:"sleep"`
 }
 
 // Public reports whether services of type typ are served on a host.
@@ -123,6 +132,12 @@ func (c ServiceConfig) Validate(typ string) error {
 		}
 	case c.Schedule != "" || c.TimeoutSeconds != 0 || c.Previews:
 		return bad("schedule", "only a cron service takes a schedule, timeoutSeconds and previews")
+	}
+	switch {
+	case c.Sleep != "" && c.Sleep != SleepOn && c.Sleep != SleepOff:
+		return bad("sleep", `must be "on", "off" or empty`)
+	case c.Sleep != "" && !listens(typ):
+		return bad("sleep", "a "+typ+" never sleeps")
 	}
 	if c.TimeoutSeconds < 0 || c.TimeoutSeconds > 24*60*60 {
 		return bad("timeoutSeconds", "must be 1 to 86400, or 0 for the default")
@@ -327,6 +342,18 @@ func (s *Store) LiveDeploy(serviceID string) (Deploy, error) { return s.LiveSlot
 func (s *Store) LiveSlotDeploy(serviceID, previewID string) (Deploy, error) {
 	d, err := scanDeploy(s.db.QueryRow(`SELECT `+deployCols+` FROM deploys WHERE service_id = ? AND preview_id = ? AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`, serviceID, previewID))
 	return d, notFound(err)
+}
+
+// LiveGroup returns the live deploys of a project in one preview, or in
+// production when previewID is "".
+func (s *Store) LiveGroup(projectID, previewID string) ([]Deploy, error) {
+	return s.deploys(`WHERE project_id = ? AND preview_id = ? AND status = 'live' ORDER BY created_at, rowid`, projectID, previewID)
+}
+
+// SetContainer records the container a deploy runs in, and nothing else:
+// unlike UpdateDeploy it cannot bring back a status that changed meanwhile.
+func (s *Store) SetContainer(deployID, containerID, addr string) error {
+	return mustAffect(s.db.Exec(`UPDATE deploys SET container_id = ?, addr = ? WHERE id = ?`, containerID, addr, deployID))
 }
 
 // migrateServices turns every project of an older database into one primary

@@ -34,6 +34,8 @@ func TestServiceCommands(t *testing.T) {
 		"logs r_1 -f":                            "GET /api/runs/r_1/logs?follow=1",
 		"logs d_1":                               "GET /api/deploys/d_1/logs?type=runtime",
 		"service set shop digest --previews":     `PATCH /api/projects/shop/services/digest {"previews":true}`,
+		"service set shop api --sleep on":        `PATCH /api/projects/shop/services/api {"sleep":"on"}`,
+		"service set shop api --sleep auto":      `PATCH /api/projects/shop/services/api {"sleep":""}`,
 		"service delete shop api":                "DELETE /api/projects/shop/services/api",
 		"deploy shop --service api":              "POST /api/projects/shop/services/api/deploys {}",
 		"deploy shop":                            "POST /api/projects/shop/deploys {}",
