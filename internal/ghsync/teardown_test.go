@@ -440,3 +440,46 @@ func mustProject(t *testing.T, f fixture) store.Project {
 	}
 	return p
 }
+
+// A preview closed by hand while it built, or after its build failed, stays
+// closed: the listing every ten minutes reports the same commit once more, which
+// is no push. A new commit makes it again.
+func TestClosedByHandStaysClosed(t *testing.T) {
+	f := setup(t)
+	f.c.Deployer.Builder.(*deploytest.Builder).SetErr(context.Canceled)
+	f.push(t, "feat", sha("a"))
+	f.c.wg.Wait()
+	f.c.Deployer.Builder.(*deploytest.Builder).SetErr(nil)
+	pv := f.preview(t, "feat")
+	if err := f.c.Deployer.TeardownPreview(t.Context(), pv.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, polled := range []bool{true, false} {
+		f.handle(t, github.Event{Kind: github.EventPush, Branch: "feat", SHA: sha("a"), Polled: polled})
+		f.c.wg.Wait()
+		if got := f.preview(t, "feat"); got.State != "closed" {
+			t.Fatalf("polled %v: the same commit made it %s", polled, got.State)
+		}
+	}
+	f.push(t, "feat", sha("b"))
+	f.c.wg.Wait()
+	if got := f.preview(t, "feat"); got.State != "active" {
+		t.Fatalf("a push: %s", got.State)
+	}
+}
+
+// The comment of an open PR says that its preview was closed by hand.
+func TestClosedByHandComment(t *testing.T) {
+	f := setup(t)
+	f.push(t, "feat", sha("a"))
+	f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, HeadRef: "feat", SHA: sha("a")})
+	f.c.wg.Wait()
+	pv := f.preview(t, "feat")
+	if err := f.c.Deployer.TeardownPreview(t.Context(), pv.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.c.PreviewClosed(t.Context(), f.p, pv)
+	if got := f.gh.Comments(f.repo, 5); len(got) != 1 || !strings.Contains(got[0], "Removed; a push rebuilds it") {
+		t.Fatalf("%q", got)
+	}
+}

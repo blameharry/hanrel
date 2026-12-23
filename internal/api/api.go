@@ -98,6 +98,9 @@ type Server struct {
 	// ProjectGone tells GitHub that a project's previews are gone
 	// (ghsync.Controller.ProjectGone), as far as it can; nil tells nobody.
 	ProjectGone func(ctx context.Context, p store.Project)
+	// PreviewClosed tells GitHub that one preview was closed by hand
+	// (ghsync.Controller.PreviewClosed), as far as it can; nil tells nobody.
+	PreviewClosed func(ctx context.Context, p store.Project, pv store.Preview)
 	// DropBuilder removes a build container with its cache
 	// (build.Builders.Remove), EraseCert a host's certificate from the disk
 	// (proxy.Certs.Erase); nil: there are none.
@@ -169,6 +172,8 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.route("GET /api/projects/{name}/previews", "previews:read", s.listPreviews)
 	s.route("GET /api/projects/{name}/previews/{pr}", "previews:read", s.forkPull)
 	s.route("POST /api/projects/{name}/previews/{pr}/approve", "previews:approve", s.approvePreview)
+	s.route("DELETE /api/projects/{name}/previews/{preview}", uploadAction, s.closePreview)
+	s.route("DELETE /api/box/previews/{preview}", "settings:admin", owner(fresh(s.closeBoxPreview)))
 	s.route("POST /api/projects/{name}/domains", "projects:update", s.addDomain)
 	s.route("GET /api/projects/{name}/domains", "projects:read", s.listDomains)
 	s.route("POST /api/projects/{name}/domains/{host}/verify", "projects:update", s.verifyDomain)

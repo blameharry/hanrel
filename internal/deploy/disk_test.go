@@ -198,14 +198,17 @@ func TestLowDiskNamesTheLargest(t *testing.T) {
 	e.r.SetVolumeSizes(map[string]int64{disk(a): 40 << 30, disk(b): 10 << 20, diskPrefix + a.ServiceID: 90 << 30})
 	free := e.disk(50)
 	e.d.CheckDisk(context.Background())
-	want := `project app, branch "feat": 40.0 GiB, 40.0 GiB of it on a disk`
-	detail := func() string { s, _ := e.d.Disk(); return s.Detail }
+	want := `project app, preview app-git-feat: 40.0 GiB, 40.0 GiB of it on a disk`
+	detail := func() string { s, _ := e.d.Disk(); return hogsText(s.Previews) }
 	waitUntil(t, "the largest preview to be named", func() bool { return strings.Contains(detail(), want) })
+	if s, _ := e.d.Disk(); len(s.Previews) != 1 || s.Previews[0].Preview != "app-git-feat" || s.Previews[0].Bytes != 40<<30 {
+		t.Fatalf("%+v", s.Previews)
+	}
 	if strings.Contains(detail(), "small") || strings.Contains(detail(), "90.0") {
 		t.Fatalf("names more than that: %s", detail())
 	}
 	free.Store(1000)
-	if s, _ := e.d.Disk(); s.Low || s.Detail != "" {
+	if s, _ := e.d.Disk(); s.Low || s.Detail != "" || s.Previews != nil {
 		t.Fatalf("%+v", s)
 	}
 	free.Store(50)

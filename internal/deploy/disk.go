@@ -106,7 +106,7 @@ type diskState struct {
 	mu      sync.Mutex
 	low     bool
 	writers map[*writer]bool
-	hogs    string // who uses the most, while it stays low
+	hogs    []DiskPreview // who uses the most, while it stays low
 	hogsAt  time.Time
 }
 
@@ -117,6 +117,29 @@ type DiskStatus struct {
 	Unknown     bool // Free could not be read, which counts as low
 	Free, Floor uint64
 	Detail      string
+	// Previews are the ones that use the most, of any team, once they are found.
+	// For the box owner only. Detail does not repeat them; the log names them.
+	Previews []DiskPreview
+}
+
+// DiskPreview is a preview that takes a lot of disk space: all the box owner is
+// told of another team's.
+type DiskPreview struct {
+	Project string `json:"project"`
+	Preview string `json:"preview"` // its label, which is unique on the box
+	Bytes   int64  `json:"bytes"`
+	onDisk  int64  // of Bytes, on disks: only closing it frees those
+}
+
+func hogsText(hogs []DiskPreview) string {
+	if len(hogs) == 0 {
+		return ""
+	}
+	names := make([]string, len(hogs))
+	for i, h := range hogs {
+		names[i] = fmt.Sprintf("project %s, preview %s: %s, %s of it on a disk", h.Project, h.Preview, size(uint64(h.Bytes)), size(uint64(h.onDisk))) //nolint:gosec // G115: sums of sizes over 0
+	}
+	return " The previews that use the most: " + strings.Join(names, "; ") + ". Closing one frees all of it, and deletes its data: hanrel previews close --box PREVIEW."
 }
 
 // Disk looks at the free disk space now. Low lasts until a fifth more than the
@@ -134,16 +157,16 @@ func (d *Deployer) Disk() (s DiskStatus, ok bool) {
 	s.Low = err != nil || left.Low(s.Floor, was)
 	d.disk.low = s.Low
 	if !s.Low {
-		d.disk.hogs, d.disk.hogsAt = "", time.Time{}
+		d.disk.hogs, d.disk.hogsAt = nil, time.Time{}
 	}
-	hogs := d.disk.hogs
+	s.Previews = d.disk.hogs // replaced, never changed
 	d.disk.mu.Unlock()
 	switch {
 	case err != nil: // closed: what cannot be read may be full
 		s.Detail = "How much disk space this server has left could not be read (" + err.Error() + "), so builds are refused and previews are stopped."
 	case s.Low:
-		s.Detail = fmt.Sprintf("This server has %s left, and hanrel keeps %s and %d%% of the inodes free for production. Builds are refused and previews are stopped until %s and %d%% are free. Make the disk larger, or remove what you do not need.%s",
-			left, size(s.Floor), inodeFloor, size(s.Floor+s.Floor/5), inodeEnough, hogs)
+		s.Detail = fmt.Sprintf("This server has %s left, and hanrel keeps %s and %d%% of the inodes free for production. Builds are refused and previews are stopped until %s and %d%% are free. Make the disk larger, or remove what you do not need.",
+			left, size(s.Floor), inodeFloor, size(s.Floor+s.Floor/5), inodeEnough)
 	}
 	if s.Low && !was {
 		slog.Error("disk space is low: builds are refused and previews are stopped, production goes on", "detail", s.Detail)
@@ -508,7 +531,7 @@ func (d *Deployer) nameHogs() {
 	go d.tracked(func(ctx context.Context) {
 		ctx, cancel := context.WithTimeout(ctx, hogsLimit)
 		defer cancel()
-		text, err := d.hogs(ctx)
+		hogs, err := d.hogs(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
 				slog.Warn("find the previews that use the most disk space", "err", err)
@@ -516,14 +539,14 @@ func (d *Deployer) nameHogs() {
 			return
 		}
 		d.disk.mu.Lock()
-		changed := d.disk.low && d.disk.hogs != text
+		changed := d.disk.low && !slices.Equal(d.disk.hogs, hogs)
 		if d.disk.low {
-			d.disk.hogs = text
+			d.disk.hogs = hogs
 		}
 		d.disk.hogsAt = time.Now()
 		d.disk.mu.Unlock()
-		if changed && text != "" {
-			slog.Error("disk space stays low." + text)
+		if changed && len(hogs) > 0 {
+			slog.Error("disk space stays low." + hogsText(hogs))
 		}
 	})
 }
@@ -533,7 +556,7 @@ var (
 	deployIDRe  = regexp.MustCompile(`d_[0-9a-f]{24}`)
 )
 
-func (d *Deployer) hogs(ctx context.Context) (string, error) {
+func (d *Deployer) hogs(ctx context.Context) ([]DiskPreview, error) {
 	type use struct{ all, disk int64 }
 	uses := map[string]use{} // by preview ID
 	previewOf := func(name string) string {
@@ -548,7 +571,7 @@ func (d *Deployer) hogs(ctx context.Context) (string, error) {
 	}
 	volumes, err := d.Runner.VolumeInfos(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for name, v := range volumes {
 		if id := previewOf(name); id != "" && v.Size > 0 {
@@ -562,11 +585,11 @@ func (d *Deployer) hogs(ctx context.Context) (string, error) {
 	}
 	found, err := d.Runner.Containers(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	sizes, err := d.Runner.ContainerSizes(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for _, c := range found {
 		if id := previewOf(c.Name); id != "" && sizes[c.ID] > 0 {
@@ -582,7 +605,7 @@ func (d *Deployer) hogs(ctx context.Context) (string, error) {
 		}
 	}
 	slices.SortFunc(ids, func(a, b string) int { return cmp.Or(cmp.Compare(uses[b].all, uses[a].all), cmp.Compare(a, b)) })
-	var names []string
+	var out []DiskPreview
 	for _, id := range ids[:min(len(ids), hogsNamed)] {
 		pv, err := d.Store.PreviewByID(id)
 		if err != nil {
@@ -592,16 +615,9 @@ func (d *Deployer) hogs(ctx context.Context) (string, error) {
 		if err != nil {
 			continue
 		}
-		what := fmt.Sprintf("branch %q", pv.Branch)
-		if pv.PR != 0 {
-			what = fmt.Sprintf("pull request %d", pv.PR)
-		}
-		names = append(names, fmt.Sprintf("project %s, %s: %s, %s of it on a disk", p.Name, what, size(uint64(uses[id].all)), size(uint64(uses[id].disk)))) //nolint:gosec // G115: sums of sizes over 0
+		out = append(out, DiskPreview{Project: p.Name, Preview: pv.Label, Bytes: uses[id].all, onDisk: uses[id].disk})
 	}
-	if len(names) == 0 {
-		return "", nil
-	}
-	return " The previews that use the most: " + strings.Join(names, "; ") + ". Closing a preview (delete its branch, or close its pull request) frees all of it.", nil
+	return out, nil
 }
 
 // removeBuildLogs removes the build logs of deps.

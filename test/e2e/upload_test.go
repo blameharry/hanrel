@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -80,6 +81,7 @@ func TestDeployDirectory(t *testing.T) {
 	t.Cleanup(func() { _ = stopServe() })
 	h.setEnv(t, "VERSION", "prod")
 	h.call(t, "PUT", "/api/projects/"+project+"/env/VERSION?environment=preview", map[string]string{"value": "pv"}, nil)
+	h.call(t, "PATCH", "/api/projects/"+project+"/services/web", map[string]any{"diskPath": "/data"}, nil)
 	src := filepath.Join("testdata", "app")
 
 	settled := func(dep store.Deploy) store.Deploy {
@@ -110,6 +112,22 @@ func TestDeployDirectory(t *testing.T) {
 	var back store.Deploy
 	h.call(t, "POST", "/api/deploys/"+first[0].ID+"/rollback", nil, &back)
 	settled(back)
+	expectVersion(t, h, "two version=prod")
+
+	// Closed by hand, the preview goes with its disk, and production stays.
+	marks := []string{deps[0].PreviewID, deps[0].ID}
+	if had := things(t, marks); len(had) < 4 { // container, image, disk, network
+		t.Fatalf("the test sees too little: %v", had)
+	}
+	h.call(t, "DELETE", "/api/projects/"+project+"/previews/"+deps[0].PreviewID, nil, nil)
+	for end := time.Now().Add(time.Minute); len(things(t, marks)) > 0; time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("left in Docker: %v", things(t, marks))
+		}
+	}
+	if code, body := h.getHost(t, pvHost); code == 200 {
+		t.Errorf("the closed preview answers %q", body)
+	}
 	expectVersion(t, h, "two version=prod")
 
 	if left, err := os.ReadDir(filepath.Join(dir, "builds")); err != nil || len(left) != 0 {
