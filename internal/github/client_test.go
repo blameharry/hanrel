@@ -371,3 +371,24 @@ func TestRateLimit(t *testing.T) {
 		}
 	}
 }
+
+// The current name comes from the repo's id, even when another repo has the
+// stored name by now.
+func TestRepoFullName(t *testing.T) {
+	s := githubtest.New(t)
+	r := s.AddRepo("acme", "web", 42, 7)
+	s.Rename(r, "acme", "shop")
+	s.AddRepo("acme", "web", 43, 7)
+	c := s.Client()
+	if name, err := c.RepoFullName(t.Context(), r); err != nil || name != "acme/shop" {
+		t.Fatalf("name = %q %v", name, err)
+	}
+	s.FailNext("GET", "/installation/repositories", 502)
+	if _, err := c.RepoFullName(t.Context(), r); !errors.Is(err, github.ErrTemporary) {
+		t.Fatalf("a 502 is not temporary: %v", err)
+	}
+	s.Close()
+	if _, err := c.RepoFullName(t.Context(), r); !errors.Is(err, github.ErrTemporary) {
+		t.Fatalf("no answer is not temporary: %v", err)
+	}
+}
