@@ -75,6 +75,9 @@ if (require.main === module) {
       console.warn(`hanrel: files of earlier builds are not served: ${err.message}`);
     }
   }
+  try {
+    process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY ||= fs.readFileSync(path.join(__dirname, "action-key"), "utf8");
+  } catch {} // Next 15 and later have it in the build
   import(require("node:url").pathToFileURL(path.join(app, "server.js")).href).catch((err) => {
     console.error(err);
     process.exit(1);

@@ -346,11 +346,30 @@ The package manager comes from `packageManager` in `package.json`, else the lock
 
 Next.js notes:
 
-- The app is built with `output: "standalone"`. hanrel keeps your `next.config.*` (object, function or async function, ESM, CJS or TypeScript) and wraps it to set `output`; anything else you set still applies. `output: "export"` is built by the static template instead.
-- The image runs `node server.js` as the non-root `node` user, with only the standalone server, `.next/static` and `public`.
+- The app is built with `output: "standalone"`. hanrel keeps your `next.config.*` (object, function or async function, ESM, CJS or TypeScript) and wraps it to set `output`, `distDir` and, unless you have your own, `cacheHandler` and `cacheHandlers`; anything else you set still applies. `output: "export"` is built by the static template instead.
+- Next.js 15 and 16 are tested in CI against real deploys, 14 on a best effort basis. See [Next.js caching and deploys](#nextjs-caching-and-deploys) for what a redeploy keeps.
+- The image runs the standalone server as the non-root `node` user, with only that server, `.next/static`, `public` and hanrel's cache handler.
 - Project env vars are available to `next build` as BuildKit secrets, never as build args or image layers. The dependency install never sees them. Secrets stay out of the image only if the build does not copy them in: `NEXT_PUBLIC_*` values are inlined into the client bundle by design, and any env value a page reads while it is prerendered, or that `next.config` copies into `env`, ends up in the built output and so in the image. Read secrets at request time, never at build time.
 - Dependencies, the install layer and `.next/cache` are cached per project (never shared between projects), so a redeploy that only changes source skips the install.
 - Only apps at the repo root are supported for now; monorepos need a Dockerfile.
+
+### Next.js caching and deploys
+
+Next keeps ISR pages, `fetch` and `unstable_cache` data and `use cache` entries in a cache volume of the service, not in the container, so they survive a restart, and the old and the new container of a deploy share them.
+
+| | After a redeploy |
+|---|---|
+| `fetch` and `unstable_cache` data | kept, until its own `revalidate` time or a `revalidateTag` or `revalidatePath` |
+| `revalidateTag`, `revalidatePath`, `res.revalidate` | reach both containers while they overlap, and pages prerendered in an image built before them |
+| Rendered pages and `use cache` entries | belong to one build: a new build starts from its own prerendered pages, and a rollback finds its old ones |
+| Optimized images | made again when asked for |
+| Browser files of the last 5 builds (128 MB at most) | still served, so a tab opened before the deploy can load its chunks |
+| Server actions | a form opened before the deploy still works, if the action still exists. The key is hanrel's, one per service and per preview; set `NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` to bring your own |
+
+- `next build` never reuses `fetch` results of an earlier build: it could bring back what `revalidateTag` removed since.
+- The cache is bounded: 512 MB per service, what was not read for longest goes first. If the volume is full or broken the app renders without it.
+- A preview has a cache of its own, deleted when it closes. Nothing is shared between production, previews or projects.
+- Setting the service's `command` to `node server.js` works, but skips the step that keeps older browser files. A disk mounted at `/hanrel-cache` takes the cache's place.
 
 Static site and SPA notes:
 
@@ -372,7 +391,8 @@ Railpack notes:
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
-node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper (Node 24)
+node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper and cache (Node 24)
+(cd test/e2e && HANREL_NEXT=16 go test -tags integration,nextjs -run "^TestNext" -v .)   # the Next.js matrix: 14, 15 or 16
 ```
 
 On a rootful daemon with AppArmor (GitHub's ubuntu runners) the tests that start a rootless BuildKit builder, including every end-to-end test, skip: Docker's default AppArmor profile blocks the builder and hanrel never runs it unconfined. They run on Docker Desktop and in the rootless job.

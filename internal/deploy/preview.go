@@ -71,9 +71,9 @@ func (s slot) network() string {
 // code never sees production's data.
 func (s slot) disk() string {
 	if s.pv.ID == "" {
-		return "hanrel-disk-" + s.svc.ID
+		return diskPrefix + s.svc.ID
 	}
-	return "hanrel-disk-" + s.svc.ID + "-" + s.pv.ID
+	return diskPrefix + s.svc.ID + "-" + s.pv.ID
 }
 
 // scope is the builder of dep: the team's for production, the project's
@@ -498,7 +498,7 @@ func (d *Deployer) shutdown(ctx context.Context, s slot) error {
 	closed := state == "closed"
 	errs := d.clean(ctx, s, deps, closed, live)
 	if closed && len(errs) == 0 {
-		errs = append(errs, d.Runner.RemoveVolume(ctx, s.disk()))
+		errs = append(errs, d.Runner.RemoveVolume(ctx, s.disk()), d.Runner.RemoveVolume(ctx, s.nextCache()))
 	}
 	if !revived {
 		// ponytail: a push reviving the preview right now can find its network

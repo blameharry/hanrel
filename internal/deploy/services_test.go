@@ -603,19 +603,20 @@ func TestSweepDisks(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed, unknown, prod := slot{svc: web, pv: pv}.disk(), "hanrel-disk-"+web.ID+"-pv_elsewhere", slot{svc: web}.disk()
+	cache := slot{svc: web, pv: pv}.nextCache()
 	for i, name := range []string{closed, unknown, prod} {
-		if _, err := e.r.Run(context.Background(), runtime.RunSpec{Name: string(rune('a' + i)), Volume: &runtime.Volume{Name: name, Path: "/data"}}); err != nil {
+		if _, err := e.r.Run(context.Background(), runtime.RunSpec{Name: string(rune('a' + i)), CacheVolume: cache, Volume: &runtime.Volume{Name: name, Path: "/data"}}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	left := func() []string { v, _ := e.r.Volumes(context.Background()); return v }
-	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 3 {
+	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 4 {
 		t.Fatalf("open preview: %v %v", left(), err)
 	}
 	if err := e.d.Store.RetirePreview(pv.ID, "closed"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 2 || slices.Contains(left(), closed) {
+	if err := e.d.Restore(context.Background()); err != nil || len(left()) != 2 || slices.Contains(left(), closed) || slices.Contains(left(), cache) {
 		t.Fatalf("closed preview: %v %v", left(), err)
 	}
 }

@@ -362,7 +362,7 @@ func TestEnvInjectedNotLeaked(t *testing.T) {
 	}
 
 	vals, err := e.d.SecretValues(store.Deploy{ProjectID: e.p.ID, ServiceID: primary(t, e.d.Store, e.p.ID)})
-	if err != nil || len(vals) != 2 {
+	if err != nil || len(vals) != 3 { // two values and the action key
 		t.Fatalf("secret values: %d %v", len(vals), err)
 	}
 }

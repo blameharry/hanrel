@@ -21,7 +21,7 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md` ("Next.js fidelity on
 | `fetch` and `unstable_cache` data | yes | keyed by request or function, not by build, as on Vercel |
 | tag and path invalidations | yes, shared | a `revalidateTag` that lands on the old container must reach the new one |
 | rendered pages and route handlers | only for the same build | their HTML names that build's chunks; a rollback finds its own again |
-| `use cache` entries | Next decides | Next puts the build id in the key |
+| `use cache` entries | only for the same build | as Next does itself; its key names the build unless the app fixes the build id |
 | optimized images | no | cheap to redo; a public file can change under the same URL |
 | `/_next/static` of earlier builds | the last 5, at most 128 MB | an open tab still loads its chunks |
 

@@ -196,7 +196,7 @@ func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
 			envs = append(envs, own)
 		}
 	}
-	var vals [][]byte
+	vals := [][]byte{[]byte(actionKey(d.Key, dep.ServiceID, dep.PreviewID))}
 	seen := map[string]bool{}
 	for _, sealed := range envs {
 		env, err := d.open(sealed)
@@ -430,7 +430,8 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 		RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, RootDir: dep.Config.RootDir, Dockerfile: dep.Config.Dockerfile,
 		Static: s.svc.Type == store.TypeStatic, PublishDir: dep.Config.PublishPath, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
-		Scope: s.scope(dep), Log: w,
+		ActionKey: actionKey(d.Key, s.svc.ID, s.pv.ID),
+		Scope:     s.scope(dep), Log: w,
 	})
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
@@ -537,6 +538,8 @@ func (d *Deployer) spec(ctx context.Context, s slot, dep store.Deploy) (runtime.
 		Labels:     map[string]string{"hanrel.deploy": dep.ID, "hanrel.service": s.svc.ID},
 		Limits:     limits(c),
 		StopGrace:  time.Duration(c.DrainSeconds) * time.Second,
+
+		CacheVolume: s.nextCache(),
 	}
 	if store.Public(s.svc.Type) {
 		spec.Port = c.Port // published on loopback for the proxy; nothing else is

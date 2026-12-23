@@ -1,6 +1,7 @@
 "use strict";
 // What hanrel changes in an app's next.config. The app's own cache handlers
 // win over hanrel's.
+const fs = require("node:fs");
 const path = require("node:path");
 
 module.exports = function hanrelConfig(cfg, major = Number(require("next/package.json").version.split(".")[0])) {
@@ -8,6 +9,11 @@ module.exports = function hanrelConfig(cfg, major = Number(require("next/package
   const out = { ...cfg, output: "standalone", distDir: ".next" };
   if (!out.cacheHandler && !out.experimental?.incrementalCacheHandlerPath) {
     out.cacheHandler = path.join(__dirname, "next-isr.cjs");
+  }
+  // Next 14 reads the action key when the server runs, later releases put it
+  // in the build themselves. next-start.cjs hands it over.
+  if (major < 15 && process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY) {
+    fs.writeFileSync(path.join(__dirname, "action-key"), process.env.NEXT_SERVER_ACTIONS_ENCRYPTION_KEY, { mode: 0o600 });
   }
   const file = path.join(__dirname, "next-use-cache.cjs");
   const ours = { default: file, remote: file };

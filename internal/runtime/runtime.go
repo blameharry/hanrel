@@ -2,8 +2,8 @@
 // container it starts is hardened: all capabilities dropped (with a small
 // allowlist that can be added back), no-new-privileges, the daemon's default
 // seccomp profile, CPU, memory and PID limits, a bridge network, no mounts
-// but its service's own named volume and scratch volumes for the image's
-// VOLUMEs, and a port published on loopback only. The
+// but its service's own named volumes (a disk, a Next.js cache) and scratch
+// volumes for the image's VOLUMEs, and a port published on loopback only. The
 // per-team BuildKit containers (builder.go) are the one documented exception.
 package runtime
 
@@ -57,6 +57,9 @@ type RunSpec struct {
 	StopGrace time.Duration
 	// Volume, when set, is created if missing and mounted read write.
 	Volume *Volume
+	// CacheVolume is the service's Next.js cache volume, created and mounted
+	// only if the image asks for one (NextCacheLabel).
+	CacheVolume string
 }
 
 // Container is a started container. Addr is "127.0.0.1:<host port>", or ""
@@ -232,6 +235,10 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 			return nil, nil, nil, err
 		}
 	}
+	cache, err := r.nextCache(ctx, s)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	scratch, err := r.scratchVolumes(ctx, s.Name, s.Image, s.Volume)
 	if err != nil {
 		r.dropScratch(ctx, s.Name, scratch)
@@ -275,6 +282,10 @@ func (r *Runtime) userContainer(ctx context.Context, s RunSpec) (*container.Conf
 		hc.Mounts = []mount.Mount{{Type: mount.TypeVolume, Source: s.Volume.Name, Target: s.Volume.Path, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}}
 	}
 	hc.Mounts = append(hc.Mounts, scratch...)
+	if cache != nil {
+		hc.Mounts = append(hc.Mounts, *cache)
+		cfg.Env = append(cfg.Env, nextCacheEnv)
+	}
 	var nc *network.NetworkingConfig
 	if len(s.Aliases) > 0 {
 		nc = &network.NetworkingConfig{EndpointsConfig: map[string]*network.EndpointSettings{netName: {Aliases: s.Aliases}}}

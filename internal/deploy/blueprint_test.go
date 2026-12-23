@@ -222,7 +222,7 @@ func TestBlueprintValuesNotRedacted(t *testing.T) {
 	if got := values(dep.ID); strings.Contains(got, "info") || !strings.Contains(got, "s3cret-token") {
 		t.Fatalf("production redacts %q", got)
 	}
-	if got := values(pv.ID); got != "" {
+	if got := values(pv.ID); got != actionKey(e.d.Key, pv.ServiceID, pv.PreviewID) {
 		t.Fatalf("preview redacts %q", got)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/blameharry/hanrel/internal/runtime"
 )
 
 // stages splits a Dockerfile into its stages, each starting at a FROM line.
@@ -122,6 +124,14 @@ func TestNextTemplateRender(t *testing.T) {
 			}
 			st := stages(df)
 			last := st[len(st)-1]
+			if !strings.Contains(last, "\nLABEL "+runtime.NextCacheLabel+"=1\n") {
+				t.Errorf("the image does not ask for the cache volume:\n%s", last)
+			}
+			// A new env must draw a new build id, and no build may see the
+			// fetch data of an earlier one.
+			if strings.Index(df, "ARG HANREL_SECRETS_HASH") > strings.Index(df, "wrap-next.mjs\nRUN") || !strings.Contains(build, "rm -rf .next/cache/fetch-cache && ") {
+				t.Errorf("build id or fetch cache handling:\n%s", df)
+			}
 			if !strings.Contains(last, "\nUSER node\n") || strings.Contains(last, "ARG ") || strings.Contains(last, "secret") {
 				t.Errorf("run stage must have USER node and no ARG or secret:\n%s", last)
 			}
