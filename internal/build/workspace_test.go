@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/validate"
 )
@@ -135,5 +136,39 @@ func TestIsMember(t *testing.T) {
 		if got := isMember(strings.Fields(tc.globs), tc.dir); got != tc.want {
 			t.Errorf("%q names %s: %v, want %v", tc.globs, tc.dir, got, tc.want)
 		}
+	}
+}
+
+// The patterns come from the repo and are matched in hanrel's own process: no
+// file may crash it or keep it busy.
+func TestWorkspaceHostilePatterns(t *testing.T) {
+	many := func(n int, s string) string { return "packages:\n" + strings.Repeat("  - "+s+"\n", n) }
+	for name, tc := range map[string]struct {
+		file string
+		bad  bool // refused, rather than just no match
+	}{
+		"not UTF-8":           {"packages:\n  - !!binary \"/w==\"\n", true},
+		"long":                {many(1, `"`+strings.Repeat("**/", 13_000)+`x"`), true},
+		"many":                {many(1001, "x"), true},
+		"worst within limits": {many(1000, `"`+strings.Repeat("**/*/", 39)+`x"`), false},
+		"stars":               {many(1000, `"`+strings.Repeat("*a", 99)+`"`), false},
+		"bad class":           {many(1, `'a\'`), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := strings.TrimSuffix(strings.Repeat("a/", 100), "/")
+			repo := writeTree(t, map[string]string{"pnpm-workspace.yaml": tc.file, dir + "/package.json": nextPkg})
+			start := time.Now()
+			_, ok, err := workspaceOf(repo, dir)
+			if ok || errors.Is(err, validate.ErrInvalid) != tc.bad || (err != nil) != tc.bad {
+				t.Errorf("member %v, error %v", ok, err)
+			}
+			if took := time.Since(start); took > 5*time.Second {
+				t.Errorf("took %v", took)
+			}
+		})
+	}
+	list := writeTree(t, map[string]string{"package.json": `{"workspaces":["` + strings.Repeat("a", 201) + `"]}`, "web/package.json": nextPkg})
+	if _, _, err := workspaceOf(list, "web"); !errors.Is(err, validate.ErrInvalid) {
+		t.Errorf("a long pattern in package.json: %v", err)
 	}
 }

@@ -7,9 +7,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 
@@ -20,6 +20,8 @@ const (
 	maxManifest      = 1 << 20
 	maxLockfile      = 32 << 20
 	maxManifests     = 5000
+	maxGlobs         = 1000    // patterns that name a workspace's packages
+	maxGlob          = 200     // bytes of one
 	maxWorkspaceWalk = 500_000 // entries looked at
 )
 
@@ -40,6 +42,9 @@ func workspaceOf(repo, rootDir string) (rel string, ok bool, err error) {
 	for rel = path.Dir(rootDir); ; rel = path.Dir(rel) {
 		globs, err := workspaceGlobs(filepath.Join(repo, filepath.FromSlash(rel)))
 		if err != nil {
+			return "", false, err
+		}
+		if err := checkGlobs(globs); err != nil {
 			return "", false, err
 		}
 		app := strings.TrimPrefix(rootDir, rel+"/") // rel is "." or a parent
@@ -90,29 +95,62 @@ func workspaceGlobs(dir string) ([]string, error) {
 	return obj.Packages, nil
 }
 
-// isMember reports whether the patterns name dir; a later "!pattern" takes it
-// out again. A pattern with syntax hanrel does not know counts as a match: the
-// package manager then says what is wrong.
+// checkGlobs bounds what isMember works on: the patterns come from the repo.
+func checkGlobs(globs []string) error {
+	if len(globs) > maxGlobs {
+		return fmt.Errorf("%w: workspace: more than %d package patterns", validate.ErrInvalid, maxGlobs)
+	}
+	for _, g := range globs {
+		if len(g) > maxGlob || !utf8.ValidString(g) {
+			return fmt.Errorf("%w: workspace: a package pattern must be valid UTF-8 of at most %d bytes", validate.ErrInvalid, maxGlob)
+		}
+	}
+	return nil
+}
+
+// isMember reports whether the patterns (checked by checkGlobs) name dir; a
+// later "!pattern" takes it out again. A pattern with syntax hanrel does not
+// know counts as a match: the package manager then says what is wrong.
 func isMember(globs []string, dir string) bool {
 	in := false
+	parts := strings.Split(dir, "/")
 	for _, g := range globs {
 		g, not := strings.CutPrefix(g, "!")
 		g = strings.Trim(strings.TrimPrefix(g, "./"), "/")
 		if strings.ContainsAny(g, "{}[]()") {
 			in = in || !not
-			continue
-		}
-		re := regexp.QuoteMeta(g)
-		re = strings.ReplaceAll(re, `\*\*/`, `(.*/)?`)
-		re = strings.ReplaceAll(re, `/\*\*`, `(/.*)?`)
-		re = strings.ReplaceAll(re, `\*\*`, `.*`)
-		re = strings.ReplaceAll(re, `\*`, `[^/]*`)
-		re = strings.ReplaceAll(re, `\?`, `[^/]`)
-		if regexp.MustCompile("^" + re + "$").MatchString(dir) {
+		} else if matchParts(strings.Split(g, "/"), parts) {
 			in = !not
 		}
 	}
 	return in
+}
+
+// matchParts matches a path against a pattern part by part, where "**" is any
+// number of parts. It is no regular expression, which the repo could make
+// expensive or invalid: the work is at most len(glob) times len(parts) matches.
+func matchParts(glob, parts []string) bool {
+	// ok[i] is whether the pattern so far matches the first i parts.
+	ok := make([]bool, len(parts)+1)
+	ok[0] = true
+	for _, g := range glob {
+		next := make([]bool, len(parts)+1)
+		if g == "**" {
+			next[0] = ok[0]
+			for i := range parts {
+				next[i+1] = ok[i+1] || next[i]
+			}
+		} else {
+			for i, p := range parts {
+				if ok[i] {
+					m, err := path.Match(g, p) // a bad pattern matches nothing
+					next[i+1] = m && err == nil
+				}
+			}
+		}
+		ok = next
+	}
+	return ok[len(parts)]
 }
 
 // inWorkspace makes d, a Next.js app in rootDir, build from its workspace if it
