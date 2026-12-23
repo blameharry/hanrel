@@ -218,8 +218,13 @@ export function NewDatabase({ project }: { project: Overview }) {
   const [, go] = useLocation()
   const put = usePutDatabase(project.name)
   const [params, setParams] = useSearchParams()
-  const backups = useBackups(project.name).data?.filter((b) => b.status === 'done')
-  const from = backups?.find((b) => b.id === params.get('from'))
+  const stored = useBackups(project.name)
+  const backups = stored.data?.filter((b) => b.status === 'done')
+  const wanted = params.get('from')
+  const from = backups?.find((b) => b.id === wanted)
+  // Asked for, but not here. Going on would make an empty database for someone
+  // who believes that their data is in it.
+  const missing = !!wanted && !from
   const [picked, setEngine] = useState<Engine>('postgres')
   const engine = from?.engine ?? picked
   const [version, setVersion] = useState('')
@@ -241,24 +246,26 @@ export function NewDatabase({ project }: { project: Overview }) {
       <form ref={form} className="narrow" onSubmit={(x) => { x.preventDefault(); create.mutate() }}>
         <fieldset className="types"><legend>What is it?</legend>
           {(Object.keys(engines) as Engine[]).map((k) => (
-            <label key={k} className="check"><input type="radio" name="engine" value={k} checked={engine === k} onChange={() => { setEngine(k); setVersion(''); if (from) setParams({}, { replace: true }) }} /><span><strong>{engines[k].name}</strong><br /><span className="muted">{engines[k].what}</span></span></label>
+            <label key={k} className="check"><input type="radio" name="engine" value={k} checked={engine === k} disabled={!!wanted} onChange={() => { setEngine(k); setVersion('') }} /><span><strong>{engines[k].name}</strong><br /><span className="muted">{engines[k].what}</span></span></label>
           ))}
         </fieldset>
         <Field label="Name" name="database-name" autoComplete="off" spellCheck={false} required maxLength={63} pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="Lowercase letters, digits and hyphens" value={name} onChange={(x) => { create.reset(); setName(x.target.value) }} error={refusal?.field === 'name' ? refusal.text : undefined}
           hint={name ? <>Your services reach it at <strong translate="no">{name}:{e.port}</strong>. The name cannot change later.</> : 'Lowercase letters, digits and hyphens. It cannot change later.'} />
         <div className="field"><label htmlFor="db-version">Version</label><select id="db-version" value={version || versions[0]} onChange={(x) => setVersion(x.target.value)} aria-describedby="db-version-note">{versions.map((v, i) => <option key={v} value={v}>{e.name} {v}{i ? '' : ', the newest'}</option>)}</select><p id="db-version-note" className="note">It stays on this major version. To move to a newer one, make a new database from a backup.</p></div>
-        {!!backups?.some((b) => b.engine === engine) && <div className="field"><label htmlFor="db-from">Start with</label>
-          <select id="db-from" value={from?.id ?? ''} onChange={(x) => { setVersion(''); setEngine(engine); setParams(x.target.value ? { from: x.target.value } : {}, { replace: true }) }}>
+        {(!!wanted || !!backups?.some((b) => b.engine === engine)) && <div className="field"><label htmlFor="db-from">Start with</label>
+          <select id="db-from" value={wanted ?? ''} aria-invalid={missing || undefined} aria-describedby="db-from-note" onChange={(x) => { setVersion(''); setEngine(engine); setParams(x.target.value ? { from: x.target.value } : {}, { replace: true }) }}>
             <option value="">Nothing in it</option>
-            {backups.filter((b) => b.engine === engine).map((b) => <option key={b.id} value={b.id}>The backup of {b.databaseName} from {when(b.startedAt)}</option>)}
-          </select></div>}
+            {missing && <option value={wanted}>The backup you chose</option>}
+            {backups?.filter((b) => b.engine === engine).map((b) => <option key={b.id} value={b.id}>The backup of {b.databaseName} from {when(b.startedAt)}</option>)}
+          </select>
+          <p id="db-from-note" className={missing ? 'note bad' : 'note'} role="status">{!missing ? from && 'A backup loads only into the engine it came from.' : stored.data ? 'That backup is not there any more. Choose another, or nothing.' : stored.error ? 'The list of backups did not load, so hanrel cannot use the one you chose. Try again in a moment.' : 'Looking for the backup you chose…'}</p></div>}
         <DatabaseSize size={size} set={(s) => { create.reset(); setSize(s) }} refusal={refusal} />
         <fieldset><legend>Hand its address to</legend>
           {project.services.map((s) => <label key={s.id} className="check"><input type="checkbox" checked={services.includes(s.name)} onChange={(x) => setServices(x.target.checked ? [...services, s.name] : services.filter((y) => y !== s.name))} /><span translate="no">{s.name}</span></label>)}
           <p className="note">They get it as <code translate="no">{e.key}</code> at their next deploy.</p>
         </fieldset>
         <Problem>{!refusal && problem(create.error)}</Problem>
-        <div className="row"><Button kind="main" type="submit" busy={create.isPending}>Create Database</Button><Link className="button" href={`/projects/${project.name}/databases`}>Cancel</Link></div>
+        <div className="row"><Button kind="main" type="submit" busy={create.isPending} disabled={missing}>Create Database</Button><Link className="button" href={`/projects/${project.name}/databases`}>Cancel</Link></div>
       </form>
     </>
   )

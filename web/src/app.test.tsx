@@ -1185,6 +1185,45 @@ test('keeping fewer backups never says that nothing goes while the list is not t
   expect(within(await screen.findByRole('dialog')).getByText(/What is older is deleted then/)).toBeTruthy()
 })
 
+test.each([
+  ['did not load', () => Response.json({ error: 'no' }, { status: 500 }), /The list of backups did not load/],
+  ['is gone', [], /That backup is not there any more/],
+  ['is still being looked for', () => new Promise<never>(() => {}), /Looking for the backup you chose/],
+])('a backup that %s never becomes an empty database', async (_, answer, words) => {
+  if (typeof answer === 'function' && words.source.startsWith('Looking')) {
+    const base = globalThis.fetch
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => (url.endsWith('/backups') ? new Promise(() => {}) : base(url, init)))
+  } else routes['GET /projects/web/backups'] = answer as never
+  open('/projects/web/new-database?from=bk_1')
+  await screen.findByText(words, {}, { timeout: 12_000 }) // it tries again before it gives up
+  const name = screen.getByRole('textbox', { name: 'Name' })
+  await userEvent.type(name, 'rescue{Enter}')
+  expect(screen.getByRole('button', { name: 'Create Database' })).toHaveProperty('disabled', true)
+  expect(sent).toEqual([])
+  await accessible()
+  await userEvent.selectOptions(screen.getByLabelText('Start with'), 'Nothing in it') // said out loud
+  expect(screen.getByRole('button', { name: 'Create Database' })).toHaveProperty('disabled', false)
+}, 20_000)
+
+test('a restore that runs says that what is written now is lost', async () => {
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'restoring' }]
+  routes['GET /projects/web/databases/main/restores'] = [{ id: 'rs_1', projectId: 'p_1', databaseId: 'db_1', backupId: 'bk_1', status: 'running', error: '', fresh: false, createdAt: '2026-12-23T10:00:00Z', finishedAt: null }]
+  open('/projects/web/databases/main')
+  await screen.findByText('what is written to it now is lost')
+  expect(screen.queryByText(/not available until/)).toBeNull()
+})
+
+test('volumes of a database that does not run are never called unused', async () => {
+  routes['GET /projects/web/databases'] = [{ ...main, status: 'failed', error: 'volumes a, b all hold data of this database, and nothing says which is current' }]
+  routes['GET /projects/web/databases/main/volumes'] = ['a', 'b'].map((name) => ({ name, reason: 'data', sizeBytes: 2048, createdAt: '2026-12-20T10:00:00Z' }))
+  open('/projects/web/databases/main')
+  expect(await screen.findAllByText(/hanrel cannot tell whether it is the current one/)).toHaveLength(2)
+  expect(screen.queryByText(/no longer uses|not the one in use/)).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: 'Delete the volume a' }))
+  expect(within(screen.getByRole('dialog')).getByText(/you lose everything since the last backup/)).toBeTruthy()
+  await accessible()
+})
+
 // ---- leaving, wrong addresses, lists that end ----
 
 test('leaving with unsaved edits asks first: links, the palette, and closing the tab', async () => {
