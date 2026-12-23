@@ -646,6 +646,84 @@ func TestRestoreIntoLostVolume(t *testing.T) {
 	}
 }
 
+// Undoing a failed restore into a lost database is killed between any two of its
+// steps, or fails there: the empty server is never taken for the database.
+func TestUndoStartOverKilled(t *testing.T) {
+	for _, at := range []string{"stop", "remove", "row"} {
+		for _, killed := range []bool{true, false} {
+			f := setup(t)
+			srv := &server{}
+			f.r.OnExec = srv.exec
+			db := f.create(t, "main", store.Postgres)
+			b := f.backupOf(t, db)
+			f.r.LoseVolume(db.Volume)
+			f = f.restarted(t)
+			r := &undoRunner{Runner: f.r, at: at}
+			r.hit = func() error {
+				if killed {
+					return f.crash()
+				}
+				return errors.New("docker is not answering")
+			}
+			f.m.Runner = r
+			srv.onLoad = func() error {
+				r.armed = true
+				return &runtime.ErrExec{Code: 1}
+			}
+			if _, err := f.m.RestoreBackup(f.tok, f.get(t, db.ID), b); err != nil {
+				t.Fatal(err)
+			}
+			f.m.Wait()
+			if r.armed {
+				t.Fatalf("%s: never reached", at)
+			}
+			srv.onLoad = nil
+			if !killed { // a changed limit starts the database too
+				if err := f.m.Configure(f.tok, f.get(t, db.ID), store.DatabaseConfig{MemoryMB: 512}); err != nil {
+					t.Fatal(err)
+				}
+				f.m.Wait()
+			}
+			f = f.restarted(t)
+			got := f.get(t, db.ID)
+			rs, _ := f.st.ListRestores(db.ID)
+			if _, up := f.r.Running(Container(db.ID)); up || got.Status != store.DBFailed || got.Volume != db.Volume || !strings.Contains(got.Error, "missing") || len(volumes(f.r)) != 0 || rs[0].Status != store.RestoreFailed {
+				t.Errorf("%s, killed %v: running %v, %s %q on %s, volumes %v, restore %s", at, killed, up, got.Status, got.Error, got.Volume, volumes(f.r), rs[0].Status)
+			}
+		}
+	}
+}
+
+// undoRunner stops hanrel, once armed, right before a step of undoStartOver, or
+// ("row") after the last one Docker sees.
+type undoRunner struct {
+	*datatest.Runner
+	at    string
+	armed bool
+	hit   func() error
+}
+
+func (r *undoRunner) Stop(ctx context.Context, name string) error {
+	if r.armed && r.at == "stop" {
+		r.armed = false
+		return r.hit()
+	}
+	return r.Runner.Stop(ctx, name)
+}
+
+func (r *undoRunner) RemoveVolume(ctx context.Context, name string) error {
+	if r.armed && r.at == "remove" {
+		r.armed = false
+		return r.hit()
+	}
+	err := r.Runner.RemoveVolume(ctx, name)
+	if r.armed && r.at == "row" {
+		r.armed = false
+		return r.hit()
+	}
+	return err
+}
+
 // The nightly prune leaves a backup alone that a restore waits for.
 func TestPruneSparesWaitingRestore(t *testing.T) {
 	f := setup(t)

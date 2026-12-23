@@ -70,6 +70,10 @@ func (m *Manager) endRestore(r store.Restore, err error) {
 		text = err.Error()
 		slog.Error("restore database", "database", r.DatabaseID, "restore", r.ID, "backup", r.BackupID, "err", err)
 	}
+	if errors.Is(err, errNotUndone) {
+		m.record(r.DatabaseID, "", err)
+		return // still running on record
+	}
 	if ferr := m.Store.FinishRestore(r.ID, text); ferr != nil && !errors.Is(ferr, store.ErrNotFound) {
 		slog.Error("record restore", "restore", r.ID, "err", ferr)
 	}
@@ -174,33 +178,39 @@ func up(err error) error {
 	return err
 }
 
-// undoStartOver ends a restore into a new, empty server that took a lost one's
-// place, and removes that server: the database waits for its lost volume again.
-func (m *Manager) undoStartOver(ctx context.Context, r store.Restore, volume, why string) error {
-	if err := m.Store.UndoStartOver(r, why); err != nil {
-		return err
-	}
-	if err := m.Runner.Stop(ctx, Container(r.DatabaseID)); err != nil {
-		return err
-	}
-	return m.Runner.RemoveVolume(ctx, volume) // it only ever held part of a backup
-}
+// errNotUndone means an empty server still stands where a lost one was. Its
+// restore stays on record as running, so the next start undoes it first.
+var errNotUndone = errors.New("could not remove the empty server a failed restore left; hanrel tries again before it next starts this database")
 
-// undoLost does that for a restore a restart cut off, before its empty server
-// is started again. It reports whether r was one.
-func (m *Manager) undoLost(ctx context.Context, r store.Restore) bool {
-	if r.Status != store.RestoreRunning || r.OldVolume == "" {
-		return false
-	}
-	defer m.lock(r.DatabaseID)()
-	db, err := m.Store.GetDatabase(r.ProjectID, r.DatabaseID)
+// undoStartOver ends a restore into a new, empty server that took a lost one's
+// place. That server and its volume, which carries the mark, go first, and the
+// row last: killed anywhere in between, the restore is still running on record,
+// and this is done again before the database is started.
+func (m *Manager) undoStartOver(ctx context.Context, r store.Restore, volume, why string) error {
+	err := m.Runner.Stop(ctx, Container(r.DatabaseID))
 	if err == nil {
-		err = m.undoStartOver(ctx, r, db.Volume, "a restart of hanrel cut it off; restore again")
+		err = m.Runner.RemoveVolume(ctx, volume) // it only ever held part of a backup
+	}
+	if err == nil {
+		err = m.Store.UndoStartOver(r, why)
 	}
 	if err != nil {
-		slog.Error("undo a restore that was cut off", "restore", r.ID, "err", err)
+		return fmt.Errorf("%w: %w", errNotUndone, err)
 	}
-	return true
+	return nil
+}
+
+// undoCutOff does that for a restore of db that a restart, or an error, cut off.
+// The caller holds the lock, so no restore is at work on db.
+func (m *Manager) undoCutOff(ctx context.Context, db store.Database) (store.Database, error) {
+	all, err := m.Store.ListRestores(db.ID)
+	if err != nil || len(all) == 0 || all[0].Status != store.RestoreRunning || all[0].OldVolume == "" {
+		return db, err
+	}
+	if err := m.undoStartOver(ctx, all[0], db.Volume, "it was cut off before it was done; restore again"); err != nil {
+		return db, err
+	}
+	return m.Store.GetDatabase(db.ProjectID, db.ID)
 }
 
 // resume settles r, a restore that was not finished when its database was last
@@ -209,7 +219,7 @@ func (m *Manager) undoLost(ctx context.Context, r store.Restore) bool {
 // yet is run (if it was never claimed, or has a database of its own to fill) or
 // else marked failed.
 func (m *Manager) resume(ctx context.Context, r store.Restore, before string, upErr error) {
-	if ctx.Err() != nil || errors.Is(upErr, store.ErrDeleting) || !unfinished(r) {
+	if ctx.Err() != nil || errors.Is(upErr, store.ErrDeleting) || errors.Is(upErr, errNotUndone) || !unfinished(r) {
 		return
 	}
 	upErr = up(upErr)

@@ -240,11 +240,8 @@ func (m *Manager) Restore() (<-chan struct{}, error) {
 					m.remove(ctx, db.ID, db.ProjectID)
 				} else {
 					r, was := cut[db.ID]
-					if was && m.undoLost(ctx, r) {
-						was = false
-					}
 					err := m.bringUp(ctx, db.ID, db.ProjectID)
-					if was {
+					if was && (r.Status != store.RestoreRunning || r.OldVolume == "") { // else bringUp undid it
 						m.resume(ctx, r, db.Volume, err)
 					}
 				}
@@ -269,6 +266,9 @@ func (m *Manager) bringUp(ctx context.Context, id, projectID string) error {
 		return store.ErrDeleting
 	}
 	notice := ""
+	if err == nil {
+		db, err = m.undoCutOff(ctx, db)
+	}
 	if err == nil {
 		db, notice, err = m.settleVolume(ctx, db)
 	}
