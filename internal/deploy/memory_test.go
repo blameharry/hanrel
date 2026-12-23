@@ -1,0 +1,316 @@
+package deploy
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/blameharry/hanrel/internal/store"
+)
+
+// project adds a second project whose primary service sleeps in production.
+func (e env) project(t *testing.T, name string) env {
+	t.Helper()
+	p, err := e.d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: name, RepoURL: "https://example.com/" + name + ".git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.p, e.host = p, Host(p, "example.test")
+	e.productionSleeps(t, store.SleepOn)
+	return e
+}
+
+func (e env) asleepForLong() {
+	e.idle(6 * time.Minute)
+	e.idle(time.Hour)
+	e.idle(time.Hour)
+}
+
+// hang makes the health checks of containers that match hang until the wake
+// ends, and counts those that do.
+func (e env) hang(match func(name string) bool) func() int {
+	var mu sync.Mutex
+	n := 0
+	e.r.SetHealth(func(ctx context.Context, name string) error {
+		if !match(name) {
+			return nil
+		}
+		mu.Lock()
+		n++
+		mu.Unlock()
+		<-ctx.Done()
+		mu.Lock()
+		n--
+		mu.Unlock()
+		return ctx.Err()
+	})
+	return func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return n
+	}
+}
+
+// One request to a preview, or to another project's production, whose nine
+// services hang must not keep a sleeping production service from waking.
+func TestHangingServicesLeaveTurns(t *testing.T) {
+	for _, preview := range []bool{true, false} {
+		e := setup(t)
+		bad := e.project(t, "bad")
+		for i := range 8 {
+			bad.service(t, "s"+string(rune('a'+i)), store.ServiceConfig{Sleep: store.SleepOn})
+		}
+		host := bad.host
+		if preview {
+			bad.previewStack(t, "feat", "a")
+			host = PreviewHost(must(PreviewLabel("bad", "feat")), "example.test")
+		} else {
+			svcs, err := e.d.Store.ListServices(bad.p.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, svc := range svcs {
+				bad.deployService(t, svc)
+			}
+		}
+		e.productionSleeps(t, store.SleepOn)
+		good := deployOK(t, e)
+		e.asleepForLong()
+		hanging := e.hang(func(name string) bool { return strings.HasPrefix(name, "hanrel-bad-") })
+		go fetch(e.d.Router, host)
+		waitUntil(t, "its services to take their turns", func() bool { return hanging() == projectTurns })
+		done := make(chan string, 1)
+		go func() { done <- served(t, e.d.Router, e.host) }()
+		select {
+		case got := <-done:
+			if got != containerName(good) {
+				t.Fatalf("preview %v: production answers %q", preview, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("preview %v: production waits for the hanging services", preview)
+		}
+		if n := hanging(); n != projectTurns {
+			t.Fatalf("%d turns, want %d for one project", n, projectTurns)
+		}
+		e.d.WaitDrains()
+	}
+}
+
+// A preview's wake ends, and gives its turns back, when its clients are gone.
+// Production's goes on.
+func TestAbandonedPreviewGivesTurnsBack(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	deployOK(t, e)
+	pv, _ := e.preview(t, "a")
+	e.asleepForLong()
+	hanging := e.hang(func(string) bool { return true })
+	for _, k := range []groupKey{{projectID: e.p.ID, previewID: pv.PreviewID}, {projectID: e.p.ID}} {
+		gone, leave := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { e.d.waker(k)(gone); close(done) }()
+		waitUntil(t, "the start", func() bool { return hanging() == 1 })
+		leave()
+		if k.previewID == "" {
+			select {
+			case <-done:
+				t.Fatal("production gave up")
+			case <-time.After(50 * time.Millisecond):
+			}
+			e.d.WaitDrains()
+		}
+		<-done
+		if n := len(e.d.turn("preview", wakeStarts)) + len(e.d.turn("preview/"+e.p.ID, projectTurns)); n != 0 || len(e.r.Running()) != 0 {
+			t.Fatalf("%d turns still taken, %d containers running", n, len(e.r.Running()))
+		}
+	}
+}
+
+// memory makes every running container use one tenth of the box, on top of
+// used tenths.
+func (e env) memory(used int) {
+	e.d.Memory = func() (uint64, uint64) { return uint64(max(0, 10-used-len(e.r.Running()))) * 10, 100 } //nolint:gosec // small and not negative
+}
+
+// Short of memory, a production wake stops previews: the paused one, then the
+// awake one used least recently, a fork's like any other, and one with an open
+// request last. It takes no more than it needs from each step, and is never
+// refused while a preview is left.
+func TestProductionTakesMemoryFromPreviews(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	prod := deployOK(t, e)
+	e.asleepForLong()
+	pv := func(branch, commit string, pr int) (store.Deploy, string) {
+		pd := PreviewDeploy{Preview: store.Preview{Branch: branch}, SHA: sha(commit)}
+		label := must(PreviewLabel("app", branch))
+		if pr != 0 {
+			pd.Preview.PR, pd.Preview.Fork, pd.FetchRef = pr, true, "refs/pull/3/head"
+			label = must(PRLabel("app", pr))
+		}
+		return previewOK(t, e, pd), PreviewHost(label, "example.test")
+	}
+	paused, _ := pv("paused", "a", 0)
+	e.idle(6 * time.Minute)
+	busy, busyHost := pv("busy", "b", 0)
+	fork, _ := pv("fork", "c", 3)
+	recent, recentHost := pv("recent", "d", 0)
+
+	// busy has a stream open.
+	entered, release := make(chan struct{}), make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(entered); <-release }))
+	t.Cleanup(slow.Close)
+	t.Cleanup(func() { close(release) })
+	e.d.Router.Set(busyHost, slow.Listener.Addr().String())
+	go fetch(e.d.Router, busyHost)
+	<-entered
+	served(t, e.d.Router, recentHost)
+	e.calls()
+
+	e.memory(6) // and one tenth for each of the four that run: nothing is free
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	e.want(t, "the paused one goes", "halt "+paused.ID+", start "+prod.ID)
+
+	e.asleepProduction(t)
+	e.memory(7)
+	served(t, e.d.Router, e.host)
+	got := e.calls()
+	// Awake ones without a request go together, at most reclaimBatch.
+	for _, x := range []store.Deploy{fork, recent} {
+		if !strings.Contains(got, "halt "+x.ID) {
+			t.Fatalf("awake previews: %q", got)
+		}
+	}
+	if strings.Contains(got, busy.ID) || !strings.Contains(got, "start "+prod.ID) {
+		t.Fatalf("the one with an open request went too early: %q", got)
+	}
+
+	e.asleepProduction(t)
+	e.memory(9)
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	e.want(t, "even an open request gives way", "halt "+busy.ID+", start "+prod.ID)
+
+	// Nothing of a preview is left, so now it is refused; and a stopped
+	// preview wakes like any other once there is memory.
+	e.asleepProduction(t)
+	e.memory(10)
+	if code, _ := fetch(e.d.Router, e.host); code != http.StatusServiceUnavailable {
+		t.Fatalf("started on a full box: %d", code)
+	}
+	e.memory(0)
+	if got := served(t, e.d.Router, recentHost); got != containerName(recent) {
+		t.Fatalf("a preview stopped for memory answers %q", got)
+	}
+}
+
+// asleepProduction stops only production, as after a long idle time.
+func (e env) asleepProduction(t *testing.T) {
+	t.Helper()
+	k := groupKey{projectID: e.p.ID}
+	g := e.d.group(k)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ms, ids, err := e.d.sleeping(context.Background(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.d.Router.SetAsleep(e.d.publicHosts(ms), e.d.waker(k))
+	g.asleep = true
+	if err := e.d.halt(context.Background(), g, ms, ids, haltGrace); err != nil {
+		t.Fatal(err)
+	}
+	e.calls()
+}
+
+// What never sleeps in a preview, its worker and a service with sleep off, is
+// stopped too, and comes back by itself once there is memory again.
+func TestParkedPreviewComesBack(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	prod := deployOK(t, e)
+	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
+	e.service(t, "docs", store.ServiceConfig{Sleep: store.SleepOff})
+	deps := e.previewStack(t, "feat", "a")
+	e.asleepForLong() // the preview's web service too, but not the other two
+	if n := len(e.r.Running()); n != 2 {
+		t.Fatalf("%d running", n)
+	}
+	e.memory(8)
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	if n := len(e.r.Running()); n != 1 {
+		t.Fatalf("%d running, want production alone", n)
+	}
+	e.idle(time.Second) // still no memory: 8 used and production
+	if n := len(e.r.Running()); n != 1 {
+		t.Fatalf("%d running", n)
+	}
+	e.memory(0)
+	e.idle(time.Second)
+	waitUntil(t, "the preview to come back", func() bool { return len(e.r.Running()) == 1+len(deps) })
+}
+
+// A preview that is waking up gives way to production, and previews never
+// stop production.
+func TestWakingPreviewGivesWay(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	prod := deployOK(t, e)
+	pv, branch := e.preview(t, "a")
+	e.asleepForLong()
+	hanging := e.hang(func(name string) bool { return name == containerName(pv) })
+	e.memory(8)
+	answer := make(chan int, 1)
+	go func() { code, _ := fetch(e.d.Router, branch); answer <- code }()
+	waitUntil(t, "the preview's start", func() bool { return hanging() == 1 })
+	e.memory(9)
+	if got := served(t, e.d.Router, e.host); got != containerName(prod) {
+		t.Fatalf("production answers %q", got)
+	}
+	if code := <-answer; code != http.StatusServiceUnavailable {
+		t.Fatalf("the preview that gave way: %d", code)
+	}
+
+	e.r.SetHealth(nil)
+	e.idle(6 * time.Minute) // production is paused, and the box is full
+	e.calls()
+	other := e.project(t, "other")
+	previewOK(t, other, PreviewDeploy{Preview: store.Preview{Branch: "x"}, SHA: sha("a")})
+	otherHost := PreviewHost(must(PreviewLabel("other", "x")), "example.test")
+	e.memory(0)
+	e.asleepForLongPreviews(t)
+	e.memory(9)
+	if code, _ := fetch(e.d.Router, otherHost); code != http.StatusServiceUnavailable {
+		t.Fatalf("a preview started on a full box: %d", code)
+	}
+	if got := e.calls(); slices.Contains(strings.Split(got, ", "), "halt "+prod.ID) {
+		t.Fatalf("a preview stopped production: %q", got)
+	}
+}
+
+// asleepForLongPreviews stops every preview and leaves production as it is.
+func (e env) asleepForLongPreviews(t *testing.T) {
+	t.Helper()
+	keys, err := e.d.previewGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		for _, at := range []time.Duration{6 * time.Minute, time.Hour} {
+			if err := e.d.sleepGroup(context.Background(), k, time.Now().Add(at)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	e.calls()
+}

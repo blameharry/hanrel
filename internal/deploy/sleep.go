@@ -3,13 +3,9 @@ package deploy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"maps"
-	"os"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,7 +18,7 @@ const (
 	haltAfter   = 30 * time.Minute // idle time until it is stopped
 	sleepEvery  = 10 * time.Second // how often idle groups are looked for
 	wakeTimeout = healthTimeout    // one wake, health checks included
-	wakeStarts  = 8                // stopped containers starting at once on the box
+	haltGrace   = 5 * time.Second  // after SIGTERM: nothing is in flight, and a request may be waiting
 )
 
 // errRefused marks a start that the box refuses, whatever the container: no
@@ -45,6 +41,7 @@ type group struct {
 	busy   int             // deploys being released into it: it does not fall asleep
 	swaps  map[string]bool // services whose disk is moving to a new container: a wake leaves them alone
 	asleep bool
+	parked bool      // stopped for memory with members that never sleep: they come back by themselves
 	halted bool      // its containers are stopped, not only paused
 	since  time.Time // its last use before it fell asleep
 }
@@ -286,6 +283,10 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 	if g.busy > 0 {
 		return nil
 	}
+	if g.parked && d.free(5) {
+		go d.waker(k)(context.Background()) //nolint:gosec // G118: it outlives this tick on purpose (WaitDrains ends it); takes g.mu once this returns
+		return nil
+	}
 	if g.asleep && (g.halted || now.Sub(g.since) < haltAfter) {
 		return nil
 	}
@@ -294,7 +295,7 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 		return err
 	}
 	if g.asleep {
-		return d.halt(ctx, g, ms, ids)
+		return d.halt(ctx, g, ms, ids, haltGrace)
 	}
 	if k.deployID == "" && d.replacedAwake(k) {
 		return nil // it may call this group's private services
@@ -316,7 +317,7 @@ func (d *Deployer) sleepGroup(ctx context.Context, k groupKey, now time.Time) er
 // halt stops the containers ids of the members ms of the sleeping group g.
 // g.mu must be held. If one of them is routed after all, the group is awake and
 // nothing is stopped: a route must not outlive its container.
-func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string) error {
+func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string, grace time.Duration) error {
 	if slices.ContainsFunc(d.publicHosts(ms), func(h string) bool { return !d.Router.Asleep(h) }) {
 		g.asleep = false
 		return nil
@@ -324,7 +325,7 @@ func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string
 	errs := make([]error, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
-		wg.Go(func() { errs[i] = d.Runner.Halt(ctx, id) })
+		wg.Go(func() { errs[i] = d.Runner.Halt(ctx, id, grace) })
 	}
 	wg.Wait()
 	err := errors.Join(errs...)
@@ -333,9 +334,17 @@ func (d *Deployer) halt(ctx context.Context, g *group, ms []member, ids []string
 }
 
 // waker is the wake function of k's sleeping hosts.
-func (d *Deployer) waker(k groupKey) func() {
-	return func() {
+func (d *Deployer) waker(k groupKey) func(context.Context) {
+	return func(gone context.Context) {
 		d.tracked(func(ctx context.Context) {
+			if k.previewID != "" {
+				// Nobody waits any more: give the turn to somebody else.
+				// Production finishes its wakes.
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				defer context.AfterFunc(gone, cancel)()
+			}
 			if k.deployID != "" {
 				d.wakeReplaced(ctx, k)
 				return
@@ -356,13 +365,18 @@ func (d *Deployer) waker(k groupKey) func() {
 // try. A public member that is routed is never touched, whatever its health:
 // its route must not outlive its container. g.mu must be held.
 func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
+	if k.previewID != "" {
+		var end func()
+		ctx, end = d.wakeOf(ctx, k)
+		defer end()
+	}
 	start, halted := time.Now(), g.halted
 	all, err := d.members(k)
 	if err != nil {
 		slog.Error("wake", "project", k.projectID, "preview", k.previewID, "err", err)
 		return
 	}
-	var private, public []member
+	var private, public, workers []member
 	var up atomic.Bool // some public member is awake
 	for _, m := range all {
 		switch {
@@ -370,7 +384,9 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 			up.Store(true) // its release routes it, whichever container wins
 		case m.s.svc.Type == store.TypePrivate:
 			private = append(private, m)
-		case !m.public() || !m.sleepable():
+		case m.s.svc.Type == store.TypeWorker && g.parked:
+			workers = append(workers, m)
+		case !m.public():
 		case slices.ContainsFunc(d.publicHosts([]member{m}), d.Router.Asleep):
 			public = append(public, m)
 		default:
@@ -406,8 +422,18 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 			}
 		})
 	}
+	var refused atomic.Bool
+	for _, m := range workers {
+		wg.Go(func() {
+			if _, err := d.rise(ctx, m, privateUp); err != nil {
+				refused.Store(refused.Load() || errors.Is(err, errRefused) || ctx.Err() != nil)
+				slog.Warn("wake: worker", "deploy", m.dep.ID, "err", err)
+			}
+		})
+	}
 	wg.Wait()
 	<-privateUp
+	g.parked = g.parked && refused.Load()
 	g.asleep = !up.Load()
 	g.halted = g.asleep && k.deployID != "" // in a preview, private services may run
 	if g.asleep {
@@ -423,7 +449,7 @@ func (d *Deployer) haltFailed(ctx context.Context, m member) {
 	defer cancel()
 	now, err := d.Store.GetDeploy(m.dep.ID)
 	if err == nil && now.ContainerID != "" {
-		err = d.Runner.Halt(ctx, now.ContainerID)
+		err = d.Runner.Halt(ctx, now.ContainerID, haltGrace)
 	}
 	if err != nil {
 		slog.Warn("wake: stop a service that did not come up", "deploy", m.dep.ID, "err", err)
@@ -442,7 +468,7 @@ func (d *Deployer) wakeCompanions(ctx context.Context, k groupKey) {
 		wg.Go(func() {
 			resumed, err := d.Runner.Unpause(ctx, c.Container)
 			if err == nil && !resumed {
-				err = d.inTurn(ctx, c.Up)
+				err = d.inTurn(ctx, k, c.Up)
 			}
 			if err != nil {
 				slog.Warn("wake: companion", "preview", k.previewID, "container", c.Container, "err", err)
@@ -490,7 +516,7 @@ func (d *Deployer) rise(ctx context.Context, m member, ready <-chan struct{}) (s
 	if x.ContainerID != "" {
 		start = d.restart
 	}
-	err := d.inTurn(ctx, func(ctx context.Context) (err error) { addr, err = start(ctx, m); return err })
+	err := d.inTurn(ctx, m.s.group(), func(ctx context.Context) (err error) { addr, err = start(ctx, m); return err })
 	if err == nil || ctx.Err() != nil || errors.Is(err, errRefused) {
 		return addr, err
 	}
@@ -501,34 +527,10 @@ func (d *Deployer) rise(ctx context.Context, m member, ready <-chan struct{}) (s
 		case <-ctx.Done():
 		}
 	}
-	if err := d.inTurn(ctx, func(ctx context.Context) (err error) { addr, err = d.replace(ctx, m); return err }); err != nil {
+	if err := d.inTurn(ctx, m.s.group(), func(ctx context.Context) (err error) { addr, err = d.replace(ctx, m); return err }); err != nil {
 		return "", redacted(err)
 	}
 	return addr, nil
-}
-
-// inTurn runs start in one of the wakeStarts turns, once there is
-// enough free memory and the egress policy is in place.
-func (d *Deployer) inTurn(ctx context.Context, start func(context.Context) error) error {
-	d.mu.Lock()
-	if d.starts == nil {
-		d.starts = make(chan struct{}, wakeStarts)
-	}
-	starts := d.starts
-	d.mu.Unlock()
-	select {
-	case starts <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	defer func() { <-starts }()
-	if err := d.room(ctx); err != nil {
-		return err
-	}
-	if err := d.egress(ctx); err != nil {
-		return fmt.Errorf("%w: egress: %w", errRefused, err)
-	}
-	return start(ctx)
 }
 
 // restart starts m's stopped container and waits until it is healthy. It
@@ -570,92 +572,6 @@ func (d *Deployer) replace(ctx context.Context, m member) (string, error) {
 		return "", err
 	}
 	return c.Addr, d.waitHealthy(ctx, m.s, x, c)
-}
-
-// room makes sure a tenth of the box's memory is free, so that waking
-// services cannot push the ones that never sleep out of memory. It stops
-// paused groups, the longest idle first, until there is room.
-func (d *Deployer) room(ctx context.Context) error {
-	if d.Memory == nil {
-		return nil
-	}
-	for {
-		avail, total := d.Memory()
-		if avail >= total/10 {
-			return nil
-		}
-		if !d.haltOldest(ctx) {
-			return fmt.Errorf("%w: under a tenth of the box's memory is free", errRefused)
-		}
-	}
-}
-
-// haltOldest stops the paused group idle the longest, and reports whether
-// there was one. It never waits for a group's lock: the caller holds one.
-func (d *Deployer) haltOldest(ctx context.Context) bool {
-	d.mu.Lock()
-	groups := make(map[groupKey]*group, len(d.groups))
-	for k, g := range d.groups {
-		groups[k] = g
-	}
-	d.mu.Unlock()
-	var key groupKey
-	var oldest *group
-	for k, g := range groups {
-		if !g.mu.TryLock() {
-			continue
-		}
-		if !g.asleep || g.halted || g.busy > 0 || (oldest != nil && !g.since.Before(oldest.since)) {
-			g.mu.Unlock()
-			continue
-		}
-		if oldest != nil {
-			oldest.mu.Unlock()
-		}
-		key, oldest = k, g
-	}
-	if oldest == nil {
-		return false
-	}
-	defer oldest.mu.Unlock()
-	ms, ids, err := d.sleeping(ctx, key)
-	if err == nil {
-		err = d.halt(ctx, oldest, ms, ids)
-	}
-	if err != nil {
-		slog.Warn("stop a paused service for memory", "project", key.projectID, "preview", key.previewID, "err", err)
-	}
-	return err == nil
-}
-
-// MemInfo returns the box's available and total memory in bytes, zeros where
-// there is no /proc/meminfo (development on a Mac).
-func MemInfo() (avail, total uint64) {
-	b, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0, 0
-	}
-	return parseMemInfo(string(b))
-}
-
-func parseMemInfo(s string) (avail, total uint64) {
-	for line := range strings.Lines(s) {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		kb, err := strconv.ParseUint(f[1], 10, 54)
-		if err != nil {
-			continue
-		}
-		switch f[0] {
-		case "MemAvailable:":
-			avail = kb << 10
-		case "MemTotal:":
-			total = kb << 10
-		}
-	}
-	return avail, total
 }
 
 // keepAwake stops s's group from falling asleep while a deploy is released
