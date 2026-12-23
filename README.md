@@ -314,14 +314,24 @@ Warm numbers (2026-12-23, per-team builders, dev Mac):
 
 Before per-team builders (Docker's default builder, no `--load`) the rootless box's warm production deploy took 4.0 to 4.7 s, so the builders cost about 1 s per deploy, roughly the size of `load`.
 
+**Waking.** `TestWakeTimes` measures a request to a [sleeping](#sleep) service, from sending it through the proxy to the end of the answer. Medians of 10 samples, with the range (2026-12-23):
+
+| | From paused | From stopped | Target from stopped |
+|---|---|---|---|
+| Small Node app | 6.5 ms (3.8 to 15.1) | 144 ms (102 to 706) | under 1 s |
+| Function (cold start) | 5.6 ms (4.2 to 14.0) | 101 ms (90 to 125) | under 1 s |
+| Next.js app (`next-bench`) | 6.7 ms (5.5 to 10.7) | 289 ms (251 to 341) | 1 to 2 s |
+
+These are from a laptop, not the reference box: an Apple M3 (8 cores, 16 GB) under load from other work, with rootless Docker 28.0.4 and crun 1.31 on Ubuntu 24.04 in Docker Desktop's VM (8 CPUs, 8 GB). The test fails if a median from stopped misses its target, or one from paused takes over 1 s.
+
 On the reference box (8 vCPU, 32 GB, NVMe, Ubuntu 24.04, rootless Docker as user `hanrel`):
 
 ```sh
 go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
-cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'
+cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes'
 ```
 
-Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'` with a `GOOS=linux` binary. The CI `bench` job runs both benches (and `TestLoadTime`, the check of the `load` parser), on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy|TestWakeTimes'` with a `GOOS=linux` binary. The CI `bench` job runs all three (and `TestLoadTime`, the check of the `load` parser), on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
 
 ## Build containers
 
