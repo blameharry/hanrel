@@ -35,6 +35,8 @@ type Builder struct {
 	Err           error
 	Block         chan struct{}
 	Uncancellable bool
+	files         map[string]string
+	readErr       error
 }
 
 func (b *Builder) Build(ctx context.Context, r build.Request) (build.Result, error) {
@@ -65,6 +67,41 @@ func (b *Builder) Build(ctx context.Context, r build.Request) (build.Result, err
 		return build.Result{Image: r.ImageTag, Commit: r.WantCommit}, nil
 	}
 	return build.Result{Image: r.ImageTag, Commit: Commit}, nil
+}
+
+// SetFile makes ReadFile return data for commit ("" is every commit); an
+// empty data means the commit has no such file.
+func (b *Builder) SetFile(commit, data string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.files == nil {
+		b.files = map[string]string{}
+	}
+	b.files[commit] = data
+}
+
+// SetReadErr makes ReadFile fail with err (nil restores it).
+func (b *Builder) SetReadErr(err error) {
+	b.mu.Lock()
+	b.readErr = err
+	b.mu.Unlock()
+}
+
+func (b *Builder) ReadFile(_ context.Context, r build.Request, _ string, _ int64) ([]byte, string, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.readErr != nil {
+		return nil, "", false, b.readErr
+	}
+	commit := r.WantCommit
+	if commit == "" {
+		commit = Commit
+	}
+	data, ok := b.files[commit]
+	if !ok {
+		data = b.files[""]
+	}
+	return []byte(data), commit, data != "", nil
 }
 
 // Requests returns a copy of every request seen so far.

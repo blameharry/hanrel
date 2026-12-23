@@ -43,6 +43,9 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
                 --schedule "M H DOM MON DOW" (cron, UTC) --timeout-seconds N --previews (cron) --publish-path DIR (static)
   hanrel service delete NAME SERVICE [--delete-disk]
   hanrel deploy NAME [--service S] [--ref R] [--wait]
+  hanrel deploy NAME --all [--ref R] [--wait]    (apply hanrel.yaml at that ref and deploy every service)
+  hanrel blueprint export NAME                   (print the project's services as a hanrel.yaml)
+  hanrel blueprint check [FILE]                  (check ./hanrel.yaml, or FILE; needs no server)
   hanrel deploys NAME [--service S]
   hanrel rollback DEPLOY_ID
   hanrel run NAME SERVICE                   (start a cron service now)
@@ -90,6 +93,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(out, usage)
 		return err
+	}
+	if len(args) > 1 && args[0] == "blueprint" && args[1] == "check" {
+		return checkBlueprint(args[2:], out)
 	}
 	c, err := newClient(in, out, errOut)
 	if err != nil {
@@ -354,15 +360,34 @@ func (c *client) command(args []string) error {
 			_, _ = fmt.Fprintf(c.errOut, "warning: code from fork pull requests to %s (anyone on GitHub, once approved) will now see %s's preview env vars.\n", pos[0], pos[0])
 		}
 		return nil
+	case name == "blueprint export":
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		if err := need(1, pos, "blueprint export NAME"); err != nil {
+			return err
+		}
+		resp, err := c.request("GET", projectPath(pos[0], "")+"/blueprint", nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, err = io.Copy(c.out, resp.Body)
+		return err
 	case args[0] == "service" && len(args) > 1:
 		return c.serviceCommand(args[1], args[2:])
 	case args[0] == "deploy":
 		service := fs.String("service", "", "")
 		ref := fs.String("ref", "", "")
 		wait := fs.Bool("wait", false, "")
+		all := fs.Bool("all", false, "")
 		pos, err := parseArgs(fs, args[1:])
 		if err != nil {
 			return err
+		}
+		if *all && *service != "" {
+			return fmt.Errorf("%w: --all and --service exclude each other", errUsage)
 		}
 		if err := need(1, pos, "deploy NAME [--service S] [--ref R] [--wait]"); err != nil {
 			return err
@@ -370,6 +395,9 @@ func (c *client) command(args []string) error {
 		in := map[string]string{}
 		if *ref != "" {
 			in["ref"] = *ref
+		}
+		if *all {
+			return c.release(pos[0], in, *wait)
 		}
 		var dep store.Deploy
 		if err := c.call("POST", projectPath(pos[0], *service)+"/deploys", in, &dep); err != nil {

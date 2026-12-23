@@ -134,7 +134,7 @@ func Open(path string) (*Store, error) {
 // migrate adds the columns later phases introduced to a database made by an
 // earlier one. schema.sql only creates missing tables.
 func migrate(db *sql.DB) error {
-	for _, c := range []struct{ table, name, def string }{
+	if err := addColumns(db, []column{
 		{"projects", "private_egress", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "github_repo_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"projects", "github_repo", "TEXT NOT NULL DEFAULT ''"},
@@ -143,16 +143,8 @@ func migrate(db *sql.DB) error {
 		{"deploys", "preview_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "service_id", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "config", "TEXT NOT NULL DEFAULT '{}'"},
-	} {
-		n, err := hasColumn(db, c.table, c.name)
-		if err != nil {
-			return err
-		}
-		if !n {
-			if _, err := db.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.name + ` ` + c.def); err != nil { //nolint:gosec // table, name and definition are constants above
-				return err
-			}
-		}
+	}); err != nil {
+		return err
 	}
 	if err := migrateEnv(db); err != nil {
 		return err
@@ -160,10 +152,32 @@ func migrate(db *sql.DB) error {
 	if err := migrateServices(db); err != nil {
 		return err
 	}
+	if err := addColumns(db, []column{{"env", "managed", "INTEGER NOT NULL DEFAULT 0"}}); err != nil {
+		return err
+	}
 	_, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS projects_github_repo ON projects(github_repo_id) WHERE github_repo_id != 0;
 CREATE INDEX IF NOT EXISTS deploys_preview ON deploys(preview_id, created_at);
 CREATE INDEX IF NOT EXISTS deploys_service ON deploys(service_id, preview_id, created_at);`)
 	return err
+}
+
+type column struct{ table, name, def string }
+
+// addColumns adds the columns a table does not have yet. Every field is a
+// constant of migrate.
+func addColumns(db *sql.DB, cols []column) error {
+	for _, c := range cols {
+		ok, err := hasColumn(db, c.table, c.name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if _, err := db.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.name + ` ` + c.def); err != nil { //nolint:gosec // constants, see above
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func hasColumn(db *sql.DB, table, column string) (bool, error) {
@@ -525,8 +539,12 @@ func checkEnvironment(environment string) error {
 	return nil
 }
 
-// SetEnv stores a sealed value under a validated key in one environment of a service,
-// replacing any previous value there.
+// ErrManaged means hanrel.yaml sets this value, so the API cannot.
+var ErrManaged = errors.New("set by hanrel.yaml")
+
+// SetEnv stores a sealed value under a validated key in one environment of a
+// service, replacing any previous value there but one hanrel.yaml sets
+// (ErrManaged).
 func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error {
 	if err := checkEnvironment(environment); err != nil {
 		return err
@@ -534,16 +552,31 @@ func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error 
 	if err := validate.EnvKey(key); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed`, serviceID, environment, key, sealed)
-	return err
+	res, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed WHERE managed = 0`, serviceID, environment, key, sealed)
+	if err := mustAffect(res, err); errors.Is(err, ErrNotFound) {
+		return ErrManaged
+	} else if err != nil {
+		return err
+	}
+	return nil
 }
 
 // Env returns the sealed values of one environment of a service by key.
 func (s *Store) Env(serviceID, environment string) (map[string][]byte, error) {
+	return s.env(serviceID, environment, true)
+}
+
+// OwnEnv is Env without the values hanrel.yaml set: what a preview starts
+// from, since its branch may set others.
+func (s *Store) OwnEnv(serviceID, environment string) (map[string][]byte, error) {
+	return s.env(serviceID, environment, false)
+}
+
+func (s *Store) env(serviceID, environment string, managed bool) (map[string][]byte, error) {
 	if err := checkEnvironment(environment); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ?`, serviceID, environment)
+	rows, err := s.db.Query(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ? AND (managed = 0 OR ?)`, serviceID, environment, managed)
 	if err != nil {
 		return nil, err
 	}

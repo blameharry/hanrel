@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS services (
   host       TEXT NOT NULL DEFAULT '',  -- first label of the public host; '' is not public
   is_primary INTEGER NOT NULL DEFAULT 0,
   config     TEXT NOT NULL DEFAULT '{}', -- JSON, store.ServiceConfig
-  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
+  managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' (declared in hanrel.yaml, read only in the API) or 'preview' (only a branch declares it)
   created_at INTEGER NOT NULL,
   UNIQUE (project_id, name)
 );
@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS env (
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
+  managed     INTEGER NOT NULL DEFAULT 0, -- the value is hanrel.yaml's, read only in the API
   PRIMARY KEY (service_id, environment, key)
 );
 

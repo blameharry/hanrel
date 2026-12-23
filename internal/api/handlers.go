@@ -245,7 +245,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request, tok store.Token, 
 
 func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.Token) {
 	p, svc, ok := s.service(w, r, tok)
-	if !ok {
+	if !ok || !inProduction(w, svc) {
 		return
 	}
 	var in struct {
@@ -358,7 +358,12 @@ func (s *Server) setEnv(w http.ResponseWriter, r *http.Request, tok store.Token)
 		internal(w, "audit", err)
 		return
 	}
-	if err := s.st.SetEnv(svc.ID, environment, key, sealed); err != nil {
+	err = s.st.SetEnv(svc.ID, environment, key, sealed)
+	if errors.Is(err, store.ErrManaged) {
+		writeErr(w, http.StatusConflict, "key: hanrel.yaml sets this value; change it there, or mark it sync: false")
+		return
+	}
+	if err != nil {
 		internal(w, "set env", err)
 		return
 	}

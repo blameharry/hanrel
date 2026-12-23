@@ -492,3 +492,40 @@ func TestStackStatus(t *testing.T) {
 		}
 	}
 }
+
+// A push to the production branch releases what its hanrel.yaml declares,
+// once; a broken file is one failed deploy, retried by the next event.
+func TestPushAppliesBlueprint(t *testing.T) {
+	f := setup(t)
+	f.b.SetFile(sha("a"), "services: [{name: web, type: web}, {name: jobs, type: worker}]")
+	f.push(t, "main", sha("a"))
+	f.c.wg.Wait()
+	jobs, err := f.c.Store.GetService(f.p.ID, "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live, err := f.c.Store.LiveDeploy(jobs.ID); err != nil || live.Ref != sha("a") {
+		t.Fatalf("jobs = %+v %v", live, err)
+	}
+	f.push(t, "main", sha("a"))
+	f.c.wg.Wait()
+	if n := len(f.b.Requests()); n != 2 {
+		t.Fatalf("%d builds, want 2", n)
+	}
+
+	f.b.SetFile(sha("b"), "nope: 1")
+	f.push(t, "main", sha("b"))
+	f.c.wg.Wait()
+	deps, _ := f.c.Store.ListDeploys(f.p.ID, "", 1)
+	if deps[0].Status != "failed" || !strings.Contains(deps[0].Error, "hanrel.yaml") || len(f.b.Requests()) != 2 {
+		t.Fatalf("broken file: %+v", deps[0])
+	}
+
+	// On a branch it is the check run that says so.
+	f.b.SetFile(sha("c"), "nope: 1")
+	f.push(t, "feat", sha("c"))
+	f.c.wg.Wait()
+	if cr := f.run(t, sha("c")); cr.Conclusion != "failure" || !strings.Contains(cr.Summary, "hanrel.yaml") {
+		t.Fatalf("check run = %+v", cr)
+	}
+}

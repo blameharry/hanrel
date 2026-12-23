@@ -279,7 +279,7 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 	if ok, err := isHead(ctx, gh, p, ev); !ok {
 		return err
 	}
-	deps, err := c.Deployer.PreparePreview(p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: ev.Branch}, SHA: ev.SHA})
+	deps, err := c.Deployer.PreparePreview(ctx, p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: ev.Branch}, SHA: ev.SHA})
 	if err != nil {
 		return err
 	}
@@ -300,50 +300,58 @@ func (c *Controller) push(ctx context.Context, p store.Project, ev github.Event)
 	return c.start(ctx, j)
 }
 
-// pushProduction deploys ev's commit to every service of p that has not
-// deployed it yet.
+// pushProduction releases ev's commit: every service of p, as its hanrel.yaml
+// declares them, that has not deployed it yet.
 func (c *Controller) pushProduction(ctx context.Context, gh *github.Client, p store.Project, ev github.Event) error {
 	svcs, err := c.Store.ListServices(p.ID)
 	if err != nil {
 		return err
 	}
-	var due []store.Service
+	due := func(svc store.Service) (bool, error) { return c.due(p, svc, ev) }
+	any := false
 	for _, svc := range svcs {
-		deps, err := c.Store.ListServiceDeploys(svc.ID, "")
+		if svc.ManagedBy == store.ManagedPreview {
+			continue
+		}
+		ok, err := due(svc)
 		if err != nil {
 			return err
 		}
-		if len(deps) > 0 && deps[0].Ref == ev.SHA && deps[0].Status != "failed" {
-			continue
-		}
-		// A listing can be minutes old (webhook mode reconciles every 10
-		// minutes), so a polled push of a commit production already ran is
-		// one a rollback or a manual deploy has since replaced: never undo it.
-		if ev.Polled && slices.ContainsFunc(deps, func(d store.Deploy) bool {
-			return d.Status != "failed" && (d.Ref == ev.SHA || d.Commit == ev.SHA)
-		}) {
-			slog.Info("github polled push skipped: production already deployed this commit", "project", p.Name, "service", svc.Name, "sha", ev.SHA)
-			continue
-		}
-		due = append(due, svc)
+		any = any || ok
 	}
-	if len(due) == 0 {
+	if !any {
 		return nil
 	}
 	if ok, err := isHead(ctx, gh, p, ev); !ok {
 		return err
 	}
-	var errs []error
-	for _, svc := range due { // one service that cannot start never holds back the others
-		dep, err := c.Deployer.PrepareService(svc, ev.SHA)
-		if err == nil {
-			err = c.start(ctx, &job{key: svc.ID, sha: ev.SHA, deps: []store.Deploy{dep}, p: p})
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("service %s: %w", svc.Name, err))
-		}
+	deps, err := c.Deployer.PrepareRelease(ctx, p.ID, ev.SHA, ev.SHA, due)
+	errs := []error{err}
+	for _, dep := range deps { // whatever was prepared deploys, even if a later one could not be
+		errs = append(errs, c.start(ctx, &job{key: dep.ServiceID, sha: ev.SHA, deps: []store.Deploy{dep}, p: p}))
 	}
 	return errors.Join(errs...)
+}
+
+// due reports whether svc still has to deploy ev's commit to production.
+func (c *Controller) due(p store.Project, svc store.Service, ev github.Event) (bool, error) {
+	deps, err := c.Store.ListServiceDeploys(svc.ID, "")
+	if err != nil {
+		return false, err
+	}
+	if len(deps) > 0 && deps[0].Ref == ev.SHA && deps[0].Status != "failed" {
+		return false, nil
+	}
+	// A listing can be minutes old (webhook mode reconciles every 10
+	// minutes), so a polled push of a commit production already ran is one a
+	// rollback or a manual deploy has since replaced: never undo it.
+	if ev.Polled && slices.ContainsFunc(deps, func(d store.Deploy) bool {
+		return d.Status != "failed" && (d.Ref == ev.SHA || d.Commit == ev.SHA)
+	}) {
+		slog.Info("github polled push skipped: production already deployed this commit", "project", p.Name, "service", svc.Name, "sha", ev.SHA)
+		return false, nil
+	}
+	return true, nil
 }
 
 // prOpen records a same repo PR on its branch preview: the PR comment, and

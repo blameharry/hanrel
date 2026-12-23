@@ -328,7 +328,7 @@ func TestGracefulDrain(t *testing.T) {
 
 func (e env) previewStack(t *testing.T, branch, commit string) []store.Deploy {
 	t.Helper()
-	deps, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: branch}, SHA: strings.Repeat(commit, 40)})
+	deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: branch}, SHA: strings.Repeat(commit, 40)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +446,7 @@ func TestStopPreviewCancelsAll(t *testing.T) {
 	e := setup(t)
 	e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})
 	e.b.Block = make(chan struct{})
-	deps, err := e.d.PreparePreview(e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	deps, err := e.d.PreparePreview(context.Background(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
 	if err != nil {
 		t.Fatal(err)
 	}

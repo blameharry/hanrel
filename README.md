@@ -123,10 +123,48 @@ hanrel service delete myapp api
 
 - Another web service is served at `<project>-<service>.<base-domain>`. Project names and service hosts are one namespace: a host that is already taken is refused with 409. The combined label is at most 48 characters and follows the project name rules.
 - Env belongs to one service. A service never sees another's.
-- A push to the production branch deploys every service of the project, and a push to any other branch builds a preview of all of them (see [Previews](#previews)).
+- A push to the production branch deploys every service of the project (see [Blueprint](#blueprint)), and a push to any other branch builds a preview of all of them (see [Previews](#previews)).
 - `service set` changes only what it names, and applies at the next deploy. `service delete` stops the service and removes its route, env and images; its deploys stay listed. The primary service cannot be deleted.
 - API: `GET` and `POST /api/projects/{name}/services`, `GET`, `PATCH` and `DELETE /api/projects/{name}/services/{service}`, and under the latter `deploys` (`GET`, `POST`) and `env/{key}` (`PUT`), with the same actions as the project's own routes. The body of `POST` is `{"name", "type", "config"}`, and of `PATCH` the settings to change. Changes are audited as `services:create`, `services:update` and `services:delete`.
 - Upgrading: each existing project becomes one primary service with the same port, host, env and deploys the first time the new version starts. Running containers are not restarted. The database cannot be opened by an older hanrel afterwards, so back it up first.
+
+## Blueprint
+
+A `hanrel.yaml` at the root of the repo declares the project's services. A push to the production branch applies it and deploys everything in it; so does `hanrel deploy NAME --all [--ref R]` (`POST /api/projects/{name}/releases`, needs `deploys:create` and `projects:update`).
+
+```yaml
+services:
+  - name: web
+    type: web
+    healthPath: /healthz
+    env:
+      - key: LOG_LEVEL
+        value: info            # not a secret: it is in the repo
+        previewValue: debug    # optional, for previews
+      - key: STRIPE_KEY
+        sync: false            # set with hanrel env set; production refuses to deploy without it
+      - key: SESSION_SECRET
+        generate: true         # 32 random bytes, made once for production and once for previews
+  - name: api
+    type: private
+    port: 4000
+    rootDir: apps/api
+    diskPath: /data
+  - name: digest
+    type: cron
+    schedule: "0 6 * * *"
+    command: [node, digest.js]
+    previews: true
+```
+
+- Every setting has the name it has in the JSON column of the table above. Unknown keys, repeated keys and wrong types are errors: check a file with `hanrel blueprint check`, which needs no server.
+- `hanrel blueprint export NAME` (`GET /api/projects/{name}/blueprint`, `projects:read`) prints the file for the project as it is. It lists env keys as `sync: false`, never values.
+- **The file wins.** Services and env values it declares are read only through the API (409). Env vars it does not mention, and `sync: false` and generated ones, are still set through the API. Services made through the API stay editable and deploy along with the declared ones.
+- The first `web` or `static` service takes the project's own host, unless another declared service already has the primary service's name.
+- Removing a service from the file does not delete it: it keeps running and becomes editable, and `hanrel service delete` removes it. Changing a type is refused, except between `web` and `static`.
+- A file that is wrong, or that cannot be read, changes nothing. It shows up as a failed deploy of the primary service, or as a failed check run on a branch.
+- **Previews** run the file of their own commit, so a branch that adds a service previews it. Such a service is listed with `"managedBy": "preview"` and never runs in production until the production branch declares it. A fork pull request's `hanrel.yaml` is not read: forks run the project's own services and settings.
+- Services start side by side, in no set order. Make a service that needs another retry.
 
 ## Private network egress
 
@@ -165,7 +203,7 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 - A token can only grant actions it holds itself, and a project scoped token can only create tokens for its own project. Token lifetimes are 1 to 365 days (default 90), and never longer than the lifetime left on the token that creates them.
 - Anything in another team, or outside a scoped token's project, answers 404. A missing action answers 403. A missing, unknown or expired token answers 401.
 - A client (an IPv4 address, or an IPv6 /64) that sends 10 bad tokens within a minute gets 429 until its budget refills.
-- Project and service creation, changes and deletion, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
+- Project and service creation, changes and deletion, applied blueprints, deploys, rollbacks, env writes (key only) and token creation and revocation are written to the audit log with the token ID and the client IP. If the audit write fails, the request fails.
 
 ## Connect GitHub
 

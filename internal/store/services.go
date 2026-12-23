@@ -22,6 +22,9 @@ const (
 	TypeStatic  = "static"
 )
 
+// ServiceTypes are all of them.
+var ServiceTypes = []string{TypeWeb, TypePrivate, TypeWorker, TypeCron, TypeStatic}
+
 // PrimaryName is the name of the service every project is created with.
 const PrimaryName = "web"
 
@@ -44,7 +47,7 @@ type Service struct {
 	Type      string        `json:"type"`
 	Host      string        `json:"host"`
 	Primary   bool          `json:"primary"`
-	ManagedBy string        `json:"managedBy"` // "blueprint": read only in the API
+	ManagedBy string        `json:"managedBy"` // "", ManagedBlueprint or ManagedPreview
 	Config    ServiceConfig `json:"config"`
 	CreatedAt time.Time     `json:"createdAt"`
 }
@@ -54,37 +57,37 @@ type Service struct {
 // stored deploys rely on it.
 type ServiceConfig struct {
 	// Port is where the container listens, also given to it as PORT.
-	Port int `json:"port"`
+	Port int `json:"port" yaml:"port,omitempty"`
 	// HealthPath must answer under 400 for a deploy to go live. "" accepts
 	// any answer under 500 on "/".
-	HealthPath string `json:"healthPath"`
+	HealthPath string `json:"healthPath" yaml:"healthPath,omitempty"`
 	// Command replaces the image's entrypoint and command. It is an argv, never
 	// a shell string.
-	Command []string `json:"command"`
+	Command []string `json:"command" yaml:"command,omitempty"`
 	// Limits. 0 is runtime.DefaultLimits: 1 CPU, 1024 MB, 512 PIDs.
-	CPUMillis int64 `json:"cpuMillis"`
-	MemoryMB  int64 `json:"memoryMB"`
-	PIDs      int64 `json:"pids"`
+	CPUMillis int64 `json:"cpuMillis" yaml:"cpuMillis,omitempty"`
+	MemoryMB  int64 `json:"memoryMB" yaml:"memoryMB,omitempty"`
+	PIDs      int64 `json:"pids" yaml:"pids,omitempty"`
 	// RootDir is the build context, a directory of the repo; "" is its root.
-	RootDir string `json:"rootDir"`
+	RootDir string `json:"rootDir" yaml:"rootDir,omitempty"`
 	// Dockerfile is a path below RootDir. "" detects how to build.
-	Dockerfile string `json:"dockerfile"`
+	Dockerfile string `json:"dockerfile" yaml:"dockerfile,omitempty"`
 	// DrainSeconds is how long a replaced container gets to finish its open
 	// requests, and then again after SIGTERM. 0 is 30 s, then 10 s.
-	DrainSeconds int `json:"drainSeconds"`
+	DrainSeconds int `json:"drainSeconds" yaml:"drainSeconds,omitempty"`
 	// DiskPath mounts the service's persistent disk there; "" is no disk.
-	DiskPath string `json:"diskPath"`
+	DiskPath string `json:"diskPath" yaml:"diskPath,omitempty"`
 	// Schedule is when a cron service runs: five cron fields, in UTC.
-	Schedule string `json:"schedule"`
+	Schedule string `json:"schedule" yaml:"schedule,omitempty"`
 	// TimeoutSeconds ends a cron run; 0 is one hour.
-	TimeoutSeconds int `json:"timeoutSeconds"`
+	TimeoutSeconds int `json:"timeoutSeconds" yaml:"timeoutSeconds,omitempty"`
 	// PublishPath is the directory below RootDir a static site is served from
 	// (after its build, if it has one). "" is out, dist or build, or without a
 	// build RootDir itself.
-	PublishPath string `json:"publishPath"`
+	PublishPath string `json:"publishPath" yaml:"publishPath,omitempty"`
 	// Previews runs a cron service in previews too; every other type always
 	// runs there.
-	Previews bool `json:"previews"`
+	Previews bool `json:"previews" yaml:"previews,omitempty"`
 }
 
 // Public reports whether services of type typ are served on a host.
@@ -233,16 +236,26 @@ func (s *Store) CreateService(svc Service) (Service, error) {
 	if _, err := s.GetService(p.ID, svc.Name); err == nil {
 		return Service{}, ErrExists // else a taken name reads as a taken host
 	}
-	svc.Primary, svc.Host = false, ""
-	if Public(svc.Type) {
-		svc.Host = p.Name + "-" + svc.Name
-		// The project name rules also keep a service off every preview host:
-		// service "git-x" of "shop" would be the preview of shop's branch x.
-		if err := validate.ProjectName(svc.Host); err != nil || len(svc.Host) > maxServiceHost {
-			return Service{}, fmt.Errorf("%w: service name: %s must be at most %d characters and not a reserved preview form", validate.ErrInvalid, svc.Host, maxServiceHost)
-		}
+	svc.Primary = false
+	if svc.Host, err = serviceHost(p.Name, svc.Name, svc.Type); err != nil {
+		return Service{}, err
 	}
 	return insertService(s.db, svc)
+}
+
+// serviceHost is the production host label of a non primary service, "" for
+// a type without one.
+func serviceHost(project, name, typ string) (string, error) {
+	if !Public(typ) {
+		return "", nil
+	}
+	h := project + "-" + name
+	// The project name rules also keep a service off every preview host:
+	// service "git-x" of "shop" would be the preview of shop's branch x.
+	if err := validate.ProjectName(h); err != nil || len(h) > maxServiceHost {
+		return "", fmt.Errorf("%w: service name: %s must be at most %d characters and not a reserved preview form", validate.ErrInvalid, h, maxServiceHost)
+	}
+	return h, nil
 }
 
 // GetService finds a service by ID or name inside projectID only.
@@ -257,7 +270,13 @@ func (s *Store) PrimaryService(projectID string) (Service, error) {
 
 // ListServices returns a project's services, the primary first, then by name.
 func (s *Store) ListServices(projectID string) ([]Service, error) {
-	rows, err := s.db.Query(`SELECT `+serviceCols+` FROM services WHERE project_id = ? ORDER BY is_primary DESC, name`, projectID)
+	return listServices(s.db, projectID)
+}
+
+func listServices(q interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}, projectID string) ([]Service, error) {
+	rows, err := q.Query(`SELECT `+serviceCols+` FROM services WHERE project_id = ? ORDER BY is_primary DESC, name`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -359,6 +378,7 @@ ALTER TABLE projects DROP COLUMN port;`); err != nil {
   environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'preview')),
   key         TEXT NOT NULL,
   sealed      BLOB NOT NULL,
+  managed     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (service_id, environment, key)
 );
 INSERT INTO env_new (service_id, environment, key, sealed)

@@ -51,6 +51,7 @@ const (
 // Builder is satisfied by *build.Builder.
 type Builder interface {
 	Build(ctx context.Context, r build.Request) (build.Result, error)
+	ReadFile(ctx context.Context, r build.Request, name string, limit int64) (data []byte, commit string, ok bool, err error)
 }
 
 // Runner is satisfied by *runtime.Runtime.
@@ -236,6 +237,11 @@ func (d *Deployer) Prepare(projectID, ref string) (store.Deploy, error) {
 // it, so a caller can return its ID at once and pass it to Execute in the
 // background.
 func (d *Deployer) PrepareService(svc store.Service, ref string) (store.Deploy, error) {
+	return d.prepare(svc, ref, "")
+}
+
+// prepare is PrepareService of exactly commit, unless that is "".
+func (d *Deployer) prepare(svc store.Service, ref, commit string) (store.Deploy, error) {
 	// The sealed env is snapshotted (ciphertext only): a deploy is immutable,
 	// so later env and config changes only affect later deploys.
 	snap, err := d.Store.Env(svc.ID, store.EnvProduction)
@@ -245,7 +251,7 @@ func (d *Deployer) PrepareService(svc store.Service, ref string) (store.Deploy, 
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: svc.ProjectID, ServiceID: svc.ID, Config: svc.Config, Ref: ref, Status: "building", Env: snap})
+	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: svc.ProjectID, ServiceID: svc.ID, Config: svc.Config, Ref: ref, Commit: commit, Status: "building", Env: snap})
 	if err != nil {
 		return store.Deploy{}, err
 	}
@@ -302,6 +308,9 @@ func (d *Deployer) PrepareRollback(deployID string) (store.Deploy, error) {
 // Execute runs a deploy from Prepare or PreparePreview (build, then release)
 // or PrepareRollback (release only), holding its slot's lock.
 func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy, error) {
+	if dep.Status == "failed" { // refused while it was prepared
+		return dep, errors.New(dep.Error)
+	}
 	s, err := d.slotOf(dep)
 	if err != nil {
 		return d.fail(dep, "deploy", err, nil)
@@ -373,8 +382,8 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	w := secrets.Redactor(f, vals)
 	want := ""
 	switch {
-	case s.pv.ID != "":
-		want = dep.Commit // PreparePreview requires the pushed SHA
+	case dep.Commit != "":
+		want = dep.Commit // a preview's pushed SHA, or the commit a release read hanrel.yaml from
 	case p.GitHubRepoID != 0 && shaRe.MatchString(dep.Ref):
 		want = dep.Ref // a deploy from GitHub names its commit; build exactly that
 	}

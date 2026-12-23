@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/blameharry/hanrel/internal/build"
@@ -135,8 +136,10 @@ func inPreview(svc store.Service) bool { return svc.Type != store.TypeCron || sv
 // or for a fork whose project has not opted in), routing nothing yet. It
 // creates the preview, claiming the branch or PR host of each public service,
 // if it does not exist; a host held by anything else fails with
-// store.ErrHostTaken. Pass every deploy to Execute, then call SettlePreview.
-func (d *Deployer) PreparePreview(projectID string, pd PreviewDeploy) ([]store.Deploy, error) {
+// store.ErrHostTaken. The commit's hanrel.yaml, if any, says what to run; one
+// that cannot be used yields one failed deploy. Pass every deploy to Execute,
+// then call SettlePreview.
+func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd PreviewDeploy) ([]store.Deploy, error) {
 	p, err := d.Store.ProjectByID(projectID)
 	if err != nil {
 		return nil, err
@@ -175,9 +178,9 @@ func (d *Deployer) PreparePreview(projectID string, pd PreviewDeploy) ([]store.D
 			return nil, err
 		}
 	}
-	svcs, err := d.Store.ListServices(p.ID)
-	if err != nil {
-		return nil, err
+	svcs, values, refused, err := d.previewServices(ctx, p, pv, ref, pd.FetchRef, pd.SHA)
+	if err != nil || refused != nil {
+		return refused, err
 	}
 	svcs = slices.DeleteFunc(svcs, func(svc store.Service) bool { return !inPreview(svc) })
 	for _, svc := range svcs {
@@ -194,7 +197,7 @@ func (d *Deployer) PreparePreview(projectID string, pd PreviewDeploy) ([]store.D
 	}
 	var deps []store.Deploy
 	for _, svc := range svcs {
-		dep, err := d.preparePreviewService(p, svc, pv, ref, pd)
+		dep, err := d.preparePreviewService(p, svc, pv, ref, pd, values[svc.ID])
 		if err != nil {
 			for _, x := range deps {
 				_, _ = d.fail(x, "deploy", errors.New("another service of this preview could not be prepared"), nil)
@@ -206,13 +209,20 @@ func (d *Deployer) PreparePreview(projectID string, pd PreviewDeploy) ([]store.D
 	return deps, nil
 }
 
-func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv store.Preview, ref string, pd PreviewDeploy) (store.Deploy, error) {
+// preparePreviewService records svc's deploy. Its env is what the API set for
+// previews plus values, what the commit's hanrel.yaml sets.
+func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv store.Preview, ref string, pd PreviewDeploy, values map[string][]byte) (store.Deploy, error) {
 	snap := map[string][]byte{}
 	if !pd.NoEnv && (!pv.Fork || p.ForkPreviewEnv) {
 		var err error
-		if snap, err = d.Store.Env(svc.ID, store.EnvPreview); err != nil {
+		read := d.Store.Env
+		if values != nil {
+			read = d.Store.OwnEnv // production's file may set values this commit's does not
+		}
+		if snap, err = read(svc.ID, store.EnvPreview); err != nil {
 			return store.Deploy{}, fmt.Errorf("read env: %w", err)
 		}
+		maps.Copy(snap, values)
 		if _, err := d.open(snap); err != nil {
 			return store.Deploy{}, err
 		}
@@ -228,9 +238,10 @@ func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv 
 }
 
 // SettlePreview stops the services of deps' preview that deps (one push's
-// deploys, all executed) no longer includes.
+// deploys, all executed) no longer includes. A push with a failure leaves
+// everything as it is.
 func (d *Deployer) SettlePreview(ctx context.Context, deps []store.Deploy) error {
-	if len(deps) == 0 {
+	if len(deps) == 0 || slices.ContainsFunc(deps, func(x store.Deploy) bool { return x.Status != "live" }) {
 		return nil
 	}
 	all, err := d.Store.ListSlotDeploys(deps[0].ProjectID, deps[0].PreviewID)
@@ -363,6 +374,9 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 			}
 			return d.shutdown(ctx, s)
 		}())
+	}
+	if state == "closed" {
+		errs = append(errs, d.Store.DropPreviewServices(p.ID))
 	}
 	return errors.Join(errs...)
 }

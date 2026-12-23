@@ -172,6 +172,15 @@ and from a failed deploy's error. Deploys from GitHub fetch the commit by SHA,
 and the build fails before anything is built if the fetched HEAD is not that
 commit.
 
+Before a push or a release is built, hanrel reads `hanrel.yaml` from its
+commit the same way: the same URL checks, address pin, token handling and
+refused redirects, in a fresh 0700 directory under `builds/` that is removed
+right after. It asks for the commit's tree and that one file only
+(`--filter=blob:none`), refuses anything but a regular file of at most 256 KiB,
+and parses it strictly. A fork's file is never read. The file can only set what
+the API can set, within the same limits: it cannot add a privilege, a
+capability, a host path or a network.
+
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.
 

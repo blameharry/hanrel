@@ -497,7 +497,10 @@ func TestJSONCamelCase(t *testing.T) {
 }
 
 // blockingBuilder builds until its context is cancelled.
-type blockingBuilder struct{ started chan struct{} }
+type blockingBuilder struct {
+	*deploytest.Builder // ReadFile
+	started             chan struct{}
+}
 
 func (b blockingBuilder) Build(ctx context.Context, _ build.Request) (build.Result, error) {
 	close(b.started)
@@ -509,7 +512,7 @@ func (b blockingBuilder) Build(ctx context.Context, _ build.Request) (build.Resu
 // finished, so serve can close the store after it.
 func TestShutdownWaitsForDeploys(t *testing.T) {
 	f := setup(t)
-	bb := blockingBuilder{started: make(chan struct{})}
+	bb := blockingBuilder{Builder: &deploytest.Builder{}, started: make(chan struct{})}
 	f.d.Builder = bb
 	w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`)
 	var dep store.Deploy
@@ -747,7 +750,7 @@ func TestForkPreviewEnvToggle(t *testing.T) {
 
 func TestPreviewsListAuthz(t *testing.T) {
 	f := setup(t)
-	pvs, err := f.d.PreparePreview(f.a.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
+	pvs, err := f.d.PreparePreview(context.Background(), f.a.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.Repeat("a", 40)})
 	if err != nil {
 		t.Fatal(err)
 	}
