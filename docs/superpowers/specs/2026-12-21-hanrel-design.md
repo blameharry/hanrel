@@ -104,7 +104,7 @@ Picked: 1. Reason: gets both capability sets smooth soonest; speed comes from bu
 **Data**
 - Postgres and Redis run as containers with named volumes; versions selectable.
 - Nightly backups to local disk and optionally to any S3-compatible bucket; one-click restore.
-- Preview databases: an empty database per preview, migrated and seeded by a `preview.seed` command from the blueprint. Optional: copy from a production backup.
+- Preview databases: an empty database per preview, migrated and seeded by a `preview.seed` command from the blueprint. Optional, and an owner's decision: copy from a production backup.
 
 **Secrets**: env vars encrypted at rest in SQLite with a key file created at install (see Security).
 
@@ -163,7 +163,9 @@ Public and internal (firewalled) VMs are both supported with one setup:
 - **Speed target scope:** the 20 s preview target includes `next build`, with `.next/cache` and package stores kept in BuildKit cache mounts across builds. First build of a repo is excluded.
 - **Functions mean both:** (a) any web service with sleep on, and (b) Vercel style per-file functions (`api/*` in non-Next repos), packaged into one sleepable service per deploy that routes by file path. "Deploys what Vercel deploys" requires (b).
 - **Preview contents:** web, private services and workers run; cron jobs do not run in previews unless marked `previews: true`. Fork PRs build only after a maintainer approves in the PR (GitHub check), and never get production secrets; previews get the preview environment's env vars.
-- **Preview databases:** one Postgres server per project; each preview gets its own database inside it. Redis: one server per project; previews get a key prefix via env var (`REDIS_PREFIX`) plus their own logical DB number when free.
+- **Preview databases:** previews never use a server that holds production's data. One small Postgres per project for all its previews, with a database, role and password per preview; it starts on first need, sleeps when no preview is awake and goes with the last one. Redis: one small container per preview, without persistence; `REDIS_PREFIX` is set for apps that expect to share one.
+  - *Changed on 2026-12-23.* The design had both on production's servers: a database inside the Postgres server, a key prefix and logical DB in Redis. A Redis prefix is a convention, not a boundary, and a preview's code (any branch, or a fork that was let in) could read, lock, slow down or fill production's server, with one Postgres flaw between it and all the data.
+  - *Cost:* up to 768 MB for a project's awake previews and 128 MB for each awake preview with a Redis, a few seconds more when a preview wakes from stopped, and one more volume per project.
 - **Next.js support matrix:** 15 and 16 are required and tested; 14 is best effort. hanrel may inject config at build time (`output: "standalone"`, the cache handler) by wrapping `next.config` without editing the repo.
 - **Blueprint wins:** resources declared in `hanrel.yaml` are read-only in the dashboard (Render's model). Dashboard-created resources are editable and can be exported to the file.
 

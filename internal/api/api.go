@@ -24,6 +24,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/data"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/domains"
 	"github.com/blameharry/hanrel/internal/github"
@@ -43,6 +44,7 @@ var allActions = []string{
 	"deploys:create", "deploys:read", "deploys:rollback",
 	"env:read", "env:write", "logs:read", "tokens:create", "audit:read",
 	"settings:admin", "previews:read", "previews:approve",
+	"databases:read", "databases:write", "databases:delete", "backups:target",
 }
 
 // AllActions returns the actions of an admin token: every action, including
@@ -73,6 +75,8 @@ type Server struct {
 	// ForkPull reads a fork PR from GitHub (ghsync.Controller.ForkPull); nil
 	// answers 503 on the fork PR route.
 	ForkPull func(ctx context.Context, p store.Project, pr int) (github.Pull, error)
+	// Data runs the managed databases; nil answers 503 on routes that change one.
+	Data *data.Manager
 
 	// Assign binds an installation to a team and tears down the previews of
 	// the projects that unlinks (ghsync.Controller.Reassign); nil answers 503
@@ -151,6 +155,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.teamRoutes()
 	s.dashboardRoutes()
 	s.serviceRoutes()
+	s.databaseRoutes()
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })
@@ -409,6 +414,16 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 func internal(w http.ResponseWriter, what string, err error) {
 	slog.Error("api", "op", what, "err", err)
 	writeErr(w, http.StatusInternalServerError, "internal error")
+}
+
+// unmarshal reads a patch into v, which keeps the fields it does not name.
+func unmarshal(patch json.RawMessage, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(patch))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("%w: bad JSON body: %w", validate.ErrInvalid, err)
+	}
+	return nil
 }
 
 // decode reads one JSON object with unknown fields rejected. An empty body
