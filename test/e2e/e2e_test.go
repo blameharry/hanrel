@@ -10,6 +10,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,19 +24,36 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/runtime/runtimetest"
 	"github.com/blameharry/hanrel/internal/serve"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
-const (
-	project = "app"
-	host    = "app.localtest"
-	secret  = "topsecretvalue"
-	// teamBuilder is the default team's build container.
-	teamBuilder = "hanrel-bk-" + store.DefaultTeam
+const secret = "topsecretvalue"
+
+// Every Docker name a run makes holds runID, so two runs on one machine never
+// take or clean up each other's containers, networks, images and volumes.
+var (
+	runID   = strings.ToLower(rand.Text()[:8])
+	project = "app" + runID
+	host    = project + ".localtest"
+	// teamBuilder is the default team's build container (see ownBuilder).
+	teamBuilder = "hanrel-bk-" + ownTeam
+	ownTeam     = store.DefaultTeam + "_" + runID
 )
+
+// ownBuilder gives the run a team builder of its own: the default team has the
+// same ID in every database, and so the same builder on one machine.
+type ownBuilder struct{ deploy.Builder }
+
+func (b ownBuilder) Build(ctx context.Context, r build.Request) (build.Result, error) {
+	if r.Scope.Kind == build.ScopeTeam && r.Scope.ID == store.DefaultTeam {
+		r.Scope.ID = ownTeam
+	}
+	return b.Builder.Build(ctx, r)
+}
 
 func git(t *testing.T, dir string, args ...string) {
 	t.Helper()
@@ -213,12 +231,14 @@ func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeplo
 	httpLn, apiLn := listen(), listen()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	var served *deploy.Deployer
 	o := serve.Options{
 		DataDir: dir, BaseDomain: "localtest",
 		AllowRootful: true, // what `hanrel serve --allow-rootful` sets
 		AllowLocal:   true, // test only: build from a local repo path
 		HTTPListener: httpLn, APIListener: apiLn,
 		Deployer: func(d *deploy.Deployer) {
+			served = d
 			for _, f := range onDeployer {
 				f(d)
 			}
@@ -257,6 +277,9 @@ func startServeOpts(t *testing.T, dir string, opts func(*serve.Options), onDeplo
 				_ = stop()
 				t.Fatal(err)
 			}
+			// Only now: the API looks into the real builder when it starts.
+			// Nothing builds before the caller asks for it.
+			served.Builder = ownBuilder{served.Builder}
 			return h, stop
 		}
 		if time.Now().After(deadline) {
