@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"maps"
 	"net"
-	"net/http"
 	"path"
 	"slices"
 	"strconv"
@@ -330,12 +329,24 @@ func (r *Runtime) httpOK(ctx context.Context, probe, addr string, port int, http
 		_, err := stdcopy.StdCopy(pw, io.Discard, conn.Reader)
 		_ = pw.CloseWithError(err)
 	}()
-	resp, err := http.ReadResponse(bufio.NewReader(pr), nil)
+	return statusOK(pr), nil
+}
+
+// maxStatusLine is all of a health answer that is ever read into memory.
+const maxStatusLine = 1 << 10
+
+// statusOK reports whether r starts with an HTTP/1 status line under 400. The
+// answer comes from user code, so nothing past that line is read: headers and
+// body could be endless.
+func statusOK(r io.Reader) bool {
+	line, err := bufio.NewReaderSize(io.LimitReader(r, maxStatusLine), maxStatusLine).ReadString('\n')
 	if err != nil {
-		return false, nil // nothing listens yet, or it is not HTTP
+		return false // nothing listens yet, it is not HTTP, or the line is too long
 	}
-	_ = resp.Body.Close()
-	return resp.StatusCode < 400, nil
+	version, rest, _ := strings.Cut(line, " ")
+	code, _, _ := strings.Cut(strings.TrimSpace(rest), " ")
+	n, err := strconv.Atoi(code)
+	return err == nil && strings.HasPrefix(version, "HTTP/1.") && len(code) == 3 && n >= 200 && n < 400
 }
 
 // WaitUp succeeds once container id has run for d without exiting or
