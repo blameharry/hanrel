@@ -330,12 +330,13 @@ func TestBranchHead(t *testing.T) {
 	s := githubtest.New(t)
 	r := s.AddRepo("acme", "web", 42, 7)
 	s.SetBranch(r, "feat/x", sha)
+	s.SetAuthor("Ada")
 	c := s.Client()
-	if got, err := c.BranchHead(ctx, r, "feat/x"); err != nil || got != sha {
-		t.Fatalf("feat/x = %q %v", got, err)
+	if got, err := c.BranchHead(ctx, r, "feat/x"); err != nil || got.SHA != sha || got.Author != "Ada" {
+		t.Fatalf("feat/x = %+v %v", got, err)
 	}
-	if got, err := c.BranchHead(ctx, r, "gone"); err != nil || got != "" {
-		t.Fatalf("missing branch = %q %v", got, err)
+	if got, err := c.BranchHead(ctx, r, "gone"); err != nil || got.SHA != "" {
+		t.Fatalf("missing branch = %+v %v", got, err)
 	}
 	if _, err := c.BranchHead(ctx, r, "a/../b"); err == nil {
 		t.Fatal("dot segment accepted")
