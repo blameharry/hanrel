@@ -30,3 +30,51 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md` (Networking, Security
 
 - The first tag. Until then `install.sh` has nothing to download.
 - Updates started from the dashboard (see above).
+
+## Still untested, and how to test it without publishing
+
+In order of value. "To confirm" marks what was not checked when this was written.
+
+### 1. A reboot after install (most valuable)
+
+Never run. Install, updates and reverts are tested, but always on a host that stays up, and boot is where the parts that only exist to survive a reboot matter: `hanrel-egress.service` ordered before hanrel's user manager, `br_netfilter` from `/etc/modules-load.d`, the AppArmor profile, lingering, and `hanrel.service` retrying until rootless Docker is up. A mistake there means every customer box comes back without its apps, or with them running before the egress floor is loaded.
+
+A CI job cannot reboot its own runner, so the installed system has to be a VM:
+
+- **In CI, x86_64:** boot Ubuntu's 24.04 cloud image (pinned by sha256) with QEMU inside the job, set up through cloud-init. Copy in a release from `sign-test-release.sh`, run the installer and `installer-test.sh`, `systemctl reboot`, wait for ssh, run the checks below. To confirm first: that `/dev/kvm` is usable on `ubuntu-24.04` runners (a one line job). Without it QEMU emulates, which is probably too slow. arm64 would stay untested here.
+- **On a Mac, arm64:** the same script against a local VM (Lima, for example), with Ubuntu's own kernel and AppArmor. Good for a first run and for debugging, not a gate.
+- **Not enough:** restarting a systemd container. It shares the host's kernel, so modules, AppArmor and the early boot order are not exercised.
+
+After the reboot, with no login and nobody touching the box:
+
+1. `/proc/sys/kernel/random/boot_id` changed (it really rebooted).
+2. `hanrel` and `hanrel-egress` are active, and the journal of this boot has no "ordering cycle".
+3. The app deployed before the reboot answers through the proxy within 3 minutes.
+4. The host table `inet hanrel_host_egress` is loaded, and was loaded before `user@<uid>` started (compare `ActiveEnterTimestampMonotonic`).
+5. A container still cannot reach a private address, and an opted in project can (the opt-in set is empty after a Docker restart and serve has to refill it).
+6. The admin token from before still works, and the rootful Docker daemon is still off.
+
+Then the same with `ufw` enabled and with `nftables.service` enabled, whose default config flushes every table: the reason the floor has a unit of its own.
+
+The same VM can test a **power cut during an update**, which the README says is not reverted: kill the VM at each step of the switch and record what boots. That needs a decision only if the result is worse than "the new version starts".
+
+### 2. DNS-01 for a custom domain
+
+HTTP-01 issuance for a custom domain and TLS-ALPN-01 detection run against Pebble in the `acme` job. The DNS-01 path does not; unit tests only show when it is and is not asked for a certificate.
+
+- **Offline, in the `acme` job:** Pebble as now, plus a small DNS server in the test that answers SOA and TXT from memory, and a fake `certmagic.DNSProvider` that writes to that memory. `proxy.Config.DNS` already takes any provider. One change is needed: certmagic looks up the zone and the propagation through the system's resolvers, so `proxy.Config` must be able to pass `DNSManager.Resolvers`, for tests only. Check that `ManageDNS` gets a certificate, that the handshake serves it, that the TXT record is gone afterwards, that no HTTP-01 or TLS-ALPN-01 challenge was tried, and the wildcard in the same run, which has never been issued in a test either.
+- **What that leaves:** Cloudflare's real API. That takes a real zone, a token limited to it and Let's Encrypt's staging CA (`serve.Options.CA`). It publishes nothing but touches real DNS, so it needs Harshit's go-ahead and a token made for it.
+
+### 3. Keyless signing, publishing, and installing from GitHub
+
+Three separate gaps. Dry runs sign with a throwaway key, stop before **publish**, and install with `--from DIR`:
+
+- **Signing:** the `sign` job's OIDC token, Fulcio and Rekor. Sigstore has a public staging instance for this: a manual job with `id-token: write` could sign there and verify with the staging trust root. The identity would name a branch, not a tag, so it shows that the flow and the flags work, not that `install.sh` accepts the result. To confirm: the pinned cosign's flags for staging. It writes an entry to a public test log.
+- **Publishing:** the `gh release create` and `edit` calls, only in a throwaway repository, which has to be created and so needs a go-ahead.
+- **Downloading:** `install.sh` without `--from`, and finding the latest version. Nothing here tests it before a release exists.
+
+The first tag is the only complete test, and it is built to fail safely: if signing is wrong, **try** fails and nothing is published. So make it a pre-release, `v0.1.0-rc.1`: `latest` skips it, but `install.sh --version v0.1.0-rc.1` and then an update to `rc.2` cover all three gaps for real. The cost: release tags cannot be deleted, and each one is in Sigstore's public log for good.
+
+### 4. Detection against the real staging CA
+
+`detect-mode` is tested against Pebble only. It needs a machine on the internet with a real DNS name: run it once with port 443 open and once with it blocked in the cloud firewall. Let's Encrypt's staging CA publishes nothing that browsers trust. Needs a VM and a DNS record, so a go-ahead; the first real install covers half of it.
