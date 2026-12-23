@@ -21,7 +21,7 @@ const dbUsage = `db list NAME
   hanrel db restore NAME DB BACKUP_ID [--confirm DB]
   hanrel db delete-backup NAME BACKUP_ID
   hanrel db bucket NAME [--remove | --endpoint https://HOST --region R --bucket B --access-key K [--prefix P]] (secret key on stdin)
-settings: --cpu-millis N --memory-mb N --pids N --backups N`
+settings: --cpu-millis N --memory-mb N --pids N --backups N --preview-copy=true|false`
 
 // dbCommand runs hanrel db <verb>.
 func (c *client) dbCommand(verb string, args []string) error {
@@ -38,11 +38,12 @@ func (c *client) dbCommand(verb string, args []string) error {
 	config := map[string]any{}
 	limits := map[string]*int64{}
 	var engine, version, services, fromBackup, confirm, service, property string
-	var skipFinal, remove bool
+	var skipFinal, remove, previewCopy bool
 	bucket := map[string]*string{}
 	switch verb {
 	case "create", "set":
 		limits = map[string]*int64{"cpu-millis": fs.Int64("cpu-millis", 0, ""), "memory-mb": fs.Int64("memory-mb", 0, ""), "pids": fs.Int64("pids", 0, ""), "backups": fs.Int64("backups", 0, "")}
+		fs.BoolVar(&previewCopy, "preview-copy", false, "")
 		if verb == "create" {
 			fs.StringVar(&engine, "engine", "", "")
 			fs.StringVar(&version, "version", "", "")
@@ -76,6 +77,9 @@ func (c *client) dbCommand(verb string, args []string) error {
 	fs.Visit(func(f *flag.Flag) { // only flags that were given: 0 is a value
 		if v := limits[f.Name]; v != nil {
 			config[fields[f.Name]] = *v
+		}
+		if f.Name == "preview-copy" {
+			config["previewCopy"] = previewCopy
 		}
 	})
 	base := "/api/projects/" + esc(pos[0])

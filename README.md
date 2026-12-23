@@ -180,12 +180,21 @@ hanrel db delete myapp main                               # asks for the name; t
 
 - Postgres 16, 17 and 18 (default), Redis 7 and 8 (default), chosen with `--version` and fixed from then on. Images are pinned by digest; a hanrel release that moves a pin restarts the databases of that version once, on the new minor version.
 - A database is reachable only by containers on its project's network, under its own name, and publishes no port. Services and databases of a project share one set of names. The connection is plain TCP inside that network.
-- A service sees a database only through a link, which sets one env var to its `url` (the default), `host`, `port`, `user`, `password` or `database`. Creating a database links it to the primary service unless `--services` says otherwise. An env value you set by hand under the same key wins. Previews get no database yet.
+- A service sees a database only through a link, which sets one env var to its `url` (the default), `host`, `port`, `user`, `password` or `database`. Creating a database links it to the primary service unless `--services` says otherwise. An env value you set by hand under the same key wins.
 - Passwords are random, sealed like env values, never returned by the API, and redacted from logs. The Postgres role owns its database and is not a superuser; it can install the extensions Postgres marks as trusted (`pg_trgm`, `pgcrypto`, `hstore` and others).
 - Redis keeps an append only file. Its data may use half the memory limit; past that it evicts keys that have a TTL, never others.
 - Defaults are 1 CPU, 1024 MB and 512 processes (`--cpu-millis`, `--memory-mb`, `--pids`).
 - `status` is `creating`, `available`, `restoring`, `failed` (with `error`) or `deleting`. Changing a limit or restarting hanrel tries a failed one again.
 - API: `GET` and `POST /api/projects/{name}/databases`, `GET`, `PATCH` and `DELETE /api/projects/{name}/databases/{db}` (`DELETE` needs `?confirm=<name>`), `GET /api/projects/{name}/services/{service}/links`, and `PUT` (`{"database", "property"}`) and `DELETE` on `links/{key}`. Create, change and delete answer 202 and finish in the background. Audited as `databases:create`, `databases:update`, `databases:delete`, `databases:link` and `databases:unlink`.
+
+### Previews
+
+- A preview gets **its own Postgres database and role** on the project's server, under the same env vars its services have in production. The role can connect to that database only, not to production's or another preview's. It exists from the preview's first deploy until the preview closes; stopping a preview keeps it.
+- It starts empty. `hanrel service set myapp web --preview-seed -- npm run db:seed` (`previewSeed`) runs a command once in each new preview, in the service's image and with its env, before the service first starts: use it for migrations and sample data. Its output is in the build log. If it fails, the deploy fails, and the next push starts over with a new database. Migrations a later push adds are for the app to run when it starts.
+- `hanrel db set myapp main --preview-copy=true` fills new previews from the newest backup instead. Preview code then sees **production's data**, so it is off by default.
+- Fork pull requests get no database unless the project gives them the preview env (`--fork-preview-env`), and then always an empty one. A fork never gets production's data.
+- Previews share the production server's CPU, memory and connections (20 per preview).
+- **Redis: previews get none yet**, and no `REDIS_URL` from a link. Set one in the preview env if the app needs it.
 
 ### Backups
 

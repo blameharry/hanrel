@@ -164,8 +164,9 @@ write. `runtime.StartDatabase` refuses a root user. Each container has:
   read-only rootfs, tmpfs on `/tmp` (and on Postgres' socket directory), and
   CPU, memory and PID limits. Postgres gets a quarter of its memory limit as
   `/dev/shm`, counted inside that limit.
-- Its project's bridge network only. No port is published, not even on
-  loopback.
+- Its project's bridge network, and for Postgres also the networks of the
+  project's running previews that have a database on it. No port is published,
+  not even on loopback.
 - Its volume mounted where the image declares its `VOLUME`, without Docker's
   copy-up. No host path is mounted.
 - An image pinned by digest (`internal/data/engines.go`).
@@ -176,6 +177,11 @@ environment, never in an argument list, which every local user could read in
 `ps`. The Postgres superuser has no password, so it can log in only from inside
 its container. The password is in the container's environment, as every user
 env value is, readable by whoever holds the Docker socket: the `hanrel` user.
+
+A preview's role on a Postgres server owns one database and can connect to no
+other (`CONNECT` is revoked from `PUBLIC` on every one), is not a superuser,
+and can create no roles or databases. A `previewSeed` command runs as a user
+container like a cron run, with the preview's env, on the preview's network.
 
 A restore of Redis uses a second container of the same kind,
 `hanrel-<database ID>-load`, with no network, on a second volume that becomes

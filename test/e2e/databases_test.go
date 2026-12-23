@@ -3,11 +3,16 @@
 package e2e
 
 import (
+	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/data"
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -15,15 +20,22 @@ import (
 // policy, and finds its data again after a restore and after serve restarted.
 func TestDatabases(t *testing.T) {
 	dir := t.TempDir()
-	h, stopServe := startServe(t, dir)
+	var d *deploy.Deployer
+	h, stopServe := startServe(t, dir, func(x *deploy.Deployer) { d = x })
 	t.Cleanup(func() {
 		if err := stopServe(); err != nil {
 			t.Errorf("serve: %v", err)
 		}
 	})
 
+	src := repo(t, "db")
+	git(t, src, "branch", "feat")
+	head, err := exec.Command("git", "-C", src, "rev-parse", "feat").Output() //nolint:gosec // G204: fixed binary, the test's own repo
+	if err != nil {
+		t.Fatal(err)
+	}
 	var p store.Project
-	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": repo(t, "db")}, &p)
+	h.call(t, "POST", "/api/projects", map[string]any{"name": project, "repoUrl": src}, &p)
 	t.Cleanup(func() { cleanup(t, dir, p.ID) })
 	t.Cleanup(func() { removeDatabases(t, dir) }) // before the network goes
 	t.Cleanup(func() { _ = stopServe() })
@@ -35,7 +47,7 @@ func TestDatabases(t *testing.T) {
 		h.available(t, base+"/"+name)
 	}
 	h.deploy(t, "/api/projects/"+project+"/deploys", map[string]any{})
-	expectVersion(t, h, "redis=1 postgres=true")
+	expectVersion(t, h, "redis=1 postgres=true user=app")
 
 	// Back up at one visit, make another, restore: the next is the second again.
 	backups := map[string]store.Backup{}
@@ -52,14 +64,39 @@ func TestDatabases(t *testing.T) {
 		}
 		backups[name] = b
 	}
-	expectVersion(t, h, "redis=2 postgres=true")
+	expectVersion(t, h, "redis=2 postgres=true user=app")
 	for name, b := range backups {
 		h.call(t, "POST", base+"/"+name+"/restore", map[string]any{"backup": b.ID, "confirm": name}, nil)
 		if db := h.available(t, base+"/"+name); db.Error != "" {
 			t.Fatalf("restore of %s: %s", name, db.Error)
 		}
 	}
-	expectVersion(t, h, "redis=2 postgres=true")
+	expectVersion(t, h, "redis=2 postgres=true user=app")
+
+	// A preview has its own database, seeded once, and a teardown leaves nothing.
+	h.call(t, "PATCH", "/api/projects/"+project+"/services/web", map[string]any{"previewSeed": []string{"node", "server.js", "seed"}}, nil)
+	deps, err := d.PreparePreview(context.Background(), p.ID, deploy.PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: strings.TrimSpace(string(head))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep, err := d.Execute(context.Background(), deps[0])
+	bl, _ := os.ReadFile(deploy.BuildLogPath(dir, dep.ID))
+	if err != nil || !strings.Contains(string(bl), "seeding "+dep.PreviewID+" ok=true") {
+		t.Fatalf("preview: %v\n%s", err, bl)
+	}
+	label, err := deploy.PreviewLabel(project, "feat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, body := h.getHost(t, deploy.PreviewHost(label, "localtest")); code != 200 || body != "redis=undefined postgres=true user=pv_" {
+		t.Fatalf("preview = %d %q", code, body)
+	}
+	if err := d.TeardownPreview(context.Background(), dep.PreviewID); err != nil {
+		t.Fatal(err)
+	}
+	if left := dockerOut(t, "network", "ls", "-q", "--filter", "name="+dep.PreviewID); left != "" {
+		t.Fatalf("the preview's network is left: %s", left)
+	}
 
 	if err := stopServe(); err != nil {
 		t.Fatal(err)
@@ -68,7 +105,7 @@ func TestDatabases(t *testing.T) {
 	stopServe = stop2 // the cleanups above stop whichever serve runs
 	h2.token = h.token
 	h2.available(t, base+"/main")
-	expectVersion(t, h2, "redis=3 postgres=true")
+	expectVersion(t, h2, "redis=3 postgres=true user=app")
 
 	for _, name := range []string{"main", "cache"} {
 		h2.call(t, "DELETE", base+"/"+name+"?confirm="+name, nil, nil)

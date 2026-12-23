@@ -42,7 +42,8 @@ CREATE TABLE backups (
 );                                       -- no foreign key to databases: a final backup outlives its database
 CREATE TABLE backup_targets (project_id PRIMARY KEY, endpoint, region, bucket, prefix, access_key, secret BLOB /* sealed */);
 -- PR 3
-CREATE TABLE preview_databases (preview_id, database_id, password BLOB /* sealed */, seeded, PRIMARY KEY (preview_id, database_id));
+CREATE TABLE preview_databases (preview_id, database_id, password BLOB /* sealed */, network, ready, PRIMARY KEY (preview_id, database_id));
+CREATE TABLE preview_seeds (preview_id, service_id);  -- where previewSeed has run
 ```
 
 ### Routes
@@ -71,7 +72,7 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 
 1. **Databases.** The first two tables, runtime, links, API, CLI, start after a restart.
 2. **Backups.** Nightly and manual, retention, S3, restore, final backup on delete, new database from a backup.
-3. **Previews.** A database and role per preview, Redis for previews, seed command, optional copy from a backup, teardown.
+3. **Previews.** A Postgres database and role per preview, seed command, optional copy from a backup, teardown. Redis for previews follows on its own, once its design question is answered.
 4. **Blueprint.** `databases:` and `fromDatabase:`, after the blueprint PR.
 
 ## Backups and restore
@@ -93,6 +94,9 @@ hanrel administers Postgres with `psql` run in the container over its local sock
 | New actions `databases:read`, `databases:write`, `databases:delete` | Deleting and overwriting data deserve their own grant | Tokens made before the upgrade need replacing to manage databases |
 | Major version fixed at creation; move with a backup and a new database | A major upgrade in place can lose data | Upgrades take minutes of downtime by hand |
 | Minor versions change only when hanrel's pins do; the container is recreated at the next start | Pinned digests; security fixes arrive with hanrel releases | A restart of each database per hanrel upgrade that moves a pin |
+| `previewSeed` runs once per preview, not on every push | Most seed scripts insert rows and fail the second time | Migrations of later pushes need the app to run them at start |
+| A fork's preview has no database unless forks get the preview env | It would put unreviewed code on production's Postgres server, even with a role of its own | A fork PR of an app that needs a database fails until the project opts in |
+| Previews share production's Postgres server (the design's choice) | One server per project fits 20 previews on the box | A preview can slow production down; 20 connections each limits it |
 | Backups are not encrypted | They must restore with stock tools when the box and its master key are gone | Anyone who reads the bucket reads the data; the README says to use a private bucket |
 | Signature V4 by hand | About 80 lines over `crypto/hmac`; the SDKs are dozens of modules | No multipart upload, so one object is at most 5 GiB; a larger backup stays local and says so |
 | S3 on a private address is refused | `SECURITY-RULES.md`, SSRF | A company's internal MinIO cannot be a target until there is an owner level allowance |

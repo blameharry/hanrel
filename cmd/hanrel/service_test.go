@@ -26,6 +26,7 @@ func TestServiceCommands(t *testing.T) {
 		"service create shop api --port 4000 -- node api.js --v":                        `POST /api/projects/shop/services {"config":{"command":["node","api.js","--v"],"port":4000},"name":"api","type":"web"}`,
 		"service set shop api --memory-mb 256 --health-path /up":                        `PATCH /api/projects/shop/services/api {"healthPath":"/up","memoryMB":256}`,
 		"service set shop api --pids 0":                                                 `PATCH /api/projects/shop/services/api {"pids":0}`,
+		"service set shop api --preview-seed -- npm run seed":                           `PATCH /api/projects/shop/services/api {"previewSeed":["npm","run","seed"]}`,
 		"service set shop api --":                                                       `PATCH /api/projects/shop/services/api {"command":[]}`,
 		"service create shop jobs --type worker --root-dir apps/jobs --disk-path /data": `POST /api/projects/shop/services {"config":{"diskPath":"/data","rootDir":"apps/jobs"},"name":"jobs","type":"worker"}`,
 		"service set shop api --drain-seconds 60 --dockerfile Dockerfile.api":           `PATCH /api/projects/shop/services/api {"dockerfile":"Dockerfile.api","drainSeconds":60}`,

@@ -88,6 +88,10 @@ type ServiceConfig struct {
 	// Previews runs a cron service in previews too; every other type always
 	// runs there.
 	Previews bool `json:"previews" yaml:"previews,omitempty"`
+	// PreviewSeed is run once in a new preview, in this service's image and
+	// with its env, before the service first starts there: migrations and
+	// sample data. It is an argv, and runs only if the preview has a database.
+	PreviewSeed []string `json:"previewSeed" yaml:"previewSeed,omitempty"`
 }
 
 // Public reports whether services of type typ are served on a host.
@@ -111,13 +115,18 @@ func (c ServiceConfig) Validate(typ string) error {
 	if c.HealthPath != "" && !healthPathRe.MatchString(c.HealthPath) {
 		return bad("healthPath", "must be an absolute path of [A-Za-z0-9._~/-], without a query")
 	}
-	if len(c.Command) > 64 || (len(c.Command) > 0 && c.Command[0] == "") {
-		return bad("command", "must be a list of at most 64 arguments, the first not empty")
-	}
-	for _, a := range c.Command {
-		if len(a) > 4096 || strings.ContainsRune(a, 0) {
-			return bad("command", "each argument is at most 4096 bytes, without NUL")
+	for field, argv := range map[string][]string{"command": c.Command, "previewSeed": c.PreviewSeed} {
+		if len(argv) > 64 || (len(argv) > 0 && argv[0] == "") {
+			return bad(field, "must be a list of at most 64 arguments, the first not empty")
 		}
+		for _, a := range argv {
+			if len(a) > 4096 || strings.ContainsRune(a, 0) {
+				return bad(field, "each argument is at most 4096 bytes, without NUL")
+			}
+		}
+	}
+	if len(c.PreviewSeed) > 0 && (typ == TypeCron || typ == TypeStatic) {
+		return bad("previewSeed", "a "+typ+" service takes none; set it on the service that owns the database")
 	}
 	switch {
 	case typ == TypeCron:
@@ -177,6 +186,9 @@ func (c ServiceConfig) withDefaults(typ string) ServiceConfig {
 func (c ServiceConfig) normalize() ServiceConfig {
 	if c.Command == nil {
 		c.Command = []string{}
+	}
+	if c.PreviewSeed == nil {
+		c.PreviewSeed = []string{}
 	}
 	return c
 }

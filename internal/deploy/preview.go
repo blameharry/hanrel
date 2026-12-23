@@ -223,6 +223,9 @@ func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv 
 			return store.Deploy{}, fmt.Errorf("read env: %w", err)
 		}
 		maps.Copy(snap, values)
+		if err := d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, snap); err != nil {
+			return store.Deploy{}, err
+		}
 		if _, err := d.open(snap); err != nil {
 			return store.Deploy{}, err
 		}
@@ -378,6 +381,7 @@ func (d *Deployer) retire(ctx context.Context, previewID, state string) error {
 	if state == "closed" {
 		errs = append(errs, d.Store.DropPreviewServices(p.ID))
 	}
+	errs = append(errs, d.retireData(ctx, p, pv.ID))
 	return errors.Join(errs...)
 }
 

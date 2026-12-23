@@ -164,6 +164,13 @@ CREATE TABLE IF NOT EXISTS preview_databases (
   PRIMARY KEY (preview_id, database_id)
 );
 
+-- The services whose previewSeed ran in a preview since its databases were made.
+CREATE TABLE IF NOT EXISTS preview_seeds (
+  preview_id TEXT NOT NULL REFERENCES previews(id),
+  service_id TEXT NOT NULL,
+  PRIMARY KEY (preview_id, service_id)
+);
+
 -- The bucket a project's backups are copied to. secret is sealed.
 CREATE TABLE IF NOT EXISTS backup_targets (
   project_id TEXT PRIMARY KEY REFERENCES projects(id),

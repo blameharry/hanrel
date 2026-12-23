@@ -41,11 +41,13 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
       settings: --port N --health-path P --cpu-millis N --memory-mb N --pids N (0 is the default)
                 --root-dir DIR --dockerfile FILE --drain-seconds N --disk-path PATH
                 --schedule "M H DOM MON DOW" (cron, UTC) --timeout-seconds N --previews (cron) --publish-path DIR (static)
+  hanrel service set NAME SERVICE --preview-seed -- COMMAND ARG...   (run once in each new preview that has a database)
   hanrel service delete NAME SERVICE [--delete-disk]
   hanrel db list NAME
   hanrel db create NAME DB --engine postgres|redis [--version N] [--services a,b|none] [--from-backup ID] [settings]
       gives the services (default web) DATABASE_URL or REDIS_URL from their next deploy
       settings: --cpu-millis N --memory-mb N --pids N --backups N (scheduled backups to keep; 0 is the default)
+                --preview-copy=true|false (new previews start with a copy of the newest backup, never forks)
   hanrel db set NAME DB [settings]          (a changed limit restarts the database)
   hanrel db delete NAME DB [--confirm DB] [--skip-final-backup]
   hanrel db backup NAME DB

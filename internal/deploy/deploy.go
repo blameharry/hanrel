@@ -93,6 +93,8 @@ type Deployer struct {
 	// Tokens returns a read token for a project linked to a GitHub repo
 	// (GitHubRepoID != 0). nil: builds fetch without one.
 	Tokens func(ctx context.Context, p store.Project) (string, error)
+	// Data gives previews their databases; nil gives them none.
+	Data PreviewData
 
 	mu       sync.Mutex
 	locks    map[string]*sync.Mutex
@@ -365,6 +367,9 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 			return d.fail(dep, "build", err, vals)
 		}
 		dep.Image, dep.Commit = res.Image, res.Commit
+	}
+	if err := d.previewData(ctx, s, dep, vals); err != nil {
+		return d.fail(dep, "preview database", err, vals)
 	}
 	return d.release(ctx, s, dep, vals)
 }
@@ -827,7 +832,7 @@ func (d *Deployer) Restore(ctx context.Context) error {
 		// but the container carries the deploy's name.
 		ids := []string{x.ContainerID}
 		if p, err := d.Store.ProjectByID(x.ProjectID); err == nil {
-			ids = append(ids, containerFor(p, x))
+			ids = append(ids, containerFor(p, x), containerFor(p, x)+seedSuffix)
 		}
 		for _, id := range ids {
 			if id == "" {

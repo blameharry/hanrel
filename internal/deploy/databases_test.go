@@ -2,7 +2,9 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -63,5 +65,160 @@ func TestLinkedDatabaseEnv(t *testing.T) {
 	}
 	if log := string(raw); strings.Contains(log, pw) || !strings.Contains(log, "[redacted]") {
 		t.Errorf("build log: %q", log)
+	}
+}
+
+// previewDBs is a PreviewData that records what is asked of it.
+type previewDBs struct {
+	calls []string
+	err   error
+}
+
+func (p *previewDBs) PreviewConn(db store.Database, pv store.Preview, _ string) (Conn, error) {
+	return Conn{Engine: db.Engine, Host: db.Name, Port: 5432, User: pv.ID, Password: "previewpassword", Database: pv.ID}, nil
+}
+
+func (p *previewDBs) ReadyPreview(context.Context, store.Preview) error {
+	p.calls = append(p.calls, "ready")
+	return p.err
+}
+
+func (p *previewDBs) ResetPreview(string) error {
+	p.calls = append(p.calls, "reset")
+	return nil
+}
+
+func (p *previewDBs) DetachPreview(context.Context, string) error {
+	p.calls = append(p.calls, "detach")
+	return nil
+}
+
+func (p *previewDBs) DropPreview(context.Context, string) error {
+	p.calls = append(p.calls, "drop")
+	return nil
+}
+
+func (p *previewDBs) take() string {
+	s := strings.Join(p.calls, " ")
+	p.calls = nil
+	return s
+}
+
+func TestPreviewDatabaseHooks(t *testing.T) {
+	e := setup(t)
+	dbs := &previewDBs{}
+	e.d.Data = dbs
+	_, tok, err := e.d.Store.CreateToken(store.Token{TeamID: e.p.TeamID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const production = "00112233445566778899aabbccddeeff"
+	sealed, err := secrets.Seal(e.d.Key, []byte(production))
+	if err != nil {
+		t.Fatal(err)
+	}
+	web, _ := e.d.Store.PrimaryService(e.p.ID)
+	pg, err := e.d.Store.CreateDatabase(tok, store.Database{ProjectID: e.p.ID, Name: "main", Engine: store.Postgres, Version: "18", Password: sealed}, []string{web.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Store.CreateDatabase(tok, store.Database{ProjectID: e.p.ID, Name: "cache", Engine: store.Redis, Version: "8", Password: sealed}, []string{web.ID}); err != nil {
+		t.Fatal(err)
+	}
+	web.Config.PreviewSeed = []string{"node", "seed.js"}
+	if err := e.d.Store.SetServiceConfig(web, web.Config); err != nil {
+		t.Fatal(err)
+	}
+	// The real PreviewConn records the row previewData looks for.
+	record := func(pv store.Preview) {
+		t.Helper()
+		if _, err := e.d.Store.AddPreviewDatabase(store.PreviewDatabase{PreviewID: pv.ID, DatabaseID: pg.ID, Password: sealed, Network: PreviewNetwork(e.p, pv)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	push := func(branch, commit string) (store.Deploy, error) {
+		t.Helper()
+		dep, err := prepareOne(e.d, e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: branch}, SHA: commit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		record(store.Preview{ID: dep.PreviewID})
+		return e.d.Execute(context.Background(), dep)
+	}
+
+	// A seed that fails fails the deploy, and the databases start over.
+	e.r.JobExit = 3
+	dep, err := push("feat", sha("a"))
+	if err == nil || !strings.Contains(err.Error(), "previewSeed: exit code 3") || dbs.take() != "ready reset" || len(e.r.Running()) != 0 {
+		t.Fatalf("failed seed: %v", err)
+	}
+	e.r.JobExit = 0
+	if dep, err = push("feat", sha("b")); err != nil || dbs.take() != "ready" {
+		t.Fatalf("seed: %v", err)
+	}
+	jobs := e.r.Jobs()
+	seed := jobs[len(jobs)-1]
+	if len(jobs) != 2 || strings.Join(seed.Entrypoint, " ") != "node seed.js" || seed.Port != 0 || seed.Volume != nil || seed.Network != PreviewNetwork(e.p, store.Preview{ID: dep.PreviewID}) {
+		t.Fatalf("seed ran as %+v", seed)
+	}
+	specs := e.r.Specs()
+	for what, env := range map[string]map[string]string{"seed": seed.Env, "service": specs[len(specs)-1].Env} {
+		if want := "postgresql://" + dep.PreviewID + ":previewpassword@main:5432/" + dep.PreviewID; env["DATABASE_URL"] != want {
+			t.Errorf("%s: DATABASE_URL = %s", what, env["DATABASE_URL"])
+		}
+		if _, ok := env["REDIS_URL"]; ok {
+			t.Errorf("%s got the address of production's Redis", what)
+		}
+		for k, v := range env {
+			if strings.Contains(v, production) {
+				t.Errorf("%s got production's password in %s", what, k)
+			}
+		}
+	}
+	raw, err := os.ReadFile(BuildLogPath(e.dataDir, dep.ID))
+	if err != nil || strings.Contains(string(raw), "previewpassword") || !strings.Contains(string(raw), "previewSeed") {
+		t.Fatalf("build log: %s %v", raw, err)
+	}
+	// The next push does not seed again.
+	if dep, err = push("feat", sha("c")); err != nil || len(e.r.Jobs()) != 2 || dbs.take() != "ready" {
+		t.Fatalf("second push: %v, %d jobs", err, len(e.r.Jobs()))
+	}
+	// A server that is down fails the preview, not production.
+	dbs.err = errors.New("database main is failed")
+	if _, err := push("feat", sha("d")); err == nil || !strings.Contains(err.Error(), "main is failed") {
+		t.Fatalf("server down: %v", err)
+	}
+	dbs.err = nil
+	if _, err := e.d.Deploy(context.Background(), e.p.ID, "main"); err != nil {
+		t.Fatal(err)
+	}
+	dbs.take()
+
+	// A fork gets no database unless the project gives forks the preview env.
+	fork := PreviewDeploy{Preview: store.Preview{Branch: "x", PR: 5, Fork: true}, SHA: sha("e"), FetchRef: "refs/pull/5/head"}
+	previewOK(t, e, fork)
+	specs = e.r.Specs()
+	if _, ok := specs[len(specs)-1].Env["DATABASE_URL"]; ok || dbs.take() != "" || len(e.r.Jobs()) != 2 {
+		t.Fatal("a fork got a database without the opt-in")
+	}
+	if _, err := e.d.Store.SetForkPreviewEnv(e.p.TeamID, e.p.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	fork.SHA = sha("f")
+	previewOK(t, e, fork)
+	specs = e.r.Specs()
+	if u := specs[len(specs)-1].Env["DATABASE_URL"]; !strings.Contains(u, "previewpassword") {
+		t.Fatalf("opted in: DATABASE_URL = %q", u)
+	}
+	dbs.take()
+
+	if err := e.d.StopPreview(context.Background(), dep.PreviewID); err != nil || dbs.take() != "detach" {
+		t.Fatalf("stop: %v", err)
+	}
+	if err := e.d.TeardownPreview(context.Background(), dep.PreviewID); err != nil || dbs.take() != "drop" {
+		t.Fatalf("teardown: %v", err)
+	}
+	if slices.Contains(e.r.Networks(), PreviewNetwork(e.p, store.Preview{ID: dep.PreviewID})) {
+		t.Fatal("the preview's network is left")
 	}
 }

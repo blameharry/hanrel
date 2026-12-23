@@ -198,6 +198,9 @@ func (m *Manager) Restore() (<-chan struct{}, error) {
 			})
 		}
 		wg.Wait()
+		if err := m.sweepPreviews(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("drop the databases of closed previews", "err", err)
+		}
 	})
 	return done, nil
 }

@@ -223,6 +223,7 @@ func Run(ctx context.Context, o Options) error {
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
 	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir}
+	d.Data = dbs
 	if done, err := dbs.Restore(); err != nil {
 		slog.Warn("restore databases", "err", err)
 	} else {

@@ -57,6 +57,9 @@ type DatabaseConfig struct {
 	MemoryMB  int64 `json:"memoryMB"`
 	PIDs      int64 `json:"pids"`
 	Backups   int64 `json:"backups"`
+	// PreviewCopy fills a new preview's database from the newest backup of
+	// production instead of leaving it empty. Never for a fork.
+	PreviewCopy bool `json:"previewCopy"`
 }
 
 // Validate checks every field against its range.

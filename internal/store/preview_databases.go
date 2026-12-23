@@ -24,9 +24,34 @@ func (s *Store) AddPreviewDatabase(pd PreviewDatabase) (PreviewDatabase, error) 
 	return pd, notFound(err)
 }
 
-// PreviewDatabaseReady records that pd can be used.
-func (s *Store) PreviewDatabaseReady(pd PreviewDatabase) error {
-	return mustAffect(s.db.Exec(`UPDATE preview_databases SET ready = 1 WHERE preview_id = ? AND database_id = ?`, pd.PreviewID, pd.DatabaseID))
+// SetPreviewDatabaseReady records that pd can be used, or (false) that it has
+// to be made again. Either way its preview is to be seeded.
+func (s *Store) SetPreviewDatabaseReady(pd PreviewDatabase, ready bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if err := mustAffect(tx.Exec(`UPDATE preview_databases SET ready = ? WHERE preview_id = ? AND database_id = ?`, ready, pd.PreviewID, pd.DatabaseID)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM preview_seeds WHERE preview_id = ?`, pd.PreviewID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Seeded reports whether a service's seed command ran in a preview.
+func (s *Store) Seeded(previewID, serviceID string) (bool, error) {
+	var ok bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM preview_seeds WHERE preview_id = ? AND service_id = ?)`, previewID, serviceID).Scan(&ok)
+	return ok, err
+}
+
+// SetSeeded records that it did.
+func (s *Store) SetSeeded(previewID, serviceID string) error {
+	_, err := s.db.Exec(`INSERT INTO preview_seeds (preview_id, service_id) VALUES (?, ?) ON CONFLICT DO NOTHING`, previewID, serviceID)
+	return err
 }
 
 // DeletePreviewDatabase removes the row of one that is gone.

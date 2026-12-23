@@ -1,10 +1,15 @@
 package deploy
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
+	"os"
 	"strconv"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
@@ -72,6 +77,120 @@ func (c Conn) Property(name string) (string, error) {
 // addLinks puts the env vars of a service's database links into env, sealed.
 // A key env has already keeps its value: setting it by hand overrides a link.
 func (d *Deployer) addLinks(serviceID string, env map[string][]byte) error {
+	return d.link(serviceID, env, func(db store.Database) (Conn, bool, error) {
+		c, err := ProductionConn(d.Key, db)
+		return c, true, err
+	})
+}
+
+// PreviewData gives previews databases of their own. data.Manager is one.
+type PreviewData interface {
+	// PreviewConn records what a preview gets on db's server, without
+	// touching the server.
+	PreviewConn(db store.Database, pv store.Preview, network string) (Conn, error)
+	// ReadyPreview makes what was recorded and connects it.
+	ReadyPreview(ctx context.Context, pv store.Preview) error
+	// ResetPreview has the next ReadyPreview start over.
+	ResetPreview(previewID string) error
+	// DetachPreview frees a stopped preview's network, keeping its data.
+	DetachPreview(ctx context.Context, previewID string) error
+	// DropPreview removes everything.
+	DropPreview(ctx context.Context, previewID string) error
+}
+
+// addPreviewLinks is addLinks for a preview: each link leads to the preview's
+// own database, never to production's. Redis links are left out.
+// ponytail: previews get no Redis yet.
+func (d *Deployer) addPreviewLinks(s slot, env map[string][]byte) error {
+	if d.Data == nil {
+		return nil
+	}
+	return d.link(s.svc.ID, env, func(db store.Database) (Conn, bool, error) {
+		if db.Engine != store.Postgres {
+			return Conn{}, false, nil
+		}
+		c, err := d.Data.PreviewConn(db, s.pv, s.network())
+		return c, true, err
+	})
+}
+
+// retireData detaches a stopped preview's databases, or drops a closed one's,
+// and removes the network they kept in use. Its services have stopped, so no
+// deploy connects them again, unless a push made the preview active meanwhile:
+// then they stay.
+func (d *Deployer) retireData(ctx context.Context, p store.Project, previewID string) error {
+	if d.Data == nil {
+		return nil
+	}
+	pv, err := d.Store.PreviewByID(previewID)
+	if err != nil || pv.State == "active" {
+		return err
+	}
+	if pv.State == "closed" {
+		err = d.Data.DropPreview(ctx, pv.ID)
+	} else {
+		err = d.Data.DetachPreview(ctx, pv.ID)
+	}
+	return errors.Join(err, d.Runner.RemoveNetwork(ctx, PreviewNetwork(p, pv)))
+}
+
+const (
+	seedTimeout = 15 * time.Minute
+	seedSuffix  = "-seed" // of the container's name
+)
+
+// previewData makes the databases dep's preview needs before its service
+// starts, and runs the service's seed command if it has not run there yet. A
+// seed that fails fails the deploy, and the next one gets new databases.
+func (d *Deployer) previewData(ctx context.Context, s slot, dep store.Deploy, vals [][]byte) error {
+	if d.Data == nil || s.pv.ID == "" {
+		return nil
+	}
+	links, err := d.Store.ServiceLinks(s.svc.ID)
+	if err != nil {
+		return err
+	}
+	pds, err := d.Store.PreviewDatabases(s.pv.ID, "")
+	if err != nil || len(links) == 0 || len(pds) == 0 { // none, or a fork that gets no env
+		return err
+	}
+	if err := d.Data.ReadyPreview(ctx, s.pv); err != nil {
+		return err
+	}
+	if len(dep.Config.PreviewSeed) == 0 {
+		return nil
+	}
+	if done, err := d.Store.Seeded(s.pv.ID, s.svc.ID); err != nil || done {
+		return err
+	}
+	f, err := os.OpenFile(BuildLogPath(d.DataDir, dep.ID), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600) //nolint:gosec // path is DataDir plus a store generated deploy ID
+	if err != nil {
+		return err
+	}
+	w := secrets.Redactor(f, vals)
+	_, _ = io.WriteString(w, "\nhanrel: running previewSeed\n") // the log is best effort; the exit code decides
+	sctx, cancel := context.WithTimeout(ctx, seedTimeout)
+	defer cancel()
+	spec, err := d.spec(sctx, s, dep)
+	exit := 0
+	if err == nil {
+		spec.Name += seedSuffix
+		spec.Entrypoint, spec.Port, spec.Aliases, spec.Volume = dep.Config.PreviewSeed, 0, nil, nil
+		exit, err = d.Runner.RunJob(sctx, spec, w)
+	}
+	err = errors.Join(err, w.Close(), f.Close())
+	if err == nil && exit != 0 {
+		err = fmt.Errorf("exit code %d, see the build log", exit)
+	}
+	if err != nil {
+		return errors.Join(fmt.Errorf("previewSeed: %w", err), d.Data.ResetPreview(s.pv.ID))
+	}
+	return d.Store.SetSeeded(s.pv.ID, s.svc.ID)
+}
+
+// link sets the env var of each of a service's links to its property of what
+// conn returns, sealed, unless env has the key or conn says to skip it.
+func (d *Deployer) link(serviceID string, env map[string][]byte, conn func(store.Database) (Conn, bool, error)) error {
 	links, err := d.Store.ServiceLinks(serviceID)
 	if err != nil {
 		return fmt.Errorf("read database links: %w", err)
@@ -80,9 +199,12 @@ func (d *Deployer) addLinks(serviceID string, env map[string][]byte) error {
 		if _, ok := env[l.Key]; ok {
 			continue
 		}
-		c, err := ProductionConn(d.Key, l.Database)
+		c, ok, err := conn(l.Database)
 		if err != nil {
 			return err
+		}
+		if !ok {
+			continue
 		}
 		v, err := c.Property(l.Property)
 		if err != nil {

@@ -62,7 +62,16 @@ func TestPreviewIsolation(t *testing.T) {
 						t.Error(out)
 					}
 				})
-				c, err := f.m.EnsurePreview(ctx, db, pv, net, copyData)
+				if copyData {
+					if err := f.m.Configure(f.tok, db, store.DatabaseConfig{MemoryMB: 256, PreviewCopy: true}); err != nil {
+						t.Fatal(err)
+					}
+					f.m.Wait()
+				}
+				c, err := f.m.PreviewConn(db, pv, net)
+				if err == nil {
+					err = f.m.ReadyPreview(ctx, pv)
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -83,10 +92,10 @@ func TestPreviewIsolation(t *testing.T) {
 					t.Errorf("preview got into %s: %s", what, out)
 				}
 			}
-			for what, q := range map[string]string{
+			for what, q := range map[string]string{ //nolint:gosec // G101: SQL a preview must not get to run
 				"become the app": "SET ROLE app", "become the superuser": "SET ROLE postgres", "make a role": "CREATE ROLE x", "make a database": "CREATE DATABASE x",
 				"read the passwords": "SELECT * FROM pg_authid", "run a program": "COPY t FROM PROGRAM 'id'", "read a file": "SELECT pg_read_file('/etc/passwd')",
-				"end others' sessions": "ALTER SYSTEM SET max_connections = 1",
+				"configure the server": "ALTER SYSTEM SET max_connections = 1",
 			} {
 				if out, err := sql(netA, a, q); err == nil {
 					t.Errorf("preview can %s: %s", what, out)
@@ -94,7 +103,7 @@ func TestPreviewIsolation(t *testing.T) {
 			}
 
 			// Again for the same preview: the same credentials, and its data stays.
-			if again, err := f.m.EnsurePreview(ctx, db, pvA, netA, false); err != nil || again != a {
+			if again, err := f.m.PreviewConn(db, pvA, netA); err != nil || again != a || f.m.ReadyPreview(ctx, pvA) != nil {
 				t.Fatalf("second time: %v", err)
 			}
 			// A recreated server is back on every preview's network.
