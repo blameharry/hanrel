@@ -142,6 +142,7 @@ type Deployer struct {
 	jobs      map[string]*job                 // running cron runs by slot.lockKey
 	jobSlots  map[bool]chan struct{}          // places for cron runs, previews' under true; made on first use
 	cronRuns  sync.WaitGroup                  // runs RunCron started
+	uploads   map[string]string               // uploaded directory by the ID of a deploy that builds it
 	closing   chan struct{}                   // closed by WaitDrains; see closingLocked
 	groups    map[groupKey]*group             // see sleep.go
 	turns     map[string]chan struct{}        // places to start a waking container; see memory.go
@@ -432,10 +433,10 @@ func (d *Deployer) Execute(ctx context.Context, dep store.Deploy) (store.Deploy,
 	if s.pv.ID == "" {
 		return d.execute(ctx, s, dep)
 	}
-	ctx, release := d.writes(ctx, true)
+	ctx, release := d.Writes(ctx, true)
 	defer release()
 	dep, err = d.execute(ctx, s, dep)
-	if cutOff(ctx) {
+	if CutOff(ctx) {
 		d.rest(s)
 		if err != nil {
 			return d.fail(dep, "deploy", ErrDiskLow, nil)
@@ -465,9 +466,11 @@ func (d *Deployer) execute(ctx context.Context, s slot, dep store.Deploy) (store
 		if d.DiskLow() {
 			return d.fail(dep, "disk", ErrDiskLow, vals)
 		}
-		tok, err := d.token(ctx, p)
-		if err != nil {
-			return d.fail(dep, "github token", err, vals)
+		tok, err := "", error(nil)
+		if d.upload(dep.ID) == "" {
+			if tok, err = d.token(ctx, p); err != nil {
+				return d.fail(dep, "github token", err, vals)
+			}
 		}
 		if tok != "" {
 			// The build log and every later failure redact the token and the
@@ -510,7 +513,7 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	if err != nil {
 		return build.Result{}, errors.Join(err, f.Close())
 	}
-	ctx, release := d.writes(ctx, s.pv.ID != "")
+	ctx, release := d.Writes(ctx, s.pv.ID != "")
 	defer release()
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -530,7 +533,7 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 		fetch = dep.Ref // refs/pull/<n>/head of the base repo, from PreparePreview
 	}
 	res, err := d.Builder.Build(bctx, build.Request{
-		RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, RootDir: dep.Config.RootDir, Dockerfile: dep.Config.Dockerfile,
+		Dir: d.upload(dep.ID), RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, RootDir: dep.Config.RootDir, Dockerfile: dep.Config.Dockerfile,
 		Static: s.svc.Type == store.TypeStatic, PublishDir: dep.Config.PublishPath, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
 		ActionKey: actionKey(d.Key, s.svc.ID, s.pv.ID),
@@ -539,7 +542,7 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
 	}
-	if err != nil && cutOff(ctx) {
+	if err != nil && CutOff(ctx) {
 		err = ErrDiskLow
 	}
 	return res, errors.Join(err, w.Close(), f.Close())

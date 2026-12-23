@@ -49,13 +49,18 @@ func (c *client) release(project string, in map[string]string, wait bool) error 
 	for _, name := range res.Left {
 		_, _ = fmt.Fprintf(c.errOut, "%s is not in hanrel.yaml any more: it runs on as it is and can be edited; hanrel service delete removes it\n", name)
 	}
+	return c.follow(res.Deploys, wait)
+}
+
+// follow prints started deploys, or waits for all of them.
+func (c *client) follow(deps []store.Deploy, wait bool) error {
 	if !wait {
-		if err := c.print(res.Deploys); err != nil {
+		if err := c.print(deps); err != nil {
 			return err
 		}
 	}
 	var errs []error
-	for _, dep := range res.Deploys {
+	for _, dep := range deps {
 		if wait {
 			errs = append(errs, c.wait(dep.ID))
 		} else if dep.Status == "failed" {

@@ -93,10 +93,16 @@ func (s *Server) viewDeploy(p store.Project, svc *store.Service, d store.Deploy)
 	}
 	if svc != nil {
 		v.CanRollback = d.Status == "superseded" && d.Image != ""
-		v.RuntimeLog = d.Status == "failed" && deploy.HasRuntimeLog(s.d.DataDir, d.ID)
+		v.RuntimeLog = keepsOutput(d) && deploy.HasRuntimeLog(s.d.DataDir, d.ID)
 		v.Sleep, v.Served = s.d.Nap(p, *svc, d), s.d.Served(p, *svc, d)
 	}
 	return v
+}
+
+// keepsOutput reports whether the output of dep is what hanrel kept of a start
+// that failed: it has no container, being failed, or live but down.
+func keepsOutput(dep store.Deploy) bool {
+	return dep.Status == "failed" || (dep.Status == "live" && dep.ContainerID == "")
 }
 
 // lacks answers 403 and returns true if tok lacks one of actions, for routes

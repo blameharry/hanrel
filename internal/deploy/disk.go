@@ -56,6 +56,18 @@ var ErrDiskLow = errors.New("Deploys are paused because this server is low on di
 // stoppedForDisk is what a visitor of a preview reads meanwhile.
 const stoppedForDisk = "This preview is stopped because the server is low on disk space. It starts again when somebody visits it once there is space."
 
+// refusedText is what the visitor of a service reads that the box does not let
+// start: its own logs say nothing about it.
+func refusedText(err error) string {
+	switch {
+	case errors.Is(err, ErrDiskLow):
+		return stoppedForDisk
+	case errors.Is(err, ErrPaused):
+		return "This service is asleep and cannot be started now, because this server failed a firewall check. Ask the server owner to repair it."
+	}
+	return "This service is asleep and cannot be started now, because the server is short of memory. Try again in a moment."
+}
+
 // DiskSpace is what a file system has left.
 type DiskSpace struct {
 	Free                uint64 // bytes
@@ -162,9 +174,9 @@ func (d *Deployer) diskFor(previewID string) error {
 	return nil
 }
 
-// writes returns a context that ends, with the cause ErrDiskLow, if what runs
+// Writes returns a context that ends, with the cause ErrDiskLow, if what runs
 // under it has to stop for the disk, and its release.
-func (d *Deployer) writes(ctx context.Context, preview bool) (context.Context, func()) {
+func (d *Deployer) Writes(ctx context.Context, preview bool) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	w := &writer{preview: preview, cancel: cancel}
 	d.disk.mu.Lock()
@@ -181,8 +193,8 @@ func (d *Deployer) writes(ctx context.Context, preview bool) (context.Context, f
 	}
 }
 
-// cutOff reports whether ctx, of writes, ended for the disk.
-func cutOff(ctx context.Context) bool { return errors.Is(context.Cause(ctx), ErrDiskLow) }
+// CutOff reports whether ctx, of Writes, ended for the disk.
+func CutOff(ctx context.Context) bool { return errors.Is(context.Cause(ctx), ErrDiskLow) }
 
 // RunDisk watches the disk until WaitDrains is called.
 func (d *Deployer) RunDisk() {

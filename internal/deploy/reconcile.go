@@ -328,22 +328,37 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 		return // shutting down or deleted
 	}
 	d.repairs.Try(x.ID, now, err)
+	if err == nil {
+		d.dropOutput(x.ID) // the container has its own again
+	}
 	if addr != "" { // healthy or not, as after a restart: it may be slow to warm
 		for _, h := range d.hosts(s, x) {
 			d.Router.Set(h, addr)
 		}
 	}
 	if err != nil {
-		wait := ReconcileEvery
-		if !Refused(err) {
-			wait = d.repairs.Wait(x.ID)
+		if Refused(err) {
+			log.Error("a live service is down, and this server does not let it start now", "err", err, "next_try_in", ReconcileEvery.String())
+			return
 		}
-		if vals, verr := d.SecretValues(x); verr == nil {
-			err = errors.New(redact(err.Error(), vals))
-		} else {
-			err = errors.New("the error cannot be redacted: " + verr.Error())
+		vals, verr := d.SecretValues(x)
+		if verr != nil {
+			log.Error("a live service is down, and starting it again did not work", "err", "the error cannot be redacted: "+verr.Error())
+			return
 		}
-		log.Error("a live service is down, and starting it again did not work", "err", err, "next_try_in", wait.String())
+		// As for a deploy that fails: why, in plain words, and what the app
+		// printed, which goes with its container at the next try.
+		var c runtime.Container
+		if now, gerr := d.Store.GetDeploy(x.ID); gerr == nil {
+			if c, _, gerr = d.Runner.Inspect(ctx, now.ContainerID); gerr == nil && c.ID == "" {
+				gerr = d.Store.SetContainer(x.ID, "", "") // so that its logs are what is kept here
+			}
+			if gerr != nil {
+				log.Warn("look at a service that did not come up", "err", gerr)
+			}
+		}
+		err = errors.New(redact(d.startFailure(ctx, s, x, c, vals, err).Error(), vals))
+		log.Error("a live service is down, and starting it again did not work", "err", err, "next_try_in", d.repairs.Wait(x.ID).String(), "output", "hanrel logs "+x.ID)
 		return
 	}
 	log.Warn("a live service was down (its container was stopped or removed outside hanrel); it runs again")

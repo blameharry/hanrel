@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -296,6 +297,15 @@ func (c *Controller) stopIdle(ctx context.Context) {
 			continue
 		}
 		for _, pv := range pvs {
+			if deploy.IsUploadBranch(pv.Branch) && pv.State != "closed" && time.Since(pv.LastPushAt) > idle {
+				// No branch will ever be deleted for it, so its database, disk and
+				// images go now. The next upload makes it again.
+				err := errors.Join(c.record(p.TeamID, "hanrel", "previews:teardown", fmt.Sprintf("%s preview=%s reason=idle upload", p.Name, pv.Label)), c.Deployer.TeardownPreview(ctx, pv.ID))
+				if err != nil {
+					slog.Warn("close idle upload preview", "preview", pv.ID, "err", err)
+				}
+				continue
+			}
 			if pv.State == "active" && time.Since(pv.LastPushAt) > idle {
 				if err := c.stop(ctx, p, pv, "idle"); err != nil {
 					slog.Warn("stop idle preview", "preview", pv.ID, "err", err)

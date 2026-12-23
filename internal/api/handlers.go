@@ -502,7 +502,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 	defer stop()
 	switch kind {
 	case "runtime":
-		if dep.Status == "failed" {
+		if keepsOutput(dep) {
 			f, err := os.Open(deploy.RuntimeLogPath(s.d.DataDir, dep.ID))
 			if err == nil {
 				defer func() { _ = f.Close() }() // read only

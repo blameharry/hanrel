@@ -23,7 +23,7 @@ const (
 
 // ErrRefused marks a start that the box refuses, whatever the container: no
 // egress policy, or not enough free memory.
-var ErrRefused = errors.New("not starting a sleeping service")
+var ErrRefused = errors.New("not started")
 
 // groupKey names what sleeps and wakes together: a project's live deploys in
 // production (previewID "") or in one preview. They call each other inside
@@ -472,6 +472,9 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 			<-privateUp // bounded by ctx, like every rise
 			if err != nil {
 				slog.Warn("wake", "deploy", m.dep.ID, "err", err)
+				if Refused(err) {
+					d.Router.Explain(d.publicHosts([]member{m}), refusedText(err))
+				}
 				d.haltFailed(ctx, m)
 				return
 			}

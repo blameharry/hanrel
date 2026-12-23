@@ -13,6 +13,7 @@ import (
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -410,5 +411,24 @@ func TestSleepShows(t *testing.T) {
 		if s := get(p); !strings.Contains(s, `"sleep":"asleep"`) {
 			t.Errorf("asleep, %s: %s", p, s)
 		}
+	}
+}
+
+// The logs of a live service that could not be started again are what hanrel kept.
+func TestLogsOfADownService(t *testing.T) {
+	f := setup(t)
+	r := f.d.Runner.(*deploytest.Runner)
+	dep, err := f.st.GetDeploy(f.depA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Kill(dep.ContainerID)
+	r.SetRunErr(&runtime.NotStartedError{Why: "the command was not found"})
+	f.d.Reconcile(t.Context(), time.Now())
+	if w := f.req(t, "GET", "/api/deploys/"+dep.ID+"/logs", f.tokA, ""); w.Code != 200 || !strings.Contains(w.Body.String(), "the command was not found") {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if w := f.req(t, "GET", "/api/deploys/"+dep.ID+"/logs", f.tokB, ""); w.Code != 404 {
+		t.Fatalf("another team: %d %s", w.Code, w.Body)
 	}
 }

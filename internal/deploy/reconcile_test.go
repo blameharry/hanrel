@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -330,5 +332,62 @@ func TestReconcilePreviewCompanion(t *testing.T) {
 	e.reconcileAt(time.Hour)
 	if ups != 1 {
 		t.Fatal("started for a preview that sleeps")
+	}
+}
+
+// A repair that fails keeps what a failed deploy keeps, for the last try; one
+// that works drops it, and one the box refuses says nothing of the app.
+func TestFailedRepairKeepsOutput(t *testing.T) {
+	e := setup(t)
+	e.setEnv(t, "TOKEN", "hunter2-hunter2")
+	dep := deployOK(t, e)
+	kept := func() string {
+		b, err := os.ReadFile(RuntimeLogPath(e.dataDir, dep.ID))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	e.remove(t, dep.ContainerID)
+	e.d.Memory = func() (uint64, uint64) { return 5, 100 }
+	e.reconcileAt(0)
+	if got := kept(); got != "" {
+		t.Fatalf("refused: %q", got)
+	}
+	e.d.Memory = nil
+	e.r.SetOutput("cannot reach db with hunter2-hunter2\n", runtime.Postmortem{Exited: true, Code: 3})
+	e.r.SetHealthErr(errors.New("not healthy"))
+	e.reconcileAt(0)
+	if got := kept(); !strings.Contains(got, "cannot reach db with [redacted]") || !strings.Contains(got, "exited with code 3") {
+		t.Fatalf("not healthy: %q", got)
+	}
+	e.r.Kill(status(t, e, dep.ID).ContainerID)
+	e.r.SetRunErr(&runtime.NotStartedError{Why: "the command was not found"})
+	e.reconcileAt(time.Hour)
+	if got := kept(); !strings.Contains(got, "the command was not found") || strings.Contains(got, "code 3") || status(t, e, dep.ID).ContainerID != "" {
+		t.Fatalf("not started: %q, container %q", got, status(t, e, dep.ID).ContainerID)
+	}
+	e.r.SetRunErr(nil)
+	e.r.SetHealthErr(nil)
+	e.reconcileAt(5 * time.Hour)
+	if got := kept(); got != "" || served(t, e.d.Router, e.host) != containerName(dep) {
+		t.Fatalf("back: %q", got)
+	}
+}
+
+// Its logs cannot say why a service does not wake that the box refuses to start.
+func TestRefusedWakeSaysWhy(t *testing.T) {
+	for want, block := range map[string]func(e env){
+		"short of memory":         func(e env) { e.d.Memory = func() (uint64, uint64) { return 5, 100 } },
+		"failed a firewall check": func(e env) { e.d.Egress = func(context.Context) error { return errors.New("no table") } },
+	} {
+		e := setup(t)
+		e.productionSleeps(t, store.SleepOn)
+		deployOK(t, e)
+		e.asleepForLong()
+		block(e)
+		if code, body := fetch(e.d.Router, e.host); code != http.StatusServiceUnavailable || !strings.Contains(body, want) {
+			t.Errorf("%d %q, want %q", code, body, want)
+		}
 	}
 }
