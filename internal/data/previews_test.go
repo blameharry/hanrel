@@ -573,8 +573,9 @@ func TestComebackWaitsLonger(t *testing.T) {
 	blind := func(string) (int64, error) { return 0, errors.New("too slow") }
 	hours := func(n int) (starts int) {
 		t.Helper()
-		for range n * 60 {
-			now = now.Add(time.Minute)
+		step := time.Duration(min(n, 5)) * time.Minute // coarser over a long time
+		for range time.Duration(n) * time.Hour / step {
+			now = now.Add(step)
 			before := f.r.Starts()
 			f.m.ReviveServers()
 			f.m.Wait()
