@@ -26,7 +26,13 @@ export interface ServiceConfig {
 /** managedBy is 'blueprint' while hanrel.yaml declares it; leftBlueprint is the commit that stopped. */
 export interface Service {
   id: string; name: string; type: ServiceType; host: string; primary: boolean; managedBy: string; leftBlueprint: string; config: ServiceConfig
-  url: string; live: Deploy | null; latest: Deploy | null
+  url: string; live: Deploy | null; latest: Deploy | null; nextRun?: string
+}
+export type RunStatus = 'running' | 'succeeded' | 'failed'
+/** One run of a cron service. exitCode is null while it runs, or if it never started. */
+export interface Run {
+  id: string; projectId: string; serviceId: string; deployId: string; previewId: string; trigger: 'schedule' | 'manual'
+  status: RunStatus; exitCode: number | null; error: string; startedAt: string; finishedAt: string | null
 }
 /** url, live and latest are the primary service's. */
 export interface Overview extends Project { url: string; live: Deploy | null; latest: Deploy | null; services: Service[] }

@@ -6,6 +6,7 @@ import { problem, useAction } from '../queries.ts'
 import type { Overview, Service, ServiceConfig, ServiceType } from '../types.ts'
 import { Button, Dialog, Empty, External, Field, Problem, Section, Status, useTitle } from '../ui.tsx'
 import { DeployButton } from './project.tsx'
+import { Runs } from './run.tsx'
 
 export const kinds: Record<ServiceType, { name: string; what: string }> = {
   web: { name: 'Web service', what: 'Answers HTTP at its own public address.' },
@@ -27,7 +28,7 @@ export function ServicePage({ project, name }: { project: Overview; name: string
         <div className="row">
           <h1 className="clip" translate="no">{s.name}</h1>
           <div className="row">
-            {live && <Link className="button" href={`/projects/${project.name}/deploys/${live.id}`}>Logs</Link>}
+            {live && <Link className="button" href={`/projects/${project.name}/deploys/${live.id}`}>{s.type === 'cron' ? 'Build Log' : 'Logs'}</Link>}
             <Link className="button" href={`/projects/${project.name}/variables?service=${enc(s.name)}`}>Variables</Link>
             <DeployButton project={project} service={s} main />
           </div>
@@ -39,6 +40,7 @@ export function ServicePage({ project, name }: { project: Overview; name: string
           {s.type === 'private' && <code translate="no">http://{s.name}:{s.config.port}</code>}
         </div>
       </div>
+      {s.type === 'cron' && <Runs key={`${s.id} runs`} project={project} service={s} />}
       {s.managedBy
         ? <Section title="Settings"><p className="muted" style={{ marginBottom: 14 }}>These come from <code>hanrel.yaml</code>. Change them there: the next push to {project.branch} applies them.</p><ReadOnly service={s} /></Section>
         : <Settings key={s.id} project={project} service={s} />}

@@ -567,3 +567,31 @@ test('a cron deploy does not talk about traffic', async () => {
   expect(screen.queryByRole('button', { name: 'Runtime' })).toBeNull()
   expect(screen.queryByText(/traffic/i)).toBeNull()
 })
+
+test('a cron service shows its runs, when it runs next, and starts one by hand', async () => {
+  const digest = { ...api, id: 's_c', name: 'digest', type: 'cron', live: deploy('d9', { serviceId: 's_c' }), nextRun: new Date(Date.now() + 3 * 3600_000 + 60_000).toISOString() }
+  const run = { id: 'r_1', projectId: 'p_1', serviceId: 's_c', deployId: 'd9', previewId: '', trigger: 'schedule', status: 'failed', exitCode: 3, error: 'exit code 3', startedAt: '2026-12-23T06:00:00Z', finishedAt: '2026-12-23T06:01:05Z' }
+  routes['GET /overview'] = [{ ...project, services: [service, digest] }]
+  routes['GET /projects/web/services/digest/runs'] = [run]
+  routes['POST /projects/web/services/digest/runs'] = { ...run, id: 'r_2', trigger: 'manual', status: 'running', exitCode: null, finishedAt: null }
+  routes['GET /runs/r_2'] = { ...run, id: 'r_2', trigger: 'manual', status: 'succeeded', exitCode: 0 }
+  open('/projects/web/services/digest')
+  expect(await screen.findByText(/It exited with code 3/)).toBeTruthy()
+  expect(screen.getByText('1m 5s')).toBeTruthy()
+  expect(screen.getByText(/^Next run/).textContent).toContain('in 3')
+  await accessible()
+  await userEvent.click(screen.getByRole('button', { name: 'Run Now' }))
+  await waitFor(() => expect(location.pathname).toBe('/projects/web/runs/r_2'))
+  expect(await screen.findByText(/Started by hand/)).toBeTruthy()
+  expect(await screen.findByRole('log', { name: 'Run log' })).toBeTruthy()
+  await accessible()
+})
+
+test('a cron service that runs now, or never deployed, cannot be started', async () => {
+  const digest = { ...api, id: 's_c', name: 'digest', type: 'cron', live: null, latest: null }
+  routes['GET /overview'] = [{ ...project, services: [service, digest] }]
+  routes['GET /projects/web/services/digest/runs'] = []
+  open('/projects/web/services/digest')
+  expect(await screen.findByText('Deploy it first.')).toBeTruthy()
+  expect((screen.getByRole('button', { name: 'Run Now' }) as HTMLButtonElement).disabled).toBe(true)
+})

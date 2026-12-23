@@ -10,6 +10,7 @@ import { DeployPage } from './pages/deploy.tsx'
 import { NewPage } from './pages/new.tsx'
 import { ProjectPage, ProjectService } from './pages/project.tsx'
 import { ProjectsPage } from './pages/projects.tsx'
+import { RunPage } from './pages/run.tsx'
 import { SettingsPage } from './pages/settings.tsx'
 import { problem, useAction, useMe, useOverview, usePasskeys } from './queries.ts'
 import { useReachable } from './reach.ts'
@@ -92,6 +93,7 @@ function Frame({ me }: { me: Me }) {
           <Route path="/" component={ProjectsPage} />
           <Route path="/new" component={NewPage} />
           <Route path="/projects/:name/deploys/:id">{(p) => <DeployPage name={p.name} id={p.id} />}</Route>
+          <Route path="/projects/:name/runs/:id">{(p) => <RunPage name={p.name} id={p.id} />}</Route>
           <Route path="/projects/:name/services/:service">{(p) => <ProjectService name={p.name} service={p.service} />}</Route>
           <Route path="/projects/:name/:tab?">{(p) => <ProjectPage name={p.name} tab={p.tab ?? ''} />}</Route>
           <Route path="/settings/:tab?">{(p) => <SettingsPage tab={p.tab ?? ''} team={team} me={me} />}</Route>

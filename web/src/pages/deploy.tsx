@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Link } from 'wouter'
+import { enc } from '../api.ts'
 import { commitUrl, duration, running, shortSha, spans } from '../format.ts'
 import { Logs } from '../logs.tsx'
 import { useDeploy, useOnChange, useProject } from '../queries.ts'
@@ -77,8 +78,8 @@ function DeployLogs({ deploy: d, type: kind }: { deploy: Deploy; type: ServiceTy
         {(kind === 'cron' ? ['build'] as const : ['build', 'runtime'] as const).map((t) => <button key={t} type="button" className={`button ${type === t ? 'main' : ''}`} aria-pressed={type === t} onClick={() => pick(t)}>{t === 'build' ? 'Build' : 'Runtime'}</button>)}
       </div>}>
       {type === 'build'
-        ? <Logs key={`${d.id} build`} deployId={d.id} type="build" follow={d.status === 'building'} idle={d.builtAt || d.status === 'building' ? 'No build output yet.' : 'Nothing was built for this deploy.'} />
-        : <Logs key={`${d.id} runtime`} deployId={d.id} type="runtime" follow={d.status === 'live'} idle={d.status === 'live' ? 'Your app has not printed anything yet.' : 'This deploy has no running container.'} />}
+        ? <Logs key={`${d.id} build`} path={`/deploys/${enc(d.id)}/logs?type=build`} name="Build log" follow={d.status === 'building'} idle={d.builtAt || d.status === 'building' ? 'No build output yet.' : 'Nothing was built for this deploy.'} />
+        : <Logs key={`${d.id} runtime`} path={`/deploys/${enc(d.id)}/logs?type=runtime`} name="Runtime log" follow={d.status === 'live'} idle={d.status === 'live' ? 'Your app has not printed anything yet.' : 'This deploy has no running container.'} />}
     </Section>
   )
 }

@@ -100,15 +100,15 @@ function ServiceRow({ project, service: s, many, extra }: { project: Overview; s
         </div>
         {host ? (d ? <p className="address"><External href={s.url}>{host}</External></p> : <p className="address muted">{host}</p>)
           : s.type === 'private' ? <p className="muted">Other services reach it at <code translate="no">http://{s.name}:{s.config.port}</code></p>
-          : s.type === 'cron' ? <p className="muted">Runs at <code>{s.config.schedule}</code>, UTC</p>
+          : s.type === 'cron' ? <p className="muted">{s.nextRun ? <>Next run <Ago at={s.nextRun} />, on <code>{s.live!.config.schedule}</code> UTC</> : <>Runs at <code>{s.config.schedule}</code> UTC, once it is deployed</>}</p>
           : <p className="muted">No address</p>}
         {d && <p className="muted">{d.ref}{d.commit && <> at {commit ? <External href={commit}><code>{shortSha(d.commit)}</code></External> : <code>{shortSha(d.commit)}</code>}</>}, went live <Ago at={d.finishedAt ?? d.createdAt} /></p>}
         {s.latest && s.latest.id !== d?.id && s.latest.status === 'failed' && <p className="note bad">The newest deploy failed. {d ? 'This one stays.' : ''}</p>}
       </div>
       <div className="end">
         {many && <DeployButton project={project} service={s} />}
-        {d && <Link className="button" href={`/projects/${project.name}/deploys/${d.id}`} aria-label={many ? `Logs of ${s.name}` : undefined}>Logs</Link>}
-        <Link className="button" href={page} aria-label={`Settings of ${s.name}`}>Settings</Link>
+        {d && s.type !== 'cron' && <Link className="button" href={`/projects/${project.name}/deploys/${d.id}`} aria-label={many ? `Logs of ${s.name}` : undefined}>Logs</Link>}
+        <Link className="button" href={page} aria-label={s.type === 'cron' ? `Runs and settings of ${s.name}` : `Settings of ${s.name}`}>{s.type === 'cron' ? 'Runs and Settings' : 'Settings'}</Link>
         {extra}
       </div>
     </div>

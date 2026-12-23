@@ -2,7 +2,7 @@ import { QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } fro
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AuditEntry, Box, Deploy, EnvKey, Invite, Me, Member, Overview, Passkey, Preview, Repo, Token } from './types.ts'
+import type { AuditEntry, Box, Deploy, EnvKey, Environment, Invite, Me, Member, Overview, Passkey, Preview, Repo, Run, Token } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -44,6 +44,13 @@ export const useDeploy = (id: string, name: string) => {
     refetchInterval: (q) => (q.state.data && running(q.state.data) ? 1_000 : false),
   })
 }
+export const useRuns = (name: string, service: string, env: Environment) => useQuery({
+  queryKey: key('runs', name, service, env), queryFn: get<Run[]>(`/projects/${enc(name)}/services/${enc(service)}/runs?environment=${env}`),
+  refetchInterval: (q) => (q.state.data?.some((r) => r.status === 'running') ? 1_500 : 15_000),
+})
+export const useRun = (id: string) => useQuery({
+  queryKey: key('run', id), queryFn: get<Run>(`/runs/${enc(id)}`), refetchInterval: (q) => (q.state.data?.status === 'running' ? 1_000 : false),
+})
 export const usePreviews = (name: string) => useQuery({ queryKey: key('previews', name), queryFn: get<Preview[]>(`/projects/${enc(name)}/previews`), refetchInterval: 15_000 })
 export const useEnv = (name: string, service: string) => useQuery({ queryKey: key('env', name, service), queryFn: get<EnvKey[]>(`/projects/${enc(name)}/services/${enc(service)}/env`) })
 export const useRepos = (enabled: boolean) => useQuery({ queryKey: key('repos'), queryFn: get<Repo[]>('/github/repos'), enabled, refetchOnWindowFocus: 'always' })
