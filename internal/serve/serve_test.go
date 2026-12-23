@@ -286,3 +286,15 @@ func (canceledDNS) AppendRecords(context.Context, string, []libdns.Record) ([]li
 func (canceledDNS) DeleteRecords(context.Context, string, []libdns.Record) ([]libdns.Record, error) {
 	return nil, context.Canceled
 }
+
+func TestNetworkMode(t *testing.T) {
+	pub := network(Options{BaseDomain: "ex.com", TLS: true}, "prev.net", true)
+	if pub.Mode != "public" || pub.GitHub != "webhook" || pub.DNSProvider != "cloudflare" || !pub.TLS || pub.PreviewDomain != "prev.net" {
+		t.Fatalf("public = %+v", pub)
+	}
+	// Run turns GitHubPoll on for Internal before this is called.
+	in := network(Options{BaseDomain: "ex.com", Internal: true, GitHubPoll: true}, "ex.com", false)
+	if in.Mode != "internal" || in.GitHub != "poll" || in.DNSProvider != "" {
+		t.Fatalf("internal = %+v", in)
+	}
+}

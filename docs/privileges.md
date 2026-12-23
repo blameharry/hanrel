@@ -544,9 +544,15 @@ one per deploy.
 
 Inbound, hanrel listens on 80 and 443 for the proxy, and the API binds
 loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
-`--tls`. GitHub webhooks arrive at `POST /api/github/webhook` on the API,
-so webhook mode needs the API reachable from GitHub; `--github-poll` needs
-no inbound path at all (hanrel polls instead).
+`--tls`. With `--tls` the proxy also answers `https://api.<base-domain>`
+with the API, so whoever reaches port 443 reaches the API: every route needs
+a token (or a webhook signature) and failed attempts are rate limited per
+address. Port 80 only redirects there, so no token crosses the network in
+the clear, and without `--tls` the proxy does not serve the API at all.
+GitHub webhooks arrive at `POST /api/github/webhook` on that host;
+`--internal` and `--github-poll` need no inbound path from GitHub (hanrel
+polls instead). `hanrel detect-mode`, run once by the installer, asks Let's
+Encrypt's staging CA to connect to port 443.
 
 ## The Cloudflare DNS token
 

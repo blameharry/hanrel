@@ -19,8 +19,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: go vet (including integration, rootless and bench tagged files)
-        run: go vet -tags integration,rootless,bench ./...
+      - name: go vet (including integration, rootless, bench and acme tagged files)
+        run: go vet -tags integration,rootless,bench,acme ./...
       - name: golangci-lint (gosec, errcheck, staticcheck, bodyclose, sqlclosecheck)
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
@@ -45,6 +45,23 @@ jobs:
           node-version: 24
       # node --test takes files or globs, not a bare directory.
       - run: node --test internal/build/templates/*.test.mjs
+
+  # Certificates and reachability detection against Pebble, Let's Encrypt's
+  # test CA, which connects back to ports 80 and 443: hence root.
+  acme:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: |
+          GOBIN=/tmp/acme go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3 github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.3
+          go test -c -tags acme -o /tmp/acme/acme.test ./internal/proxy
+          sudo env PATH="/tmp/acme:$PATH" /tmp/acme/acme.test -test.v -test.run TestACME
 
   integration:
     runs-on: ubuntu-24.04

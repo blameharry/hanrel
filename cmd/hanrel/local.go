@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/serve"
+	"github.com/blameharry/hanrel/internal/validate"
 )
 
 // tokenBootstrapCmd creates an admin token straight in the database. The
@@ -32,5 +35,30 @@ func tokenBootstrapCmd(args []string, out, errOut io.Writer) error {
 	}
 	_, _ = fmt.Fprintf(errOut, "Admin token, shown once and stored nowhere, expires %s. Use it as HANREL_TOKEN:\n", saved.ExpiresAt.Format(time.DateOnly))
 	_, err = fmt.Fprintln(out, plain)
+	return err
+}
+
+// detectModeCmd prints public when the internet reaches this machine as
+// api.<base-domain> on port 443, else internal, and says why on errOut.
+func detectModeCmd(args []string, out, errOut io.Writer) error {
+	fs := newFlagSet("detect-mode")
+	base := fs.String("base-domain", "", "")
+	email := fs.String("email", "", "")
+	ca := fs.String("ca", "", "ACME directory to ask (default: Let's Encrypt staging)")
+	pos, err := parseArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 || *email == "" || validate.Domain(*base) != nil {
+		return fmt.Errorf("%w: hanrel detect-mode --base-domain D --email E", errUsage)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	mode := "public"
+	if err := proxy.Reachable(ctx, "api."+*base, *email, *ca); err != nil {
+		_, _ = fmt.Fprintln(errOut, err)
+		mode = "internal"
+	}
+	_, err = fmt.Fprintln(out, mode)
 	return err
 }

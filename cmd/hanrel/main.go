@@ -28,7 +28,8 @@ import (
 )
 
 const usage = `usage:
-  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D]
+  hanrel serve --data DIR --base-domain D [--http :80] [--https :443] [--api 127.0.0.1:7070] [--tls --email E] [--allow-rootful] [--github-poll [--github-poll-interval 30s]] [--preview-domain D] [--internal]
+  hanrel detect-mode --base-domain D --email E   (prints public or internal; needs port 443 free)
   hanrel token bootstrap --data DIR [--force]   (run as the user hanrel serve runs as; prints a new admin token once)
 
 client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
@@ -78,6 +79,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	}
 	if args[0] == "serve" {
 		return serveCmd(args[1:])
+	}
+	if args[0] == "detect-mode" {
+		return detectModeCmd(args[1:], out, errOut)
 	}
 	if len(args) > 1 && args[0] == "token" && args[1] == "bootstrap" {
 		return tokenBootstrapCmd(args[2:], out, errOut)
@@ -151,6 +155,7 @@ func serveCmd(args []string) error {
 	allowRootful := fs.Bool("allow-rootful", false, "allow a rootful Docker daemon (CI only)")
 	githubPoll := fs.Bool("github-poll", false, "poll GitHub instead of receiving webhooks (no public API needed)")
 	githubPollInterval := fs.Duration("github-poll-interval", 0, "with --github-poll, how often to poll (default 30s, minimum 10s)")
+	internal := fs.Bool("internal", false, "the internet cannot reach this box: certificates by DNS-01 only, and GitHub is polled")
 	previewDomain := fs.String("preview-domain", "", "previews are served at <label>.<preview-domain> (default: the base domain)")
 	if pos, err := parseArgs(fs, args); err != nil {
 		return err
@@ -178,7 +183,7 @@ func serveCmd(args []string) error {
 		DataDir: *data, BaseDomain: *baseDomain,
 		HTTPAddr: *httpAddr, HTTPSAddr: *httpsAddr, APIAddr: *apiAddr,
 		TLS: *useTLS, Email: *email, AllowRootful: *allowRootful, GitHubPoll: *githubPoll,
-		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain,
+		GitHubPollInterval: *githubPollInterval, PreviewDomain: *previewDomain, Internal: *internal,
 	})
 }
 

@@ -50,6 +50,9 @@ type Options struct {
 	// GitHubPollInterval (0 means 30 s, under 10 s is refused).
 	GitHubPoll         bool
 	GitHubPollInterval time.Duration
+	// Internal is for a box the internet cannot reach: certificates by
+	// DNS-01 only, and GitHub is polled whatever GitHubPoll says.
+	Internal bool
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
 	PreviewDomain string
 	// CA overrides the ACME directory (Let's Encrypt production): tests,
@@ -74,6 +77,7 @@ type Options struct {
 // Restore, so restored apps are routed one by one as they come back; the API
 // starts after Restore, so no deploy can race it.
 func Run(ctx context.Context, o Options) error {
+	o.GitHubPoll = o.GitHubPoll || o.Internal
 	poll, err := pollInterval(o.GitHubPoll, o.GitHubPollInterval)
 	if err != nil {
 		return err
@@ -189,13 +193,13 @@ func Run(ctx context.Context, o Options) error {
 	ctrl := &ghsync.Controller{Store: st, Deployer: d, GitHub: gh, PreviewDomain: d.PreviewDomainName(), MaxBuilds: 2, MaxLive: 10, IdleStop: 7 * 24 * time.Hour}
 	d.Tokens = ctrl.Token
 
-	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA, APIHost: "api." + o.BaseDomain}
+	pc := proxy.Config{HTTPAddr: o.HTTPAddr, HTTPSAddr: o.HTTPSAddr, HTTPListener: o.HTTPListener, Email: o.Email, DataDir: o.DataDir, DNS: dns, CA: o.CA, Internal: o.Internal, APIHost: "api." + o.BaseDomain}
 	var certs *proxy.Certs
 	if o.TLS {
 		if dns != nil {
 			pc.Wildcards = wildcards(o.BaseDomain, previewDomain)
 		} else {
-			slog.Warn("no DNS provider: preview hosts get no certificate; run hanrel dns set cloudflare and restart hanrel serve")
+			slog.Warn("no DNS provider: preview hosts get no certificate; run hanrel dns set cloudflare and restart hanrel serve", "internal", o.Internal)
 		}
 		if certs, err = proxy.NewCerts(router, pc); err != nil {
 			return err
@@ -206,6 +210,7 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}
 	dom := &domains.Manager{Store: st, Router: router, BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, LookupTXT: net.DefaultResolver.LookupTXT}
+	dom.Internal = o.Internal
 	if certs != nil {
 		dom.Certs, dom.DNS = certs, dns != nil
 	}
@@ -244,6 +249,12 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv := api.New(d, rt)
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
 	apiSrv.Domains = dom
+	apiSrv.Network = network(o, previewDomain, dns != nil)
+	if o.TLS {
+		// Over HTTPS only (port 80 redirects), so a token never crosses the
+		// network in the clear. GitHub webhooks arrive here.
+		router.SetHandler(pc.APIHost, apiSrv)
+	}
 	apiLn := o.APIListener
 	if apiLn == nil {
 		if apiLn, err = net.Listen("tcp", o.APIAddr); err != nil {
@@ -312,6 +323,21 @@ func PreviewDomain(base, preview string) (string, error) {
 		return "", errors.New("--preview-domain may not be the API host api." + base)
 	}
 	return preview, nil
+}
+
+// network describes how o makes the box reachable.
+func network(o Options, previewDomain string, dns bool) api.Network {
+	n := api.Network{Mode: "public", BaseDomain: o.BaseDomain, PreviewDomain: previewDomain, TLS: o.TLS, GitHub: "webhook"}
+	if o.Internal {
+		n.Mode = "internal"
+	}
+	if o.GitHubPoll {
+		n.GitHub = "poll"
+	}
+	if dns {
+		n.DNSProvider = "cloudflare" // the only one dnsProvider knows
+	}
+	return n
 }
 
 // wildcards are the certificates DNS-01 obtains: the base domain's and,
