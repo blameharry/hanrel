@@ -149,18 +149,18 @@ func TestBuildRejectsSSH(t *testing.T) {
 }
 
 func TestBuildxArgs(t *testing.T) {
-	got := buildxArgs("default", "hanrel/app:d1", "/w/Dockerfile", "/src", map[string]string{"B": "/w/B", "A": "/w/A"})
+	got := buildxArgs("default", "hanrel/app:d1", "/w/Dockerfile", "/src", map[string]string{"B": "V1", "A": "V0"})
 	want := []string{"buildx", "build", "--builder", "default", "--provenance=false", "--load", "-t", "hanrel/app:d1", "-f", "/w/Dockerfile",
-		"--secret", "id=A,src=/w/A", "--secret", "id=B,src=/w/B", "/src"}
+		"--secret", "id=A,env=V0", "--secret", "id=B,env=V1", "/src"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}
-	// Through writeSecrets: values stay in files, never in argv.
-	files, err := writeSecrets(t.TempDir(), map[string]string{"TOKEN": "s3cr3tvalue", "OTHER": "hunter2"})
+	// Through secretEnv: values stay in the environment, never in argv.
+	ids, _, err := secretEnv(map[string]string{"TOKEN": "s3cr3tvalue", "OTHER": "hunter2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range buildxArgs("default", "hanrel/app:d1", "/w/Dockerfile", "/src", files, "--target", "x") {
+	for _, a := range buildxArgs("default", "hanrel/app:d1", "/w/Dockerfile", "/src", ids, "--target", "x") {
 		if strings.Contains(a, "s3cr3tvalue") || strings.Contains(a, "hunter2") {
 			t.Errorf("argv element %q contains a secret value", a)
 		}
@@ -172,39 +172,40 @@ func TestBuildxArgs(t *testing.T) {
 	}
 }
 
-func TestWriteSecrets(t *testing.T) {
-	dir := t.TempDir()
-	env := map[string]string{"TOKEN": "s3cr3tvalue", "EMPTY": "", "MULTI": "a,b\n\"c\""}
-	files, err := writeSecrets(dir, env)
-	if err != nil {
+func TestSecretEnv(t *testing.T) {
+	env := map[string]string{"PATH": "/evil", "DOCKER_HOST": "tcp://evil", "EMPTY": "", "MULTI": "a,b\n\"c\""}
+	ids, vars, err := secretEnv(env)
+	if err != nil || len(ids) != len(env) || len(vars) != len(env) {
+		t.Fatalf("ids %v, vars %v, %v", ids, vars, err)
+	}
+	// Every key maps to its value, and no key names a variable of buildx's.
+	for k, v := range env {
+		if !slices.Contains(vars, ids[k]+"="+v) || !strings.HasPrefix(ids[k], "HANREL_SECRET_") {
+			t.Errorf("%s: %q in %q", k, ids[k], vars)
+		}
+	}
+	if _, _, err := secretEnv(map[string]string{"1BAD": "v"}); !errors.Is(err, validate.ErrInvalid) {
+		t.Errorf("1BAD: got %v, want ErrInvalid", err)
+	}
+}
+
+func TestSweepWorkDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "builds")
+	if n, err := SweepWorkDir(dir); n != 0 || err != nil {
+		t.Fatalf("no directory yet: %d, %v", n, err)
+	}
+	left := filepath.Join(dir, "hanrel-build-1", "secrets")
+	if err := os.MkdirAll(left, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != len(env) {
-		t.Fatalf("got %d files, want %d", len(files), len(env))
+	if err := os.WriteFile(filepath.Join(left, "API_KEY"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	for k, v := range env {
-		p := files[k]
-		if p != filepath.Join(dir, k) {
-			t.Errorf("%s: path %q", k, p)
-		}
-		fi, err := os.Stat(p)
-		if err != nil || fi.Mode().Perm() != 0o600 {
-			t.Fatalf("%s: mode %v, %v", k, fi, err)
-		}
-		if b, _ := os.ReadFile(p); string(b) != v { //nolint:gosec // G304: path under t.TempDir.
-			t.Errorf("%s: got %q, want %q", k, b, v)
-		}
+	if n, err := SweepWorkDir(dir); n != 1 || err != nil {
+		t.Fatalf("sweep: %d, %v", n, err)
 	}
-	for _, d := range []string{filepath.Join(t.TempDir(), "a,b"), filepath.Join(t.TempDir(), `a"b`)} {
-		if err := os.Mkdir(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := writeSecrets(d, map[string]string{"K": "v"}); err == nil {
-			t.Errorf("%q: want error", d)
-		}
-	}
-	if _, err := writeSecrets(t.TempDir(), map[string]string{"1BAD": "v"}); !errors.Is(err, validate.ErrInvalid) {
-		t.Errorf("1BAD: got %v, want ErrInvalid", err)
+	if e, err := os.ReadDir(dir); err != nil || len(e) != 0 {
+		t.Fatalf("left behind: %v, %v", e, err)
 	}
 }
 

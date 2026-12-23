@@ -240,6 +240,13 @@ func Run(ctx context.Context, o Options) error {
 	if o.Deployer != nil {
 		o.Deployer(d)
 	}
+	// Before anything can build, and only with the ports held: a second serve
+	// started by mistake must not clear the running one's builds.
+	if n, err := build.SweepWorkDir(filepath.Join(o.DataDir, "builds")); err != nil {
+		slog.Error("clear what killed builds left behind", "err", err)
+	} else if n > 0 {
+		slog.Info("cleared what killed builds left behind", "builds", n)
+	}
 	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 

@@ -148,7 +148,9 @@ setuid helpers the daemon needs.
 
 Owned by `hanrel`, mode 0700, created on first start. It holds:
 
-- `builds/` (0700): one temp directory per running build, removed when it ends
+- `builds/` (0700): one temp directory per running build, removed when it
+  ends. It never holds a secret (see Build checkouts). If hanrel is killed
+  during a build, `serve` clears it at its next start, before anything builds
 - the SQLite database (mode 0600): projects, services, deploys, sealed env values,
   token hashes, argon2id password hashes, session id hashes, sealed
   TOTP secrets, passkey public keys, and the append-only audit log
@@ -305,8 +307,20 @@ directory is 0700 and owned by `hanrel`, so the checkout is private to the
 `hanrel` uid. It cannot live in `/tmp`: under the unit's `PrivateTmp=true` that
 is a mount namespace only hanrel serve sees, and the Railpack planner
 bind-mounts the checkout through rootless dockerd, which runs in a different
-mount namespace. The temp directory (checkout, secret files, generated files,
-planner output) is removed after each build, on every path.
+mount namespace. The temp directory (checkout, generated files, planner
+output) is removed when the build ends, however it ends. Only if hanrel itself
+is killed (out of memory, a power cut) it stays, until `serve` clears
+`builds/` at its next start.
+
+So no secret goes there. Env values reach the build as BuildKit secrets, and
+buildx reads each from a variable of its own process
+(`--secret id=<KEY>,env=HANREL_SECRET_<n>`): they exist in the memory of
+hanrel, buildx and the step that mounts them, never in a file or in argv. Only
+the `hanrel` user and root can read a process's environment. Files on a tmpfs
+would outlive a killed hanrel; a process's environment goes with the process.
+Like any memory, both can reach the disk through swap, if the server has it.
+Versions before this wrote them to files under `builds/`; the first start of
+this one removes what is left of them, but not from backups of the disk.
 
 Only https repository URLs are fetched; ssh is refused, because OpenSSH would
 offer the `hanrel` user's own keys and config to any host a tenant names.
@@ -339,6 +353,19 @@ CPU, three quarters of the memory, 8192 processes per service), on any other
 branch by what the same service has in production, or the defaults. A
 branch's file is applied to that branch's preview only and writes nothing
 production reads.
+
+**Secrets in plain text on the disk.** Every secret in `hanrel.db` is sealed or
+hashed. These are not, each readable by `hanrel` and root only:
+
+- the env of every container that exists, app or database, in Docker's own
+  `containers/<id>/config.v2.json` under the `hanrel` user's home. Docker
+  needs it to restart them, and it goes with the container;
+- database backups (`backups/`), and what the databases and disks hold;
+- the private keys in `certs/`, and `master.key` itself.
+
+The copies of the database that `hanrel update` keeps
+(`hanrel.db.before-*`, `hanrel.db.failed-*`) hold sealed values, as the database
+does, those deleted since included.
 
 Besides the data directory and these build checkouts, hanrel writes nowhere
 else on the host except what Docker itself stores for the `hanrel` user.

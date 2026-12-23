@@ -42,7 +42,7 @@ func TestScopeName(t *testing.T) {
 }
 
 func TestBuildxArgsBuilder(t *testing.T) {
-	got := buildxArgs("hanrel-bk-tm_a", "hanrel/app:d1", "/w/Dockerfile", "/src", map[string]string{"A": "/w/A"}, "--target", "x")
+	got := buildxArgs("hanrel-bk-tm_a", "hanrel/app:d1", "/w/Dockerfile", "/src", map[string]string{"A": "V0"}, "--target", "x")
 	want := []string{"buildx", "build", "--builder", "hanrel-bk-tm_a", "--provenance=false", "--load"}
 	if !slices.Equal(got[:len(want)], want) {
 		t.Fatalf("argv starts %q, want %q", got, want)

@@ -706,13 +706,13 @@ func teamBuild(t *testing.T, bk *Builders, s Scope, dir, tag string, env map[str
 		t.Fatalf("Acquire %+v: %v\n%s", s, err, log.String())
 	}
 	defer release()
-	files, err := writeSecrets(t.TempDir(), env)
+	ids, values, err := secretEnv(env)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = dockerCmd(context.Background(), "rmi", "-f", tag) })
-	args := buildxArgs(name, tag, filepath.Join(dir, "Dockerfile"), dir, files, "--progress", "plain")
-	if err := buildx(t.Context(), &log, bk.env(), args); err != nil {
+	args := buildxArgs(name, tag, filepath.Join(dir, "Dockerfile"), dir, ids, "--progress", "plain")
+	if err := buildx(t.Context(), &log, append(bk.env(), values...), args); err != nil {
 		t.Fatalf("build %s in %s: %v\n%s", tag, name, err, log.String())
 	}
 	return log.String()
