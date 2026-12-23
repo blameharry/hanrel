@@ -136,10 +136,7 @@ jobs:
       # builder (never run unconfined), so tests that start one (the
       # builder tests and every serve based e2e test) skip here
       # (runtimetest.SkipIfBuildersBlocked); the rootless job runs them.
-      # One package at a time (-p 1): they share the runner's Docker, and one
-      # package removing its images lets containerd collect a layer another
-      # one is exporting ("parent snapshot ... not found").
-      - run: go test -p 1 -tags integration -timeout 30m ./...
+      - run: go test -tags integration -timeout 30m ./...
 
   # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
   # with the egress policy installed as the installer ships it. Gates
