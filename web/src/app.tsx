@@ -176,7 +176,7 @@ function Paused() {
       </Pause>}
       {net?.disk === 'low' && <Pause command={box?.boxOwner && 'hanrel leftovers'} more={box?.boxOwner && !!net.diskPreviews?.length && <BigPreviews list={net.diskPreviews} />}>
         <strong>Deploys are paused</strong>{box?.boxOwner && net.diskError ? '. ' : ' because this server is low on disk space. '}{!box ? null : box.boxOwner
-          ? <>{net.diskError} Production stays up. {!!net.diskPreviews?.length && 'You can close the previews below. '}This command lists the volumes that no project has any more:</>
+          ? <>{net.diskError} Production stays up. This command lists the volumes that no project has any more:</>
           : own ? <>Switch to the team {own.name} to see what to do.</> : 'Ask the server owner to free some.'}
       </Pause>}
     </div>
@@ -194,15 +194,16 @@ function BigPreviews({ list }: { list: NonNullable<Network['diskPreviews']> }) {
   const [closed, setClosed] = useState<string[]>([])
   const drop = useAction((label: string) => call('DELETE', `/box/previews/${enc(label)}`).then(() => label), { refresh: ['network', 'previews', 'deploys', 'overview'], done: (label) => `Closing the preview ${label}.`, onDone: (label) => { setClosed((c) => [...c, label]); ask(null) } })
   return (
-    <>
-      <ul className="big">{list.map(({ project, preview, bytes: n }) => (
-        <li key={preview}><span className="clip" translate="no">{mine?.some((p) => p.name === project) ? <Link href={`/projects/${project}/previews`}>{preview}</Link> : preview}</span> <span className="muted">of {project}, {bytes(n)}</span> {closed.includes(preview) ? <span className="muted">Closing…</span> : <Button onClick={() => ask(preview)} aria-label={`Close the preview ${preview}`}>Close</Button>}</li>
+    <div className="big">
+      <p>These previews use the most:</p>
+      <ul>{list.map(({ project, preview, bytes: n }) => (
+        <li key={preview}><span translate="no">{mine?.some((p) => p.name === project) ? <Link href={`/projects/${project}/previews`}>{preview}</Link> : preview}</span> <span className="muted">of {project}, {bytes(n)}</span> {closed.includes(preview) ? <span className="muted">Closing…</span> : <Button onClick={() => ask(preview)} aria-label={`Close the preview ${preview}`}>Close</Button>}</li>
       ))}</ul>
       {asking && <Confirm title={`Close the preview ${asking}?`} action="Close Preview" busy={drop.isPending} onClose={() => ask(null)} onConfirm={() => drop.mutate(asking)}>
         {goesWithPreview}
         <p>It can belong to another team. A new push to its branch, or a new upload, makes it again, empty.</p>
       </Confirm>}
-    </>
+    </div>
   )
 }
 
