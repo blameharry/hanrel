@@ -147,6 +147,13 @@ func TestNetworkAPI(t *testing.T) {
 	if w := f.req(t, "GET", "/api/network", f.tokB, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"mode":"internal"`) {
 		t.Fatalf("any team reads the mode: %d %s", w.Code, w.Body)
 	}
+	if w := f.req(t, "GET", "/api/network", f.tokB, ""); !strings.Contains(w.Body.String(), `"egress":"off"`) {
+		t.Fatalf("no egress check: %s", w.Body)
+	}
+	f.s.Egress = func() (string, string) { return "failing", "run this" }
+	if w := f.req(t, "GET", "/api/network", f.tokB, ""); !strings.Contains(w.Body.String(), `"egress":"failing","egressError":"run this"`) {
+		t.Fatalf("a failing egress check is not shown: %s", w.Body)
+	}
 	none, _, err := f.st.CreateToken(store.Token{TeamID: store.DefaultTeam, Actions: []string{"deploys:read"}})
 	if err != nil {
 		t.Fatal(err)

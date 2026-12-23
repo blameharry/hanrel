@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/egress"
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 	"github.com/blameharry/hanrel/internal/validate"
@@ -191,7 +192,26 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, tok store
 		return
 	}
 	if s.d.Egress != nil {
-		if err := s.d.Egress(context.WithoutCancel(r.Context())); err != nil { // a client that goes away must not cut a sync short
+		err := s.d.Egress(context.WithoutCancel(r.Context())) // a client that goes away must not cut a sync short
+		if errors.Is(err, egress.ErrFloor) {
+			// The sync itself was done. Turning private egress off counts;
+			// turning it on waits for the floor, which keeps the host's own
+			// private addresses out of reach.
+			if !p.PrivateEgress {
+				writeJSON(w, http.StatusOK, p)
+				return
+			}
+			if _, err := s.st.SetPrivateEgress(tok.TeamID, p.ID, false); err != nil {
+				internal(w, "update project", err)
+				return
+			}
+			if err := s.d.Egress(context.WithoutCancel(r.Context())); err != nil && !errors.Is(err, egress.ErrFloor) {
+				slog.Error("api", "op", "egress sync", "project", p.Name, "err", err)
+			}
+			writeErr(w, http.StatusServiceUnavailable, "privateEgress was not turned on: "+egress.ErrFloor.Error())
+			return
+		}
+		if err != nil {
 			slog.Error("api", "op", "egress sync", "project", p.Name, "privateEgress", p.PrivateEgress, "err", err)
 			writeErr(w, http.StatusInternalServerError, "privateEgress saved but not yet applied: the egress sync failed (see the hanrel serve log); it applies at the next successful sync (deploy, rollback or serve restart)")
 			return

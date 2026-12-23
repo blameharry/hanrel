@@ -80,6 +80,9 @@ type Server struct {
 	Assign func(ctx context.Context, id int64, team, account string) (prevTeam string, unlinked int64, err error)
 	// Network answers GET /api/network.
 	Network Network
+	// Egress is the last egress check's result for GET /api/network; nil is
+	// "off".
+	Egress func() (status, detail string)
 	// Domains manages custom domains; nil answers 503 on their routes.
 	Domains *domains.Manager
 

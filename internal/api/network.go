@@ -6,7 +6,8 @@ import (
 	"github.com/blameharry/hanrel/internal/store"
 )
 
-// Network is how the box is reached. Every value is fixed at serve start.
+// Network is how the box is reached, and whether its egress policy holds.
+// All but the latter is fixed at serve start.
 type Network struct {
 	// Mode is "public", or "internal" for a box the internet cannot reach:
 	// certificates by DNS-01 only, and GitHub is polled.
@@ -18,10 +19,19 @@ type Network struct {
 	DNSProvider string `json:"dnsProvider"`
 	// GitHub is "webhook" or "poll".
 	GitHub string `json:"github"`
+	// Egress is "enforced", "failing" (builds and deploys are refused;
+	// EgressError says what to do) or "off" (development and CI only).
+	Egress      string `json:"egress"`
+	EgressError string `json:"egressError"`
 }
 
 // network is box wide and holds nothing of any team, so every token with
 // projects:read may see it.
 func (s *Server) network(w http.ResponseWriter, _ *http.Request, _ store.Token) {
-	writeJSON(w, http.StatusOK, s.Network)
+	n := s.Network
+	n.Egress = "off"
+	if s.Egress != nil {
+		n.Egress, n.EgressError = s.Egress()
+	}
+	writeJSON(w, http.StatusOK, n)
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
 	"github.com/blameharry/hanrel/internal/domains"
+	"github.com/blameharry/hanrel/internal/egress"
 	"github.com/blameharry/hanrel/internal/ghsync"
 	"github.com/blameharry/hanrel/internal/github"
 	"github.com/blameharry/hanrel/internal/github/githubtest"
@@ -705,6 +706,23 @@ func TestPrivateEgressSyncsNow(t *testing.T) {
 	// Refused requests never sync.
 	if w := f.req(t, "PATCH", "/api/projects/alpha", f.tokB, `{"privateEgress":true}`); w.Code != 404 || calls != 2 {
 		t.Fatalf("cross team: %d, %d syncs", w.Code, calls)
+	}
+}
+
+// Without the host egress floor private egress can be turned off, never on.
+func TestPrivateEgressWithoutFloor(t *testing.T) {
+	f := setup(t)
+	f.d.Egress = func(context.Context) error { return egress.ErrFloor }
+	w := f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":true}`)
+	if p, err := f.st.GetProject(store.DefaultTeam, "alpha"); w.Code != 503 || err != nil || p.PrivateEgress || !strings.Contains(w.Body.String(), "hanrel-egress") {
+		t.Fatalf("turned on: %d %s, saved %v %v", w.Code, w.Body, p.PrivateEgress, err)
+	}
+	if _, err := f.st.SetPrivateEgress(store.DefaultTeam, "alpha", true); err != nil {
+		t.Fatal(err)
+	}
+	w = f.req(t, "PATCH", "/api/projects/alpha", f.tokA, `{"privateEgress":false}`)
+	if p, err := f.st.GetProject(store.DefaultTeam, "alpha"); w.Code != 200 || err != nil || p.PrivateEgress {
+		t.Fatalf("turned off: %d %s, saved %v %v", w.Code, w.Body, p.PrivateEgress, err)
 	}
 }
 

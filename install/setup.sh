@@ -100,6 +100,7 @@ install -D -o root -g root -m 0755 "$here/egress/dockerd-egress" /usr/local/libe
 install -D -o root -g root -m 0644 "$here/egress/host-egress.nft" /etc/hanrel/host-egress.nft
 install -D -o root -g root -m 0755 "$here/egress/require-host-floor" /usr/local/libexec/hanrel/require-host-floor
 install -D -o root -g root -m 0644 "$here/systemd/hanrel-user-floor.conf" "/etc/systemd/system/user@$uid.service.d/hanrel-floor.conf"
+install -D -o root -g root -m 0644 "$here/systemd/nftables-floor.conf" /etc/systemd/system/nftables.service.d/hanrel-floor.conf
 for unit in hanrel.service hanrel-egress.service; do
 	sed "s/@UID@/$uid/g" "$here/systemd/$unit" >"/etc/systemd/system/$unit"
 	chmod 0644 "/etc/systemd/system/$unit"
