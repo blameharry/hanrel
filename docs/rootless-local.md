@@ -9,6 +9,10 @@ set up by the unchanged `.github/scripts/rootless-setup.sh`.
 GOOS=linux GOARCH=arm64 go test -c -tags rootless -o /tmp/build.test ./internal/build/
 # run it: <pkg-dir> is copied in as the cwd (for testdata), args go to the binary
 scripts/rootless-local.sh run internal/build /tmp/build.test -test.v -test.run TestRailpackGate
+# what the CI rootless job runs: every rootless build test, then egress and every e2e flow
+scripts/rootless-local.sh run internal/build /tmp/build.test -test.v -test.timeout 35m
+GOOS=linux GOARCH=arm64 go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
+scripts/rootless-local.sh run test/e2e /tmp/e2e.test -test.v -test.timeout 30m
 scripts/rootless-local.sh shell   # root shell in the box
 scripts/rootless-local.sh down    # remove the box and its /home volume
 ```

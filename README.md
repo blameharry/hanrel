@@ -4,16 +4,20 @@ A self-hosted Vercel plus Render style platform in one Go binary. Point it at a 
 
 Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). The privileges the daemon needs are listed in [docs/privileges.md](docs/privileges.md).
 
-## What Phase 1 does
+## Features
 
-- Projects from **https** git repos with a `Dockerfile` at the root (ssh arrives with deploy keys in phase 3; framework detection in phase 2).
-- Builds with `docker buildx`, with git URLs validated and pinned to public addresses.
-- Runs every app container rootless, with all capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits of 1 CPU, 1 GiB memory and 512 PIDs, published on loopback only.
+- Projects from **https** git repos (no ssh). A repo with a `Dockerfile` at the root is built as is; Next.js, static sites and anything Railpack can plan build with zero config (see [Zero config builds](#zero-config-builds)). Git URLs are validated and pinned to public addresses.
+- Builds run in rootless BuildKit containers scoped per team (production), per project (branch previews) and per fork pull request (throwaway), so builds never share a cache across those lines (see [Build containers](#build-containers)).
+- Every app container runs rootless, with all capabilities dropped, `no-new-privileges`, the default seccomp profile, and limits of 1 CPU, 1 GiB memory and 512 PIDs, published on loopback only.
 - Zero downtime deploys: the new container must pass a health check before traffic moves; the old one is drained for 2 seconds, then stopped.
 - Rollback to any of the newest 10 images, without rebuilding.
-- Env values sealed with AES-256-GCM under a 0600 key file, never returned by the API, and redacted from build and runtime logs.
+- GitHub App integration: one App per box created from a manifest, repos linked to projects, private repos fetched with short lived installation tokens (see [Connect GitHub](#connect-github)).
+- Push to deploy and previews: the production branch deploys on push, every other branch and pull request gets a preview with a branch URL and per push URLs, a check run and a PR comment (see [Previews](#previews)). Fork pull requests build only after a maintainer approves the exact commit.
+- Webhooks, or polling for a box GitHub cannot reach, with a reconcile pass that catches up missed deliveries.
+- Env values per environment (production and preview), sealed with AES-256-GCM under a 0600 key file, never returned by the API, and redacted from build and runtime logs.
 - Scoped, expiring API tokens (only SHA-256 hashes stored) and an append-only audit log.
-- A host routing proxy on ports 80 and 443 with Let's Encrypt certificates obtained on demand, only for hosts with a live deploy.
+- A host routing proxy on ports 80 and 443. Production hosts get Let's Encrypt certificates on demand, only for hosts with a live deploy; previews are served from a DNS-01 wildcard certificate (Cloudflare), optionally on a separate preview domain.
+- Egress policy: builds and containers reach the public internet only (see [Private network egress](#private-network-egress)).
 
 ## Running serve locally
 
@@ -158,9 +162,20 @@ Railpack notes:
 
 ```sh
 go test -race ./...                    # unit tests, no Docker
-go test -tags integration ./...        # Docker tests, including the end-to-end test in test/e2e
+go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
 node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper (Node 24)
 ```
+
+The `rootless` tag needs rootless Docker as user `hanrel` with the egress policy loaded, as the CI `rootless` job sets it up; [docs/rootless-local.md](docs/rootless-local.md) runs the same on a dev machine:
+
+```sh
+GOOS=linux GOARCH=arm64 go test -c -tags rootless -o /tmp/build.test ./internal/build/
+scripts/rootless-local.sh run internal/build /tmp/build.test -test.v          # Railpack, builder gate, builder isolation
+GOOS=linux GOARCH=arm64 go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
+scripts/rootless-local.sh run test/e2e /tmp/e2e.test -test.v -test.timeout 30m  # egress proof and every end-to-end flow
+```
+
+The rootless end-to-end binary adds the GitHub flows against a fake GitHub with real builds: `TestGitHubPreviewFlow` (push, preview, check run, comment), `TestForkPreviewFlow` (approval gate, throwaway builder), `TestTeardownFlow` (branch delete, PR close, limits) and `TestPollingFlow` (polling instead of webhooks).
 
 The end-to-end test starts the real serve path in process (`serve.Run`, what `hanrel serve` calls, with the `--allow-rootful` semantics and test only local repo builds) on loopback listeners against the local Docker daemon. It deploys `test/e2e/testdata/app`, redeploys under load with no failed requests, checks log redaction, rolls back, restarts serve on the same data dir and checks the app is routed again at the rolled back version, and removes every container, image and network it created.
 
@@ -189,7 +204,7 @@ go test -c -tags integration,bench -o /tmp/bench.test ./test/e2e
 cd test/e2e && HANREL_BENCH_BUDGET=20s /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'
 ```
 
-Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'` with a `GOOS=linux` binary. The CI `bench` job runs the production bench (`TestWarmNextDeploy`) only, on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
+Elsewhere: `go test -tags 'integration bench' ./test/e2e/ -run 'TestWarmNextDeploy|TestWarmPreviewDeploy' -v` against the local Docker (Docker Desktop numbers are informational), or `scripts/rootless-local.sh run test/e2e /tmp/bench.test -test.v -test.run 'TestWarmNextDeploy|TestWarmPreviewDeploy'` with a `GOOS=linux` binary. The CI `bench` job runs both benches (and `TestLoadTime`, the check of the `load` parser), on every push to `main` and on demand (`workflow_dispatch`). GitHub runners are slower than the reference box, so a CI miss is a finding to look into, not proof the target is missed.
 
 ## Build containers
 
@@ -277,7 +292,8 @@ With a DNS provider, every name a wildcard covers (production `<project>.<base-d
 
 ## Known limitations
 
-- Repos must be public `https://` URLs. No credentials are supported, and URLs with userinfo are rejected.
+- Repos must be `https://` URLs; URLs with userinfo are rejected and ssh is not supported. Private repos work only on GitHub, through a linked GitHub App installation.
+- Only Cloudflare is supported as the DNS provider for wildcard certificates.
 - On Linux, `DOCKER_HOST` must point at the rootless daemon's socket (for example `unix://$XDG_RUNTIME_DIR/docker.sock`).
 - Build cache mounts in a repo `Dockerfile` are shared by the projects of one team (each team has its own builder): a Dockerfile can name any cache mount id, so one project can write into a cache another project of the same team reads. hanrel's own builds (Next.js, static, Railpack) are isolated per project by an unguessable key. Put projects that do not trust each other in different teams (see `docs/privileges.md`, Build cache isolation).
 - The egress policy (public internet only for builds and containers) needs Linux with rootless Docker and the files in `install/egress/`; there serve refuses to start without it. On a rootful daemon (`--allow-rootful`, CI only) and on dev Macs it is not enforced and serve logs `INSECURE EGRESS`: do not run hanrel that way on a cloud VM whose metadata service grants real credentials.

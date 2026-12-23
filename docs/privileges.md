@@ -510,10 +510,14 @@ one per deploy.
   in `@optin` reaching private ranges (never metadata, never the host); and
   a daemon fetch to `127.0.0.1:<published port>`, which reaches the same
   app as its public URL. See Egress policy above.
-- **Git hosts** over `https://` only in Phase 1 (`ssh` arrives with per-project
-  deploy keys in Phase 3), to clone project repos. Hosts must resolve to
-  public IPs: private, loopback, link-local and metadata addresses (such as
-  `169.254.169.254`) are blocked, and git is pinned to the checked address.
+- **Git hosts** over `https://` only (ssh is refused, see Build checkouts),
+  to clone project repos. Hosts must resolve to public IPs: private,
+  loopback, link-local and metadata addresses (such as `169.254.169.254`)
+  are blocked, and git is pinned to the checked address.
+- **The GitHub API** (`api.github.com`) once a GitHub App is set up: App
+  JWT calls (installation tokens, installations), and installation token
+  calls for branches, pull requests, check runs, PR comments and
+  collaborator permissions. See The GitHub App below.
 - **The ACME CA** (Let's Encrypt) when `--tls` is on, to issue certificates.
   On-demand issuance is default deny: only hosts with a live deployment get
   one (or the API host), and never a preview host. Production and API hosts
@@ -527,7 +531,9 @@ one per deploy.
 
 Inbound, hanrel listens on 80 and 443 for the proxy, and the API binds
 loopback (`127.0.0.1:7070`) by default. A non-loopback API address requires
-`--tls`.
+`--tls`. GitHub webhooks arrive at `POST /api/github/webhook` on the API,
+so webhook mode needs the API reachable from GitHub; `--github-poll` needs
+no inbound path at all (hanrel polls instead).
 
 ## The Cloudflare DNS token
 
@@ -551,6 +557,52 @@ certificates by ACME DNS-01.
 - **Changes** apply at the next `hanrel serve` start.
 - What a leaked token can do: edit DNS in that zone, so it could point the
   base domain anywhere. Revoke it in Cloudflare and set a new one.
+
+## The GitHub App
+
+`hanrel github setup` creates one GitHub App per box from a manifest. The
+server, never the CLI, exchanges GitHub's one time code for the App's
+credentials.
+
+- **What is held:** the App's RSA private key (at least 2048 bits), its
+  webhook secret and its client secret. All three are sealed with
+  AES-256-GCM under `master.key` in the `github_app` table, never returned
+  by the API, never logged. The webhook receiver reads only the App id and
+  the webhook secret, so a webhook never decrypts the private key.
+- **App JWTs:** RS256, signed with `crypto/rsa` (no JWT library), issued a
+  minute back for clock drift and valid 9 minutes. Used only to mint
+  installation tokens and read installations.
+- **Installation tokens:** narrowed to one repo and the one permission the
+  call needs (`contents: read` to fetch, `pull_requests:
+  read` or `write`, `checks: write`, `metadata: read`), kept in memory only
+  and refreshed 5 minutes before GitHub's 1 hour expiry. A token is only
+  sent to the GitHub API base URL, or to git as described in Build
+  checkouts. Every call uses the installation the project's link stored,
+  never one named in a webhook payload. A suspended installation's tokens
+  are not used until it is unsuspended.
+- **Webhooks:** each delivery is authenticated before anything is parsed:
+  `X-Hub-Signature-256` (HMAC-SHA256 with the webhook secret, compared with
+  `hmac.Equal`), unsigned or SHA-1 only deliveries refused, the App id in
+  `X-GitHub-Hook-Installation-Target-ID` checked, bodies capped at 5 MiB and
+  read within 30 s, delivery ids deduplicated (kept 30 days). Failed
+  signatures count against the per-IP auth limiter, which only ever refuses
+  further failed signatures: GitHub sends every customer's webhooks from
+  shared IPs, so a validly signed delivery is never rate limited. A pushed
+  commit is checked against the branch head before it deploys, so a
+  replayed delivery never redeploys an old commit.
+- **Who:** only the box owner (an unscoped default team token with
+  `settings:admin`) can create the App or assign installations to teams.
+  Linking a repo needs `projects:update` and an installation assigned to the
+  token's team.
+- **Fork code:** fork pull requests build only after a maintainer approves
+  the exact commit (a token with `previews:approve`, or a GitHub
+  collaborator with write, maintain or admin, asked from GitHub at click
+  time), in a throwaway builder, with no env unless the project opts in.
+- What a leaked private key can do: act as the App on every installation
+  (read the repos it covers, write check runs and PR comments). Revoke the
+  key in the App's GitHub settings. A box holds one App and
+  `hanrel github setup` refuses a second one, so there is no in place key
+  rotation yet.
 
 ## What hanrel never does
 
