@@ -30,11 +30,11 @@ Spec: `docs/superpowers/specs/2026-12-21-hanrel-design.md`. `SECURITY-RULES.md` 
 
 | Bound | Value | Past it |
 |---|---|---|
-| Held requests per group / on the box | 100 / 1000 | 503 at once |
+| Held requests per group / on the box | 100 / 1000 for production, 1000 for previews | 503 at once |
 | Time a request is held | 30 s | 504; the wake goes on |
-| Containers starting at once from stopped | 8 | wait, inside the 30 s |
+| Containers starting at once from stopped | 8 for production, 8 for previews, 4 of either per project | wait, inside the 30 s |
 | After a failed wake | 10 s without another try | 503 at once |
-| Free memory below 10% of the box | stop paused groups, longest idle first | 503 if still short |
+| Free memory below 10% of the box | a preview stops paused previews; production stops any preview, then paused production | 503 if still short |
 
 ## 2. Per-push URLs
 

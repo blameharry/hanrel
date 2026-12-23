@@ -262,7 +262,7 @@ func (r *Runner) Unpause(_ context.Context, id string) (bool, error) {
 }
 
 // Halt stops a container and keeps it for Start.
-func (r *Runner) Halt(_ context.Context, id string) error {
+func (r *Runner) Halt(_ context.Context, id string, _ time.Duration) error {
 	r.mu.Lock()
 	c, ok := r.containers[r.byName(id)]
 	was := ok && c.running

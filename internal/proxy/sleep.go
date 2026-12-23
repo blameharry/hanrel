@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strconv"
@@ -14,15 +15,19 @@ const asleepRoute = "asleep"
 // The bounds on what requests to sleeping hosts can cost.
 const (
 	maxHeld      = 100              // requests waiting for one wake
-	maxHeldTotal = 1000             // requests waiting on the box
+	maxHeldTotal = 1000             // requests waiting on the box, for production and for previews each
 	holdTimeout  = 30 * time.Second // one request's wait
 	wakeRetry    = 10 * time.Second // after a failed wake, before the next try
+	leaveGrace   = 5 * time.Second  // a wake nobody waits for any more goes on this long
 )
 
 // nap is one group of hosts asleep together. Router.mu guards it.
 type nap struct {
-	wake   func()
+	wake   func(gone context.Context)
 	held   int
+	kind   int                      // index in Router.held: previews and production do not share a bound
+	cancel context.CancelFunc       // ends the running wake's gone
+	keep   bool                     // a client was told that the running wake goes on
 	waking chan struct{}            // closed when the running wake ends; nil without one
 	failed time.Time                // when the last wake left a host asleep
 	left   map[string]chan struct{} // by host: closed when it stops sleeping
@@ -41,12 +46,13 @@ func (r *Router) endNap(host string) {
 // Sleep puts hosts to sleep unless one of them has a request in flight, was
 // used after idleSince, or is not served now. From then on no request reaches
 // their upstreams: requests are held, and the first one calls wake, which
-// must Set every host it could wake. Hosts already asleep join the others; if
+// must Set every host it could wake. gone ends when every client that waited
+// has left; the wake may stop then. Hosts already asleep join the others; if
 // all are, or on any refusal, nothing changes and Sleep returns false.
 //
 // The check and the change are one step under the lock that begin takes, so a
 // request is either counted before (and refuses the sleep) or held after.
-func (r *Router) Sleep(hosts []string, idleSince time.Time, wake func()) bool {
+func (r *Router) Sleep(hosts []string, idleSince time.Time, wake func(gone context.Context)) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	awake := false
@@ -69,18 +75,21 @@ func (r *Router) Sleep(hosts []string, idleSince time.Time, wake func()) bool {
 
 // SetAsleep makes hosts sleep whatever they are doing: for services found
 // asleep at startup.
-func (r *Router) SetAsleep(hosts []string, wake func()) {
+func (r *Router) SetAsleep(hosts []string, wake func(gone context.Context)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.nap(hosts, wake)
 }
 
-func (r *Router) nap(hosts []string, wake func()) {
+func (r *Router) nap(hosts []string, wake func(gone context.Context)) {
 	n := &nap{wake: wake, left: map[string]chan struct{}{}}
 	for _, h := range hosts {
 		h = normalize(h)
 		r.endNap(h)
 		n.left[h] = make(chan struct{})
+		if isPreviewHost(h) {
+			n.kind = 1
+		}
 		r.routes[h] = asleepRoute
 		r.naps[h] = n
 		delete(r.retired, h)
@@ -92,6 +101,18 @@ func (r *Router) Asleep(host string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.naps[normalize(host)] != nil
+}
+
+// InUse reports whether a request to any of hosts is in flight.
+func (r *Router) InUse(hosts []string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, h := range hosts {
+		if r.active[r.routes[normalize(h)]] > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // LastUsed is when a request to any of hosts last began or ended, or when one
@@ -116,8 +137,8 @@ func (r *Router) Routed(host string) bool {
 }
 
 // hold keeps a request to a sleeping host until the host is awake or its wake
-// has ended, starting one if none runs. The wake belongs to no request: a client that leaves does
-// not stop it. Otherwise hold answers the request and returns false.
+// has ended, starting one if none runs. The wake is no single request's: it goes on while
+// anyone waits, and a moment longer. Otherwise hold answers the request and returns false.
 func (r *Router) hold(w http.ResponseWriter, req *http.Request) bool {
 	r.mu.Lock()
 	host := r.target(req.Host)
@@ -130,23 +151,28 @@ func (r *Router) hold(w http.ResponseWriter, req *http.Request) bool {
 		r.mu.Unlock()
 		wakeFailed(w)
 		return false
-	case n.held >= maxHeld || r.held >= maxHeldTotal:
+	case n.held >= maxHeld || r.held[n.kind] >= maxHeldTotal:
 		r.mu.Unlock()
 		unavailable(w, http.StatusServiceUnavailable, time.Second, "This service is waking up and too many requests are waiting for it.")
 		return false
 	}
 	if n.waking == nil {
-		n.waking = make(chan struct{})
-		go r.wake(n)
+		n.waking, n.keep = make(chan struct{}), false
+		go r.wake(n) //nolint:gosec // G118: the wake is shared, so no request's context may end it (abandon does)
 	}
 	waking, left := n.waking, n.left[host]
 	n.held++
-	r.held++
+	r.held[n.kind]++
 	r.mu.Unlock()
+	gone, late := false, false
 	defer func() {
 		r.mu.Lock()
 		n.held--
-		r.held--
+		r.held[n.kind]--
+		n.keep = n.keep || late
+		if gone && n.held == 0 && n.waking == waking {
+			time.AfterFunc(r.leaveGrace, func() { r.abandon(n, waking) })
+		}
 		r.mu.Unlock()
 	}()
 	t := time.NewTimer(r.holdTimeout)
@@ -157,17 +183,46 @@ func (r *Router) hold(w http.ResponseWriter, req *http.Request) bool {
 	case <-waking:
 		return true
 	case <-req.Context().Done():
+		gone = true
 		return false // nobody is left to answer
 	case <-t.C:
+		late = true
 		unavailable(w, http.StatusGatewayTimeout, 5*time.Second, "This service is asleep and is taking too long to wake up.")
 		return false
 	}
 }
 
-func (r *Router) wake(n *nap) {
-	n.wake()
+// abandon tells the wake that closes waking that nobody waits for it, unless
+// somebody does again or was promised it goes on.
+func (r *Router) abandon(n *nap, waking chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if n.waking == waking && n.held == 0 && !n.keep {
+		n.cancel()
+	}
+}
+
+func (r *Router) wake(n *nap) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for {
+		gone, cancel := context.WithCancel(context.Background())
+		n.cancel = cancel
+		r.mu.Unlock()
+		n.wake(gone)
+		r.mu.Lock()
+		abandoned := gone.Err() != nil
+		cancel()
+		if !abandoned {
+			break
+		}
+		if n.held == 0 || len(n.left) == 0 { // not a failure: the next request tries at once
+			close(n.waking)
+			n.waking = nil
+			return
+		}
+		// Somebody came while it was ending.
+	}
 	for _, x := range r.naps {
 		if x == n {
 			n.failed = time.Now()
