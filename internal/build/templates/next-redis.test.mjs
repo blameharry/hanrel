@@ -63,10 +63,28 @@ test("Redis down, slow or not Redis: files are used, and it costs one timeout", 
 
 test("a reply that waited while the process was busy is not a slow Redis", async () => {
   const r = new Redis(await server((c) => c.write("+PONG\r\n")), { timeout: 50 });
-  const p = r.command("PING");
-  await sleep(5);
-  for (const end = performance.now() + 150; performance.now() < end; );
+  const busy = () => {
+    for (const end = performance.now() + 150; performance.now() < end; );
+  };
+  let p = r.command("PING");
+  busy(); // before it is even connected
   assert.equal(await p, "PONG");
+  p = r.command("PING");
+  setImmediate(busy);
+  assert.equal(await p, "PONG");
+});
+
+test("a Redis that never answers is given up even when the process is always busy", async () => {
+  const r = new Redis(await server(() => {}), { timeout: 20 });
+  let on = true;
+  (function spin() {
+    for (const end = performance.now() + 40; performance.now() < end; );
+    if (on) setImmediate(spin);
+  })();
+  const start = performance.now();
+  await assert.rejects(r.command("PING"), /slow/);
+  on = false;
+  assert.ok(performance.now() - start < 1000);
 });
 
 const url = process.env.HANREL_TEST_REDIS;

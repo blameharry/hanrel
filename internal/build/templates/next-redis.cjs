@@ -134,16 +134,24 @@ class Redis {
 
   send(args) {
     return new Promise((resolve, reject) => {
+      let timer;
       const done = (v) => {
         clearTimeout(timer);
         if (v instanceof Error) reject(v);
         else resolve(v);
       };
       const entry = { done };
-      // When rendering held up this process, the reply may be waiting: look once
-      // more before calling Redis slow.
-      const timer = setTimeout(() => setImmediate(() => this.pending.includes(entry) && this.drop(new Error("Redis is slow"))), this.timeout);
-      timer.unref();
+      // A timer that fires late means that rendering held up this process, not
+      // Redis: the command gets its time again, a few times at most.
+      const wait = (again) => {
+        const due = performance.now() + this.timeout;
+        timer = setTimeout(() => {
+          if (again > 0 && performance.now() - due > this.timeout / 5) return wait(again - 1);
+          setImmediate(() => this.pending.includes(entry) && this.drop(new Error("Redis is slow")));
+        }, this.timeout);
+        timer.unref();
+      };
+      wait(4);
       this.pending.push(entry);
       const parts = [`*${args.length}\r\n`];
       for (const a of args) {
