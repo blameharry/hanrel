@@ -28,10 +28,8 @@ var (
 )
 
 const (
-	previewConns       = 20               // per preview database
-	serverConns        = 210              // ten previews, and hanrel
-	serverPauseAfter   = 5 * time.Minute  // like a preview's containers
-	serverHaltAfter    = 30 * time.Minute // since then no preview was awake
+	previewConns       = 20  // per preview database
+	serverConns        = 210 // ten previews, and hanrel
 	previewCopyTimeout = time.Hour
 )
 
@@ -61,7 +59,7 @@ func (m *Manager) PreviewConn(db store.Database, pv store.Preview, network strin
 		return deploy.Conn{}, err
 	}
 	p := store.PreviewDatabase{PreviewID: pv.ID, Name: db.Name, Engine: db.Engine, Version: version, Network: network}
-	if db.Config.PreviewCopy && !pv.Fork && db.Engine == store.Postgres { // never for a fork
+	if !pv.Fork && db.Engine == store.Postgres { // never for a fork; see copySource
 		p.CopyFrom = db.ID
 	}
 	server, err := deploy.NewPassword(m.Key)
@@ -128,7 +126,11 @@ func (m *Manager) current(previewID string) ([]store.PreviewDatabase, error) {
 // readyRedis makes a preview's own Redis run and answer. It has no volume and
 // is hardened like every database.
 func (m *Manager) readyRedis(ctx context.Context, id string) error {
-	defer m.lock(id)()
+	unlock, err := m.lockCtx(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	p, err := m.Store.GetPreviewDatabase(id)
 	if err != nil {
 		return err
@@ -180,25 +182,117 @@ func (m *Manager) startPreview(ctx context.Context, db store.Database, spec runt
 func serverNetwork(serverID string) string { return "hanrel-" + serverID }
 
 // readyPostgres makes a project's preview server run, and on it every database
-// of pv, and puts it on pv's network.
+// of pv, and puts it on pv's network. A copy of production's data can take an
+// hour, so it runs without the server's lock: the other previews go on waking
+// and closing. The preview's own lock keeps a second deploy of it waiting.
 func (m *Manager) readyPostgres(ctx context.Context, serverID string, pv store.Preview) error {
-	defer m.lock(serverID)()
-	if err := m.startServer(ctx, serverID); err != nil {
-		return err
-	}
-	m.touchServer(serverID)
-	all, err := m.current(pv.ID)
+	unlock, err := m.lockCtx(ctx, pv.ID)
 	if err != nil {
 		return err
 	}
-	for _, p := range all {
-		if p.ServerID == serverID && !p.Ready {
+	defer unlock()
+	empty, err := m.makePreviews(ctx, serverID, pv, true)
+	if err != nil || len(empty) == 0 {
+		return err
+	}
+	for _, p := range empty {
+		if err := m.copyBackup(ctx, pv, p); err != nil {
+			if ps, serr := m.Store.GetPreviewServer(serverID); serr == nil && ps.Error != "" {
+				err = errors.New(ps.Error) // it was stopped under the copy
+			}
+			return fmt.Errorf("copy production's data: %w", err)
+		}
+	}
+	server, err := m.lockCtx(ctx, serverID)
+	if err != nil {
+		return err
+	}
+	defer server()
+	for _, p := range empty {
+		// An owner may have turned the copy off while it ran.
+		if _, on, err := m.copySource(pv, p); err != nil {
+			return err
+		} else if !on {
 			if err := m.makePreview(ctx, p); err != nil {
 				return err
 			}
 		}
+		if err := m.Store.SetPreviewDatabaseReady(p, true); err != nil {
+			return err
+		}
 	}
 	return m.connectServer(ctx, serverID, pv.ID)
+}
+
+// wakePostgres is readyPostgres for a preview that wakes: it never copies, since
+// a visitor is waiting. A database that has to be filled first waits for the
+// next push.
+func (m *Manager) wakePostgres(ctx context.Context, serverID string, pv store.Preview) error {
+	_, err := m.makePreviews(ctx, serverID, pv, false)
+	return err
+}
+
+// makePreviews makes a project's preview server run, and the databases of pv
+// that are not there yet. With fill, those that production's data goes into are
+// returned, empty and not ready; without, they are left alone and an error. If
+// there are none, the server is on pv's network after it.
+func (m *Manager) makePreviews(ctx context.Context, serverID string, pv store.Preview, fill bool) (empty []store.PreviewDatabase, err error) {
+	unlock, err := m.lockCtx(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := m.startServer(ctx, serverID); err != nil {
+		return nil, err
+	}
+	if err := m.checkDisk(ctx, serverID); err != nil {
+		return nil, err
+	}
+	m.touchServer(serverID)
+	all, err := m.current(pv.ID)
+	if err != nil {
+		return nil, err
+	}
+	var unfilled error
+	for _, p := range all {
+		if p.ServerID != serverID || p.Ready {
+			continue
+		}
+		_, copies, err := m.copySource(pv, p)
+		if err != nil {
+			return nil, err
+		}
+		if copies && !fill {
+			unfilled = fmt.Errorf("database %s is not filled yet; push again to do that", p.Name)
+			continue
+		}
+		if err := m.makePreview(ctx, p); err != nil {
+			return nil, err
+		}
+		if copies {
+			empty = append(empty, p)
+		} else if err := m.Store.SetPreviewDatabaseReady(p, true); err != nil {
+			return nil, err
+		}
+	}
+	if len(empty) > 0 {
+		return empty, nil
+	}
+	return nil, errors.Join(unfilled, m.connectServer(ctx, serverID, pv.ID))
+}
+
+// copySource is the production database whose data p is to start with. on is
+// false if there is none, or its owner has not turned previewCopy on: that is
+// read each time, so turning it off holds for a preview that starts over too.
+func (m *Manager) copySource(pv store.Preview, p store.PreviewDatabase) (db store.Database, on bool, err error) {
+	if pv.Fork || p.CopyFrom == "" {
+		return db, false, nil
+	}
+	db, err = m.Store.GetDatabase(pv.ProjectID, p.CopyFrom)
+	if errors.Is(err, store.ErrNotFound) {
+		return db, false, nil
+	}
+	return db, err == nil && db.Config.PreviewCopy, err
 }
 
 // connectServer puts a running preview server on the network of every active
@@ -254,7 +348,11 @@ func (m *Manager) startServer(ctx context.Context, id string) error {
 	spec.StopGrace = 10 * time.Second
 	// The limits a preview's role cannot lift: connections, and temporary files,
 	// which could otherwise fill the box's disk.
-	spec.Cmd = append(spec.Cmd, "-c", "max_connections="+strconv.Itoa(serverConns), "-c", "temp_file_limit=2GB")
+	spec.Cmd = append(spec.Cmd, "-c", "max_connections="+strconv.Itoa(serverConns), "-c", "temp_file_limit=2GB",
+		// A connection has its slot before it says who it is.
+		"-c", "authentication_timeout=10s")
+	spec.Sysctls = map[string]string{"net.ipv4.ip_forward": "0"} // it is on several previews' networks
+	m.setIdle(ps.ID, false)
 	if ps.Ready {
 		err := m.startPreview(ctx, db, spec, password)
 		if !errors.Is(err, runtime.ErrVolumeMissing) {
@@ -286,9 +384,58 @@ func (m *Manager) wipeServer(ctx context.Context, id string) error {
 	return m.Runner.RemoveVolume(ctx, Container(id))
 }
 
-// makePreview makes a preview's database and role. It starts from nothing each
-// time, so one cut off halfway through a copy is never taken for whole. Nobody
-// can connect to the database before it is closed to the other roles.
+// shutOut ends everything the role and the database id could still do, and
+// drops the database. The owner of a database can mark it as a template, which
+// no DROP removes, so the role loses its login and sessions first.
+func shutOut(id string) string {
+	return `DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname = '` + id + `') THEN ALTER ROLE ` + id + ` NOLOGIN; END IF;
+END $$;
+SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '` + id + `' OR datname = '` + id + `';
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_database WHERE datname = '` + id + `') THEN ALTER DATABASE ` + id + ` WITH ALLOW_CONNECTIONS false IS_TEMPLATE false; END IF;
+END $$;
+DROP DATABASE IF EXISTS ` + id + ` WITH (FORCE);
+`
+}
+
+// dropRoles drops the roles of databases that are gone, with what was granted
+// to them on others. A grant or an object inside another preview's database
+// holds one back: hanrel does not go in there as the superuser, where that
+// preview's settings would apply. Without a login the role is harmless, and
+// goes when that database has gone.
+const dropRoles = `DO $$ DECLARE r name; BEGIN
+  FOR r IN SELECT rolname FROM pg_roles WHERE rolname LIKE 'pd\_%' AND NOT rolcanlogin LOOP
+    BEGIN
+      EXECUTE format('DROP OWNED BY %I', r);
+      EXECUTE format('DROP ROLE %I', r);
+    EXCEPTION WHEN dependent_objects_still_exist THEN NULL;
+    END;
+  END LOOP;
+END $$;
+`
+
+// admin runs a script on a preview server as its superuser. A preview can use
+// up all connections for a while, so one that is not let in tries again. The
+// script must be safe to repeat.
+func (m *Manager) admin(ctx context.Context, serverID, script string) error {
+	for try := 0; ; try++ {
+		err := m.exec(ctx, Container(serverID), psql(script))
+		x := (*EngineError)(nil)
+		if !errors.As(err, &x) || x.Exit != 2 || try == 10 { // 2: no connection
+			return err
+		}
+		select {
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+			return err
+		}
+	}
+}
+
+// makePreview makes a preview's database and role, empty. It starts from nothing
+// each time, so one cut off halfway through a copy is never taken for whole.
+// Nobody can connect to the database before it is closed to the other roles.
 func (m *Manager) makePreview(ctx context.Context, p store.PreviewDatabase) error {
 	if !previewDatabaseRe.MatchString(p.ID) {
 		return errors.New("not a preview database's ID")
@@ -301,36 +448,30 @@ func (m *Manager) makePreview(ctx context.Context, p store.PreviewDatabase) erro
 	if err != nil {
 		return err
 	}
-	server, id := Container(p.ServerID), p.ID
-	if err := m.exec(ctx, server, psql(`DROP DATABASE IF EXISTS `+id+` WITH (FORCE);
-DROP ROLE IF EXISTS `+id+`;
-CREATE ROLE `+id+` LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT `+strconv.Itoa(previewConns)+` PASSWORD `+pw+`;
+	id := p.ID
+	if err := m.admin(ctx, p.ServerID, shutOut(id)+dropRoles+`DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '`+id+`') THEN CREATE ROLE `+id+`; END IF;
+END $$;
+ALTER ROLE `+id+` RESET ALL;
+ALTER ROLE `+id+` LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT `+strconv.Itoa(previewConns)+` PASSWORD `+pw+`;
 CREATE DATABASE `+id+` OWNER `+id+` ALLOW_CONNECTIONS false;
 REVOKE ALL ON DATABASE `+id+` FROM PUBLIC;
 ALTER DATABASE `+id+` WITH ALLOW_CONNECTIONS true;
-`)); err != nil {
+`); err != nil {
 		return fmt.Errorf("create it: %w", err)
 	}
-	if p.CopyFrom != "" {
-		if err := m.copyBackup(ctx, p); err != nil {
-			return fmt.Errorf("copy production's data: %w", err)
-		}
-	}
-	return m.Store.SetPreviewDatabaseReady(p, true)
+	return nil
 }
 
 // copyBackup fills a preview's database from the newest nightly or manual
 // backup of production's. Production itself is not read, so a preview puts no
 // load and no lock on it.
-func (m *Manager) copyBackup(ctx context.Context, p store.PreviewDatabase) error {
-	pv, err := m.Store.PreviewByID(p.PreviewID)
-	if err != nil {
-		return err
+func (m *Manager) copyBackup(ctx context.Context, pv store.Preview, p store.PreviewDatabase) error {
+	src, on, err := m.copySource(pv, p)
+	if err != nil || !on {
+		return err // turned off a moment ago: it stays empty
 	}
-	if pv.Fork {
-		return errors.New("a fork's preview never gets it")
-	}
-	all, err := m.Store.ListBackups(pv.ProjectID, p.CopyFrom)
+	all, err := m.Store.ListBackups(pv.ProjectID, src.ID)
 	if err != nil {
 		return err
 	}
@@ -376,11 +517,18 @@ func (m *Manager) DetachPreview(ctx context.Context, previewID string) error {
 }
 
 func (m *Manager) detach(ctx context.Context, p store.PreviewDatabase) error {
+	id := p.ID
+	if p.Engine == store.Postgres {
+		id = p.ServerID
+	}
+	unlock, err := m.lockCtx(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if p.Engine == store.Redis {
-		defer m.lock(p.ID)()
 		return m.Runner.Stop(ctx, Container(p.ID))
 	}
-	defer m.lock(p.ServerID)()
 	return m.Runner.DisconnectNetwork(ctx, Container(p.ServerID), p.Network)
 }
 
@@ -400,13 +548,21 @@ func (m *Manager) DropPreview(ctx context.Context, previewID string) error {
 
 func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) error {
 	if p.Engine == store.Redis {
-		defer m.lock(p.ID)()
+		unlock, err := m.lockCtx(ctx, p.ID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		if err := m.Runner.Stop(ctx, Container(p.ID)); err != nil {
 			return err
 		}
 		return m.Store.DeletePreviewDatabase(p.ID)
 	}
-	defer m.lock(p.ServerID)()
+	unlock, err := m.lockCtx(ctx, p.ServerID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	on, err := m.Store.ServerDatabases(p.ServerID)
 	if err != nil {
 		return err
@@ -414,11 +570,32 @@ func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) erro
 	if !slices.ContainsFunc(on, func(x store.PreviewDatabase) bool { return x.ID == p.ID }) {
 		return nil // dropped meanwhile
 	}
-	if len(on) == 1 { // the last: the whole server goes, asleep or not
-		if err := m.Store.DeletePreviewDatabase(p.ID); err != nil {
+	needed, attached := false, false // by another preview; this one's network, by another database
+	for _, x := range on {
+		if x.ID == p.ID || x.Replaced {
+			continue
+		}
+		pv, err := m.Store.PreviewByID(x.PreviewID)
+		if err != nil {
 			return err
 		}
+		if pv.State != "closed" {
+			needed = true
+			attached = attached || x.PreviewID == p.PreviewID
+		}
+	}
+	if !needed {
+		// The whole server goes with its volume, asleep or not, and with it any
+		// database a drop failed on before.
+		for _, x := range on {
+			if err := m.Store.DeletePreviewDatabase(x.ID); err != nil {
+				return err
+			}
+		}
 		return m.removeServer(ctx, p.ServerID)
+	}
+	if !previewDatabaseRe.MatchString(p.ID) {
+		return errors.New("not a preview database's ID")
 	}
 	if err := m.startServer(ctx, p.ServerID); err != nil {
 		return err
@@ -427,16 +604,13 @@ func (m *Manager) dropPreview(ctx context.Context, p store.PreviewDatabase) erro
 		return err
 	}
 	m.touchServer(p.ServerID)
-	if !previewDatabaseRe.MatchString(p.ID) {
-		return errors.New("not a preview database's ID")
-	}
-	if err := m.exec(ctx, Container(p.ServerID), psql("DROP DATABASE IF EXISTS "+p.ID+" WITH (FORCE);\nDROP ROLE IF EXISTS "+p.ID+";\n")); err != nil {
-		return err
-	}
-	if !slices.ContainsFunc(on, func(x store.PreviewDatabase) bool { return x.ID != p.ID && x.PreviewID == p.PreviewID }) {
+	if !attached { // first, so its code cannot open connections any more
 		if err := m.Runner.DisconnectNetwork(ctx, Container(p.ServerID), p.Network); err != nil {
 			return err
 		}
+	}
+	if err := m.admin(ctx, p.ServerID, shutOut(p.ID)+dropRoles); err != nil {
+		return err
 	}
 	return m.Store.DeletePreviewDatabase(p.ID)
 }
@@ -481,58 +655,6 @@ func (m *Manager) sweepPreviews(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// touchServer notes that a preview needs a server now.
-func (m *Manager) touchServer(id string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.used == nil {
-		m.used = map[string]time.Time{}
-	}
-	m.used[id] = time.Now()
-}
-
-// SleepServers pauses the preview servers that no awake preview has used for a
-// while, and stops them later. Companions wakes them.
-func (m *Manager) SleepServers(ctx context.Context, now time.Time) {
-	servers, err := m.Store.PreviewServers()
-	if err != nil {
-		slog.Error("preview servers", "err", err)
-		return
-	}
-	for _, ps := range servers {
-		if err := m.sleepServer(ctx, ps, now); err != nil && ctx.Err() == nil {
-			slog.Error("preview server", "server", ps.ID, "err", err)
-		}
-	}
-}
-
-func (m *Manager) sleepServer(ctx context.Context, ps store.PreviewServer, now time.Time) error {
-	defer m.lock(ps.ID)()
-	on, err := m.Store.ServerDatabases(ps.ID)
-	if err != nil {
-		return err
-	}
-	for _, p := range on {
-		if m.Awake == nil || m.Awake(ps.ProjectID, p.PreviewID) {
-			m.touchServer(ps.ID)
-			return nil
-		}
-	}
-	m.mu.Lock()
-	last, seen := m.used[ps.ID]
-	m.mu.Unlock()
-	switch idle := now.Sub(last); {
-	case !seen: // since hanrel started
-		m.touchServer(ps.ID)
-		return nil
-	case idle >= serverHaltAfter:
-		return m.Runner.Halt(ctx, Container(ps.ID))
-	case idle >= serverPauseAfter:
-		return m.Runner.Pause(ctx, Container(ps.ID))
-	}
-	return nil
-}
-
 // Companions are what sleeps and wakes with a preview
 // (deploy.Deployer.Companions): its own Redis, and the project's preview
 // server, which is only woken with it, since others may use it.
@@ -557,7 +679,7 @@ func (m *Manager) Companions(_ context.Context, _, previewID string) ([]deploy.C
 				if err != nil {
 					return err
 				}
-				return m.readyPostgres(ctx, p.ServerID, pv)
+				return m.wakePostgres(ctx, p.ServerID, pv)
 			}})
 		}
 	}

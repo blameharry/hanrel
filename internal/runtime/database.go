@@ -34,10 +34,11 @@ type DatabaseSpec struct {
 	Network, Alias string
 	Cmd            []string // replaces the entrypoint too when Entrypoint is set
 	Entrypoint     []string
-	Env            []string // K=V
-	Volume         Volume   // at the image's VOLUME path, so Docker makes no anonymous volume
-	Scratch        string   // with no Volume: the image's VOLUME path, a small tmpfs instead
-	NewVolume      bool     `json:"-"` // Volume may be created: the database has no data yet
+	Env            []string          // K=V
+	Volume         Volume            // at the image's VOLUME path, so Docker makes no anonymous volume
+	Sysctls        map[string]string `json:",omitempty"`
+	Scratch        string            // with no Volume: the image's VOLUME path, a small tmpfs instead
+	NewVolume      bool              `json:"-"` // Volume may be created: the database has no data yet
 	Tmpfs          map[string]string
 	Limits         Limits
 	ShmBytes       int64
@@ -222,6 +223,7 @@ func (r *Runtime) StartDatabase(ctx context.Context, s DatabaseSpec) error {
 			ReadonlyRootfs: true,
 			Tmpfs:          s.Tmpfs,
 			ShmSize:        s.ShmBytes,
+			Sysctls:        s.Sysctls,
 			Runtime:        r.OCIRuntime(),
 			Mounts:         []mount.Mount{data},
 			Resources:      container.Resources{NanoCPUs: s.Limits.NanoCPUs, Memory: s.Limits.MemoryBytes, MemorySwap: s.Limits.MemoryBytes, PidsLimit: &pids},

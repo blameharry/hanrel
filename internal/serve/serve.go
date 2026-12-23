@@ -57,6 +57,9 @@ type Options struct {
 	Internal bool
 	// PreviewDomain is where preview hosts live; "" means BaseDomain.
 	PreviewDomain string
+	// PreviewPostgresGB is how much disk the Postgres a project's previews
+	// share may use, in GiB; 0 is data.DefaultPreviewDisk.
+	PreviewPostgresGB int64
 	// CA overrides the ACME directory (Let's Encrypt production): tests,
 	// and a staging run before production.
 	CA string
@@ -237,8 +240,8 @@ func Run(ctx context.Context, o Options) error {
 	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
-	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir}
-	d.Data, d.Companions, dbs.Awake = dbs, dbs.Companions, d.Awake
+	dbs := &data.Manager{Store: st, Runner: rt, Key: key, Egress: egressCheck, DataDir: o.DataDir, PreviewDisk: o.PreviewPostgresGB << 30}
+	d.Data, d.Companions, d.StopIdle, dbs.Awake = dbs, dbs.Companions, dbs.StopIdleServers, d.Awake
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
 	if _, err := dbs.Restore(); err != nil {

@@ -243,11 +243,14 @@ Previews never reach a server that holds production's data. A project's
 previews share a Postgres container of their own (`hanrel-ps_<id>`), built like
 the ones above with a volume of its own. It is on a network of its own and on
 those of the active previews that have a database on it, never on production's.
-Being on several bridges does not connect them: the container forwards nothing
-and has no capability to change that. A preview's role there owns one database
+Being on several bridges does not connect them: forwarding is off in the
+container (`net.ipv4.ip_forward=0`), and it has no capability to change that. A preview's role there owns one database
 and can connect to no other (`CONNECT` is revoked from `PUBLIC` on every one),
-is not a superuser, and can create no roles or databases. It can still slow the
-other previews of its project down. A fork's preview gets a role there only with
+is not a superuser, and can create no roles or databases. It can still take the
+other previews of its project down, by using up connections or memory. Disk it
+cannot use up: hanrel stops the server over its cap, or when the box runs low.
+A preview that is removed loses its login and sessions first, so nothing it did
+to its database (marking it a template, granting on it) keeps the data there. A fork's preview gets a role there only with
 the project's opt-in, and no data of production's in any case.
 
 A preview's Redis is a container of its own (`hanrel-pd_<id>`), also built like

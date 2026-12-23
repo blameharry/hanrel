@@ -190,6 +190,7 @@ CREATE TABLE IF NOT EXISTS preview_servers (
   version    TEXT NOT NULL,
   password   BLOB NOT NULL, -- sealed
   ready      INTEGER NOT NULL DEFAULT 0,
+  error      TEXT NOT NULL DEFAULT '', -- why hanrel stopped it: the disk
   created_at INTEGER NOT NULL,
   UNIQUE (project_id, version)
 );
@@ -206,7 +207,7 @@ CREATE TABLE IF NOT EXISTS preview_databases (
   server_id  TEXT NOT NULL,
   password   BLOB NOT NULL, -- sealed
   network    TEXT NOT NULL, -- the preview's
-  copy_from  TEXT NOT NULL, -- the production database whose backup fills it, or ''
+  copy_from  TEXT NOT NULL, -- the production database it stands for, or ''; its previewCopy decides at each fill
   ready      INTEGER NOT NULL DEFAULT 0,
   replaced   INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL

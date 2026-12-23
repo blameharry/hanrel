@@ -44,7 +44,7 @@ func live(t *testing.T) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok := store.Actor{TokenID: made.ID, TeamID: made.TeamID}
+	tok := store.Actor{TokenID: made.ID, TeamID: made.TeamID, Role: store.RoleOwner}
 	m := &Manager{Store: st, Runner: rt, Key: make([]byte, 32), DataDir: t.TempDir()}
 	t.Cleanup(func() {
 		m.Wait()
