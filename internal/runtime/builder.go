@@ -147,7 +147,7 @@ func builderConfig(s BuilderSpec, kind string) (*container.Config, *container.Ho
 		Tmpfs:     map[string]string{"/run/user/1000": tmpfs, "/home/user/.local/tmp": tmpfs, "/tmp": tmpfs},
 		Resources: container.Resources{NanoCPUs: BuilderLimits.NanoCPUs, Memory: BuilderLimits.MemoryBytes, MemorySwap: BuilderLimits.MemoryBytes, PidsLimit: &pids},
 		Mounts: []mount.Mount{
-			{Type: mount.TypeVolume, Source: s.Name + "-state", Target: "/home/user/.local/share/buildkit", VolumeOptions: &mount.VolumeOptions{NoCopy: true}},
+			{Type: mount.TypeVolume, Source: s.Name + "-state", Target: builderStateDir, VolumeOptions: &mount.VolumeOptions{NoCopy: true}},
 			{Type: mount.TypeBind, Source: s.ConfigFile, Target: "/home/user/.config/buildkit/buildkitd.toml", ReadOnly: true},
 			{Type: mount.TypeBind, Source: s.SubUIDFile, Target: "/etc/subuid", ReadOnly: true},
 			{Type: mount.TypeBind, Source: s.SubGIDFile, Target: "/etc/subgid", ReadOnly: true},
@@ -175,12 +175,17 @@ func (r *Runtime) ensureImage(ctx context.Context, ref string) error {
 	return nil
 }
 
+// builderStateDir is BuildKit's state dir, a VOLUME in the rootless image.
+const builderStateDir = "/home/user/.local/share/buildkit"
+
 // prepareState creates the state volume (if missing; an existing one must
 // carry hanrel=1) and hands it to the builder's uid 1000 with a one shot
 // chown container: no network, CapDrop ALL plus CHOWN, no-new-privileges,
 // the default seccomp profile. The builder mounts it with NoCopy, since
 // Docker's copy-up of the image's dir fails rootless (set xattr
-// system.posix_acl_default: invalid argument).
+// system.posix_acl_default: invalid argument). The helper mounts it at
+// builderStateDir too: the BuildKit image declares that dir a VOLUME, and
+// any other target leaves Docker an anonymous volume there to copy up into.
 func (r *Runtime) prepareState(ctx context.Context, volume, image string) error {
 	v, err := r.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: volume, Labels: map[string]string{"hanrel": "1"}})
 	if err != nil {
@@ -192,7 +197,7 @@ func (r *Runtime) prepareState(ctx context.Context, volume, image string) error 
 	pids := DefaultLimits.PIDs
 	res, err := r.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{
-			Image: image, User: "0:0", Entrypoint: []string{"chown"}, Cmd: []string{"1000:1000", "/state"},
+			Image: image, User: "0:0", Entrypoint: []string{"chown"}, Cmd: []string{"1000:1000", builderStateDir},
 			Labels: map[string]string{"hanrel": "1", "hanrel.role": "once"},
 		},
 		HostConfig: &container.HostConfig{
@@ -201,7 +206,7 @@ func (r *Runtime) prepareState(ctx context.Context, volume, image string) error 
 			CapAdd:         []string{"CHOWN"},
 			SecurityOpt:    []string{"no-new-privileges:true"},
 			ReadonlyRootfs: true,
-			Mounts:         []mount.Mount{{Type: mount.TypeVolume, Source: volume, Target: "/state", VolumeOptions: &mount.VolumeOptions{NoCopy: true}}},
+			Mounts:         []mount.Mount{{Type: mount.TypeVolume, Source: volume, Target: builderStateDir, VolumeOptions: &mount.VolumeOptions{NoCopy: true}}},
 			Resources:      container.Resources{NanoCPUs: DefaultLimits.NanoCPUs, Memory: DefaultLimits.MemoryBytes, MemorySwap: DefaultLimits.MemoryBytes, PidsLimit: &pids},
 		},
 	})

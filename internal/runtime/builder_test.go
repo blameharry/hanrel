@@ -54,6 +54,18 @@ func TestStartBuilderHardening(t *testing.T) {
 	})
 	toml, subuid, subgid := builderFiles(t)
 	spec := BuilderSpec{Name: name, Image: testBuildkitImage, ConfigFile: toml, SubUIDFile: subuid, SubGIDFile: subgid, Labels: map[string]string{testLabel: id}}
+	// The chown helper and the builder mount the state volume over every
+	// VOLUME the image declares; one left over gets an anonymous volume and
+	// a copy-up, which fails rootless on the CI runner (posix_acl_default).
+	img, err := r.cli.ImageInspect(ctx, testBuildkitImage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for v := range img.Config.Volumes {
+		if v != builderStateDir {
+			t.Errorf("image VOLUME %s is not builderStateDir %s", v, builderStateDir)
+		}
+	}
 	if err := r.StartBuilder(ctx, spec); err != nil {
 		t.Fatal(err)
 	}
