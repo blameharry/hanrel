@@ -505,6 +505,12 @@ func TestEgressBuildADD(t *testing.T) {
 			t.Errorf("ADD %s built", u)
 			continue
 		}
+		// The table's reset, not an HTTP error from an endpoint it reached:
+		// AWS IMDSv2 answers this request 401, Azure IMDS 400.
+		if !strings.Contains(log, "connection refused") {
+			t.Errorf("ADD %s failed, but not with connection refused: %v\n%s", u, err, log)
+			continue
+		}
 		t.Logf("ADD %s refused after %s: %s", u, time.Since(start).Round(time.Millisecond), lastLine(log))
 	}
 	after := denyCounters(t)

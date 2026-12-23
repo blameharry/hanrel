@@ -83,13 +83,31 @@ until curl -sf -o /dev/null "http://$ip:18080/" && curl -sf -o /dev/null http://
 	[ "$i" -le 20 ] || { echo "egress fixtures did not start" >&2; exit 1; }
 	sleep 0.5
 done
-# The metadata endpoint exists on cloud runners (Azure IMDS in CI): there
-# the control must pass. The local box has none: the control is skipped
-# and the tests still require a fast reject from containers and builds.
+# The metadata endpoint exists on cloud runners (GitHub's are on Azure or
+# AWS): there the control must pass. The local box has none: the control is
+# skipped and the tests still require a fast reject from containers and
+# builds. Prints the cloud whose metadata service answered. AWS answers a
+# token: it goes to /dev/null, never to a variable or the log.
+metadata_cloud() {
+	i=0
+	while [ "$i" -lt 6 ]; do
+		[ "$i" = 0 ] || sleep 3
+		if curl -sf -m 5 -o /dev/null -H Metadata:true 'http://169.254.169.254/metadata/instance?api-version=2021-02-01'; then
+			echo "Azure IMDS"
+			return 0
+		fi
+		if curl -sf -m 5 -o /dev/null -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token; then
+			echo "AWS IMDSv2"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
 metadata=0
-if curl -sf -m 5 --retry 5 --retry-delay 3 --retry-all-errors -o /dev/null -H Metadata:true 'http://169.254.169.254/metadata/instance?api-version=2021-02-01'; then
+if cloud=$(metadata_cloud); then
 	metadata=1
-	echo "positive control: metadata endpoint reachable from the host"
+	echo "positive control: metadata endpoint reachable from the host ($cloud)"
 elif [ "${GITHUB_ACTIONS:-}" = true ]; then
 	echo "positive control FAILED: no metadata endpoint at 169.254.169.254 on the CI runner" >&2
 	exit 1
