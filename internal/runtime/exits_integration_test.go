@@ -6,6 +6,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/moby/moby/client"
 )
 
 // What Docker says of real containers that it restarts and that hanrel stops.
@@ -13,8 +15,8 @@ func TestExitsOfContainers(t *testing.T) {
 	r, id := setup(t, alpineImage)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	seen := make(chan Exit, 100)
-	go func() { _ = r.Exits(ctx, time.Now(), func(x Exit) { seen <- x }) }()
+	seen := make(chan Exits, 100)
+	go func() { _, _ = r.Exits(ctx, time.Now(), func(x Exits) { seen <- x }) }()
 	run := func(name, script string) Container {
 		t.Helper()
 		s := spec(id, alpineImage)
@@ -28,7 +30,7 @@ func TestExitsOfContainers(t *testing.T) {
 		}
 		return c
 	}
-	next := func(c Container, d time.Duration) (Exit, bool) {
+	next := func(c Container, d time.Duration) (Exits, bool) {
 		for end := time.After(d); ; {
 			select {
 			case x := <-seen:
@@ -36,7 +38,7 @@ func TestExitsOfContainers(t *testing.T) {
 					return x, true
 				}
 			case <-end:
-				return Exit{}, false
+				return Exits{}, false
 			}
 		}
 	}
@@ -49,11 +51,52 @@ func TestExitsOfContainers(t *testing.T) {
 		t.Errorf("one hanrel stopped: %+v", x)
 	}
 	crash := run("crash", "sleep 1; exit 3")
-	if x, ok := next(crash, 20*time.Second); !ok || x.Code != 3 || x.OutOfMemory || x.Deploy != "d_crash" || time.Since(x.At).Abs() > time.Minute {
+	if x, ok := next(crash, 20*time.Second); !ok || x.Code != 3 || x.Count != 1 || x.OutOfMemory != 0 || x.Deploy != "d_crash" || time.Since(x.At).Abs() > time.Minute {
 		t.Errorf("a crash: %+v, %v", x, ok)
 	}
 	full := run("oom", "sleep 1; x=$(head -c 60000000 /dev/zero | tr '\\0' x); echo ${#x}")
-	if x, ok := next(full, 20*time.Second); !ok || !x.OutOfMemory {
+	if x, ok := next(full, 20*time.Second); !ok || x.OutOfMemory == 0 {
 		t.Errorf("out of memory: %+v, %v", x, ok)
+	}
+
+	// Every end counts, as Docker counts its restarts, and memory stays known.
+	loop := run("loop", "[ -e /tmp/x ] && exit 1; touch /tmp/x; sleep 1; x=$(head -c 60000000 /dev/zero | tr '\\0' x); echo ${#x}")
+	count, oom := 0, 0
+	for count < 6 {
+		x, ok := next(loop, 30*time.Second)
+		if !ok {
+			t.Fatalf("a crash loop: %d ends seen", count)
+		}
+		count, oom = count+x.Count, oom+x.OutOfMemory
+	}
+	res, err := r.cli.ContainerInspect(ctx, loop.ID, client.ContainerInspectOptions{})
+	if err != nil || oom != 1 || res.Container.RestartCount-count < -1 || res.Container.RestartCount-count > 1 { // it goes on between the two looks
+		t.Errorf("a crash loop: %d ends, %d for memory, Docker restarted it %d times, %v", count, oom, res.Container.RestartCount, err)
+	}
+
+	// hanrel stops one, and a stream is opened before it has ended.
+	slow := run("slow", "trap 'sleep 3; exit 0' TERM; while true; do sleep 0.1; done")
+	stopping := make(chan error, 1)
+	go func() {
+		secs := 20
+		_, err := r.cli.ContainerStop(ctx, slow.ID, client.ContainerStopOptions{Timeout: &secs})
+		stopping <- err
+	}()
+	time.Sleep(time.Second)
+	late := make(chan Exits, 10)
+	go func() { _, _ = r.Exits(ctx, time.Now(), func(x Exits) { late <- x }) }()
+	if err := <-stopping; err != nil {
+		t.Fatal(err)
+	}
+	for end := time.After(3 * time.Second); ; {
+		select {
+		case x := <-late:
+			if x.ID == slow.ID {
+				t.Errorf("a stop from before the stream: %+v", x)
+			}
+			continue
+		case <-end:
+		}
+		break
 	}
 }

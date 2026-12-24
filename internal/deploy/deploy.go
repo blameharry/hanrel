@@ -83,7 +83,7 @@ type Runner interface {
 	ImageLabel(ctx context.Context, ref, key string) (string, error)
 	ContainerSizes(ctx context.Context) (map[string]int64, error)
 	Containers(ctx context.Context) ([]runtime.Found, error)
-	Exits(ctx context.Context, since time.Time, each func(runtime.Exit)) error
+	Exits(ctx context.Context, since time.Time, each func(runtime.Exits)) (time.Time, error)
 	VolumeInfos(ctx context.Context) (map[string]runtime.VolumeInfo, error)
 }
 

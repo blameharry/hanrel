@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS deploys (
   finished_at  INTEGER NOT NULL DEFAULT 0, -- when it first went live or failed
   plain_env    TEXT NOT NULL DEFAULT '[]', -- JSON list of the env keys whose value is hanrel.yaml's, so not a secret
   restarts       INTEGER NOT NULL DEFAULT 0, -- how often it ended by itself while live, and Docker started it again
+  restarts_oom   INTEGER NOT NULL DEFAULT 0, -- how many of them were for memory
   restarted_at   INTEGER NOT NULL DEFAULT 0, -- the last time
   restart_reason TEXT NOT NULL DEFAULT ''
 );

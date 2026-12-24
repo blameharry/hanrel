@@ -90,7 +90,7 @@ type Deploy struct {
 	// both; nil also means the deploy predates them.
 	BuiltAt    *time.Time `json:"builtAt"`
 	FinishedAt *time.Time `json:"finishedAt"`
-	// Restarts is nil until the app ends by itself while live. RecordRestart
+	// Restarts is nil until the app ends by itself while live. RecordRestarts
 	// sets it.
 	Restarts *Restarts `json:"restarts,omitempty"`
 }
@@ -98,9 +98,10 @@ type Deploy struct {
 // Restarts is how often a live app ended by itself and Docker started it again,
 // and when and why it last did.
 type Restarts struct {
-	Count  int       `json:"count"`
-	At     time.Time `json:"at"`
-	Reason string    `json:"reason"`
+	Count       int       `json:"count"`
+	OutOfMemory int       `json:"outOfMemory"` // how many of them were for memory
+	At          time.Time `json:"at"`
+	Reason      string    `json:"reason"`
 }
 
 // Token.ProjectID "" means the token covers the whole team.
@@ -210,6 +211,7 @@ func migrate(db *sql.DB) error {
 		{"services", "left_commit", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "plain_env", "TEXT NOT NULL DEFAULT '[]'"},
 		{"deploys", "restarts", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "restarts_oom", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restarted_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restart_reason", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
@@ -506,26 +508,26 @@ func (s *Store) UpdateDeploy(d Deploy) error {
 		d.Status, t, d.Status, t, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
 }
 
-// RecordRestart counts that container, a live deploy's, ended by itself at that
-// time, and keeps why. It reports false, and changes nothing, if the deploy is
+// RecordRestarts adds how often container, a live deploy's, ended by itself, and
+// keeps when and why it last did. It reports false, and changes nothing, if the deploy is
 // not live in that container or this was recorded before.
-func (s *Store) RecordRestart(deployID, container, reason string, at time.Time) (bool, error) {
-	err := mustAffect(s.db.Exec(`UPDATE deploys SET restarts = restarts + 1, restarted_at = ?1, restart_reason = ?2
-  WHERE id = ?3 AND container_id = ?4 AND status = 'live' AND restarted_at < ?1`, at.UnixNano(), reason, deployID, container))
+func (s *Store) RecordRestarts(deployID, container string, r Restarts) (bool, error) {
+	err := mustAffect(s.db.Exec(`UPDATE deploys SET restarts = restarts + ?5, restarts_oom = restarts_oom + ?6, restarted_at = ?1, restart_reason = ?2
+  WHERE id = ?3 AND container_id = ?4 AND status = 'live' AND restarted_at < ?1`, r.At.UnixNano(), r.Reason, deployID, container, r.Count, r.OutOfMemory))
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env, built_at, finished_at, restarts, restarted_at, restart_reason`
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env, built_at, finished_at, restarts, restarts_oom, restarted_at, restart_reason`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
 	var at, built, finished, restarted int64
 	var re Restarts
 	var env, cfg, plain string
-	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain, &built, &finished, &re.Count, &restarted, &re.Reason); err != nil {
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain, &built, &finished, &re.Count, &re.OutOfMemory, &restarted, &re.Reason); err != nil {
 		return d, err
 	}
 	d.CreatedAt, d.BuiltAt, d.FinishedAt = time.Unix(0, at), optionalTime(built), optionalTime(finished)

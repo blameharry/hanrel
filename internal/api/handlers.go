@@ -522,12 +522,15 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 		// ends up, or first when there is no last line.
 		src = func(out io.Writer) error {
 			if follow {
-				sayRestarts(out, "", dep)
+				sayRestarts(out, dep)
+				return s.logs.Logs(ctx, dep.ContainerID, follow, out)
 			}
-			err := s.logs.Logs(ctx, dep.ContainerID, follow, out)
-			if !follow { // on a line of its own, even if the output does not end in one
-				sayRestarts(out, "\n", dep)
+			end := &lineEnd{w: out}
+			err := s.logs.Logs(ctx, dep.ContainerID, follow, end)
+			if end.open {
+				_, _ = io.WriteString(out, "\n") // the client may be gone
 			}
+			sayRestarts(out, dep)
 			return err
 		}
 	case "build":
@@ -560,14 +563,30 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 }
 
 // sayRestarts adds hanrel's line about the restarts of dep to its runtime log.
-func sayRestarts(out io.Writer, before string, dep store.Deploy) {
+func sayRestarts(out io.Writer, dep store.Deploy) {
 	if r := dep.Restarts; r != nil {
 		times := "once"
 		if r.Count > 1 {
 			times = fmt.Sprintf("%d times", r.Count)
 		}
-		_, _ = fmt.Fprintf(out, "%shanrel: restarted %s since it went live, last at %s: %s\n", before, times, r.At.UTC().Format(time.RFC3339), r.Reason) // the client may be gone
+		if r.OutOfMemory > 0 {
+			times += fmt.Sprintf(" (%d for memory)", r.OutOfMemory)
+		}
+		_, _ = fmt.Fprintf(out, "hanrel: restarted %s since it went live, last at %s: %s\n", times, r.At.UTC().Format(time.RFC3339), r.Reason) // the client may be gone
 	}
+}
+
+// lineEnd notes whether what is written through it ends in the middle of a line.
+type lineEnd struct {
+	w    io.Writer
+	open bool
+}
+
+func (l *lineEnd) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		l.open = p[len(p)-1] != '\n'
+	}
+	return l.w.Write(p)
 }
 
 // stream sends src's lines, redacted, as server-sent events. id names it in
