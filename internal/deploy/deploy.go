@@ -148,8 +148,9 @@ type Deployer struct {
 	StopIdle func(ctx context.Context) bool
 
 	disk      diskState
-	repairs   Repairs         // of live deploys, see reconcile.go
-	repairing map[string]bool // projects a service is being started again in
+	repairs   Repairs           // of live deploys, see reconcile.go
+	unwell    map[string]Unwell // by live deploy, see Unwell
+	repairing map[string]bool   // projects a service is being started again in
 	mu        sync.Mutex
 	locks     map[string]*slotLock
 	builds    map[string]map[*context.CancelFunc]bool // running deploys by service ID and by preview ID

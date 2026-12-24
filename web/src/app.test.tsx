@@ -805,6 +805,17 @@ test('signing in right after an update waits for it, and says so', async () => {
   await waitFor(() => expect(screen.queryByText(/^An update of hanrel is finishing/)).toBeNull())
 })
 
+test('a live app that fails its health check says why, on its deploy and its service', async () => {
+  const sick = { ...live, unhealthy: { at: '2026-12-23T11:00:00Z', reason: 'the app runs, but answered /healthz for the host web.acme.dev with status 400' } }
+  routes['GET /deploys/d1'] = sick
+  routes['GET /overview'] = [{ ...project, services: [{ ...service, live: sick, latest: sick }] }]
+  const { unmount } = open('/projects/web/deploys/d1')
+  await screen.findByText(/^It is served, but did not pass its health check.*with status 400/)
+  unmount()
+  open('/projects/web/services/web')
+  await screen.findByText(/^It is served, but did not pass its health check.*with status 400/)
+})
+
 test('a live app that was restarted says why, on its deploy and its service', async () => {
   const again = { ...live, restarts: { count: 2, outOfMemory: 1, killed: 1, at: '2026-12-23T11:00:00Z', reason: 'the app used all of its 256 MB of memory and was ended' } }
   routes['GET /deploys/d1'] = again

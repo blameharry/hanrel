@@ -65,6 +65,9 @@ type deployView struct {
 	Served bool `json:"served,omitempty"`
 	// RuntimeLog: it did not come up, and its last output was kept.
 	RuntimeLog bool `json:"runtimeLog,omitempty"`
+	// Unhealthy: it is live and served, but did not pass its health check when
+	// hanrel last asked, as after a restart.
+	Unhealthy *deploy.Unwell `json:"unhealthy,omitempty"`
 }
 
 // appURL is where a host is reached: https on the usual port unless serve
@@ -94,6 +97,9 @@ func (s *Server) viewDeploy(p store.Project, svc *store.Service, d store.Deploy)
 	if svc != nil {
 		v.CanRollback = d.Status == "superseded" && d.Image != ""
 		v.RuntimeLog = keepsOutput(d) && deploy.HasRuntimeLog(s.d.DataDir, d.ID)
+		if d.Status == "live" {
+			v.Unhealthy = s.d.Unwell(d.ID)
+		}
 		v.Sleep, v.Served = s.d.Nap(p, *svc, d), s.d.Served(p, *svc, d)
 	}
 	return v

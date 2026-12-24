@@ -8,7 +8,7 @@ import { useReachable } from '../reach.ts'
 import type { Deploy, ServiceType } from '../types.ts'
 import { Ago, Empty, External, Loaded, Problem, Ruler, Section, Status, Tape, useNow, useTitle } from '../ui.tsx'
 import { RollbackButton, scaleOf } from './project.tsx'
-import { FunctionList, Napping, Restarted } from './sleep.tsx'
+import { FunctionList, Napping, Restarted, Unhealthy } from './sleep.tsx'
 
 export function DeployPage({ name, id }: { name: string; id: string }) {
   const q = useDeploy(id, name)
@@ -38,6 +38,7 @@ export function DeployPage({ name, id }: { name: string; id: string }) {
           </div>
           <Napping deploy={d} type={type} />
           <Restarted deploy={d} />
+          <Unhealthy deploy={d} />
           <Problem>{d.status === 'failed' && (d.error || 'This deploy failed. The log below has the reason.')}</Problem>
           <Timeline deploy={d} type={type} />
           {type === 'web' && <FunctionList deploy={d} />}

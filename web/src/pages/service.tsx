@@ -7,7 +7,7 @@ import type { Overview, Service, ServiceConfig, ServiceType } from '../types.ts'
 import { Button, Dialog, Empty, External, Field, Problem, Section, Status, useTitle } from '../ui.tsx'
 import { useUnsaved } from '../unsaved.ts'
 import { DeployButton } from './project.tsx'
-import { FunctionList, Napping, Restarted } from './sleep.tsx'
+import { FunctionList, Napping, Restarted, Unhealthy } from './sleep.tsx'
 import { Runs } from './run.tsx'
 
 export const kinds: Record<ServiceType, { name: string; what: string }> = {
@@ -43,6 +43,7 @@ export function ServicePage({ project, name }: { project: Overview; name: string
         </div>
         <Napping deploy={s.live} type={s.type} />
         <Restarted deploy={s.live} />
+        <Unhealthy deploy={s.live} />
       </div>
       {s.type === 'web' && s.live && <FunctionList deploy={s.live} logs={`/projects/${project.name}/deploys/${s.live.id}`} />}
       {s.type === 'cron' && <Runs key={`${s.id} runs`} project={project} service={s} />}

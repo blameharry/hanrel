@@ -164,7 +164,7 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 		}
 		if c, ok := byID[x.ContainerID]; ok && c.Up() {
 			d.repairs.Up(x.ID, now)
-			if (previews || x.PreviewID == "") && d.unrouted(x) {
+			if (previews || x.PreviewID == "") && (d.unrouted(x) || d.Unwell(x.ID) != nil) {
 				k := groupKey{projectID: x.ProjectID, previewID: x.PreviewID}
 				unrouted[k] = append(unrouted[k], x.ID)
 				continue
@@ -363,8 +363,9 @@ func (d *Deployer) rerouteGroup(ctx context.Context, k groupKey, ids []string, n
 	}
 }
 
-// reroute gives live deploy id, whose container is up, its hosts back once it is
-// healthy. A restore that failed halfway, for one error of Docker's, leaves it
+// reroute asks live deploy id, whose container is up, for its health: one that
+// has none of its hosts gets them back once it is healthy, and what was known
+// against one that is served (see Unwell) is forgotten. A restore that failed halfway, for one error of Docker's, leaves it
 // like that. Like repair it holds the locks of whoever would take a route away,
 // and passes over what is busy.
 func (d *Deployer) reroute(ctx context.Context, id string, now time.Time) {
@@ -389,7 +390,8 @@ func (d *Deployer) reroute(ctx context.Context, id string, now time.Time) {
 		return
 	}
 	defer release()
-	if !d.unrouted(x) {
+	served := !d.unrouted(x)
+	if served && d.Unwell(x.ID) == nil {
 		return
 	}
 	log := slog.With("project", s.p.Name, "service", s.svc.Name, "preview", s.pv.ID, "deploy", x.ID)
@@ -402,12 +404,23 @@ func (d *Deployer) reroute(ctx context.Context, id string, now time.Time) {
 		vals, verr := d.SecretValues(x)
 		if verr != nil {
 			err = errors.New("the error cannot be redacted")
+		} else {
+			d.notWell(ctx, s, x, runtime.Container{ID: x.ContainerID}, askNow, vals, err)
+		}
+		if served {
+			log.Info("a live service still does not pass its health check", "err", redact(err.Error(), vals), "next_try_in", d.repairs.Wait(routeKey(x.ID)).String())
+			return
 		}
 		log.Warn("a live service runs but is not served yet", "err", redact(err.Error(), vals), "next_try_in", d.repairs.Wait(routeKey(x.ID)).String())
 		return
 	}
 	for _, h := range d.hosts(s, x) {
 		d.Router.Set(h, addr)
+	}
+	d.well(x.ID)
+	if served {
+		log.Info("a live service passes its health check again")
+		return
 	}
 	log.Warn("a live service ran without being served; it is served again")
 }
@@ -504,6 +517,7 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 	d.repairs.Try(x.ID, now, err)
 	if err == nil {
 		d.dropOutput(x.ID) // the container has its own again
+		d.well(x.ID)
 	}
 	if addr != "" { // healthy or not, as after a restart: it may be slow to warm
 		for _, h := range d.hosts(s, x) {

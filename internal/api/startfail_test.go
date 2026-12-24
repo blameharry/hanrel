@@ -85,3 +85,27 @@ func TestRestartsShown(t *testing.T) {
 		t.Errorf("followed log: %q", w.Body)
 	}
 }
+
+// Why a live app fails its health check is where its restarts are.
+func TestUnhealthyShown(t *testing.T) {
+	f := setup(t)
+	f.d.Runner.(*deploytest.Runner).SetHealthErr(&runtime.UnhealthyError{Status: 400, Host: "alpha.example.test"})
+	if err := f.d.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	const why = "the app runs, but answered / for the host alpha.example.test with status 400 for 60 s"
+	path := "/api/deploys/" + f.depA.ID
+	for _, p := range []string{path, "/api/projects/alpha/deploys", "/api/overview"} {
+		if w := f.req(t, "GET", p, f.tokA, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"unhealthy":{"at":"`) || !strings.Contains(w.Body.String(), `"reason":"`+why) {
+			t.Errorf("%s: %d %s", p, w.Code, w.Body)
+		}
+	}
+	for _, q := range []string{"", "?follow=1"} {
+		if w := f.req(t, "GET", path+"/logs"+q, f.tokA, ""); !strings.Contains(w.Body.String(), "data: hanrel: not healthy when last asked at ") || !strings.Contains(w.Body.String(), why) {
+			t.Errorf("logs%s: %q", q, w.Body)
+		}
+	}
+	if w := f.req(t, "GET", path, f.tokB, ""); w.Code != 404 {
+		t.Errorf("another team: %d", w.Code)
+	}
+}

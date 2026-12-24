@@ -339,7 +339,8 @@ func (d *Deployer) bringUp(ctx context.Context, s slot, x store.Deploy, p *place
 	}
 	// The live version is routed even if not healthy yet: it may be slow to
 	// warm, and a running live container must never be left unrouted.
-	if err := d.waitHealthy(hctx, s, x, c); err != nil {
+	sick := d.waitHealthy(hctx, s, x, c)
+	if err := sick; err != nil {
 		if hctx.Err() != nil && ctx.Err() == nil {
 			slog.Info("restored deploy routed before it was healthy: a change of it does not wait for that", "deploy", x.ID)
 		} else {
@@ -351,7 +352,15 @@ func (d *Deployer) bringUp(ctx context.Context, s slot, x store.Deploy, p *place
 	}
 	if c.ID != x.ContainerID || c.Addr != x.Addr {
 		x.ContainerID, x.Addr = c.ID, c.Addr
-		return d.Store.UpdateDeploy(x)
+		err = d.Store.UpdateDeploy(x)
 	}
-	return nil
+	// Only of services with a host: the checks of the others fail for good once
+	// their container was ever restarted, healthy or not.
+	switch {
+	case sick == nil:
+		d.well(x.ID)
+	case store.Public(s.svc.Type):
+		d.notWell(hctx, s, x, c, healthTimeout, vals, sick)
+	}
+	return err
 }
