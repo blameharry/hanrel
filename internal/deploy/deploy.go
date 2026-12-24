@@ -99,6 +99,9 @@ type Deployer struct {
 	// AppURL is where a public host is reached, with the port if it is not the
 	// scheme's own; nil means https://host.
 	AppURL func(host string) string
+	// DomainReaches reports whether requests for a project's verified custom
+	// domain arrive at this box; nil: none do. See domains.Manager.
+	DomainReaches func(ctx context.Context, p store.Project, host string) bool
 	// DrainDelay is how long a replaced container always keeps running before
 	// hanrel waits for its open requests: 2 s in serve. 0 (unit tests) stops
 	// it synchronously without waiting.

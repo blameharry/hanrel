@@ -103,6 +103,7 @@ func TestServiceLinkAPI(t *testing.T) {
 	do(409, "DELETE", base+"/web/service-links/API", "")
 	do(409, "PUT", "/api/projects/alpha/env/API", `{"value":"x"}`)
 	do(204, "PUT", "/api/projects/alpha/env/API?environment=preview", `{"value":"x"}`)
+	do(400, "PUT", base+"/web/links/HANREL_ENV", `{"database":"main"}`)
 	// And the file refuses to take over what the API set to something else.
 	do(204, "PUT", base+"/web/service-links/OTHER", `{"service":"web"}`)
 	decl[0].ServiceLinks["OTHER"] = store.DeclaredServiceLink{Service: "api", Property: "host"}

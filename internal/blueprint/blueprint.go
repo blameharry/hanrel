@@ -189,6 +189,9 @@ func checkEnv(env []EnvVar, databases, services map[string]string) error {
 			return fmt.Errorf("env %s: previewValue needs a value", e.Key)
 		}
 		if r := e.FromDatabase; r != nil {
+			if err := store.CheckDatabaseKey(e.Key); err != nil {
+				return fmt.Errorf("env %s: fromDatabase: %s", e.Key, reason(err))
+			}
 			if databases[r.Name] == "" {
 				return fmt.Errorf("env %s: fromDatabase.name: is not under databases in this file", e.Key)
 			}

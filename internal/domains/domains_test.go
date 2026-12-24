@@ -198,6 +198,58 @@ func TestInternalMode(t *testing.T) {
 	}
 }
 
+// A verified domain counts as this box's address only once requests get here.
+func TestReaches(t *testing.T) {
+	m, _, txt, a, b := fixture(t)
+	ctx, certs := context.Background(), &fakeCerts{}
+	m.Certs, m.DNS = certs, true
+	var at []string
+	var broken error
+	m.LookupHost = func(_ context.Context, h string) ([]string, error) {
+		if h == "alpha.ex.com." {
+			return []string{"203.0.113.7"}, nil
+		}
+		return at, broken
+	}
+	for _, x := range []struct {
+		challenge string
+		verified  bool
+		at        []string
+		broken    error
+		cert      bool
+		want      bool
+	}{
+		{store.ChallengeHTTP, false, []string{"203.0.113.7"}, nil, false, false},
+		{store.ChallengeHTTP, true, []string{"198.51.100.1"}, nil, false, false}, // the old host
+		{store.ChallengeHTTP, true, []string{"203.0.113.7"}, nil, false, true},   // before its first visitor
+		{store.ChallengeHTTP, true, []string{"198.51.100.1"}, nil, true, true},   // a proxy in front
+		{store.ChallengeDNS, true, []string{"198.51.100.1"}, nil, true, false},   // its certificate says nothing
+		{store.ChallengeDNS, true, nil, errors.New("timeout"), true, true},       // one failed lookup changes nothing
+		{store.ChallengeDNS, true, nil, errors.New("timeout"), false, false},
+	} {
+		d, err := m.Add(a, "www.shop.org", x.challenge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if x.verified {
+			prove(txt, d)
+			if _, err := m.Verify(ctx, a, d.Host, allowed); err != nil {
+				t.Fatal(err)
+			}
+		}
+		at, broken, certs.expires = x.at, x.broken, time.Time{}
+		if x.cert {
+			certs.expires = time.Now().Add(time.Hour)
+		}
+		if got := m.Reaches(ctx, a, d.Host); got != x.want || m.Reaches(ctx, b, d.Host) {
+			t.Errorf("%+v: %v", x, got)
+		}
+		if err := m.Remove(a, d.Host); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestCheck(t *testing.T) {
 	m, _, txt, a, b := fixture(t)
 	ctx, missing := context.Background(), &net.DNSError{IsNotFound: true}

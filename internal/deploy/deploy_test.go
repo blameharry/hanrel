@@ -750,7 +750,7 @@ func TestDeployPassesBuildEnv(t *testing.T) {
 	deployOK(t, e)
 	reqs := e.b.Requests()
 	r := reqs[len(reqs)-1]
-	if len(r.Env) != 3 || r.Env["K"] != "v" || r.Env[envName] != "production" || r.Env[envServiceURL] != "https://app.example.test" || r.CacheKey != cacheKey(e.d.Key, e.p.ID) {
+	if len(r.Env) != 3 || r.Env["K"] != "v" || r.Env[store.EnvSelfName] != "production" || r.Env[store.EnvSelfURL] != "https://app.example.test" || r.CacheKey != cacheKey(e.d.Key, e.p.ID) {
 		t.Fatalf("request env %v, cache key %q (project %q)", r.Env, r.CacheKey, e.p.ID)
 	}
 	if b, err := hex.DecodeString(r.SecretsHash); err != nil || len(b) != 32 {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -76,16 +78,16 @@ func TestServiceAddresses(t *testing.T) {
 	check := func(what, environment string, deps map[string]store.Deploy) (site string) {
 		t.Helper()
 		web, api := e.opened(t, deps["web"]), e.opened(t, deps["api"])
-		if web[envName] != environment || api[envName] != environment || e.opened(t, deps["store"])[envName] != environment {
-			t.Fatalf("%s: %s = %q and %q", what, envName, web[envName], api[envName])
+		if web[store.EnvSelfName] != environment || api[store.EnvSelfName] != environment || e.opened(t, deps["store"])[store.EnvSelfName] != environment {
+			t.Fatalf("%s: %s = %q and %q", what, store.EnvSelfName, web[store.EnvSelfName], api[store.EnvSelfName])
 		}
-		if web["VITE_API_URL"] != api[envServiceURL] || api["WEB_ORIGIN"] != web[envServiceURL] || web[envServiceURL] == api[envServiceURL] {
+		if web["VITE_API_URL"] != api[store.EnvSelfURL] || api["WEB_ORIGIN"] != web[store.EnvSelfURL] || web[store.EnvSelfURL] == api[store.EnvSelfURL] {
 			t.Fatalf("%s: web %v, api %v", what, web, api)
 		}
-		if web["STORE_HOST"] != "store" || api["STORE"] != "store:4000" || api["STORE_PORT"] != "4000" || e.opened(t, deps["store"])[envServiceURL] != "" {
+		if web["STORE_HOST"] != "store" || api["STORE"] != "store:4000" || api["STORE_PORT"] != "4000" || e.opened(t, deps["store"])[store.EnvSelfURL] != "" {
 			t.Fatalf("%s: the private service: web %v, api %v", what, web, api)
 		}
-		for name, url := range map[string]string{"web": web[envServiceURL], "api": api[envServiceURL]} {
+		for name, url := range map[string]string{"web": web[store.EnvSelfURL], "api": api[store.EnvSelfURL]} {
 			host, ok := strings.CutSuffix(strings.TrimPrefix(url, "http://"), ":8080")
 			if !ok || served(t, e.d.Router, host) != containerName(deps[name]) {
 				t.Fatalf("%s: %s is told %s, which serves something else", what, name, url)
@@ -95,7 +97,7 @@ func TestServiceAddresses(t *testing.T) {
 		if err != nil || bytes.Contains(bytes.Join(vals, []byte(" ")), []byte("http")) || bytes.Contains(bytes.Join(vals, []byte(" ")), []byte("store")) {
 			t.Fatalf("%s: addresses are redacted from logs: %q %v", what, vals, err)
 		}
-		return web[envServiceURL]
+		return web[store.EnvSelfURL]
 	}
 	prod := check("production", "production", e.release(t, sha("a")))
 	if prod != "http://app.example.test:8080" {
@@ -132,12 +134,14 @@ func TestServiceAddresses(t *testing.T) {
 	}
 }
 
-// In production a verified custom domain is the primary service's address: the
-// shortest one, then the first by name. Previews never see it.
+// In production a verified custom domain that leads here is the primary
+// service's address: the shortest one, then the first by name. Previews never see it.
 func TestServiceAddressCustomDomain(t *testing.T) {
 	e := setup(t)
 	e.b.SetFile("", siteAndAPI)
 	e.release(t, sha("a")) // a domain keeps a file from changing what kind of service it serves
+	here := map[string]bool{}
+	e.d.DomainReaches = func(_ context.Context, p store.Project, host string) bool { return p.ID == e.p.ID && here[host] }
 	origin := func(commit string) string {
 		t.Helper()
 		deps := e.release(t, sha(commit))
@@ -165,6 +169,12 @@ func TestServiceAddressCustomDomain(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if x.verify { // the TXT record comes first, the switch of the DNS later
+			if got := origin("a"); got == "https://"+x.host {
+				t.Fatalf("%s is used before it leads here", x.host)
+			}
+		}
+		here[x.host] = true
 		if got := origin("a"); got != "https://"+x.want {
 			t.Fatalf("with %s: %s, want %s", x.host, got, x.want)
 		}
@@ -190,14 +200,42 @@ func TestServiceAddressOverride(t *testing.T) {
 	}
 	e.setEnv(t, "PROD", "mine")
 	e.setPreviewEnv(t, "PV", "https://app-api.example.test") // production's, on purpose
-	e.setPreviewEnv(t, envName, "staging")
+	e.setPreviewEnv(t, store.EnvSelfName, "staging")
 	got := e.opened(t, deployOK(t, e))
-	if got["PROD"] != "mine" || got["PV"] != "https://app-api.example.test" || got[envName] != "production" {
+	if got["PROD"] != "mine" || got["PV"] != "https://app-api.example.test" || got[store.EnvSelfName] != "production" {
 		t.Fatalf("production: %v", got)
 	}
 	got = e.opened(t, e.previewAll(t, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})["web"])
-	if got["PROD"] != "https://app-api-git-feat.example.test" || got["PV"] != "https://app-api.example.test" || got[envName] != "staging" {
+	if got["PROD"] != "https://app-api-git-feat.example.test" || got["PV"] != "https://app-api.example.test" || got[store.EnvSelfName] != "staging" {
 		t.Fatalf("preview: %v", got)
+	}
+	deps, err := e.d.Store.ListDeploys(e.p.ID, "", -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(BuildLogPath(e.dataDir, deps[slices.IndexFunc(deps, func(x store.Deploy) bool { return x.PreviewID != "" && x.ServiceID == web.ID })].ID))
+	if err != nil || !strings.Contains(string(log), "PV has a value set by hand") || strings.Contains(string(log), "PROD") {
+		t.Fatalf("build log: %q %v", log, err)
+	}
+}
+
+// A branch that takes a key from a service or a database, where production's
+// file has hanrel make a value up, gets the link. A value set by hand stays.
+func TestPreviewLinkReplacesGenerated(t *testing.T) {
+	e := setup(t)
+	e.d.Data = &previewDBs{}
+	const file = `
+databases: [{name: main, engine: postgres}]
+services: [{name: web, type: web, env: [{key: A, generate: true}, {key: B, generate: true}, {key: C, generate: true}]}]
+`
+	e.b.SetFile("", file)
+	e.release(t, sha("a"))
+	e.setPreviewEnv(t, "C", "mine")
+	from := strings.NewReplacer("A, generate: true", "A, fromService: {name: web}", "B, generate: true", "B, fromDatabase: {name: main, property: host}", "C, generate: true", "C, fromService: {name: web}")
+	e.b.SetFile("", from.Replace(file))
+	got := e.opened(t, e.previewAll(t, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})["web"])
+	if got["A"] != "https://app-git-feat.example.test" || got["B"] != "main" || got["C"] != "mine" {
+		t.Fatalf("env = %v", got)
 	}
 }
 

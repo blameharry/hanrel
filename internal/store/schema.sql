@@ -273,7 +273,7 @@ CREATE TABLE IF NOT EXISTS service_links (
   key        TEXT NOT NULL,
   target_id  TEXT NOT NULL REFERENCES services(id),
   property   TEXT NOT NULL,
-  managed    INTEGER NOT NULL DEFAULT 0, -- 0: the API's, 1: hanrel.yaml's
+  managed    INTEGER NOT NULL DEFAULT 0, -- as in database_links
   PRIMARY KEY (service_id, key)
 );
 CREATE INDEX IF NOT EXISTS service_links_target ON service_links(target_id);

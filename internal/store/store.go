@@ -670,6 +670,11 @@ func (s *Store) OwnEnv(serviceID, environment string) (map[string][]byte, error)
 	return s.envOf(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ?`, serviceID, environment)
 }
 
+// GeneratedEnv returns those of OwnEnv that hanrel made up and nobody replaced.
+func (s *Store) GeneratedEnv(serviceID, environment string) (map[string][]byte, error) {
+	return s.envOf(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ? AND generated = 1`, serviceID, environment)
+}
+
 // BlueprintEnv returns the values the production branch's hanrel.yaml sets.
 func (s *Store) BlueprintEnv(serviceID, environment string) (map[string][]byte, error) {
 	return s.envOf(`SELECT key, sealed FROM blueprint_env WHERE service_id = ? AND environment = ?`, serviceID, environment)

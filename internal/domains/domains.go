@@ -215,6 +215,25 @@ func (m *Manager) Check(ctx context.Context, p store.Project, host string) (Stat
 	return s, nil
 }
 
+// Reaches reports whether requests for p's verified domain host arrive at this
+// box: its DNS points here, or it got a certificate by HTTP-01, which takes a
+// request that did (also through a proxy in front of the box). The TXT record
+// alone does not say so: a domain is verified before it moves here. While DNS
+// cannot be asked, any certificate will do: one failed lookup must not take
+// away an address that is in use.
+func (m *Manager) Reaches(ctx context.Context, p store.Project, host string) bool {
+	d, err := m.Store.GetDomain(p.ID, host)
+	if err != nil || d.VerifiedAt.IsZero() {
+		return false
+	}
+	s, err := m.Check(ctx, p, host)
+	if err != nil {
+		return false
+	}
+	byHTTP := d.Challenge == store.ChallengeHTTP && !m.Internal
+	return s.Address == "here" || s.Certificate == "active" && (byHTTP || s.Address == "unknown")
+}
+
 func notFound(err error) bool {
 	de, ok := errors.AsType[*net.DNSError](err)
 	return ok && de.IsNotFound

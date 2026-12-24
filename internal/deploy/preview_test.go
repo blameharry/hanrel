@@ -78,7 +78,7 @@ func TestPreviewGetsPreviewEnv(t *testing.T) {
 	fork := PreviewDeploy{Preview: store.Preview{Branch: "feat", PR: 5, Fork: true}, SHA: sha("b"), FetchRef: "refs/pull/5/head"}
 	previewOK(t, e, fork)
 	req, spec = e.b.Requests()[1], e.r.Specs()[1]
-	if len(req.Env) != 2 || len(spec.Env) != 3 || spec.Env[envServiceURL] != "https://app-git-pr-5.example.test" { // what hanrel says of the service, and PORT
+	if len(req.Env) != 2 || len(spec.Env) != 3 || spec.Env[store.EnvSelfURL] != "https://app-git-pr-5.example.test" { // what hanrel says of the service, and PORT
 		t.Fatalf("fork env: build %v run %v", req.Env, spec.Env)
 	}
 	if req.Ref != "refs/pull/5/head" || req.WantCommit != sha("b") || req.Scope.Kind != build.ScopeFork {

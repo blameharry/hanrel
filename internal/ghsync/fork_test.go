@@ -326,6 +326,22 @@ func TestForkNeverClaimsBranchHost(t *testing.T) {
 	}
 }
 
+// A fork without the preview env has nothing to hide: what hanrel tells every
+// service about itself is public, so the check run shows the build log.
+func TestForkFailureShowsLogWithoutEnv(t *testing.T) {
+	f := setup(t)
+	f.gh.SetPermission(f.repo, "writer", "write")
+	f.setEnv(t, store.EnvPreview, "TOKEN", "previewsecret123")
+	f.b.Output = "npm error missing script\n"
+	f.b.SetErr(errors.New("exit status 1"))
+	f.forkPR(t, 6, "feat", sha("a"))
+	f.clickApprove(t, f.run(t, sha("a")), "writer")
+	f.c.wg.Wait()
+	if cr := f.lastRun(t, sha("a")); cr.Conclusion != "failure" || !strings.Contains(cr.Summary, "npm error missing script") || strings.Contains(cr.Summary, "had the preview env") {
+		t.Fatalf("check run = %+v", cr)
+	}
+}
+
 // A fork whose project opted into the preview env shows no build log lines
 // in its failed check run: fork code could print an env value encoded past
 // the redactor.

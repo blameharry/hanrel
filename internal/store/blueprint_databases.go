@@ -96,7 +96,7 @@ func applyDatabase(tx *sql.Tx, projectID string, d DeclaredDatabase) (string, er
 	return cur.ID, err
 }
 
-// Values of database_links.managed besides 0, a link of the API's.
+// Values of managed in database_links and service_links besides 0, a link of the API's.
 const (
 	linkOfFile   = 1 // hanrel.yaml made it
 	linkRepeated = 2 // the API made it, and hanrel.yaml declares the same
@@ -129,7 +129,7 @@ func applyLinks(tx *sql.Tx, serviceID string, d Declared, ids map[string]string)
 		var value, link bool
 		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM env WHERE service_id = ?1 AND environment = 'production' AND key = ?2 AND generated = 0),
   EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND key = ?2 AND managed = 0 AND (database_id != ?3 OR property != ?4))
-  OR EXISTS (SELECT 1 FROM service_links WHERE service_id = ?1 AND key = ?2 AND managed = 0)`, serviceID, key, ids[l.Database], l.Property).Scan(&value, &link); err != nil {
+  OR EXISTS (SELECT 1 FROM service_links WHERE service_id = ?1 AND key = ?2 AND managed != 1)`, serviceID, key, ids[l.Database], l.Property).Scan(&value, &link); err != nil {
 			return err
 		}
 		if value {

@@ -79,6 +79,7 @@ func TestParseRejects(t *testing.T) {
 		"url of private":    {svc("    env: [{key: A, fromService: {name: p}}]") + "\n  - {name: p, type: private}", "service p: property: a private service has no public URL"},
 		"port of public":    {svc("    env: [{key: A, fromService: {name: x, property: port}}]"), "must be one of url, host"},
 		"worker's address":  {svc("    env: [{key: A, fromService: {name: j}}]") + "\n  - {name: j, type: worker}", "a worker has no address"},
+		"database as self":  {"databases: [{name: d, engine: redis}]\n" + svc("    env: [{key: HANREL_SERVICE_URL, fromDatabase: {name: d}}]"), "what hanrel tells the service"},
 		"from two places":   {svc("    env: [{key: A, value: v, fromService: {name: x}}]"), "exactly one"},
 		"unknown key":       {svc("    privileged: true"), "privileged"},
 		"repeated key":      {svc("    port: 1\n    port: 2"), "already"},

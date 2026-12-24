@@ -2,21 +2,19 @@ package deploy
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
-// What every service is told about itself. HANREL_URL would be the hanrel CLI's
-// server.
-const (
-	envName       = "HANREL_ENV"         // store.EnvProduction or store.EnvPreview
-	envServiceURL = "HANREL_SERVICE_URL" // public services only
-)
+// domainWait bounds looking up where a project's custom domains lead.
+const domainWait = 5 * time.Second
 
 // errNoAddress means a service link leads nowhere, in words for the project's
 // team.
@@ -31,8 +29,8 @@ type addressLink struct {
 
 // address is property of the address s has for as long as it exists: the host
 // its deploys are routed on, never a per-push one, so it is known before s is
-// ever deployed. In production a custom domain takes the place of the primary
-// service's host: it is the origin visitors' browsers send.
+// ever deployed. In production a custom domain that leads here takes the place of the
+// primary service's host: it is the origin visitors' browsers send.
 func (d *Deployer) address(s slot, property string) (string, error) {
 	if err := store.CheckAddress(s.svc.Type, property); err != nil {
 		return "", err
@@ -53,7 +51,7 @@ func (d *Deployer) address(s slot, property string) (string, error) {
 	}
 	host := hosts[0]
 	if s.pv.ID == "" && s.svc.Primary {
-		custom, err := d.customDomain(s.p.ID)
+		custom, err := d.customDomain(s.p)
 		if err != nil {
 			return "", err
 		}
@@ -68,20 +66,25 @@ func (d *Deployer) address(s slot, property string) (string, error) {
 	return "https://" + host, nil
 }
 
-// customDomain is the verified custom domain a project goes by, "" without one:
-// the shortest, then the first by name, so it is the same at every deploy.
-func (d *Deployer) customDomain(projectID string) (string, error) {
-	all, err := d.Store.ListDomains(projectID)
-	if err != nil {
+// customDomain is the custom domain a project goes by, "" without one: the
+// shortest of those that are verified and lead here, then the first by name, so
+// it is the same at every deploy.
+func (d *Deployer) customDomain(p store.Project) (string, error) {
+	all, err := d.Store.ListDomains(p.ID)
+	if err != nil || d.DomainReaches == nil {
 		return "", err
 	}
-	all = slices.DeleteFunc(all, func(x store.Domain) bool { return x.VerifiedAt.IsZero() })
-	if len(all) == 0 {
-		return "", nil
-	}
-	return slices.MinFunc(all, func(a, b store.Domain) int {
+	slices.SortFunc(all, func(a, b store.Domain) int {
 		return cmp.Or(cmp.Compare(len(a.Host), len(b.Host)), cmp.Compare(a.Host, b.Host))
-	}).Host, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), domainWait) // for all of them
+	defer cancel()
+	for _, x := range all {
+		if !x.VerifiedAt.IsZero() && d.DomainReaches(ctx, p, x.Host) {
+			return x.Host, nil
+		}
+	}
+	return "", nil
 }
 
 // addAddresses puts links and what s is told about itself into env, sealed. A
@@ -115,7 +118,7 @@ func (d *Deployer) addAddresses(s slot, links []addressLink, env map[string][]by
 	if s.pv.ID != "" {
 		name = store.EnvPreview
 	}
-	if err := set(envName, name); err != nil {
+	if err := set(store.EnvSelfName, name); err != nil {
 		return nil, err
 	}
 	if store.Public(s.svc.Type) {
@@ -123,7 +126,7 @@ func (d *Deployer) addAddresses(s slot, links []addressLink, env map[string][]by
 		if err != nil {
 			return nil, err
 		}
-		if err := set(envServiceURL, own); err != nil {
+		if err := set(store.EnvSelfURL, own); err != nil {
 			return nil, err
 		}
 	}
@@ -156,7 +159,7 @@ func (d *Deployer) previewAddressLinks(svc store.Service, svcs []store.Service, 
 		out = slices.Clone(extra.addresses)
 	}
 	for _, l := range links {
-		if extra != nil && (l.Managed || slices.ContainsFunc(extra.links, func(x store.Link) bool { return x.Key == l.Key })) {
+		if extra != nil && (l.Managed || extra.linked(l.Key)) {
 			continue // this commit's file says it instead of production's
 		}
 		// By ID first: a branch's file can give the primary another name. By name

@@ -238,7 +238,7 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 // previews plus extra, what the commit's hanrel.yaml says; nil without one. svcs
 // are all the services of the preview.
 func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, svcs []store.Service, pv store.Preview, ref string, pd PreviewDeploy, extra *previewExtra) (store.Deploy, error) {
-	snap, plain := map[string][]byte{}, []string(nil)
+	snap, plain, notes := map[string][]byte{}, []string(nil), ""
 	s := slot{p: p, svc: svc, pv: pv}
 	addresses, err := d.previewAddressLinks(svc, svcs, extra)
 	if err != nil {
@@ -254,6 +254,20 @@ func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, svc
 		}
 		if snap, err = d.Store.OwnEnv(svc.ID, store.EnvPreview); err != nil {
 			return store.Deploy{}, fmt.Errorf("read env: %w", err)
+		}
+		if extra != nil {
+			// A value made up for production's file gives way to a link this
+			// commit's has under that key.
+			made, err := d.Store.GeneratedEnv(svc.ID, store.EnvPreview)
+			if err != nil {
+				return store.Deploy{}, fmt.Errorf("read env: %w", err)
+			}
+			maps.DeleteFunc(snap, func(k string, _ []byte) bool { return made[k] != nil && extra.linked(k) })
+		}
+		for _, l := range addresses {
+			if _, ok := snap[l.key]; ok {
+				notes += "hanrel: " + l.key + " has a value set by hand for previews, which wins over the address of service " + l.target.Name + "\n"
+			}
 		}
 		if extra != nil {
 			for _, k := range extra.generate {
@@ -312,8 +326,11 @@ func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, svc
 	if err := createBuildLog(d.DataDir, dep.ID); err != nil {
 		return d.fail(dep, "build log", err, nil)
 	}
-	if extra != nil && extra.note != "" {
-		if err := appendLog(BuildLogPath(d.DataDir, dep.ID), extra.note); err != nil {
+	if extra != nil {
+		notes += extra.note
+	}
+	if notes != "" {
+		if err := appendLog(BuildLogPath(d.DataDir, dep.ID), notes); err != nil {
 			return d.fail(dep, "build log", err, nil)
 		}
 	}

@@ -251,6 +251,7 @@ func Run(ctx context.Context, o Options) error {
 	if certs != nil {
 		dom.Certs, dom.DNS = certs, dns != nil
 	}
+	d.DomainReaches = dom.Reaches
 	if err := dom.Load(); err != nil {
 		return fmt.Errorf("custom domains: %w", err)
 	}

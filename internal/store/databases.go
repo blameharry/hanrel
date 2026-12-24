@@ -447,7 +447,7 @@ func (s *Store) ServiceLinks(serviceID string) ([]Link, error) {
 // SetLink links key of svc to a property of db, replacing what key was linked
 // to. Both must belong to one project. A link hanrel.yaml set is ErrManaged.
 func (s *Store) SetLink(by Actor, svc Service, db Database, key, property string) error {
-	if err := validate.EnvKey(key); err != nil {
+	if err := errors.Join(validate.EnvKey(key), CheckDatabaseKey(key)); err != nil {
 		return err
 	}
 	if !slices.Contains(LinkProperties, property) {

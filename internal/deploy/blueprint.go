@@ -350,6 +350,12 @@ type previewExtra struct {
 	note      string // for the build log
 }
 
+// linked reports whether the file takes key from a database or a service.
+func (x *previewExtra) linked(key string) bool {
+	return slices.ContainsFunc(x.links, func(l store.Link) bool { return l.Key == key }) ||
+		slices.ContainsFunc(x.addresses, func(l addressLink) bool { return l.key == key })
+}
+
 // previewSecret is the generated value of key for a service of one preview:
 // the same on every push, different in every preview, and stored nowhere, so a
 // branch leaves nothing behind.

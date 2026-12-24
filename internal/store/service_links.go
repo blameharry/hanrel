@@ -24,6 +24,21 @@ type ServiceLink struct {
 // DeclaredServiceLink names a property of a service of the same file.
 type DeclaredServiceLink struct{ Service, Property string }
 
+// What hanrel tells every service about itself. HANREL_URL would be the hanrel
+// CLI's server.
+const (
+	EnvSelfName = "HANREL_ENV"         // EnvProduction or EnvPreview
+	EnvSelfURL  = "HANREL_SERVICE_URL" // public services only
+)
+
+// CheckDatabaseKey refuses a database link under a name hanrel sets itself.
+func CheckDatabaseKey(key string) error {
+	if key == EnvSelfName || key == EnvSelfURL {
+		return fmt.Errorf("%w: %s is what hanrel tells the service about itself; link the database under another name", validate.ErrInvalid, key)
+	}
+	return nil
+}
+
 // ErrReferenced means a service cannot go while others take its address.
 var ErrReferenced = errors.New("other services take its address")
 
@@ -51,7 +66,7 @@ func CheckAddress(typ, property string) error {
 
 // ServiceAddresses returns the service links of a service by key.
 func (s *Store) ServiceAddresses(serviceID string) ([]ServiceLink, error) {
-	rows, err := s.db.Query(`SELECT key, property, target_id, managed FROM service_links WHERE service_id = ? ORDER BY key`, serviceID)
+	rows, err := s.db.Query(`SELECT key, property, target_id, managed != 0 FROM service_links WHERE service_id = ? ORDER BY key`, serviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -112,16 +127,28 @@ func (s *Store) DeleteServiceLink(by Actor, svc Service, key string) error {
 // applyServiceLinks makes a service's file links to services, whose IDs are
 // ids by name, what d declares. Like a database link, one never overrides what
 // someone set through the API for production: that is refused. One the API made
-// the same is the file's from then on.
+// first and the file repeats is the API's again when its line goes.
 func applyServiceLinks(tx *sql.Tx, serviceID string, d Declared, ids map[string]string) error {
-	if _, err := tx.Exec(`DELETE FROM service_links WHERE service_id = ? AND managed = 1`, serviceID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM service_links WHERE service_id = ? AND managed = ?`, serviceID, linkOfFile); err != nil {
 		return err
+	}
+	repeated, err := keysWhere(tx, `SELECT key FROM service_links WHERE service_id = ? AND managed = ?`, serviceID, linkRepeated)
+	if err != nil {
+		return err
+	}
+	for _, key := range repeated {
+		if _, ok := d.ServiceLinks[key]; ok {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE service_links SET managed = 0 WHERE service_id = ? AND key = ?`, serviceID, key); err != nil {
+			return err
+		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(d.ServiceLinks)) {
 		l := d.ServiceLinks[key]
 		var value, link bool
 		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM env WHERE service_id = ?1 AND environment = 'production' AND key = ?2 AND generated = 0),
-  EXISTS (SELECT 1 FROM service_links WHERE service_id = ?1 AND key = ?2 AND (target_id != ?3 OR property != ?4))
+  EXISTS (SELECT 1 FROM service_links WHERE service_id = ?1 AND key = ?2 AND managed = 0 AND (target_id != ?3 OR property != ?4))
   OR EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND key = ?2)`, serviceID, key, ids[l.Service], l.Property).Scan(&value, &link); err != nil {
 			return err
 		}
@@ -134,8 +161,10 @@ func applyServiceLinks(tx *sql.Tx, serviceID string, d Declared, ids map[string]
 		if _, err := tx.Exec(`DELETE FROM env WHERE service_id = ? AND key = ? AND generated = 1`, serviceID, key); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO service_links (service_id, key, target_id, property, managed) VALUES (?, ?, ?, ?, 1)
-ON CONFLICT (service_id, key) DO UPDATE SET managed = 1`, serviceID, key, ids[l.Service], l.Property); err != nil {
+		if _, err := tx.Exec(`INSERT INTO service_links (service_id, key, target_id, property, managed) VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (service_id, key) DO UPDATE SET target_id = excluded.target_id, property = excluded.property,
+  managed = CASE WHEN target_id = excluded.target_id AND property = excluded.property THEN ? ELSE excluded.managed END`,
+			serviceID, key, ids[l.Service], l.Property, linkOfFile, linkRepeated); err != nil {
 			return err
 		}
 	}
