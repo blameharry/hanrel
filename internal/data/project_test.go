@@ -19,7 +19,7 @@ func TestKeptBackup(t *testing.T) {
 	objects, mu := bucketOf(t, f)
 	first := f.backupOf(t, db)
 	f.backupOf(t, db)
-	other, err := f.st.CreateProject(store.Project{TeamID: f.p.TeamID, Name: "other", RepoURL: "https://203.0.113.10/x/y.git"})
+	other, err := f.st.CreateProject(store.Project{TeamID: f.p.TeamID, Name: "other", RepoURL: "https://140.82.112.3/x/y.git"})
 	if err != nil {
 		t.Fatal(err)
 	}

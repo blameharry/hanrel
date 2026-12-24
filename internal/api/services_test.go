@@ -128,7 +128,7 @@ func TestServiceAPI(t *testing.T) {
 			t.Errorf("create %s: %d %s", body, w.Code, w.Body)
 		}
 	}
-	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"alpha-api","repoUrl":"https://203.0.113.10/x/b.git"}`); w.Code != 409 {
+	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"alpha-api","repoUrl":"https://140.82.112.3/x/b.git"}`); w.Code != 409 {
 		t.Fatalf("project on a service host: %d %s", w.Code, w.Body)
 	}
 

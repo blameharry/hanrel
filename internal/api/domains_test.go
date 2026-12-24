@@ -44,7 +44,7 @@ func TestDomainLifecycleAPI(t *testing.T) {
 		t.Fatalf("proven: %d %s", w.Code, w.Body)
 	}
 	// Held: another team and another project of the same team are refused.
-	if _, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "bravo", RepoURL: "https://203.0.113.10/x/b.git"}); err != nil {
+	if _, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "bravo", RepoURL: "https://140.82.112.3/x/b.git"}); err != nil {
 		t.Fatal(err)
 	}
 	for tok, project := range map[string]string{f.tokB: "bravo", f.tokA: "alpha2"} {
@@ -96,7 +96,7 @@ func TestDomainLifecycleAPI(t *testing.T) {
 // verifies it. Nobody else can, and both teams see it in their audit log.
 func TestReleaseDomain(t *testing.T) {
 	f := setup(t)
-	bravo, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "bravo", RepoURL: "https://203.0.113.10/x/b.git"})
+	bravo, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "bravo", RepoURL: "https://140.82.112.3/x/b.git"})
 	if err != nil {
 		t.Fatal(err)
 	}

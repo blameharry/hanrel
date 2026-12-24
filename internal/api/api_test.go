@@ -68,7 +68,7 @@ func setup(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	mk := func(name string) store.Project {
-		p, err := st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: name, RepoURL: "https://203.0.113.10/x/" + name + ".git"})
+		p, err := st.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: name, RepoURL: "https://140.82.112.3/x/" + name + ".git"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -231,7 +231,7 @@ func TestAuthzCrossProject(t *testing.T) {
 		t.Fatalf("scoped token lists %v", names)
 	}
 	// A scoped token can neither create team projects nor read the team audit log.
-	if w := f.req(t, "POST", "/api/projects", f.tokScop, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git"}`); w.Code != 403 {
+	if w := f.req(t, "POST", "/api/projects", f.tokScop, `{"name":"beta","repoUrl":"https://140.82.112.3/x/b.git"}`); w.Code != 403 {
 		t.Fatalf("scoped project create: %d", w.Code)
 	}
 	if w := f.req(t, "GET", "/api/audit", f.tokScop, ""); w.Code != 403 {
@@ -342,7 +342,7 @@ func TestBodyTooLarge413(t *testing.T) {
 
 func TestUnknownFields400(t *testing.T) {
 	f := setup(t)
-	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git","bogus":1}`); w.Code != 400 {
+	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"https://140.82.112.3/x/b.git","bogus":1}`); w.Code != 400 {
 		t.Fatalf("unknown field: %d %s", w.Code, w.Body)
 	}
 }
@@ -350,13 +350,13 @@ func TestUnknownFields400(t *testing.T) {
 func TestProjectCreateValidation(t *testing.T) {
 	f := setup(t)
 	for body, field := range map[string]string{
-		`{"name":"Bad_Name","repoUrl":"https://203.0.113.10/x/b.git"}`:           "name",
+		`{"name":"Bad_Name","repoUrl":"https://140.82.112.3/x/b.git"}`:           "name",
 		`{"name":"beta","repoUrl":"git@github.com:x/b.git"}`:                     "repoUrl",
 		`{"name":"beta","repoUrl":"ssh://git@github.com/x/b.git"}`:               "repoUrl",
 		`{"name":"beta","repoUrl":"https://127.0.0.1/x/b.git"}`:                  "repoUrl",
 		`{"name":"beta","repoUrl":"/tmp/repo"}`:                                  "repoUrl",
-		`{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git","branch":"-x"}`: "branch",
-		`{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git","port":70000}`:  "port",
+		`{"name":"beta","repoUrl":"https://140.82.112.3/x/b.git","branch":"-x"}`: "branch",
+		`{"name":"beta","repoUrl":"https://140.82.112.3/x/b.git","port":70000}`:  "port",
 	} {
 		w := f.req(t, "POST", "/api/projects", f.tokA, body)
 		if w.Code != 400 || !strings.Contains(w.Body.String(), field) {
@@ -366,12 +366,12 @@ func TestProjectCreateValidation(t *testing.T) {
 	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"git@github.com:x/b.git"}`); !strings.Contains(w.Body.String(), "link the GitHub repo") {
 		t.Errorf("ssh message: %s", w.Body)
 	}
-	w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git"}`)
+	w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"beta","repoUrl":"https://140.82.112.3/x/b.git"}`)
 	var p store.Project
 	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Name != "beta" || p.Branch != "main" || p.Port != 3000 {
 		t.Fatalf("create: %d %s", w.Code, w.Body)
 	}
-	if w := f.req(t, "POST", "/api/projects", f.tokB, `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git"}`); w.Code != 409 {
+	if w := f.req(t, "POST", "/api/projects", f.tokB, `{"name":"beta","repoUrl":"https://140.82.112.3/x/b.git"}`); w.Code != 409 {
 		t.Fatalf("taken name: %d", w.Code)
 	}
 }

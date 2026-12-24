@@ -267,7 +267,7 @@ func TestDeleteProject(t *testing.T) {
 	}
 
 	// The name is free, and nothing of the old project comes back with it.
-	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"alpha","repoUrl":"https://203.0.113.10/x/y.git"}`); w.Code != 201 {
+	if w := f.req(t, "POST", "/api/projects", f.tokA, `{"name":"alpha","repoUrl":"https://140.82.112.3/x/y.git"}`); w.Code != 201 {
 		t.Fatalf("name not free: %d %s", w.Code, w.Body)
 	}
 	if w := f.req(t, "GET", "/api/projects/alpha/backups", f.tokA, ""); w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
@@ -327,7 +327,7 @@ func TestDeleteProjectResumes(t *testing.T) {
 					t.Fatalf("stopped: %+v %v", p, err)
 				}
 				// Its name is not free, and nothing starts in it.
-				if w := f.req(t, "POST", "/api/projects", f.tokB, `{"name":"alpha","repoUrl":"https://203.0.113.10/x/y.git"}`); w.Code != 409 {
+				if w := f.req(t, "POST", "/api/projects", f.tokB, `{"name":"alpha","repoUrl":"https://140.82.112.3/x/y.git"}`); w.Code != 409 {
 					t.Errorf("name taken over: %d %s", w.Code, w.Body)
 				}
 				if w := f.req(t, "POST", "/api/projects/alpha/deploys", f.tokA, `{}`); w.Code != 409 {
@@ -533,7 +533,7 @@ func TestDeleteTeam(t *testing.T) {
 	if err := f.st.DeleteTeam(as("u_o", store.DefaultTeam)); !errors.Is(err, store.ErrDefaultTeam) {
 		t.Fatalf("the box's team: %v", err)
 	}
-	p, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "beta", RepoURL: "https://203.0.113.10/x/y.git"})
+	p, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "beta", RepoURL: "https://140.82.112.3/x/y.git"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -603,7 +603,7 @@ func TestKeptBackups(t *testing.T) {
 		t.Fatal("another team, or a token of one project, sees them")
 	}
 	betaBody := `{"name":"again","engine":"postgres","restoreFrom":"` + bs[0].ID + `"}`
-	if _, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "beta", RepoURL: "https://203.0.113.10/x/y.git"}); err != nil {
+	if _, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "beta", RepoURL: "https://140.82.112.3/x/y.git"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
