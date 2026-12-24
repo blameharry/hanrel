@@ -187,6 +187,7 @@ func (s *Store) DeleteProject(projectID string) error {
 			`DELETE FROM backups WHERE project_id = ?1 AND status = 'failed' AND local = 0 AND remote = ''`,
 			`DELETE FROM backup_targets WHERE project_id = ?1 AND NOT EXISTS (SELECT 1 FROM backups WHERE project_id = ?1)`,
 			`DELETE FROM database_links WHERE service_id IN (SELECT id FROM services WHERE project_id = ?1)`,
+			`DELETE FROM service_links WHERE service_id IN (SELECT id FROM services WHERE project_id = ?1)`,
 			`DELETE FROM env WHERE service_id IN (SELECT id FROM services WHERE project_id = ?1)`,
 			`DELETE FROM blueprint_env WHERE service_id IN (SELECT id FROM services WHERE project_id = ?1)`,
 			`DELETE FROM preview_seeds WHERE preview_id IN (SELECT id FROM previews WHERE project_id = ?1)`,

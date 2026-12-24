@@ -188,16 +188,7 @@ func (m *Manager) Check(ctx context.Context, p store.Project, host string) (Stat
 		s.Addresses = own
 	}
 	got, err := m.LookupHost(ctx, d.Host+".")
-	switch {
-	case err != nil && !notFound(err), len(own) == 0:
-		s.Address = "unknown"
-	case len(got) == 0:
-		s.Address = "missing"
-	case slices.ContainsFunc(got, func(a string) bool { return slices.Contains(own, a) }):
-		s.Address = "here"
-	default:
-		s.Address = "elsewhere"
-	}
+	s.Address = address(own, got, err)
 	if m.Certs == nil {
 		s.Certificate = "off"
 		return s, nil
@@ -213,6 +204,54 @@ func (m *Manager) Check(ctx context.Context, p store.Project, host string) (Stat
 		s.Certificate = "waiting"
 	}
 	return s, nil
+}
+
+// lookupWait bounds asking DNS about all domains of a project together.
+const lookupWait = 3 * time.Second
+
+// PointHere asks DNS, once and side by side, which of p's verified domains point
+// at this box. A host it got no definite answer for is not in the result. A
+// domain behind a proxy counts as elsewhere: nothing tells the two apart.
+func (m *Manager) PointHere(ctx context.Context, p store.Project) (map[string]bool, error) {
+	ds, err := m.Store.ListDomains(p.ID)
+	ds = slices.DeleteFunc(ds, func(d store.Domain) bool { return d.VerifiedAt.IsZero() })
+	if err != nil || len(ds) == 0 {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, lookupWait)
+	defer cancel()
+	var wg sync.WaitGroup
+	var own []string
+	wg.Go(func() { own, _ = m.LookupHost(ctx, deploy.Host(p, m.BaseDomain)+".") }) // without an answer every address is unknown
+	at := make([]func() string, len(ds))
+	for i, d := range ds {
+		wg.Go(func() {
+			got, err := m.LookupHost(ctx, d.Host+".")
+			at[i] = func() string { return address(own, got, err) }
+		})
+	}
+	wg.Wait()
+	out := map[string]bool{}
+	for i, d := range ds {
+		if a := at[i](); a != "unknown" {
+			out[d.Host] = a == "here"
+		}
+	}
+	return out, nil
+}
+
+// address is Status.Address of a host that resolves to got, or fails with err,
+// on a box at own.
+func address(own, got []string, err error) string {
+	switch {
+	case err != nil && !notFound(err), len(own) == 0:
+		return "unknown"
+	case len(got) == 0:
+		return "missing"
+	case slices.ContainsFunc(got, func(a string) bool { return slices.Contains(own, a) }):
+		return "here"
+	}
+	return "elsewhere"
 }
 
 func notFound(err error) bool {

@@ -270,6 +270,18 @@ CREATE TABLE IF NOT EXISTS database_links (
 );
 CREATE INDEX IF NOT EXISTS database_links_database ON database_links(database_id);
 
+-- Env var key of a service is property of the address of service target_id, of
+-- the same project, resolved at each deploy.
+CREATE TABLE IF NOT EXISTS service_links (
+  service_id TEXT NOT NULL REFERENCES services(id),
+  key        TEXT NOT NULL,
+  target_id  TEXT NOT NULL REFERENCES services(id),
+  property   TEXT NOT NULL,
+  managed    INTEGER NOT NULL DEFAULT 0, -- as in database_links
+  PRIMARY KEY (service_id, key)
+);
+CREATE INDEX IF NOT EXISTS service_links_target ON service_links(target_id);
+
 -- One preview per branch, or per pull request (fork = 1 for fork PRs).
 CREATE TABLE IF NOT EXISTS previews (
   id           TEXT PRIMARY KEY,
@@ -439,6 +451,7 @@ CREATE TABLE IF NOT EXISTS domains (
   challenge   TEXT NOT NULL CHECK (challenge IN ('http-01', 'dns-01')),
   token       TEXT NOT NULL,
   verified_at INTEGER NOT NULL DEFAULT 0,
+  reaches     INTEGER NOT NULL DEFAULT 0, -- DNS last said that the host points at this box
   created_at  INTEGER NOT NULL,
   PRIMARY KEY (project_id, host)
 );

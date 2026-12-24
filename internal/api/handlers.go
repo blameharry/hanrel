@@ -307,6 +307,10 @@ func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.
 		writeErr(w, http.StatusBadRequest, "ref: "+err.Error())
 		return
 	}
+	if err := s.d.CheckDomains(r.Context(), p); err != nil {
+		internal(w, "prepare deploy", err)
+		return
+	}
 	dep, err := s.d.PrepareService(svc, in.Ref)
 	if err != nil {
 		internal(w, "prepare deploy", err)

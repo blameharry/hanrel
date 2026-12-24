@@ -30,6 +30,9 @@ func (s *Server) serviceRoutes() {
 	s.route("GET /api/runs/{id}", "deploys:read", s.getRun)
 	s.route("GET /api/runs/{id}/logs", "logs:read", s.runLogs)
 	s.route("PUT "+base+"/{service}/env/{key}", "env:write", s.setEnv)
+	s.route("GET "+base+"/{service}/service-links", "env:read", s.listServiceLinks)
+	s.route("PUT "+base+"/{service}/service-links/{key}", "env:write", s.setServiceLink)
+	s.route("DELETE "+base+"/{service}/service-links/{key}", "env:write", s.deleteServiceLink)
 }
 
 // service resolves the {service} path value (a name or ID) inside the project
@@ -158,9 +161,22 @@ func (s *Server) exportBlueprint(w http.ResponseWriter, r *http.Request, tok sto
 		internal(w, "list services", err)
 		return
 	}
+	links, addresses, named := map[string][]store.Link{}, map[string][]store.ServiceLink{}, map[string]bool{}
+	for _, svc := range svcs {
+		var err1, err2 error
+		links[svc.ID], err1 = s.st.ServiceLinks(svc.ID)
+		addresses[svc.ID], err2 = s.st.ServiceAddresses(svc.ID)
+		if err := errors.Join(err1, err2); err != nil {
+			internal(w, "list links", err)
+			return
+		}
+		for _, l := range addresses[svc.ID] {
+			named[l.Service.ID] = true
+		}
+	}
 	// The placeholder every project starts with is not part of what it runs,
-	// unless there is nothing else to export.
-	if len(svcs) > 1 {
+	// unless there is nothing else to export, or a service takes its address.
+	if len(svcs) > 1 && !named[svcs[0].ID] {
 		if used, err := s.st.EverDeployed(svcs[0].ID); err != nil { // the primary comes first
 			internal(w, "export blueprint", err)
 			return
@@ -179,14 +195,7 @@ func (s *Server) exportBlueprint(w http.ResponseWriter, r *http.Request, tok sto
 		return
 	}
 	dbs = slices.DeleteFunc(dbs, func(db store.Database) bool { return db.Status == store.DBDeleting })
-	links := map[string][]store.Link{}
-	for _, svc := range svcs {
-		if links[svc.ID], err = s.st.ServiceLinks(svc.ID); err != nil {
-			internal(w, "list links", err)
-			return
-		}
-	}
-	out, err := blueprint.Export(svcs, keys, dbs, links)
+	out, err := blueprint.Export(svcs, keys, dbs, links, addresses)
 	if err != nil {
 		internal(w, "export blueprint", err)
 		return
@@ -328,6 +337,10 @@ func (s *Server) deleteService(w http.ResponseWriter, r *http.Request, tok store
 	err := s.d.DeleteService(context.WithoutCancel(r.Context()), svc, deleteDisk)
 	if errors.Is(err, deploy.ErrHasDisk) {
 		writeErr(w, http.StatusConflict, err.Error()+"; repeat with deleteDisk=true")
+		return
+	}
+	if errors.Is(err, store.ErrReferenced) {
+		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
 	if errors.Is(err, store.ErrNotFound) { // deleted by another request meanwhile

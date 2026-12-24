@@ -3,10 +3,12 @@ package domains
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,6 +197,72 @@ func TestInternalMode(t *testing.T) {
 	}
 	if d, err := m.Add(a, "new.shop.org", ""); err != nil || d.Challenge != store.ChallengeDNS {
 		t.Fatalf("internal default = %+v, %v", d, err)
+	}
+}
+
+// DNS is asked once about all domains, side by side; only definite answers are
+// told, and a hang ends with the caller's context or after lookupWait.
+func TestPointHere(t *testing.T) {
+	m, _, txt, a, _ := fixture(t)
+	ctx := context.Background()
+	if got, err := m.PointHere(ctx, a); err != nil || len(got) != 0 {
+		t.Fatalf("without domains: %v %v", got, err)
+	}
+	hosts := []string{"gone.org", "here.org", "old.org", "pending.org", "slow.org"}
+	for _, h := range hosts {
+		d, err := m.Add(a, h, store.ChallengeHTTP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h == "pending.org" {
+			continue
+		}
+		prove(txt, d)
+		if _, err := m.Verify(ctx, a, h, allowed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var asked atomic.Int32
+	hang, broken := false, false
+	m.LookupHost = func(ctx context.Context, h string) ([]string, error) {
+		asked.Add(1)
+		if hang {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		switch h {
+		case "alpha.ex.com.":
+			if broken {
+				return nil, errors.New("timeout")
+			}
+			return []string{"203.0.113.7"}, nil
+		case "here.org.":
+			return []string{"203.0.113.7"}, nil
+		case "old.org.":
+			return []string{"198.51.100.1"}, nil
+		case "gone.org.":
+			return nil, &net.DNSError{IsNotFound: true}
+		}
+		return nil, errors.New("timeout")
+	}
+	got, err := m.PointHere(ctx, a)
+	if want := map[string]bool{"here.org": true, "old.org": false, "gone.org": false}; err != nil || !maps.Equal(got, want) || asked.Load() != 5 {
+		t.Fatalf("%v %v after %d lookups, want %v", got, err, asked.Load(), want)
+	}
+	broken = true // where this box is cannot be told
+	if got, err := m.PointHere(ctx, a); err != nil || len(got) != 0 {
+		t.Fatalf("without the box's own address: %v %v", got, err)
+	}
+	hang = true
+	start := time.Now()
+	if got, err := m.PointHere(ctx, a); err != nil || len(got) != 0 || time.Since(start) > lookupWait+2*time.Second {
+		t.Fatalf("hanging: %v %v after %s", got, err, time.Since(start))
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	time.AfterFunc(50*time.Millisecond, cancel)
+	start = time.Now()
+	if got, _ := m.PointHere(cctx, a); len(got) != 0 || time.Since(start) > lookupWait/2 {
+		t.Fatalf("cancelled: %v after %s", got, time.Since(start))
 	}
 }
 

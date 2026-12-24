@@ -421,7 +421,7 @@ func (s *Server) setLink(w http.ResponseWriter, r *http.Request, tok store.Token
 		in.Property = "url"
 	}
 	key := r.PathValue("key")
-	if err := validate.EnvKey(key); err != nil {
+	if err := errors.Join(validate.EnvKey(key), store.CheckDatabaseKey(key)); err != nil {
 		writeErr(w, http.StatusBadRequest, "key: "+err.Error())
 		return
 	}

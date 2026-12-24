@@ -33,6 +33,8 @@ type Declared struct {
 	Sync []string
 	// Links are the env vars that come from a database, by key.
 	Links map[string]DeclaredLink
+	// ServiceLinks are those that come from a service of the file, by key.
+	ServiceLinks map[string]DeclaredServiceLink
 }
 
 // match finds the service of rows, a project's own, that each declared one is,
@@ -140,8 +142,10 @@ func (s *Store) ApplyBlueprint(projectID, commit string, decl []Declared, entry 
 		if _, err := tx.Exec(`UPDATE services SET managed_by = '', left_commit = ? WHERE id = ?`, commit, r.ID); err != nil {
 			return nil, nil, err
 		}
-		if _, err := tx.Exec(`UPDATE database_links SET managed = 0 WHERE service_id = ?`, r.ID); err != nil {
-			return nil, nil, err
+		for _, q := range []string{`UPDATE database_links SET managed = 0 WHERE service_id = ?`, `UPDATE service_links SET managed = 0 WHERE service_id = ?`} {
+			if _, err := tx.Exec(q, r.ID); err != nil {
+				return nil, nil, err
+			}
 		}
 		left = append(left, r.Name)
 	}
@@ -209,8 +213,15 @@ func (s *Store) ApplyBlueprint(projectID, commit string, decl []Declared, entry 
 	if err != nil {
 		return nil, nil, err
 	}
+	targets := map[string]string{}
+	for i, d := range decl {
+		targets[d.Name] = svcs[i].ID
+	}
 	for i, d := range decl {
 		if err := applyLinks(tx, svcs[i].ID, d, ids); err != nil {
+			return nil, nil, fmt.Errorf("service %s: %w", d.Name, err)
+		}
+		if err := applyServiceLinks(tx, svcs[i].ID, d, targets); err != nil {
 			return nil, nil, fmt.Errorf("service %s: %w", d.Name, err)
 		}
 	}

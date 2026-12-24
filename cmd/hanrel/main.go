@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -89,6 +90,9 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel env set NAME KEY [--service S] [--preview] [--allow-empty]   (value read from stdin; KEY=VALUE works but exposes it in argv)
   hanrel env list NAME [--service S]        (keys only)
   hanrel env rm NAME KEY [--service S] [--preview]
+  hanrel env links NAME [--service S]       (variables that are another service's address)
+  hanrel env link NAME KEY OTHER [--service S] [--property url|host|port|hostport]   (KEY is service OTHER's address, in a preview the preview's own)
+  hanrel env unlink NAME KEY [--service S]
   hanrel token create [--project NAME] [--name LABEL] --actions a,b [--ttl-days N]
   hanrel token list
   hanrel token revoke ID
@@ -643,6 +647,33 @@ func (c *client) command(args []string) error {
 			path += "?environment=" + store.EnvPreview
 		}
 		return c.call("DELETE", path, nil, nil)
+	case name == "env links", name == "env link", name == "env unlink":
+		service := fs.String("service", "", "")
+		property := "url"
+		if name == "env link" {
+			fs.StringVar(&property, "property", property, "")
+		}
+		pos, err := parseArgs(fs, args[2:])
+		if err != nil {
+			return err
+		}
+		want := map[string]int{"env links": 1, "env link": 3, "env unlink": 2}[name]
+		if err := need(want, pos, "env links NAME | env link NAME KEY OTHER [--property url|host|port|hostport] | env unlink NAME KEY, each with [--service S]"); err != nil {
+			return err
+		}
+		path := projectPath(pos[0], cmp.Or(*service, store.PrimaryName)) + "/service-links"
+		switch name {
+		case "env links":
+			return c.show("GET", path, nil)
+		case "env link":
+			err = c.call("PUT", path+"/"+esc(pos[1]), map[string]string{"service": pos[2], "property": property}, nil)
+		default:
+			err = c.call("DELETE", path+"/"+esc(pos[1]), nil, nil)
+		}
+		if err == nil {
+			_, _ = fmt.Fprintln(c.errOut, "applies at the next deploy")
+		}
+		return err
 	case name == "user reset":
 		if len(args) != 3 {
 			return fmt.Errorf("%w: hanrel user reset EMAIL", errUsage)

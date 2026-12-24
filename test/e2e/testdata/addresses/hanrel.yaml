@@ -1,0 +1,12 @@
+services:
+  - name: web
+    type: static
+    rootDir: web
+    env:
+      - {key: VITE_API_URL, fromService: {name: api}}
+  - name: api
+    type: web
+    rootDir: api
+    memoryMB: 128
+    env:
+      - {key: WEB_ORIGIN, fromService: {name: web}}

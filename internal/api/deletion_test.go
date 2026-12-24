@@ -33,6 +33,8 @@ func full(t *testing.T, f fixture, p store.Project) store.Database {
 	db := mkDatabase(t, f, p)
 	do(201, "POST", base+"/services", `{"name":"jobs","type":"worker","config":{"diskPath":"/data"}}`)
 	do(204, "PUT", base+"/env/API_TOKEN", `{"value":"not-a-real-one"}`)
+	do(204, "PUT", base+"/services/jobs/service-links/WEB", `{"service":"web"}`)
+	do(204, "PUT", base+"/services/web/service-links/SELF", `{"service":"web","property":"host"}`)
 	do(201, "POST", base+"/domains", `{"host":"www.`+p.Name+`.org"}`)
 	do(202, "POST", base+"/deploys", `{}`)
 	do(202, "POST", base+"/services/jobs/deploys", `{}`)
