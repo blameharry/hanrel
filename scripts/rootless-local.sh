@@ -1,5 +1,5 @@
 #!/bin/sh
-# Local stand-in for the CI rootless job: an Ubuntu 24.04 container with
+# Local stand-in for the CI rootless-part jobs: an Ubuntu 24.04 container with
 # systemd as PID 1 on the local Docker, set up by the unchanged
 # .github/scripts/rootless-setup.sh, running test binaries as user hanrel.
 #

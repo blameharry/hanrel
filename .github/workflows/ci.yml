@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  actions: read # plan.sh looks for a green run of the same tree
 
 # A newer commit cancels the run in progress for the same pull request, a newer
 # manual run the one on the same branch; the two never cancel each other.
@@ -19,6 +20,11 @@ concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'latest' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# The Go cache: the first job to end writes it for all with the same key, so a
+# job that compiles little must not share the key (acme's 27 MB were once what
+# every x64 job got). lint ends first and compiles nearly everything; acme keeps
+# the default key, go.mod, and the installer, which builds with other flags, has
+# its own. A pull request reads main's caches and writes only its own.
 jobs:
   lint:
     runs-on: ubuntu-24.04
@@ -30,6 +36,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
       - name: go vet (including integration, rootless, bench, acme, nextjs, languages and browser tagged files)
         run: go vet -tags integration,rootless,bench,acme,nextjs,languages,browser ./...
       - name: golangci-lint (gosec, errcheck, staticcheck, bodyclose, sqlclosecheck)
@@ -40,6 +47,8 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: gitleaks (full history)
         run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --verbose .
+      - name: The scripts of this workflow
+        run: .github/scripts/ci-scripts-test.sh
 
   test:
     runs-on: ubuntu-24.04
@@ -50,7 +59,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: go test -race ./...
+          cache-dependency-path: go.sum
+      - run: go test -race -count=1 ./...
       - name: A preview fills a small disk; production and SQLite go on
         run: |
           sudo mkdir /mnt/hanrel-small
@@ -64,7 +74,7 @@ jobs:
       # Ubuntu's own Redis, for the tests of the Next.js cache in Redis.
       - name: Redis
         run: |
-          sudo apt-get update -q
+          sudo .github/scripts/apt-fetch.sh redis-server
           sudo apt-get install -y -q redis-server
           redis-cli ping
       - run: node --test internal/build/templates/*.test.mjs
@@ -92,15 +102,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # plan.sh compares with the base
+      - id: plan
+        run: .github/scripts/plan.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.plan.outputs.docker != 'false'
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            scripts/build-release.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.plan.outputs.docker != 'false'
         with:
           node-version: 24
       - name: Remove the runner's Docker, for a host as a fresh VM has it
+        if: steps.plan.outputs.docker != 'false'
         run: sudo .github/scripts/remove-docker.sh
       - name: Build releases, three of them broken, and sign them with a throwaway key
+        if: steps.plan.outputs.docker != 'false'
         run: |
           .github/scripts/sign-test-release.sh /tmp/release v0.0.1
           .github/scripts/sign-test-release.sh /tmp/release v0.0.2
@@ -110,8 +132,10 @@ jobs:
           .github/scripts/sign-test-release.sh /tmp/release v0.0.6
           .github/scripts/sign-test-release.sh /tmp/release v0.0.7 hiccup
       - name: Refuse tampered releases, install, deploy
+        if: steps.plan.outputs.docker != 'false'
         run: sudo .github/scripts/installer-test.sh /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
       - name: Update, refuse a tampered update, revert broken ones
+        if: steps.plan.outputs.docker != 'false'
         run: sudo .github/scripts/update-test.sh /tmp/release
 
   # Certificates and reachability detection against Pebble, Let's Encrypt's
@@ -136,6 +160,7 @@ jobs:
   # The dashboard. Install scripts stay off: nothing in the tree needs one.
   web:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: web
@@ -143,19 +168,64 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # plan.sh compares with the base
+      - id: plan
+        working-directory: .
+        run: .github/scripts/plan.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
       - run: npm ci --ignore-scripts
       - run: npm audit
       - run: npm test
       - run: npm run build
       - name: The built dashboard fits its Content-Security-Policy
-        run: HANREL_WEB_BUILT=1 go test ./internal/web
+        run: HANREL_WEB_BUILT=1 go test -count=1 ./internal/web
         working-directory: .
+      # One walk through the dashboard in a real browser against a real hanrel
+      # serve (test/e2e/browser_test.go, web/smoke.mjs): the owner signs in, imports
+      # a repo, watches it go live, opens it, rolls back, makes a database. The
+      # version of playwright-core in web/package-lock.json decides which Chromium
+      # it is. A failed step leaves a picture of the page as an artifact.
+      - name: The test binary, with the dashboard inside
+        if: steps.plan.outputs.docker != 'false'
+        working-directory: .
+        run: go test -c -tags integration,browser -o /tmp/dashboard.test ./test/e2e
+      - name: Chromium
+        if: steps.plan.outputs.docker != 'false'
+        run: npx playwright-core install --only-shell chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/dashboard/browsers
+      - name: Rootless Docker as hanrel
+        if: steps.plan.outputs.docker != 'false'
+        working-directory: .
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
+      # hanrel cannot read the checkout.
+      - name: Through the dashboard as hanrel
+        if: steps.plan.outputs.docker != 'false'
+        working-directory: .
+        run: |
+          mkdir -p /tmp/dashboard/web/node_modules /tmp/dashboard/shots
+          cp -R test/e2e/testdata /tmp/dashboard/
+          cp web/smoke.mjs /tmp/dashboard/web/
+          cp -R web/node_modules/playwright-core /tmp/dashboard/web/node_modules/
+          chmod -R a+rX /tmp/dashboard /tmp/dashboard.test
+          sudo chown hanrel /tmp/dashboard/shots
+          .github/scripts/as-hanrel.sh /tmp/dashboard PLAYWRIGHT_BROWSERS_PATH=/tmp/dashboard/browsers HANREL_SMOKE=/tmp/dashboard/web HANREL_SMOKE_SHOTS=/tmp/dashboard/shots \
+            /tmp/dashboard.test -test.v -test.timeout 20m -test.run '^TestDashboard$'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: dashboard-failure
+          path: /tmp/dashboard/shots
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Two runners, so two Docker daemons: it is faster, and tests that count
   # containers do not see another package's. internal/build has a runner to
@@ -173,10 +243,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # plan.sh compares with the base
+      - id: plan
+        run: .github/scripts/plan.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.plan.outputs.docker != 'false'
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
       - name: Install crun and register it with Docker
+        if: steps.plan.outputs.docker != 'false'
         run: |
           sudo install/crun.sh
           conf=/etc/docker/daemon.json
@@ -196,6 +274,7 @@ jobs:
       # builder tests and every serve based e2e test) skip here
       # (runtimetest.SkipIfBuildersBlocked); the rootless job runs them.
       - name: Integration tests (${{ matrix.packages }})
+        if: steps.plan.outputs.docker != 'false'
         env:
           PACKAGES: ${{ matrix.packages }}
         run: |
@@ -206,161 +285,185 @@ jobs:
           # Every package is in exactly one list, or nothing runs.
           sort "$lists/build" "$lists/rest" | diff <(sort "$lists/all") -
           cat "$lists/$PACKAGES"
-          xargs go test -p 1 -tags integration -timeout 30m <"$lists/$PACKAGES"
+          xargs go test -count=1 -p 1 -tags integration -timeout 30m <"$lists/$PACKAGES"
 
   # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
   # with the egress policy installed as the installer ships it. Gates
   # everything Railpack (the planner image, the frontend by digest, the warm
   # cache) and proves egress: containers and build steps reach only the
   # public internet. scripts/rootless-local.sh runs the same locally.
-  rootless:
+  rootless-part:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [gates, egress, rest]
     runs-on: ubuntu-24.04
-    # The job took 8.5 min before the Phase 3 tests; locally the build tests
-    # take 4.6 min and the e2e binary 6 min, so about 15 min is expected.
-    # The two test steps' -test.timeout (18m + 20m) stay inside the job
-    # timeout with room for setup, so a hang ends in a goroutine dump.
-    timeout-minutes: 45
+    # The tests' own timeout, 15m for each binary, ends a hang in a goroutine dump.
+    timeout-minutes: 40
+    # Each part sets the one with its name; "all" is every test there is.
+    outputs:
+      docker: ${{ steps.plan.outputs.docker }}
+      all: ${{ steps.tests.outputs.all }}
+      gates: ${{ steps.tests.outputs.gates }}
+      egress: ${{ steps.tests.outputs.egress }}
+      rest: ${{ steps.tests.outputs.rest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # plan.sh compares with the base
+      - id: plan
+        run: .github/scripts/plan.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.plan.outputs.docker != 'false'
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
       - name: Rootless Docker as hanrel
+        if: steps.plan.outputs.docker != 'false'
         # GITHUB_ACTIONS makes the metadata positive control mandatory.
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
-      - name: Build the test binary
-        run: go test -c -tags rootless -o /tmp/build.test ./internal/build/
-      # hanrel cannot read the runner's checkout, so the binary runs from a
-      # world readable copy of the package's testdata.
-      # Every rootless tagged test in internal/build: TestRailpackGate,
-      # TestBuilderGate (the scoped rootless BuildKit containers under Ubuntu's
-      # AppArmor userns restriction; the local box has no AppArmor) and the
-      # builder isolation tests (team, preview and fork caches).
-      # /etc/hanrel-ci.env holds one KEY=VALUE per line; mapfile keeps each
-      # line one argument whatever it contains.
-      - name: Railpack and builder gates as hanrel
+      - name: Tests as hanrel (${{ matrix.part }})
+        id: tests
+        if: steps.plan.outputs.docker != 'false'
+        env:
+          PART: ${{ matrix.part }}
+        run: .github/scripts/rootless-part.sh "$PART"
+
+  # The required check. always(): a skipped check would count as a green one.
+  rootless:
+    needs: rootless-part
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every part is green and every test ran exactly once
+        env:
+          RESULT: ${{ needs.rootless-part.result }}
+          DOCKER: ${{ needs.rootless-part.outputs.docker }}
+          ALL: ${{ needs.rootless-part.outputs.all }}
+          GATES: ${{ needs.rootless-part.outputs.gates }}
+          EGRESS: ${{ needs.rootless-part.outputs.egress }}
+          REST: ${{ needs.rootless-part.outputs.rest }}
         run: |
-          mkdir -p /tmp/gate
-          cp -R internal/build/testdata /tmp/gate/
-          chmod -R a+rX /tmp/gate /tmp/build.test
-          cd /tmp/gate
-          uid=$(id -u hanrel)
-          mapfile -t ci_env </etc/hanrel-ci.env
-          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" "${ci_env[@]}" \
-            /tmp/build.test -test.v -test.timeout 18m
-      - name: Build the e2e test binary (egress proof and end to end)
-        run: go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
-      # The setup script started the egress fixtures and wrote their
-      # addresses to /etc/hanrel-ci.env. TestEgressHostFloor and
-      # TestEgressFailClosed delete the Layer 1 table and restart docker
-      # (also on failure), so the tests after them see it loaded again.
-      # The binary also holds the end to end flows: TestEndToEnd,
-      # TestPreviewEndToEnd, TestGitHubPreviewFlow, TestForkPreviewFlow,
-      # TestTeardownFlow and TestPollingFlow (a fake GitHub, real builds).
-      - name: Egress proof and end to end as hanrel
-        run: |
-          mkdir -p /tmp/e2e
-          cp -R test/e2e/testdata /tmp/e2e/
-          chmod -R a+rX /tmp/e2e /tmp/e2e.test
-          cd /tmp/e2e
-          uid=$(id -u hanrel)
-          mapfile -t ci_env </etc/hanrel-ci.env
-          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" "${ci_env[@]}" \
-            /tmp/e2e.test -test.v -test.timeout 20m
+          .github/scripts/rootless-gate.sh
+          git rev-parse 'HEAD^{tree}' | tee /tmp/tree
+          echo "TREE=$(cat /tmp/tree)" >>"$GITHUB_ENV"
+      # For full-run.sh, which also wants the whole run green.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.rootless-part.outputs.docker == 'true'
+        with:
+          name: full-run-${{ env.TREE }}
+          path: /tmp/tree
+          overwrite: true
 
   # The Next.js matrix (test/e2e/nextjs_test.go): small apps on Next 14, 15 and
   # 16, deployed by hanrel on the same rootless setup and checked by what they
   # answer: caches and revalidation while two containers overlap, old tabs after
-  # a deploy, streaming, draft mode, preview isolation, rollback. One runner per
-  # release, since the tests share fixed container names.
+  # a deploy, streaming, draft mode, preview isolation, rollback. Two test
+  # processes side by side on each runner: every Docker name a process makes
+  # holds its own runID, and much of the time is waiting.
   nextjs:
     strategy:
       fail-fast: false
       matrix:
-        next: ["14", "15", "16"]
-        os: [ubuntu-24.04]
+        next: ["16"]
         # sharp and the image are native code: the newest release on arm64 too.
-        include:
-          - next: "16"
-            os: ubuntu-24.04-arm
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2 # plan.sh compares with the base
+      - id: plan
+        run: .github/scripts/plan.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.plan.outputs.docker != 'false'
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
       - name: Rootless Docker as hanrel
+        if: steps.plan.outputs.docker != 'false'
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
       - name: Build the test binary
+        if: steps.plan.outputs.docker != 'false'
         run: go test -c -tags integration,nextjs -o /tmp/next.test ./test/e2e
       - name: Next.js ${{ matrix.next }} as hanrel
+        if: steps.plan.outputs.docker != 'false'
         env:
           HANREL_NEXT: ${{ matrix.next }}
         run: |
           mkdir -p /tmp/next
           cp -R test/e2e/testdata /tmp/next/
           chmod -R a+rX /tmp/next /tmp/next.test
-          cd /tmp/next
-          uid=$(id -u hanrel)
-          mapfile -t ci_env </etc/hanrel-ci.env
-          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" GITHUB_ACTIONS=true HANREL_NEXT="$HANREL_NEXT" "${ci_env[@]}" \
-            /tmp/next.test -test.v -test.timeout 20m -test.run '^TestNext'
+          next() { .github/scripts/as-hanrel.sh /tmp/next GITHUB_ACTIONS=true HANREL_NEXT="$HANREL_NEXT" /tmp/next.test -test.v -test.timeout 20m "$@"; }
+          next -test.run '^TestNextMatrix$' >/tmp/matrix.log 2>&1 &
+          code=0
+          next -test.run '^TestNext' -test.skip '^TestNextMatrix$' || code=$?
+          wait $! || code=$?
+          cat /tmp/matrix.log
+          exit "$code"
 
-  # One walk through the dashboard in a real browser against a real hanrel
-  # serve (test/e2e/browser_test.go, web/smoke.mjs): the owner signs in, imports
-  # a repo, watches it go live, opens it, rolls back, makes a database. The
-  # version of playwright-core in web/package-lock.json decides which Chromium
-  # it is. A failed step leaves a picture of the page as an artifact.
-  dashboard:
+  nextjs-older:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
+          fetch-depth: 2 # plan.sh compares with the base
+      - id: plan
+        run: .github/scripts/plan.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.plan.outputs.docker != 'false'
         with:
           go-version-file: go.mod
-      - name: Build the dashboard, then the test binary with it inside
-        run: |
-          (cd web && npm ci --ignore-scripts && npm run build)
-          go test -c -tags integration,browser -o /tmp/dashboard.test ./test/e2e
-      - name: Chromium
-        run: npx playwright-core install --only-shell chromium
-        working-directory: web
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: /tmp/dashboard/browsers
+          cache-dependency-path: go.sum
       - name: Rootless Docker as hanrel
+        if: steps.plan.outputs.docker != 'false'
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
-      # As in the job rootless, hanrel cannot read the checkout.
-      - name: Through the dashboard as hanrel
+      - name: Build the test binary
+        if: steps.plan.outputs.docker != 'false'
+        run: go test -c -tags integration,nextjs -o /tmp/next.test ./test/e2e
+      - name: Next.js 14 and 15 as hanrel
+        if: steps.plan.outputs.docker != 'false'
         run: |
-          mkdir -p /tmp/dashboard/web/node_modules /tmp/dashboard/shots
-          cp -R test/e2e/testdata /tmp/dashboard/
-          cp web/smoke.mjs /tmp/dashboard/web/
-          cp -R web/node_modules/playwright-core /tmp/dashboard/web/node_modules/
-          chmod -R a+rX /tmp/dashboard /tmp/dashboard.test
-          sudo chown hanrel /tmp/dashboard/shots
-          cd /tmp/dashboard
-          uid=$(id -u hanrel)
-          sudo -u hanrel env -i HOME=/home/hanrel XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="unix:///run/user/$uid/docker.sock" PATH="$PATH" \
-            PLAYWRIGHT_BROWSERS_PATH=/tmp/dashboard/browsers HANREL_SMOKE=/tmp/dashboard/web HANREL_SMOKE_SHOTS=/tmp/dashboard/shots \
-            /tmp/dashboard.test -test.v -test.timeout 20m -test.run '^TestDashboard$'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: dashboard-failure
-          path: /tmp/dashboard/shots
-          if-no-files-found: ignore
-          retention-days: 7
+          mkdir -p /tmp/next
+          cp -R test/e2e/testdata /tmp/next/
+          chmod -R a+rX /tmp/next /tmp/next.test
+          next() { .github/scripts/as-hanrel.sh /tmp/next GITHUB_ACTIONS=true HANREL_NEXT="$1" /tmp/next.test -test.v -test.timeout 20m -test.run '^TestNext'; }
+          next 14 >/tmp/14.log 2>&1 &
+          code=0
+          next 15 || code=$?
+          wait $! || code=$?
+          cat /tmp/14.log
+          exit "$code"
+
+  # The required checks of nextjs-older. always(): a skipped one would count as green.
+  nextjs-older-result:
+    name: nextjs (${{ matrix.next }}, ubuntu-24.04)
+    needs: nextjs-older
+    if: always()
+    strategy:
+      matrix:
+        next: ["14", "15"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.nextjs-older.result }}
 
   # Warm Next.js deploy benchmarks (test/e2e/bench_test.go) on the same
   # rootless setup: cold deploy, then a one line change with unchanged
@@ -380,6 +483,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
       - name: Rootless Docker as hanrel
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
       - name: Build the bench binary
@@ -407,6 +511,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
       - name: Rootless Docker as hanrel
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
       - name: Build the bench binary

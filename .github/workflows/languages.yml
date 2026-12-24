@@ -1,13 +1,15 @@
 name: languages
 
 # An app of every language and framework the README promises, built, started and
-# asked for its page by hanrel on a rootless box (TestLanguages). About 20
-# minutes, so only when something changes that can break one: how images are
-# built, the Railpack pin, or how containers run. And by hand.
+# asked for its page by hanrel on a rootless box (TestLanguages). About 10
+# minutes, so on a pull request only when something changes that can break one:
+# how images are built, the Railpack pin, or how containers run. Always on main,
+# and by hand. Later lines win: no Go test but its own matters here.
 on:
   pull_request:
-    paths: &paths
+    paths:
       - 'internal/build/**'
+      - '!internal/build/**_test.go'
       - 'internal/runtime/runtime.go'
       - 'internal/deploy/deploy.go'
       - 'internal/deploy/startfail.go'
@@ -15,11 +17,11 @@ on:
       - 'test/e2e/testdata/lang/**'
       - '.github/workflows/languages.yml'
       - '.github/scripts/rootless-setup.sh'
+      - '.github/scripts/apt-fetch.sh'
       - 'install/setup.sh'
       - 'install/crun.sh'
   push:
     branches: [main]
-    paths: *paths
   workflow_dispatch:
     inputs:
       languages:
@@ -44,6 +46,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
       - name: Rootless Docker as hanrel
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" .github/scripts/rootless-setup.sh
       - name: Build the test binary

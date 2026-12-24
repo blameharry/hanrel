@@ -814,7 +814,10 @@ func TestKilledBuilderKeepsNoSecret(t *testing.T) {
 		}
 		return strings.TrimSpace(out)
 	}
-	search := "grep -rl " + secret + " " + state + " 2>/dev/null || true"
+	// Regular files only: BusyBox's grep -r follows links, so it read all of
+	// /bin/busybox once for each of its 300 names in the Alpine layer. That took
+	// minutes, and the step was over before the kill.
+	search := "find " + state + " -type f -exec grep -lF " + secret + " {} + 2>/dev/null || true"
 
 	var log syncBuffer
 	_, release, err := bk.Acquire(ctx, s, &log)
@@ -841,6 +844,11 @@ func TestKilledBuilderKeepsNoSecret(t *testing.T) {
 	// wrong reason, such as BuildKit writing it elsewhere.
 	if out, err := dockerCmd(ctx, "exec", name, "sh", "-c", search); err != nil || !strings.Contains(out, "/executor/") {
 		t.Fatalf("a running step's config is not where the tmpfs is: %v %q", err, out)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the step ended before the kill, so this proves nothing: %v\n%s", err, log.String())
+	default:
 	}
 	if out, err := dockerCmd(ctx, "kill", name); err != nil {
 		t.Fatalf("kill: %v\n%s", err, out)
