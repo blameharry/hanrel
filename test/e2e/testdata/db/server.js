@@ -41,7 +41,7 @@ if (process.argv[2] === "seed") {
 
 http
   .createServer(async (req, res) => {
-    if (!req.headers.host.endsWith(".localtest")) return res.end();
+    if (!req.headers["x-forwarded-for"]) return res.end(); // a health check: only the proxy sends it
     const visits = redis && await talk(redis, `AUTH ${redis.username} ${redis.password}\r\nINCR visits\r\n`, (got) => {
       const m = got.match(/^\+OK\r\n:(\d+)\r\n$/);
       return m ? m[1] : got.startsWith("-") ? got : undefined;
