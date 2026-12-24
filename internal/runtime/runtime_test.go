@@ -114,7 +114,7 @@ func TestRunHealthyStop(t *testing.T) {
 	if !strings.HasPrefix(c.Addr, "127.0.0.1:") || c.Addr == "127.0.0.1:0" {
 		t.Fatalf("Addr = %q, want 127.0.0.1:<port>", c.Addr)
 	}
-	if err := r.WaitHealthy(ctx, c.Addr, "", 10*time.Second); err != nil {
+	if err := r.WaitHealthy(ctx, c.Addr, "", Visitor{}, 10*time.Second); err != nil {
 		t.Fatalf("WaitHealthy: %v", err)
 	}
 	got, running, err := r.Inspect(ctx, c.ID)
@@ -284,7 +284,7 @@ func TestWaitHealthyFailsOnExit(t *testing.T) {
 		start := time.Now()
 		c, err := r.Run(ctx, s)
 		if err == nil {
-			err = r.WaitHealthy(ctx, c.Addr, "", 10*time.Second)
+			err = r.WaitHealthy(ctx, c.Addr, "", Visitor{}, 10*time.Second)
 			if err == nil {
 				t.Fatalf("%v: WaitHealthy succeeded for an exiting container", cmd)
 			}
@@ -602,10 +602,10 @@ func TestEntrypointAndHealthPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.WaitHealthy(ctx, c.Addr, "/index.html", 10*time.Second); err != nil {
+	if err := r.WaitHealthy(ctx, c.Addr, "/index.html", Visitor{}, 10*time.Second); err != nil {
 		t.Fatalf("health path: %v", err)
 	}
-	if err := r.WaitHealthy(ctx, c.Addr, "/missing", time.Second); err == nil {
+	if err := r.WaitHealthy(ctx, c.Addr, "/missing", Visitor{}, time.Second); err == nil {
 		t.Fatal("a 404 on the health path passed")
 	}
 	res, err := r.cli.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})

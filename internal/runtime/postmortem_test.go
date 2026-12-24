@@ -39,7 +39,7 @@ func TestPostmortem(t *testing.T) {
 			if err != nil || c.Addr == "" {
 				t.Fatalf("Run = %+v, %v: the container must stay to be looked at", c, err)
 			}
-			if err := r.WaitHealthy(ctx, c.Addr, "", 20*time.Second); !errors.Is(err, errExited) {
+			if err := r.WaitHealthy(ctx, c.Addr, "", Visitor{}, 20*time.Second); !errors.Is(err, errExited) {
 				t.Errorf("health: %v", err)
 			}
 			p, log := look(c)
@@ -99,7 +99,7 @@ func TestPostmortem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.WaitHealthy(ctx, c.Addr, "", 3*time.Second); err == nil || strings.Contains(err.Error(), "127.0.0.1") {
+		if err := r.WaitHealthy(ctx, c.Addr, "", Visitor{}, 3*time.Second); err == nil || strings.Contains(err.Error(), "127.0.0.1") {
 			t.Errorf("health: %v", err)
 		}
 		if p, log := look(c); p.Exited || !slices.Equal(p.Listening, []Listener{{Port: 8080}}) || log == "" {
@@ -111,7 +111,7 @@ func TestPostmortem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = r.WaitHealthy(ctx, c.Addr, "", 2*time.Second)
+		_ = r.WaitHealthy(ctx, c.Addr, "", Visitor{}, 2*time.Second)
 		if p, _ := look(c); p.Exited || !slices.Equal(p.Listening, []Listener{{Port: 3000, Local: true}}) {
 			t.Errorf("%+v", p)
 		}
@@ -130,7 +130,7 @@ func TestPostmortem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = r.WaitHealthy(ctx, c.Addr, "/missing", 3*time.Second)
+		err = r.WaitHealthy(ctx, c.Addr, "/missing", Visitor{}, 3*time.Second)
 		if e, ok := errors.AsType[*UnhealthyError](err); !ok || e.Status != 404 {
 			t.Errorf("health: %v", err)
 		}

@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"net"
 	"path"
 	"regexp"
 	"slices"
@@ -305,9 +304,10 @@ func (r *Runtime) RemoveVolume(ctx context.Context, name string) error {
 // WaitPort waits until a container that publishes no port answers on port of
 // network: a TCP connection when httpPath is "", else a GET of that path
 // answered under 400 (redirects are not followed), as for WaitHealthy. The probe runs in a helper container on the same network, so
-// the port is never published on the host. It fails when the timeout passes
+// the port is never published on the host. host is what the GET asks for, never
+// looked up. It fails when the timeout passes
 // or the container exits or restarts.
-func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, httpPath string, timeout time.Duration) error {
+func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, httpPath, host string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := r.checkBridge(ctx, network); err != nil {
@@ -331,7 +331,7 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 				if httpPath == "" {
 					ok, err = r.exec(ctx, probe, []string{"nc", "-z", "-w", "1", addr, strconv.Itoa(port)})
 				} else {
-					ok, err = r.httpOK(ctx, probe, addr, port, httpPath)
+					ok, err = r.httpOK(ctx, probe, addr, port, httpPath, host)
 				}
 				if ok {
 					return nil
@@ -376,9 +376,9 @@ func (r *Runtime) exec(ctx context.Context, id string, cmd []string) (bool, erro
 	}
 }
 
-// httpOK sends one GET through nc in the probe container and reports whether
+// httpOK sends one GET for host through nc in the probe container and reports whether
 // the answer's status is under 400.
-func (r *Runtime) httpOK(ctx context.Context, probe, addr string, port int, httpPath string) (bool, error) {
+func (r *Runtime) httpOK(ctx context.Context, probe, addr string, port int, httpPath, host string) (bool, error) {
 	e, err := r.cli.ExecCreate(ctx, probe, client.ExecCreateOptions{Cmd: []string{"nc", "-w", "2", addr, strconv.Itoa(port)}, AttachStdin: true, AttachStdout: true})
 	if err != nil {
 		return false, err
@@ -389,7 +389,7 @@ func (r *Runtime) httpOK(ctx context.Context, probe, addr string, port int, http
 	}
 	defer conn.Close()
 	_ = conn.Conn.SetDeadline(time.Now().Add(3 * time.Second)) // nc gives up after 2 s; this bounds a stuck daemon
-	if _, err := fmt.Fprintf(conn.Conn, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: hanrel-health\r\nConnection: close\r\n\r\n", httpPath, net.JoinHostPort(addr, strconv.Itoa(port))); err != nil {
+	if _, err := fmt.Fprintf(conn.Conn, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: hanrel-health\r\nConnection: close\r\n\r\n", httpPath, host); err != nil {
 		return false, err
 	}
 	pr, pw := io.Pipe()

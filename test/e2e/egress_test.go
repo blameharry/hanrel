@@ -539,7 +539,7 @@ func TestEgressBuildADDLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Stop(ctx, c.ID) })
-	if err := rt.WaitHealthy(ctx, c.Addr, "", time.Minute); err != nil {
+	if err := rt.WaitHealthy(ctx, c.Addr, "", runtime.Visitor{}, time.Minute); err != nil {
 		t.Fatalf("published port %s: %v", c.Addr, err)
 	}
 	cip := strings.TrimSpace(mustRun(t, "docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", c.ID))

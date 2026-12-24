@@ -500,9 +500,15 @@ func (r *Runtime) exited(ctx context.Context, addr string) bool {
 	return st == nil || !st.Running || st.Restarting || res.Container.RestartCount > 0
 }
 
-// WaitHealthy polls GET http://addr<path> every 25 ms until a healthy
+// Visitor is whom a health check asks as, for apps that refuse hosts they do
+// not know or redirect to https. Host only goes into the request: it is never
+// looked up. "" is the address asked. Proto is X-Forwarded-Proto as the proxy
+// sends it, "" for none.
+type Visitor struct{ Host, Proto string }
+
+// WaitHealthy polls GET http://addr<path> as a visitor every 25 ms until a healthy
 // response arrives: under 400, or under 500 on "/" when path is "". It fails when the timeout passes or the container has exited.
-func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error {
+func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	limit := 400
@@ -524,6 +530,10 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, timeout ti
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
 		if err != nil {
 			return err
+		}
+		req.Host = as.Host // the connection still goes to addr
+		if as.Proto != "" {
+			req.Header.Set("X-Forwarded-Proto", as.Proto)
 		}
 		resp, err := hc.Do(req)
 		if err == nil {

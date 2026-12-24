@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -65,8 +66,8 @@ type Runner interface {
 	Run(ctx context.Context, s runtime.RunSpec) (runtime.Container, error)
 	RunJob(ctx context.Context, s runtime.RunSpec, log io.Writer) (exit int, err error)
 	Inspect(ctx context.Context, id string) (runtime.Container, bool, error)
-	WaitHealthy(ctx context.Context, addr, path string, timeout time.Duration) error
-	WaitPort(ctx context.Context, id, network string, port int, path string, timeout time.Duration) error
+	WaitHealthy(ctx context.Context, addr, path string, as runtime.Visitor, timeout time.Duration) error
+	WaitPort(ctx context.Context, id, network string, port int, path, host string, timeout time.Duration) error
 	WaitUp(ctx context.Context, id string, d time.Duration) error
 	Postmortem(ctx context.Context, id string, lines int, log io.Writer) (runtime.Postmortem, error)
 	Capacity() (cpuMillis, memoryMB int64)
@@ -95,6 +96,7 @@ type Deployer struct {
 	Router              *proxy.Router
 	Key                 []byte
 	BaseDomain, DataDir string
+	TLS                 bool   // visitors come over https
 	PreviewDomain       string // preview hosts live under it; "" means BaseDomain
 	// DrainDelay is how long a replaced container always keeps running before
 	// hanrel waits for its open requests: 2 s in serve. 0 (unit tests) stops
@@ -701,9 +703,25 @@ func (d *Deployer) waitHealthy(ctx context.Context, s slot, dep store.Deploy, c 
 	case store.TypeWorker:
 		return d.Runner.WaitUp(ctx, c.ID, workerUp)
 	case store.TypePrivate:
-		return d.Runner.WaitPort(ctx, c.ID, s.network(), dep.Config.Port, dep.Config.HealthPath, healthTimeout)
+		return d.Runner.WaitPort(ctx, c.ID, s.network(), dep.Config.Port, dep.Config.HealthPath, net.JoinHostPort(s.svc.Name, strconv.Itoa(dep.Config.Port)), healthTimeout)
 	}
-	return d.Runner.WaitHealthy(ctx, c.Addr, dep.Config.HealthPath, healthTimeout)
+	return d.Runner.WaitHealthy(ctx, c.Addr, dep.Config.HealthPath, d.visitor(s, dep), healthTimeout)
+}
+
+// visitor is who asks dep in its health check: somebody at its own host, a
+// preview's branch host, or the per-push host once a newer push replaced it,
+// through the proxy.
+func (d *Deployer) visitor(s slot, dep store.Deploy) runtime.Visitor {
+	v := runtime.Visitor{Proto: "http"}
+	if d.TLS {
+		v.Proto = "https"
+	}
+	if hosts := d.hosts(s, dep); dep.Status == "superseded" && len(hosts) > 1 {
+		v.Host = hosts[1]
+	} else if len(hosts) > 0 {
+		v.Host = hosts[0]
+	}
+	return v
 }
 
 // limits are the runtime's defaults with c's overrides.
