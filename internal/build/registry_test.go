@@ -50,6 +50,9 @@ func newHostileRegistry(t *testing.T) *hostileRegistry {
 		return b.Bytes()
 	}
 	r.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.Header.Get("Authorization") != "" {
+			t.Error("a package manager sent somebody's credentials")
+		}
 		p, _ := url.PathUnescape(q.URL.EscapedPath())
 		if !strings.HasPrefix(p, "/@acme/lib") {
 			http.Error(w, "{}", http.StatusNotFound)
@@ -85,6 +88,12 @@ func newHostileRegistry(t *testing.T) *hostileRegistry {
 // workspace's copy and the registry never hears the name.
 func TestHostileRegistry(t *testing.T) {
 	tools := t.TempDir()
+	// Nothing here may read the config, and so the tokens, of whoever runs the
+	// test: every command gets a home of its own and none of this process's
+	// environment. Package managers look in the directories above, too.
+	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(tools, home+string(filepath.Separator)) {
+		t.Fatalf("the temporary directory %s is in the home directory: set TMPDIR to one outside it", tools)
+	}
 	env := []string{
 		"PATH=" + os.Getenv("PATH"), "npm_config_userconfig=/dev/null", "YARN_ENABLE_TELEMETRY=0", "YARN_IGNORE_PATH=1",
 		"YARN_NODE_LINKER=node-modules",
@@ -93,7 +102,7 @@ func TestHostileRegistry(t *testing.T) {
 	sh := func(t *testing.T, dir string, env []string, args ...string) (string, error) {
 		home := t.TempDir()
 		cmd := exec.CommandContext(t.Context(), args[0], args[1:]...) //nolint:gosec // G204: the test's own commands
-		cmd.Dir, cmd.Env = dir, append([]string{"HOME=" + home, "npm_config_cache=" + home + "/npm", "npm_config_store_dir=" + home + "/pnpm", "YARN_CACHE_FOLDER=" + home + "/yarn", "BUN_INSTALL_CACHE_DIR=" + home + "/bun"}, env...)
+		cmd.Dir, cmd.Env = dir, append([]string{"HOME=" + home, "npm_config_globalconfig=" + home + "/none", "npm_config_cache=" + home + "/npm", "npm_config_store_dir=" + home + "/pnpm", "YARN_CACHE_FOLDER=" + home + "/yarn", "BUN_INSTALL_CACHE_DIR=" + home + "/bun"}, env...)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
