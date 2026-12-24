@@ -166,6 +166,9 @@ func TestUpdateWithoutAnyAppIsNotReady(t *testing.T) {
 		_ = systemd.SetReadDeadline(time.Now())
 		return <-notified, err
 	}
+	was := afterProduction
+	afterProduction = deploy.Window{Every: 500 * time.Millisecond, For: 3 * time.Second, Most: 6 * time.Second}
+	defer func() { afterProduction = was }()
 	broken := good + "CMD [\"false\"]\n"
 	swap := func(dockerfile string) { // the app as the next start finds it
 		docker(t, "", "rm", "-f", container)
@@ -175,10 +178,13 @@ func TestUpdateWithoutAnyAppIsNotReady(t *testing.T) {
 		t.Fatalf("v1: ready %v, %v", ready, err)
 	}
 	swap(broken)
-	for _, what := range []string{"v2", "v2, started again by systemd"} {
-		if ready, err := run("v2"); ready || err == nil || !strings.Contains(err.Error(), "none of the apps that answered before it does: "+name) {
-			t.Errorf("%s brings no app up: ready %v, %v", what, ready, err)
-		}
+	if ready, err := run("v2"); ready || err == nil || !strings.Contains(err.Error(), "none of the apps that answered before it does: "+name) {
+		t.Errorf("v2 brings no app up: ready %v, %v", ready, err)
+	}
+	// hanrel update would be back at v1 by now. If it was killed, systemd starts v2
+	// again, and the box must not stay without its API.
+	if ready, err := run("v2"); !ready || err != nil {
+		t.Errorf("v2, started again by systemd: ready %v, %v", ready, err)
 	}
 	// v1 again, as after a revert, with the app still broken; now it is known.
 	if ready, err := run("v1"); !ready || err != nil {

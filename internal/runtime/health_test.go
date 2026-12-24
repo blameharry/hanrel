@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -50,5 +51,20 @@ func TestWaitHealthyAsVisitor(t *testing.T) {
 		if status != tc.status || (err == nil) != (tc.status == 0) {
 			t.Errorf("%s: %v, want status %d", name, err, tc.status)
 		}
+	}
+}
+
+// The error names the time the app had, not the longest it could have had.
+func TestWaitHealthySaysHowLong(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close() // nothing answers
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := (&Runtime{}).WaitHealthy(ctx, addr, "", Visitor{}, time.Minute); err == nil || !strings.HasSuffix(err.Error(), "ms") {
+		t.Errorf("%v, want about 200ms", err)
 	}
 }

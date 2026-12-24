@@ -78,7 +78,7 @@ func TestUpdating(t *testing.T) {
 			err = auditServer(st, key, Options{Version: version}.running())
 		}
 		if err == nil && ready {
-			err = st.SetSetting(key, settingReady, []byte(version))
+			err = markReady(st, key, version)
 		}
 		if err != nil {
 			t.Fatal(err)
