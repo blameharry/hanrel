@@ -181,6 +181,8 @@ printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard 
 
 `env set` reads the value from stdin (one trailing newline is stripped; `KEY=-` means the same). An empty value is refused unless `--allow-empty` is passed, so a closed stdin never silently blanks a secret. `KEY=VALUE` still works but warns, since it exposes the value in the process list and shell history.
 
+**When a build fails,** its error has the line of the build's output that says best what went wrong (`sh: 1: vite: not found`), with known secret values redacted as in the log, and the command that shows the whole log: `hanrel logs DEPLOY_ID --build`. For a fork pull request built with the preview env the line is left out, because the check run that shows the error is public.
+
 **When a deploy does not come up,** its error says why: the app exited, with which code and after how long; the command does not exist; or it runs and nothing answers on its port, and then which port it does listen on. The last 100 lines it printed (16 KB at most, with known secret values redacted) are kept as the deploy's runtime log: `hanrel logs DEPLOY_ID`, or Runtime on its page in the dashboard. A preview's check run on GitHub shows the error and a link, never what the app printed.
 
 `deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on its service's port, which is also passed in as `PORT`.
@@ -231,7 +233,7 @@ hanrel service delete myapp api
 | `--cpu-millis`, `cpuMillis` | CPU limit, 1000 is one CPU (50 to 256000) | 1000 |
 | `--memory-mb`, `memoryMB` | memory limit, no extra swap (16 to 1048576) | 1024 |
 | `--pids`, `pids` | process limit (8 to 32768) | 512 |
-| `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build, unless it is a Next.js app in a [workspace](#zero-config-builds) | the repo root |
+| `--root-dir`, `rootDir` | the directory of the repo to build; nothing outside it is in the build, unless it is a package of a [workspace](#zero-config-builds) | the repo root |
 | `--dockerfile`, `dockerfile` | a Dockerfile, as a path inside `rootDir` | detected |
 | `--drain-seconds`, `drainSeconds` | how long a replaced container may finish its open requests (WebSockets included), and then again after SIGTERM (1 to 300) | 30 s, then 10 s |
 | `--sleep auto\|on\|off`, `sleep` (`""`, `"on"`, `"off"`) | when a web, static or private service [sleeps](#sleep): in previews only, in production too, or never | previews only |
@@ -553,6 +555,12 @@ A repo without a Dockerfile still deploys. hanrel picks the first path that fits
 
 The package manager comes from `packageManager` in `package.json`, else the lockfile (pnpm, yarn, bun, npm), else npm. With the lockfile present the install is frozen (`npm ci`, `--frozen-lockfile`, `--immutable`); without it, a plain install. bun is hanrel's pinned version from its GitHub release, checked against a recorded sha256; pnpm and yarn come through Node's corepack, which checks the npm registry signatures.
 
+**Monorepos (npm, pnpm, yarn and bun workspaces).** To build the whole workspace, leave `rootDir` at its root: the install covers every package. To build one package, set `rootDir` to it (`apps/web`). If it has no lockfile of its own, Next.js apps, static sites and functions are then installed from the workspace and built in their own directory, so they can use its other packages.
+
+- Packages that need a build step of their own must be built by the app's `build` script (or, for Next.js, used through `transpilePackages`). The install runs before the source is copied in, so a package cannot build itself in `prepare` or `postinstall`.
+- A Railpack service (a Node server, Astro and so on) cannot have a package as its `rootDir`: the deploy fails before the install. Build the workspace's root instead, with a `build` script there and a `command` for the service, such as `node apps/api/dist/server.js`, or use a `Dockerfile`.
+- **Your private package names stay off the public registry**, where anyone could register them and get code into your build. A `rootDir` that would be installed without its workspace (it has a lockfile of its own, or is not a member) but depends on one of the workspace's packages by name fails the deploy before the install. Inside the workspace the package manager still asks the registry if the version range does not fit the package, or if a pnpm lockfile made without `workspace:*` says so: with pnpm, yarn and bun write `workspace:*`. A `Dockerfile` of yours installs whatever it says.
+
 Next.js notes:
 
 - The app is built with `output: "standalone"`. hanrel keeps your `next.config.*` (object, function or async function, ESM, CJS or TypeScript) and wraps it to set `output`, `distDir` and, unless you have your own, `cacheHandler` and `cacheHandlers`; anything else you set still applies. `output: "export"` is built by the static template instead.
@@ -560,7 +568,7 @@ Next.js notes:
 - The image runs the standalone server as the non-root `node` user, with only that server, `.next/static`, `public` and hanrel's cache handler.
 - Project env vars are available to `next build` as BuildKit secrets, never as build args or image layers. The dependency install never sees them. Secrets stay out of the image only if the build does not copy them in: `NEXT_PUBLIC_*` values are inlined into the client bundle by design, and any env value a page reads while it is prerendered, or that `next.config` copies into `env`, ends up in the built output and so in the image. Read secrets at request time, never at build time.
 - Dependencies, the install layer and `.next/cache` are cached per project (never shared between projects), so a redeploy that only changes source skips the install.
-- **Monorepos:** set the service's `rootDir` to the app (`apps/web`). If a directory above it is a pnpm, npm, yarn or bun workspace and the app has no lockfile of its own, hanrel installs and builds from that workspace, so the app can use its other packages. Packages that need a build step of their own must be built by the app's `build` script (or used through `transpilePackages`).
+- **The project's database cannot be reached during `next build`**, though `DATABASE_URL` is set: builds run outside the project's network, so a page that queries it while it is prerendered, or a `generateStaticParams` that does, fails the build with `getaddrinfo ENOTFOUND`. Query at request time instead: `export const dynamic = "force-dynamic"`, or `await connection()` (Next 15 and 16) before the query. To keep a page cached, return `[]` from `generateStaticParams` and set `revalidate`: each page is then rendered on its first visit and kept (not with `cacheComponents`, which refuses an empty list).
 - **Images:** `next/image` works without setup on x86_64 and arm64. hanrel adds a pinned `sharp` when the app has none that loads (Next 14, or a lockfile made on another system). `remotePatterns` applies as usual. The optimizer's requests are under the [egress policy](#private-network-egress) like the rest of the app: private addresses outside the project are blocked, unless the project opted in to them, but the project's own private services and the app itself on localhost are not. A redirect matters here, because Next checks `remotePatterns` for the first address only:
   - **Next 14 and 15** follow redirects and have no option against it. If a host in `remotePatterns` redirects where a visitor likes, the visitor can make the app send a GET to any path of the project's private services, see the pictures they answer with, and learn the error status of other answers. Only allow hosts that do not redirect to addresses others choose.
   - **Next 16** checks every redirect and refuses private addresses. If you set `images.dangerouslyAllowLocalIP`, that check is off, so hanrel sets `images.maximumRedirects` to 0 unless you set it yourself.

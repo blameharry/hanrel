@@ -99,8 +99,10 @@ func TestGitEnvIsMinimal(t *testing.T) {
 	t.Setenv("SSH_ASKPASS", "/bin/echo")
 	t.Setenv("GIT_CONFIG_COUNT", "1")
 	env := childEnv(true, "/tmp/home")
-	if slices.Contains(childEnv(false, ""), "DOCKER_CONTEXT=other") {
-		t.Error("DOCKER_CONTEXT passed to docker buildx")
+	// Without one, the CLI takes the active context of ~/.docker, and buildx
+	// refuses --builder default while that is another one (Docker Desktop).
+	if d := childEnv(false, ""); slices.Contains(d, "DOCKER_CONTEXT=other") || !slices.Contains(d, "DOCKER_CONTEXT=default") {
+		t.Errorf("docker buildx does not use the default context: %q", d)
 	}
 	for _, kv := range env {
 		if kv == "HANREL_SECRET=x" || strings.HasPrefix(kv, "GIT_ASKPASS=") || strings.HasPrefix(kv, "SSH_ASKPASS=") || strings.HasPrefix(kv, "GIT_CONFIG_COUNT=") {

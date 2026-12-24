@@ -517,7 +517,8 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	defer release()
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	w := secrets.Redactor(&cappedWriter{w: f, left: maxBuildLog}, vals)
+	out := &lastOutput{}
+	w := secrets.Redactor(io.MultiWriter(out, &cappedWriter{w: f, left: maxBuildLog}), vals)
 	if name := dep.Config.NextCacheRedis; name != "" && env[nextRedisKey] == "" {
 		_, _ = fmt.Fprintf(w, "hanrel: nextCacheRedis: the service has no link to a Redis %s with its URL or password, so the Next.js cache stays on disk\n", name)
 	}
@@ -542,10 +543,24 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
 	}
+	werr := w.Close()
+	if errors.Is(err, build.ErrBuildx) {
+		// out is redacted already. Of a fork build that had env the error, which a
+		// public check run shows, says nothing the build printed: that could be a
+		// value transformed past the redactor (see ghsync's failureSummary).
+		why := ""
+		if bctx.Err() == nil && (!s.pv.Fork || len(dep.Env) == 0) {
+			why = build.Reason(string(out.b))
+		}
+		if why != "" {
+			why += ": "
+		}
+		err = fmt.Errorf("%s%w; for the build log: hanrel logs %s --build", why, err, dep.ID)
+	}
 	if err != nil && CutOff(ctx) {
 		err = ErrDiskLow
 	}
-	return res, errors.Join(err, w.Close(), f.Close())
+	return res, errors.Join(err, werr, f.Close())
 }
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)

@@ -194,7 +194,7 @@ func inSeconds(d time.Duration) string {
 }
 
 // lastOutput keeps the last outputLines lines written to it, at most
-// outputBytes of them.
+// outputBytes of them. b holds more: the last 32 KB at least.
 type lastOutput struct{ b []byte }
 
 func (o *lastOutput) Write(p []byte) (int, error) {

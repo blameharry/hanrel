@@ -985,6 +985,54 @@ func TestDeployRedactsToken(t *testing.T) {
 	}
 }
 
+// A failed build says what failed and which command shows the log, without the
+// values hanrel knows.
+func TestBuildFailureSaysWhy(t *testing.T) {
+	e := setup(t)
+	e.setEnv(t, "TOKEN", "s3cr3t-value ")
+	e.b.Output = "#9 [build 5/6] RUN npm run build\n#9 0.214 Error: no access with s3cr3t-value \n#9 0.300 npm error code 1\n#9 ERROR: process \"npm run build\" did not complete successfully: exit code: 1\nERROR: failed to solve: exit code: 1\n"
+	e.b.SetErr(fmt.Errorf("%w: exit status 1", build.ErrBuildx))
+	dep, err := e.d.Deploy(t.Context(), e.p.ID, "main")
+	want := "build: Error: no access with [redacted]: docker buildx build: exit status 1; for the build log: hanrel logs " + dep.ID + " --build"
+	if err == nil || err.Error() != want || status(t, e, dep.ID).Error != want {
+		t.Errorf("error %v\nwant  %s", err, want)
+	}
+	// An error of hanrel's own says it all already.
+	e.b.SetErr(errors.New("no Dockerfile"))
+	if _, err := e.d.Deploy(t.Context(), e.p.ID, "main"); err == nil || err.Error() != "build: no Dockerfile" {
+		t.Errorf("error %v", err)
+	}
+}
+
+// The error of a fork build is public. One that had env says nothing it printed,
+// which could be a value the redactor does not recognise.
+func TestForkBuildFailureKeepsOutput(t *testing.T) {
+	for _, env := range []bool{false, true} {
+		e := setup(t)
+		if env {
+			on := true
+			_, tok, err := e.d.Store.CreateToken(store.Token{TeamID: store.DefaultTeam})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.setPreviewEnv(t, "K", "pv-secret")
+			if _, err := e.d.Store.ChangeProject(store.Actor{TokenID: tok.ID, TeamID: tok.TeamID}, e.p.ID, store.ProjectChange{ForkPreviewEnv: &on}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.b.Output = "#9 0.2 Error: cHYtc2VjcmV0\n#9 ERROR: exit code: 1\n"
+		e.b.SetErr(fmt.Errorf("%w: exit status 1", build.ErrBuildx))
+		deps, err := e.d.PreparePreview(t.Context(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat", PR: 5, Fork: true}, SHA: strings.Repeat("b", 40), FetchRef: "refs/pull/5/head"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dep, _ := e.d.Execute(t.Context(), deps[0])
+		if dep.Status != "failed" || strings.Contains(dep.Error, "cHYtc2VjcmV0") == env || !strings.Contains(dep.Error, "hanrel logs "+dep.ID+" --build") {
+			t.Errorf("with env %v: %q", env, dep.Error)
+		}
+	}
+}
+
 // primary is the ID of a project's primary service.
 func primary(t *testing.T, st *store.Store, projectID string) string {
 	t.Helper()

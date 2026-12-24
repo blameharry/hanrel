@@ -2,7 +2,7 @@
 {{- /* Shared by every node template. The install sees no secrets: dependency
 postinstall scripts never get the app's env. Only package manager files are
 copied, so a source edit keeps this layer cached. */ -}}
-{{if .App -}}
+{{if .Workspace -}}
 # Every package.json and lockfile of the workspace, gathered by hanrel.
 COPY --from=hanrel manifests/ ./
 {{- else -}}

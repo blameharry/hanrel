@@ -43,8 +43,10 @@ type pmPlan struct {
 // pmPlans: install[0] is the frozen install (lockfile present), install[1]
 // the install without one.
 var pmPlans = map[PM]pmPlan{
-	PMNpm:  {cacheTarget: "/root/.npm", install: [2]string{"npm ci", "npm install"}},
-	PMPnpm: {cacheTarget: "/pnpm-store", corepack: true, env: " npm_config_store_dir=/pnpm-store", setup: "corepack enable", install: [2]string{"corepack enable && pnpm install --frozen-lockfile", "corepack enable && pnpm install"}},
+	PMNpm: {cacheTarget: "/root/.npm", install: [2]string{"npm ci", "npm install"}},
+	// pnpm alone asks the registry for a package of the workspace, unless the
+	// dependency says workspace: or this option is set. A lockfile has settled it.
+	PMPnpm: {cacheTarget: "/pnpm-store", corepack: true, env: " npm_config_store_dir=/pnpm-store", setup: "corepack enable", install: [2]string{"corepack enable && pnpm install --frozen-lockfile", "corepack enable && pnpm install --link-workspace-packages"}},
 	PMYarn: {cacheTarget: "/usr/local/share/.cache/yarn", corepack: true, setup: "corepack enable", install: [2]string{"corepack enable && yarn install --frozen-lockfile", "corepack enable && yarn install"}},
 	// node_modules linker: the run stage copies node_modules, and PnP keeps
 	// packages in the global cache, which is a cache mount, not a layer.
@@ -114,7 +116,7 @@ func renderDockerfile(d Detected, cacheKey string, secretKeys []string) ([]byte,
 	}
 	var buf bytes.Buffer
 	err := dockerfiles.ExecuteTemplate(&buf, name, map[string]any{
-		"Image": nodeImage, "CacheKey": cacheKey, "PM": d.PM, "App": appDir, "Branches": d.Branches, "CacheTarget": p.cacheTarget,
+		"Image": nodeImage, "CacheKey": cacheKey, "PM": d.PM, "Workspace": d.Workspace, "App": appDir, "Branches": d.Branches, "CacheTarget": p.cacheTarget,
 		"Corepack": p.corepack, "PMEnv": p.env, "Install": install, "Setup": p.setup,
 		"BuildCmd": buildCmd, "Secrets": secretKeys, "Build": d.Build, "Publish": d.Publish, "Nginx": nginxImage,
 		"Bun": d.PM == PMBun, "Alpine": alpineImage, "BunVersion": bunVersion, "BunAMD64": bunSHA256["amd64"], "BunARM64": bunSHA256["arm64"],
@@ -137,7 +139,7 @@ func writeGenerated(work, src string, d Detected, r Request) (dockerfile string,
 	// non-regular .dockerignore is skipped (readCapped: no symlinks); an
 	// oversized one is skipped with a log line.
 	ignore := []byte(".git\nnode_modules\n.next\n")
-	if d.AppDir != "" {
+	if d.Workspace {
 		ignore = append(ignore, "**/node_modules\n**/.next\n"...)
 	}
 	own, ok, err := readCapped(src, ".dockerignore", maxDockerignore)
@@ -172,7 +174,7 @@ func writeGenerated(work, src string, d Detected, r Request) (dockerfile string,
 			return "", nil, err
 		}
 	}
-	if d.AppDir != "" {
+	if d.Workspace {
 		if err := copyManifests(src, filepath.Join(ctxDir, "manifests")); err != nil {
 			return "", nil, err
 		}
@@ -186,7 +188,7 @@ func writeGenerated(work, src string, d Detected, r Request) (dockerfile string,
 	}
 	extra = []string{"--build-context", "hanrel=" + ctxDir, "--build-arg", "HANREL_SECRETS_HASH=" + r.SecretsHash}
 	if d.Kind == KindFunctions {
-		extra = append(extra, "--label", functionsLabel(filepath.Join(src, "api")))
+		extra = append(extra, "--label", functionsLabel(filepath.Join(src, filepath.FromSlash(d.AppDir), "api")))
 	}
 	return dockerfile, extra, nil
 }

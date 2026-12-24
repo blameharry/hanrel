@@ -25,6 +25,9 @@ ENV HANREL_CACHE_KEY={{.CacheKey}} COREPACK_ENABLE_DOWNLOAD_PROMPT=0{{.PMEnv}}
 {{template "install" .}}
 {{- end}}
 COPY . .
+{{- if .App}}
+WORKDIR /app{{.App}}
+{{- end}}
 {{- if .Build}}
 ARG HANREL_SECRETS_HASH
 RUN {{range .Secrets}}--mount=type=secret,id={{.}},env={{.}} {{end}}{{if .Corepack}}--mount=type=cache,id={{.CacheKey}}-corepack,target=/root/.cache/node/corepack,sharing=shared {{end}}\
@@ -32,7 +35,7 @@ RUN {{range .Secrets}}--mount=type=secret,id={{.}},env={{.}} {{end}}{{if .Corepa
 {{- end}}
 COPY --from=esbuild /esbuild /usr/local/bin/esbuild
 COPY --from=hanrel functions-build.mjs functions.mjs /hanrel/
-RUN ["node", "/hanrel/functions-build.mjs", "/app", "/hanrel/out", "/usr/local/bin/esbuild"{{if .Build}}, "built"{{end}}]
+RUN ["node", "/hanrel/functions-build.mjs", "/app{{.App}}", "/hanrel/out", "/usr/local/bin/esbuild"{{if .Build}}, "built"{{end}}]
 RUN chmod -R a+rX /hanrel
 
 FROM {{.Image}} AS run
@@ -40,5 +43,8 @@ WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=build --chown=node:node /app ./
 COPY --from=build /hanrel /hanrel
+{{- if .App}}
+WORKDIR /app{{.App}}
+{{- end}}
 USER node
-CMD ["node","/hanrel/functions.mjs","/app","/hanrel/out"]
+CMD ["node","/hanrel/functions.mjs","/app{{.App}}","/hanrel/out"]
