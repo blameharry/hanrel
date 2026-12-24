@@ -69,7 +69,7 @@ type Request struct {
 	// fails before anything is detected or built.
 	WantCommit string
 	// RootDir is the build context, a directory of the repo ("" is its root;
-	// a Next.js app in a workspace is built from the workspace's directory),
+	// a package of a workspace is built from the workspace's directory),
 	// and Dockerfile a path below it ("" detects how to build).
 	RootDir, Dockerfile string
 	// Static builds a static site whatever the repo looks like, served from
@@ -180,10 +180,11 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if d.Kind == KindNext && r.RootDir != "" {
-		if src, d, err = inWorkspace(repo, src, r.RootDir, d); err != nil {
-			return Result{}, err
-		}
+	if src, d, err = inWorkspace(repo, src, r.RootDir, d); err != nil {
+		return Result{}, err
+	}
+	if d.LeftWorkspace {
+		_, _ = fmt.Fprintf(log, "hanrel: the workspace has no lockfile, so %s is installed and built without it\n", r.RootDir)
 	}
 	if d.PM != "" {
 		_, _ = fmt.Fprintf(log, "hanrel: detected %s (%s)\n", d.Kind, d.PM)
@@ -216,7 +217,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		if b.Runtime == nil {
 			return Result{}, ErrNoBuildPlan
 		}
-		if dockerfile, extra, err = b.planRailpack(ctx, tmp, src, r, log); err != nil {
+		if dockerfile, extra, err = b.planRailpack(ctx, tmp, src, r, d.OwnPackages, log); err != nil {
 			return Result{}, err
 		}
 	default:
@@ -236,6 +237,9 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		builder, env = name, b.Builders.env()
 	}
 	if err := buildx(ctx, log, append(slices.Clip(env), values...), buildxArgs(builder, r.ImageTag, dockerfile, src, ids, extra...)); err != nil {
+		if d.LeftWorkspace {
+			err = fmt.Errorf("%w (built without its workspace, which has no lockfile: if it needs something installed at the workspace's root, commit your lockfile)", err)
+		}
 		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: commit}, nil
@@ -521,6 +525,10 @@ func secretEnv(env map[string]string) (ids map[string]string, vars []string, err
 	return ids, vars, nil
 }
 
+// ErrBuildx is wrapped by every failure of the build itself: Reason finds in
+// the build's output what it was.
+var ErrBuildx = errors.New("docker buildx build")
+
 // buildx runs docker with args and env (childEnv, plus BUILDX_CONFIG for a
 // team builder). On ctx cancel buildx gets SIGINT, which makes
 // it cancel the BuildKit solve itself instead of relying on the daemon to
@@ -585,7 +593,7 @@ func buildxOnce(ctx context.Context, log io.Writer, env, args []string) error {
 		return errors.New("docker buildx build: the env vars are too large together (Linux allows about 2 MiB); the app's own container could not start with them either")
 	}
 	if err != nil {
-		return fmt.Errorf("docker buildx build: %w", err)
+		return fmt.Errorf("%w: %w", ErrBuildx, err)
 	}
 	return nil
 }
@@ -678,8 +686,11 @@ func pinArgs(ctx context.Context, raw string, resolve validate.Resolver) ([]stri
 // for git the variables that keep it away from the hanrel user's config and
 // from ever prompting (GIT_ASKPASS, SSH_ASKPASS and GIT_CONFIG_* are never
 // inherited: an editor's askpass would make git hang). hanrel's own environment may hold secrets, so nothing
-// else is inherited. DOCKER_CONTEXT is left out on purpose: the runtime's API
-// client ignores contexts, and build and run must reach the same daemon.
+// else is inherited. DOCKER_CONTEXT is always "default", which is DOCKER_HOST or
+// the default socket: the runtime's API client ignores contexts, and build and
+// run must reach the same daemon. Left out, the CLI would use the active context
+// of ~/.docker, and buildx refuses the builder "default" while that is another
+// one, as with Docker Desktop.
 func childEnv(git bool, home string) []string {
 	env := []string{}
 	for _, k := range []string{"PATH", "DOCKER_HOST", "DOCKER_CONFIG", "XDG_RUNTIME_DIR"} {
@@ -689,6 +700,8 @@ func childEnv(git bool, home string) []string {
 	}
 	if git {
 		env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "HOME="+home)
+	} else {
+		env = append(env, "DOCKER_CONTEXT=default")
 	}
 	return env
 }
