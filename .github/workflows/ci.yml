@@ -100,12 +100,14 @@ jobs:
           node-version: 24
       - name: Remove the runner's Docker, for a host as a fresh VM has it
         run: sudo .github/scripts/remove-docker.sh
-      - name: Build releases, two of them broken, and sign them with a throwaway key
+      - name: Build releases, three of them broken, and sign them with a throwaway key
         run: |
           .github/scripts/sign-test-release.sh /tmp/release v0.0.1
           .github/scripts/sign-test-release.sh /tmp/release v0.0.2
           .github/scripts/sign-test-release.sh /tmp/release v0.0.3 exit
           .github/scripts/sign-test-release.sh /tmp/release v0.0.4 die
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.5 mute
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.6
       - name: Refuse tampered releases, install, deploy
         run: sudo .github/scripts/installer-test.sh /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
       - name: Update, refuse a tampered update, revert broken ones

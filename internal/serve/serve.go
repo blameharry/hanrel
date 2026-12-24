@@ -416,6 +416,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	slog.Info("hanrel serving", "api", apiAddrOf(apiLn, o.APIAddr), "http", pc.HTTPListener.Addr().String(), "https", o.HTTPSAddr, "tls", o.TLS)
 	readyDone := make(chan struct{})
+	wasReady := false // read once readyDone is closed
 	go func() {
 		defer close(readyDone)
 		if apiLn == nil {
@@ -431,11 +432,14 @@ func Run(ctx context.Context, o Options) error {
 			addrs = append(addrs, pc.HTTPSListener.Addr())
 		}
 		err := selfCheck(ctx, addrs...)
+		if err == nil && afterUpdate {
+			err = appsAfterUpdate(ctx, st, key, d)
+		}
 		if err == nil {
 			err = notifyReady()
 		}
 		if err == nil {
-			err = st.SetSetting(key, settingReady, []byte(o.Version))
+			err = errors.Join(st.SetSetting(key, settingReady, []byte(o.Version)), st.DropSetting(settingAnswered))
 		}
 		if err != nil {
 			if ctx.Err() == nil {
@@ -443,6 +447,7 @@ func Run(ctx context.Context, o Options) error {
 			}
 			return
 		}
+		wasReady = true
 		slog.Info("hanrel is ready: every live app answers or had its time to")
 		if afterUpdate {
 			act()
@@ -489,6 +494,12 @@ func Run(ctx context.Context, o Options) error {
 		settled = false
 	}
 	d.WaitDrains() // bounded: no deploy can start a new drain now
+	// Not by a version that was never ready: what the one before it kept counts.
+	if settled && wasReady {
+		if err := recordAnswering(st, key, d); err != nil {
+			slog.Warn("record which apps answer, for an update", "err", err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
