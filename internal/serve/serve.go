@@ -297,6 +297,20 @@ func Run(ctx context.Context, o Options) error {
 		slog.Warn("restore databases", "err", err)
 	}
 	previews, err := d.RestoreProduction(ctx)
+	if errors.Is(err, deploy.ErrHostsUnread) {
+		// Before it says that it is ready: an update then puts the old version
+		// and its database back.
+		stop()
+		<-errc // the proxy
+		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if serr := dbs.Shutdown(sctx); serr != nil {
+			slog.Warn("shutdown", "err", serr)
+			settled = false
+		}
+		d.WaitDrains()
+		return err
+	}
 	if err != nil {
 		slog.Warn("restore", "err", err)
 	}
