@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/runtime"
@@ -19,6 +21,7 @@ import (
 type Unwell struct {
 	At     time.Time `json:"at"`
 	Reason string    `json:"reason"`
+	kind   int       // of the failure: the status of the answer, 0 for none
 }
 
 // Unwell returns what is known against live deploy id, nil if nothing is.
@@ -39,15 +42,23 @@ func (d *Deployer) well(id string) {
 }
 
 // notWell records why x's container c did not pass its health check within wait.
-// An earlier reason, found with more time, stays. It records nothing if ctx ends.
+// The reason of an earlier failure of the same kind, found with more time, stays.
+// It records nothing if ctx ends.
 func (d *Deployer) notWell(ctx context.Context, s slot, x store.Deploy, c runtime.Container, wait time.Duration, vals [][]byte, cause error) {
 	u := Unwell{At: time.Now()}
-	if was := d.Unwell(x.ID); was != nil {
+	answer, answered := errors.AsType[*runtime.UnhealthyError](cause)
+	if answered {
+		u.kind = answer.Status
+	}
+	if was := d.Unwell(x.ID); was != nil && was.kind == u.kind {
 		u.Reason = was.Reason
 	} else {
 		var p runtime.Postmortem
-		if _, answered := errors.AsType[*runtime.UnhealthyError](cause); !answered {
+		if !answered {
 			p, _ = d.Runner.Postmortem(ctx, c.ID, 0, io.Discard) // what it could not find out it says in p
+			if _, running, err := d.Runner.Inspect(ctx, c.ID); err == nil && running {
+				p.Exited = false // an end of long ago, which Docker still counts
+			}
 		}
 		u.Reason = redact(loopbackRe.ReplaceAllString(explainFor(s.svc.Type, x.Config, p, cause, wait), "the container"), vals)
 		if moved := d.moved(s, x); moved != "" {
@@ -65,20 +76,30 @@ func (d *Deployer) notWell(ctx context.Context, s slot, x store.Deploy, c runtim
 	d.unwell[x.ID] = u
 }
 
-// moved says that the address hanrel gave x when it was deployed is not its
-// address any more, "" if it is or hanrel gave it none.
+// moved says that hanrel's own host for x is not the one it had when it was
+// deployed, "" if it is, or if x goes by a custom domain: the health check asks
+// hanrel's host whatever that is.
 func (d *Deployer) moved(s slot, x store.Deploy) string {
 	sealed, ok := x.Env[store.EnvSelfURL]
-	if !ok || !slices.Contains(x.PlainEnv, store.EnvSelfURL) {
+	hosts := d.hosts(s, x)
+	if !ok || !slices.Contains(x.PlainEnv, store.EnvSelfURL) || len(hosts) == 0 {
 		return ""
 	}
 	was, err := secrets.Open(d.Key, sealed)
 	if err != nil {
 		return ""
 	}
-	now, err := d.address(s, "url")
-	if err != nil || now == string(was) {
+	u, err := url.Parse(string(was))
+	if err != nil {
 		return ""
 	}
-	return fmt.Sprintf("its address changed from %s to %s since this deploy, so deploying it again may be enough", was, now)
+	// The label stays what it is, only the domain after it changes.
+	label, _, _ := strings.Cut(hosts[0], ".")
+	if before, _, _ := strings.Cut(u.Hostname(), "."); before != label || u.Hostname() == hosts[0] {
+		return ""
+	}
+	if custom, err := d.Store.ListDomains(s.p.ID); err != nil || slices.ContainsFunc(custom, func(c store.Domain) bool { return c.Host == u.Hostname() }) {
+		return ""
+	}
+	return fmt.Sprintf("hanrel's host for it changed from %s to %s since this deploy, so deploying it again may be enough", u.Hostname(), hosts[0])
 }

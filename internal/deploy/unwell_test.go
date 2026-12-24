@@ -35,11 +35,24 @@ func TestUnwellAfterRestart(t *testing.T) {
 		if u == nil || time.Since(u.At) > time.Minute || !strings.Contains(u.Reason, "answered / for the host "+host+" with status 400 for 60 s") {
 			t.Fatalf("%s: %+v", domain, u)
 		}
-		const moved = "its address changed from https://app.example.test to https://app.apps.example.test since this deploy, so deploying it again may be enough; "
+		const moved = "hanrel's host for it changed from app.example.test to app.apps.example.test since this deploy, so deploying it again may be enough; "
 		if strings.HasPrefix(u.Reason, moved) != (domain != "example.test") {
 			t.Errorf("%s: %s", domain, u.Reason)
 		}
 	}
+	// Another failure is another reason, and so is the first one again.
+	e.r.SetOutput("", runtime.Postmortem{Exited: true, Code: 1}) // long ago: it runs
+	for i, tc := range []struct {
+		err  error
+		want string
+	}{{errors.New("not healthy after 2s"), "the app runs, but nothing answered on port 3000 for 2.0 s"}, {&runtime.UnhealthyError{Status: 503}, "with status 503 for 2.0 s"}, {&runtime.UnhealthyError{Status: 400, Host: "x"}, "with status 400 for 2.0 s"}} {
+		e.r.SetHealth(func(context.Context, string) error { return tc.err })
+		e.reconcileAt(time.Duration(i+1) * time.Hour)
+		if u := e.d.Unwell(dep.ID); u == nil || !strings.Contains(u.Reason, tc.want) {
+			t.Errorf("%v: %+v", tc.err, u)
+		}
+	}
+	e.d.repairs.forget(routeKey(dep.ID))
 	before := *e.d.Unwell(dep.ID)
 	e.reconcileAt(0)
 	if u := e.d.Unwell(dep.ID); u == nil || u.Reason != before.Reason || !u.At.After(before.At) {
@@ -54,6 +67,36 @@ func TestUnwellAfterRestart(t *testing.T) {
 	e.reconcileAt(time.Minute)
 	if u := e.d.Unwell(dep.ID); u != nil || len(e.r.Specs()) != specs {
 		t.Errorf("healthy again: %+v", u)
+	}
+}
+
+// A custom domain added since the deploy is no change of hanrel's own host, which
+// is the one the health check asks.
+func TestUnwellWithNewCustomDomain(t *testing.T) {
+	e := setup(t)
+	dep := deployOK(t, e)
+	if _, err := e.d.Store.AddDomain(e.p.ID, "app.shop.test", "http-01"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Store.VerifyDomain(e.p.ID, "app.shop.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Store.SetDomainsReach(e.p.ID, map[string]bool{"app.shop.test": true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, redeployed := range []bool{false, true} { // then it has that domain as its address
+		if redeployed {
+			dep = deployOK(t, e)
+		}
+		e = e.restarted(t, false)
+		e.r.SetHealth(func(context.Context, string) error { return &runtime.UnhealthyError{Status: 500} })
+		if err := e.d.Restore(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if u := e.d.Unwell(dep.ID); u == nil || strings.Contains(u.Reason, "changed") {
+			t.Errorf("redeployed %v: %+v", redeployed, u)
+		}
+		e.r.SetHealth(nil)
 	}
 }
 
