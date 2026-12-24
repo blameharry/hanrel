@@ -97,6 +97,12 @@ client (HANREL_TOKEN required, HANREL_URL defaults to http://127.0.0.1:7070):
   hanrel token list
   hanrel token revoke ID
   hanrel audit
+  hanrel alerts list                        (the team's webhooks: only the host of each URL, and why the last message failed)
+  hanrel alerts add [--name N] [--format discord|slack|json] [--kinds deploy,app,database,backup,cron,disk] [--previews]
+      tells a Discord, Slack or other webhook what breaks; its https URL is read from stdin (owner only)
+  hanrel alerts set ID [--name N] [--format F] [--kinds a,b|none] [--previews=true|false] [--url]   (--url: read a new URL from stdin)
+  hanrel alerts test ID                     (send a test message now, and show the answer if it fails)
+  hanrel alerts remove ID
   hanrel leftovers                          (box owner: volumes no project has, as after hanrel.db was restored)
   hanrel owner create EMAIL [--name NAME]   (admin token: the box's first user; password read from stdin)
   hanrel user reset EMAIL                   (admin token: print a one-time link to set a new password)
@@ -714,6 +720,8 @@ func (c *client) command(args []string) error {
 		return c.githubCommand(args[1], args[2:])
 	case args[0] == "domains" && len(args) > 1:
 		return c.domainsCommand(args[1], args[2:])
+	case args[0] == "alerts" && len(args) > 1:
+		return c.alertsCommand(args[1], args[2:])
 	case name == "dns set":
 		pos, err := parseArgs(fs, args[2:])
 		if err != nil {

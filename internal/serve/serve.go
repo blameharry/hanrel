@@ -25,6 +25,7 @@ import (
 	"github.com/libdns/cloudflare"
 	"github.com/libdns/libdns"
 
+	"github.com/blameharry/hanrel/internal/alerts"
 	"github.com/blameharry/hanrel/internal/api"
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/data"
@@ -81,6 +82,9 @@ type Options struct {
 	// Deployer, when set, is called with serve's deployer before Restore,
 	// so a test can drive deploys (previews) no API route starts yet.
 	Deployer func(*deploy.Deployer)
+	// Alerts, when set, is called with what sends alerts before it runs, so a
+	// test can have a webhook server of its own.
+	Alerts func(*alerts.Manager)
 }
 
 // Run serves until ctx ends or a server fails. The proxy listens before
@@ -101,6 +105,7 @@ func Run(ctx context.Context, o Options) error {
 		// domain (that needs the public suffix list); the README says so.
 		slog.Warn("the preview domain is inside the base domain or contains it, so preview code can still set cookies production receives; use a separate registrable domain", "preview", previewDomain, "base", o.BaseDomain)
 	}
+	born := time.Now()
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	if err := os.MkdirAll(o.DataDir, 0o700); err != nil {
@@ -294,6 +299,7 @@ func Run(ctx context.Context, o Options) error {
 	dbs.MemoryFree, dbs.Turn = d.MemoryFree, d.InTurn
 	d.DiskFree, dbs.DiskLow = dbs.FreeDisk, d.DiskLow
 	go d.RunDisk() // like RunSleep; from before anything is restored
+	d.OtherExited = dbs.Exited
 	go d.RunExits()
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
@@ -360,6 +366,14 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv.Egress = egressNow.get
 	apiSrv.Disk = d.Disk
 	apiSrv.Leftovers = listLeftovers
+	alarm := &alerts.Manager{Store: st, Key: key, Records: d, DashboardURL: ctrl.DashboardURL, Born: born}
+	if alarm.DashboardURL == "" { // reached on the box, or through an SSH tunnel
+		alarm.DashboardURL = "http://" + apiAddrOf(o.APIListener, o.APIAddr)
+	}
+	if o.Alerts != nil {
+		o.Alerts(alarm)
+	}
+	apiSrv.Alerts = alarm
 	// Everything that changes something by itself, in the database or outside. If
 	// this start is the first after an update it waits until hanrel is ready: an
 	// update that goes back takes the database with it, and what was built, posted
@@ -384,6 +398,7 @@ func Run(ctx context.Context, o Options) error {
 				slog.Warn("clean up after the restore", "err", err)
 			}
 		})
+		do(func() { alarm.Run(ctx, productionDone, previewsDone) })
 		dbs.StartSchedule()
 		if err := apiSrv.ResumeDeletes(); err != nil {
 			slog.Error("resume the deletion of projects", "err", err)

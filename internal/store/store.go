@@ -217,6 +217,9 @@ func migrate(db *sql.DB) error {
 		{"deploys", "restarts_killed", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restarted_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restart_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"databases", "restarts", "INTEGER NOT NULL DEFAULT 0"},
+		{"databases", "restarted_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"databases", "restart_reason", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
@@ -615,7 +618,7 @@ func (s *Store) RetiredWithContainer() ([]Deploy, error) {
 // App, setting or TOTP secret is stored, so a missing master key would lose data.
 func (s *Store) HasSealedData() (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM blueprint_env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM users WHERE totp_secret IS NOT NULL) OR EXISTS (SELECT 1 FROM databases) OR EXISTS (SELECT 1 FROM backup_targets)`).Scan(&n)
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM env) OR EXISTS (SELECT 1 FROM blueprint_env) OR EXISTS (SELECT 1 FROM deploys WHERE env NOT IN ('', '{}', 'null')) OR EXISTS (SELECT 1 FROM github_app) OR EXISTS (SELECT 1 FROM settings) OR EXISTS (SELECT 1 FROM users WHERE totp_secret IS NOT NULL) OR EXISTS (SELECT 1 FROM databases) OR EXISTS (SELECT 1 FROM backup_targets) OR EXISTS (SELECT 1 FROM webhooks)`).Scan(&n)
 	return n == 1, err
 }
 

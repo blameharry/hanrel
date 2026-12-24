@@ -304,7 +304,7 @@ func TestReconcileWithoutImage(t *testing.T) {
 	e.remove(t, dep.ContainerID)
 	e.r.LoseImage(dep.Image)
 	e.reconcileAt(0)
-	if got := status(t, e, dep.ID); got.Status != "failed" || got.Error != imageMissing {
+	if got := status(t, e, dep.ID); got.Status != "failed" || got.Error != ImageMissing {
 		t.Fatalf("%+v", got)
 	}
 	if code, _ := fetch(e.d.Router, e.host); code != http.StatusServiceUnavailable {

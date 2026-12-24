@@ -2,7 +2,7 @@ import { QueryClient, useMutation, useQueries, useQuery, useQueryClient, type Qu
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AsideVolume, AuditEntry, Backup, BackupTarget, Box, Database, DatabaseLink, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, PreviewServer, Project, Repo, Restore, Run, Service, ServiceLink, Token } from './types.ts'
+import type { AsideVolume, AuditEntry, Backup, BackupTarget, Box, Database, DatabaseLink, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, PreviewServer, Project, Repo, Restore, Run, Service, ServiceLink, Token, Webhook } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -114,6 +114,7 @@ export const useMembers = () => useQuery({ queryKey: key('members'), queryFn: ge
 export const useInvites = (enabled: boolean) => useQuery({ queryKey: key('invites'), queryFn: get<Invite[]>('/invites'), enabled })
 export const useTokens = () => useQuery({ queryKey: key('tokens'), queryFn: get<Token[]>('/tokens') })
 export const useAudit = (before: number) => useQuery({ queryKey: key('audit', before), queryFn: get<AuditEntry[]>(`/audit${before ? `?before=${before}` : ''}`), placeholderData: (d) => d })
+export const useWebhooks = () => useQuery({ queryKey: key('webhooks'), queryFn: get<Webhook[]>('/alerts/webhooks'), refetchInterval: 15_000 })
 export const usePasskeys = () => useQuery({ queryKey: ['passkeys'], queryFn: get<Passkey[]>('/me/passkeys') })
 
 /**

@@ -76,6 +76,12 @@ func (t Target) URL(name string) string {
 	return t.Endpoint + "/" + path.Join(t.Bucket, t.Prefix, name)
 }
 
+// Why HTTPClient refuses an endpoint.
+var (
+	ErrRedirect  = errors.New("the endpoint redirects; name the final one")
+	ErrNotPublic = errors.New("the endpoint is not a public address")
+)
+
 // HTTPClient connects to public addresses only. The check is made on the
 // address being dialed, after DNS, so a name cannot resolve to one address
 // for a check and to another for the connection. It uses no proxy, and a
@@ -88,7 +94,7 @@ func HTTPClient() *http.Client {
 			ResponseHeaderTimeout: 5 * time.Minute, IdleConnTimeout: 30 * time.Second, MaxIdleConns: 4,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("the endpoint redirects; name the final one")
+			return ErrRedirect
 		},
 	}
 }
@@ -99,7 +105,7 @@ func publicOnly(_, address string, _ syscall.RawConn) error {
 		return errors.New("the endpoint has no usable address")
 	}
 	if validate.PublicAddr(ap.Addr()) != nil {
-		return errors.New("the endpoint is not a public address")
+		return ErrNotPublic
 	}
 	return nil
 }

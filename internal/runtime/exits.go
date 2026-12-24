@@ -11,11 +11,12 @@ import (
 	"github.com/moby/moby/client"
 )
 
-// Exits are the ends of a deploy's container that hanrel did not ask for, in
+// Exits are the ends of a container of hanrel's that it did not ask for, in
 // quick succession: Docker starts it again a tenth of a second later at first,
 // and its state then has forgotten the end before.
 type Exits struct {
-	ID, Deploy  string // the container, and its label hanrel.deploy
+	ID, Deploy  string // the container, and its label hanrel.deploy, "" if it has none
+	Name        string
 	Count       int
 	OutOfMemory int // how many of them were for memory
 	Killed      int // how many more were killed, code KilledCode, and Docker did not say why
@@ -50,7 +51,7 @@ func (r *Runtime) Exits(ctx context.Context, since time.Time, each func(Exits)) 
 	from := since.Add(-exitLookback)
 	ev := r.cli.Events(ctx, client.EventsListOptions{
 		Since:   fmt.Sprintf("%d.%09d", from.Unix(), from.Nanosecond()),
-		Filters: client.Filters{}.Add("type", "container").Add("label", "hanrel.deploy").Add("event", "start", "oom", "kill", "die"),
+		Filters: client.Filters{}.Add("type", "container").Add("label", "hanrel=1").Add("event", "start", "oom", "kill", "die"),
 	})
 	return exits(ctx, ev.Messages, ev.Err, since, each)
 }
@@ -129,6 +130,7 @@ func exits(ctx context.Context, messages <-chan events.Message, errs <-chan erro
 				}
 				x := &l.told
 				x.ID, x.Deploy, x.Code, x.At = id, m.Actor.Attributes["hanrel.deploy"], code, at
+				x.Name = m.Actor.Attributes["name"]
 				x.Count++
 				l.lastOOM = oom
 				switch {

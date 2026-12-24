@@ -202,6 +202,7 @@ func (s *Store) DeleteProject(projectID string) error {
 			`DELETE FROM tokens WHERE project_id = ?1`,
 			`DELETE FROM github_poll WHERE repo_id = (SELECT github_repo_id FROM projects WHERE id = ?1 AND github_repo_id != 0)`,
 			`DELETE FROM services WHERE project_id = ?1`,
+			`DELETE FROM alerts WHERE project_id = ?1`,
 		} {
 			if _, err := tx.Exec(q, projectID); err != nil {
 				return err
@@ -267,6 +268,8 @@ func (s *Store) DeleteTeam(a Actor) error {
 			`DELETE FROM tokens WHERE team_id = ?`,
 			`DELETE FROM github_installations WHERE team_id = ?`,
 			`DELETE FROM memberships WHERE team_id = ?`,
+			`DELETE FROM alerts WHERE team_id = ?`,
+			`DELETE FROM webhooks WHERE team_id = ?`,
 		} {
 			if _, err := tx.Exec(q, a.TeamID); err != nil {
 				return err

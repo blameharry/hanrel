@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -163,5 +164,23 @@ func TestServerRepairIsOneTry(t *testing.T) {
 		if net := fmt.Sprintf("net-b%d", i); f.r.Connected(srv, net) != "main" {
 			t.Fatalf("not on %s", net)
 		}
+	}
+}
+
+// A database that ends by itself is on record, and only its own ends are.
+func TestDatabaseExits(t *testing.T) {
+	f := setup(t)
+	db := f.create(t, "main", store.Postgres)
+	at := time.Now()
+	f.m.Exited(runtime.Exits{Name: Container(db.ID), Count: 2, OutOfMemory: 1, Code: 137, At: at})
+	f.m.Exited(runtime.Exits{Name: Container(db.ID), Count: 2, Code: 1, At: at}) // told again
+	f.m.Exited(runtime.Exits{Name: Container("db_other"), Count: 1, Code: 1, At: at.Add(time.Second)})
+	f.m.Exited(runtime.Exits{Name: "hanrel-bk-team", Count: 1, Code: 1, At: at.Add(time.Second)})
+	all, err := f.st.DatabaseStates()
+	if err != nil || len(all) != 1 {
+		t.Fatalf("%+v %v", all, err)
+	}
+	if r := all[0].Restarts; r.Count != 2 || !r.At.Equal(at) || r.Reason != "the database used all of its 1024 MB of memory and was ended" {
+		t.Errorf("%+v", r)
 	}
 }

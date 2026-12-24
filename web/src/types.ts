@@ -80,6 +80,12 @@ export interface Token {
 }
 export interface AuditEntry { id: number; actor: string; actorName: string; action: string; target: string; ip: string; at: string }
 export interface Passkey { id: string; name: string; createdAt: string; usedAt: string | null }
+export type AlertKind = 'deploy' | 'app' | 'database' | 'backup' | 'cron' | 'disk'
+/** Where a team's alerts go. Of its URL only the host is ever shown. */
+export interface Webhook {
+  id: string; name: string; format: 'discord' | 'slack' | 'json'; host: string; kinds: AlertKind[]; previews: boolean
+  createdAt: string; sentAt: string | null; failedAt: string | null; error: string
+}
 export type Challenge = 'http-01' | 'dns-01'
 export interface Domain {
   host: string; challenge: Challenge; status: 'pending' | 'verified'; record: { type: string; name: string; value: string }

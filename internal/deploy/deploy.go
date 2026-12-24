@@ -128,6 +128,9 @@ type Deployer struct {
 	// Tokens returns a read token for a project linked to a GitHub repo
 	// (GitHubRepoID != 0). nil: builds fetch without one.
 	Tokens func(ctx context.Context, p store.Project) (string, error)
+	// OtherExited is told of the ends of containers that are no deploy's
+	// (data.Manager.Exited); nil tells nobody. It must not block.
+	OtherExited func(runtime.Exits)
 	// Data runs the managed databases; nil is none, for previews too.
 	Data Data
 	// Memory returns the box's available and total memory in bytes; a wake
@@ -151,6 +154,7 @@ type Deployer struct {
 	disk      diskState
 	repairs   Repairs           // of live deploys, see reconcile.go
 	unwell    map[string]Unwell // by live deploy, see Unwell
+	down      map[string]Unwell // by live deploy, see Trouble
 	repairing map[string]bool   // projects a service is being started again in
 	mu        sync.Mutex
 	locks     map[string]*slotLock
@@ -1124,8 +1128,8 @@ func (d *Deployer) Rollback(ctx context.Context, deployID string) (store.Deploy,
 	return d.Execute(ctx, dep)
 }
 
-// imageMissing is a live deploy's error once its image is gone.
-const imageMissing = "its image is not on this server, deploy again"
+// ImageMissing is a live deploy's error once its image is gone.
+const ImageMissing = "its image is not on this server, deploy again"
 
 // dropMissingImages finds the deploys whose image is not on this server, as
 // after hanrel.db was moved to another one or an older one was put back. There
@@ -1158,7 +1162,7 @@ func (d *Deployer) dropMissingImages(ctx context.Context) error {
 					continue // it can still run
 				}
 			}
-			slog.Error("a live deploy cannot run", "deploy", x.ID, "image", x.Image, "err", imageMissing)
+			slog.Error("a live deploy cannot run", "deploy", x.ID, "image", x.Image, "err", ImageMissing)
 		}
 		errs = append(errs, d.loseImage(x))
 	}
@@ -1168,7 +1172,7 @@ func (d *Deployer) dropMissingImages(ctx context.Context) error {
 // loseImage records that the image of x is gone, and that x is not live then.
 func (d *Deployer) loseImage(x store.Deploy) error {
 	if x.Status == "live" {
-		x.Status, x.Error, x.ContainerID, x.Addr = "failed", imageMissing, "", ""
+		x.Status, x.Error, x.ContainerID, x.Addr = "failed", ImageMissing, "", ""
 	}
 	x.Image = ""
 	return d.Store.UpdateDeploy(x)

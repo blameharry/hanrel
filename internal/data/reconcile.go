@@ -2,11 +2,14 @@ package data
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -53,6 +56,25 @@ func (m *Manager) Reconcile(ctx context.Context, now time.Time) {
 				}
 			}
 		})
+	}
+}
+
+// Exited records why a database ended by itself. Docker starts it again within
+// moments. It ignores every other container.
+func (m *Manager) Exited(x runtime.Exits) {
+	id := strings.TrimPrefix(x.Name, Container(""))
+	if !strings.HasPrefix(id, "db_") {
+		return
+	}
+	db, err := m.Store.DatabaseByID(id)
+	if errors.Is(err, store.ErrNotFound) {
+		return // of another hanrel on this Docker, or deleted
+	}
+	if err == nil {
+		err = m.Store.RecordDatabaseRestarts(id, store.Restarts{Count: x.Count, At: x.At, Reason: deploy.DatabaseEnded(db.Config.MemoryMB, x)})
+	}
+	if err != nil {
+		slog.Error("record the restart of a database", "database", id, "err", err)
 	}
 }
 

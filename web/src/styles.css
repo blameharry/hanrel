@@ -207,6 +207,9 @@ dialog { border: 1px solid var(--rule); border-radius: 12px; padding: 0; backgro
 dialog::backdrop { background: #1c1b1788; }
 .dialog { padding: 24px; display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
 .dialog h2 { font-size: 22px; }
+/* In view also when the dialog is longer than the screen, as on a phone. */
+.dialog .actions { position: sticky; bottom: 0; margin: 4px 0 -24px; padding: 16px 0 24px; background: var(--paper); }
+dialog { scroll-padding-bottom: 90px; }
 .menu { position: relative; min-width: 0; }
 .menu > .button { max-width: 100%; }
 .top .menu .clip { max-width: min(220px, 34vw); }

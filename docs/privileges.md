@@ -360,6 +360,10 @@ database's container as the app's role, never as the superuser, because a dump
 can run the app's own functions while it loads. The text of a dump is never given
 to `psql`, which obeys shell commands in its input.
 
+Alerts go to a webhook a team's owner names, straight from hanrel too, with the
+same client as the copies below and 10 seconds for all of it (`internal/alerts`).
+Its URL is sealed like an env value, and nothing shows more of it than the host.
+
 Copies of backups go to an S3 compatible bucket a user names, straight from
 `hanrel serve`. It connects to https on public addresses only, checked on the
 address it dials, after DNS; it follows no redirect and uses no proxy
