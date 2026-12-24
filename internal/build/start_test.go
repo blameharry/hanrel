@@ -29,8 +29,8 @@ func TestNeedsStart(t *testing.T) {
 	}{
 		"planned":             {`{"deploy":{"startCommand":"python main.py"}}`, info("python"), fast, 3000, ""},
 		"planned, folded":     {`{"Deploy":{"StartCommand":"x"}}`, info("python"), fast, 3000, ""},
-		"FastAPI":             {none, info("python"), fast, 3000, "no start command found for this Python app. Set the service's command, likely this one, since app/main.py has a FastAPI app: uvicorn app.main:app --host 0.0.0.0 --port 3000"},
-		"typed, in a package": {none, info("python"), map[string]string{"pyproject.toml": `dependencies = ["fastapi[standard]"]`, "api/__init__.py": "server: FastAPI = fastapi.FastAPI()\n"}, 8000, "no start command found for this Python app. Set the service's command, likely this one, since api/__init__.py has a FastAPI app: uvicorn api:server --host 0.0.0.0 --port 8000"},
+		"FastAPI":             {none, info("python"), fast, 3000, "no start command found for this Python app. Set the service's command, for example this one, since app/main.py has a FastAPI app: uvicorn app.main:app --host 0.0.0.0 --port 3000"},
+		"typed, in a package": {none, info("python"), map[string]string{"pyproject.toml": `dependencies = ["fastapi[standard]"]`, "api/__init__.py": "server: FastAPI = fastapi.FastAPI()\n"}, 8000, "no start command found for this Python app. Set the service's command, for example this one, since api/__init__.py has a FastAPI app: uvicorn api:server --host 0.0.0.0 --port 8000"},
 		"no uvicorn":          {none, info("python"), with("requirements.txt", "fastapi\n"), 3000, "no start command found for this Python app. Set the service's command, such as: python main.py (the app has to listen on 0.0.0.0, port 3000)"},
 		"one in a test":       {none, info("python"), with("tests/x.py", "app = FastAPI()\n"), 3000, "uvicorn app.main:app"},
 		"odd file name":       {none, info("python"), map[string]string{"Pipfile": "uvicorn = '*'", "a b;c.py": "app = FastAPI()\n"}, 3000, "such as: python main.py"},

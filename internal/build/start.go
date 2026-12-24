@@ -51,7 +51,7 @@ func needsStart(ctx context.Context, plan, info []byte, src string, port int) er
 			return err
 		}
 		if file != "" {
-			return fmt.Errorf("%slikely this one, since %s has a FastAPI app: uvicorn %s --host 0.0.0.0 --port %d", msg, file, app, port)
+			return fmt.Errorf("%sfor example this one, since %s has a FastAPI app: uvicorn %s --host 0.0.0.0 --port %d", msg, file, app, port)
 		}
 	}
 	return fmt.Errorf("%ssuch as: %s (the app has to listen on 0.0.0.0, port %d)", msg, example, port)
