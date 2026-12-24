@@ -383,3 +383,36 @@ func TestInstallSeesBunfig(t *testing.T) {
 		t.Errorf("not among the workspace's manifests: %v", err)
 	}
 }
+
+// git stores equal files once: a tiny repo can hold any number of them, and an
+// out of memory kill would end the whole process.
+func TestPackagesAreBounded(t *testing.T) {
+	t.Parallel()
+	var big strings.Builder
+	big.WriteString(`{"name":"x","dependencies":{"a":""`)
+	for i := 0; big.Len() < maxPackageJSON-50; i++ {
+		big.WriteString(`,"` + strconv.FormatInt(int64(i), 16) + `":""`)
+	}
+	big.WriteString("}}")
+	for name, tc := range map[string]struct {
+		body   string
+		copies int
+		want   string // "" is allowed
+	}{
+		"large":           {big.String(), maxPackageBytes/big.Len() + 1, "larger than 32 MB together"},
+		"large but fewer": {big.String(), 5, ""},
+		"many":            {"{}", maxPackages + 1, "more than 20000 packages"},
+	} {
+		repo := writeTree(t, map[string]string{"package.json": "{}", "big": tc.body})
+		for i := range tc.copies {
+			dir := filepath.Join(repo, "d"+strconv.Itoa(i))
+			if err := errors.Join(os.Mkdir(dir, 0o750), os.Link(filepath.Join(repo, "big"), filepath.Join(dir, "package.json"))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, _, err := inWorkspace(repo, repo, "", Detected{Kind: KindStatic, PM: PMNpm})
+		if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

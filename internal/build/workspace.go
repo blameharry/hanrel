@@ -25,6 +25,8 @@ const (
 	maxManifest      = 1 << 20
 	maxLockfile      = 32 << 20
 	maxManifests     = 5000
+	maxPackages      = 20_000     // package.json files of a repo, workspace or not
+	maxPackageBytes  = 32 << 20   // all of them together: they are kept while the app is planned, at several times this
 	maxGlobs         = 1000       // patterns that name a workspace's packages
 	maxGlob          = 200        // bytes of one
 	maxMatching      = 20_000_000 // path parts matched against parts of patterns, in one build
@@ -55,7 +57,7 @@ func repoPackages(repo string) (map[string]*repoPackage, error) {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	pkgs, seen := map[string]*repoPackage{}, 0
+	pkgs, seen, size := map[string]*repoPackage{}, 0, int64(0)
 	err = fs.WalkDir(root.FS(), ".", func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -71,6 +73,16 @@ func repoPackages(repo string) (map[string]*repoPackage, error) {
 				return fs.SkipDir
 			}
 		case name == "package.json":
+			fi, err := e.Info()
+			if err != nil {
+				return err
+			}
+			if fi.Size() <= maxPackageJSON { // a larger one is not read
+				size += fi.Size()
+			}
+			if size > maxPackageBytes {
+				return fmt.Errorf("%w: repo: its package.json files are larger than %d MB together", validate.ErrInvalid, maxPackageBytes>>20)
+			}
 			pkg, err := readPackage(filepath.Join(repo, filepath.FromSlash(dir)))
 			if err != nil {
 				return err
@@ -85,6 +97,9 @@ func repoPackages(repo string) (map[string]*repoPackage, error) {
 			if _, err := root.Stat(p + "/package.json"); err == nil || !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 				pkgs[p] = &repoPackage{bad: "it is a symlink"}
 			}
+		}
+		if len(pkgs) > maxPackages {
+			return fmt.Errorf("%w: repo: more than %d packages", validate.ErrInvalid, maxPackages)
 		}
 		return nil
 	})
