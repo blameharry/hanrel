@@ -66,24 +66,41 @@ func (d *Deployer) setDown(id, why string) {
 }
 
 // stayedUp forgets that x was down once it has been up for long enough, however
-// it came up.
-func (d *Deployer) stayedUp(id string) {
-	if !d.repairs.Tried(id) {
-		d.mu.Lock()
-		delete(d.down, id)
-		d.mu.Unlock()
+// it came up. One with a host is asked for its health sooner (dropOldOutput);
+// the check of the others fails once their container was restarted.
+func (d *Deployer) stayedUp(x store.Deploy, now time.Time) {
+	d.mu.Lock()
+	u, down := d.down[x.ID]
+	d.mu.Unlock()
+	if !down {
+		return
 	}
+	if d.repairs.Tried(x.ID) {
+		s, err := d.slotOf(x)
+		if err != nil || store.Public(s.svc.Type) || now.Sub(u.At) < 2*ReconcileEvery || (x.Restarts != nil && x.Restarts.At.After(u.At)) {
+			return
+		}
+	}
+	d.notDown(x.ID)
 }
 
-// Resting reports whether live deploy id sleeps, or is stopped until somebody
-// asks for it: then it is not meant to answer.
-func (d *Deployer) Resting(id string) bool {
+func (d *Deployer) notDown(id string) {
+	d.mu.Lock()
+	delete(d.down, id)
+	d.mu.Unlock()
+}
+
+// Resting returns the Nap state of live deploy id: "" if it is meant to answer.
+func (d *Deployer) Resting(id string) string {
 	x, err := d.Store.GetDeploy(id)
 	if err != nil {
-		return false
+		return ""
 	}
 	s, err := d.slotOf(x)
-	return err == nil && d.Nap(s.p, s.svc, x) != ""
+	if err != nil {
+		return ""
+	}
+	return d.Nap(s.p, s.svc, x)
 }
 
 // notWell records why x's container c did not pass its health check within wait.

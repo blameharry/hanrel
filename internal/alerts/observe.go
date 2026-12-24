@@ -5,8 +5,12 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/store"
 )
+
+// noWake is the title of an app that sleeps and cannot be woken.
+const noWake = "App does not wake"
 
 type state int
 
@@ -27,8 +31,8 @@ type sight struct {
 }
 
 // observe returns how everything is that can have an alert, by its key. open is
-// what has one now.
-func (m *Manager) observe(now time.Time, open map[string]bool) (map[string]sight, error) {
+// the title of what has one now.
+func (m *Manager) observe(now time.Time, open map[string]string) (map[string]sight, error) {
 	out := map[string]sight{}
 	services, err := m.Store.ServiceStates()
 	if err != nil {
@@ -88,10 +92,17 @@ func (m *Manager) observe(now time.Time, open map[string]bool) (map[string]sight
 		s.Kind, s.Path = KindApp, project+"/deploys/"+x.LiveID
 		trouble := m.Records.Trouble(x.LiveID)
 		crashed := x.Restarts.Count > 0 && now.Sub(x.Restarts.At) < or(m.Calm, calm)
-		if (trouble != nil || crashed || open[key]) && m.Records.Resting(x.LiveID) {
-			continue // asleep: off
+		nap := ""
+		if trouble != nil || crashed || open[key] != "" {
+			nap = m.Records.Resting(x.LiveID)
 		}
 		switch {
+		case nap == proxy.NapFailed && trouble != nil:
+			s.state, s.Title, s.Reason = bad, noWake, clean(trouble.Reason, maxReason)
+		case nap == proxy.NapFailed, nap == proxy.NapWaking, nap != "" && open[key] == noWake:
+			s.state = unknown // until it is up: a hanrel that started again only knows that it sleeps
+		case nap != "":
+			continue // asleep: off
 		case crashed:
 			s.state, s.Title, s.Reason, s.at, s.count = bad, "App crashed", clean(x.Restarts.Reason, maxReason), x.Restarts.At, x.Restarts.Count
 		case trouble != nil:

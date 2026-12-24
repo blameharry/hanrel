@@ -51,6 +51,9 @@ export function Alerts({ team }: { team: Team }) {
 function WebhookForm({ team, webhook, close }: { team: Team; webhook: Webhook | null; close: () => void }) {
   const offered = kinds.filter(([k]) => k !== 'disk' || team.id === 'default')
   const [f, set] = useState({ name: webhook?.name ?? '', url: '', format: webhook?.format ?? '', kinds: webhook?.kinds ?? offered.map(([k]) => k), previews: webhook?.previews ?? false })
+  // A new address can be of another service, so its format is picked anew, unless someone chose one.
+  const [chosen, setChosen] = useState(false)
+  const setUrl = (url: string) => set({ ...f, url, format: chosen ? f.format : url ? '' : webhook?.format ?? '' })
   const save = useAction(() => {
     const { url, format, name, ...rest } = f
     const body = { ...rest, ...(name.trim() && { name: name.trim() }), ...(url && { url: url.trim() }), ...(format && { format }) }
@@ -67,10 +70,10 @@ function WebhookForm({ team, webhook, close }: { team: Team; webhook: Webhook | 
   return (
     <form onSubmit={(e) => { e.preventDefault(); save.mutate() }}>
       <Problem>{problem(save.error)}</Problem>
-      <Field label={webhook ? 'New webhook URL' : 'Webhook URL'} type="password" name="webhook-url" autoComplete="off" spellCheck={false} required={!webhook} autoFocus={!webhook} value={f.url} onChange={(e) => set({ ...f, url: e.target.value })}
+      <Field label={webhook ? 'New webhook URL' : 'Webhook URL'} type="password" name="webhook-url" autoComplete="off" spellCheck={false} required={!webhook} autoFocus={!webhook} value={f.url} onChange={(e) => setUrl(e.target.value)}
         hint={webhook ? `Leave it empty to keep the one at ${webhook.host}.` : 'From the settings of your Discord or Slack channel, or any https address. It is a secret: hanrel never shows it again.'} />
       <Field label="Name" name="webhook-name" autoComplete="off" maxLength={100} placeholder="Ops channel…" value={f.name} onChange={(e) => set({ ...f, name: e.target.value })} />
-      <div className="field"><label htmlFor="webhook-format">Format</label><select id="webhook-format" value={f.format} onChange={(e) => set({ ...f, format: e.target.value as Webhook['format'] })}>{!webhook && <option value="">Pick by the address</option>}{Object.entries(formats).map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></div>
+      <div className="field"><label htmlFor="webhook-format">Format</label><select id="webhook-format" value={f.format} onChange={(e) => { setChosen(e.target.value !== ''); set({ ...f, format: e.target.value as Webhook['format'] }) }}>{(!webhook || f.url) && <option value="">Pick by the address</option>}{Object.entries(formats).map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></div>
       <fieldset><legend>Tell it when</legend>
         {offered.map(([k, , text]) => <label key={k} className="check"><input type="checkbox" checked={f.kinds.includes(k)} onChange={(e) => pick(k, e.target.checked)} /><span>{text}</span></label>)}
       </fieldset>

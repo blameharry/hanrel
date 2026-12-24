@@ -175,7 +175,7 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 		}
 		if c, ok := byID[x.ContainerID]; ok && c.Up() {
 			d.repairs.Up(x.ID, now)
-			d.stayedUp(x.ID)
+			d.stayedUp(x, now)
 			if (previews || x.PreviewID == "") && (d.unrouted(x) || d.Unwell(x.ID) != nil) {
 				k := groupKey{projectID: x.ProjectID, previewID: x.PreviewID}
 				unrouted[k] = append(unrouted[k], x.ID)
@@ -328,6 +328,7 @@ func (d *Deployer) dropOldOutput(ctx context.Context, x store.Deploy) {
 	defer cancel()
 	if d.waitHealthy(ctx, s, now, runtime.Container{ID: now.ContainerID, Addr: now.Addr}) == nil {
 		d.dropOutput(x.ID)
+		d.notDown(x.ID)
 	}
 }
 

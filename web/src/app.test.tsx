@@ -1826,3 +1826,14 @@ test('a member sees the webhooks and can change none', async () => {
   await screen.findByText('Ops')
   for (const name of ['Add Webhook', 'Send a test to Ops', 'Edit Ops', 'Remove Ops']) expect(screen.queryByRole('button', { name })).toBeNull()
 })
+
+test('a new address of another service gets its own format', async () => {
+  const bodies: unknown[] = []
+  routes['PATCH /alerts/webhooks/wh_1'] = (b: unknown) => { bodies.push(b); return { id: 'wh_1', alreadyOpen: 0 } }
+  open('/settings/alerts')
+  await userEvent.click(await screen.findByRole('button', { name: 'Edit Ops' }))
+  await userEvent.type(screen.getByLabelText('New webhook URL'), 'https://hooks.slack.com/services/x')
+  await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(bodies).toHaveLength(1))
+  expect(bodies[0]).not.toHaveProperty('format') // hanrel picks it by the address
+})

@@ -17,13 +17,14 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
+	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
 // records is what the deployer would say.
 type records struct {
 	trouble map[string]string
-	resting map[string]bool
+	resting map[string]string
 	low     bool
 }
 
@@ -33,7 +34,7 @@ func (r *records) Trouble(id string) *deploy.Unwell {
 	}
 	return nil
 }
-func (r *records) Resting(id string) bool { return r.resting[id] }
+func (r *records) Resting(id string) string { return r.resting[id] }
 func (r *records) Disk() (deploy.DiskStatus, bool) {
 	return deploy.DiskStatus{Low: r.low, Detail: "This server has 1.0 GiB of disk space left."}, true
 }
@@ -58,7 +59,7 @@ func setup(t *testing.T) *env {
 	st, err := store.Open(filepath.Join(t.TempDir(), "hanrel.db"))
 	must(t, err)
 	t.Cleanup(func() { _ = st.Close() })
-	e := &env{t: t, st: st, rec: &records{trouble: map[string]string{}, resting: map[string]bool{}}, now: time.Now(), code: 204}
+	e := &env{t: t, st: st, rec: &records{trouble: map[string]string{}, resting: map[string]string{}}, now: time.Now(), code: 204}
 	e.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ Text string }
 		_ = json.NewDecoder(r.Body).Decode(&in)
@@ -271,12 +272,12 @@ func TestGoneIsNoRecovery(t *testing.T) {
 	e.hook(e.by, "/a", Kinds...)
 	e.rec.trouble[d.ID] = "down"
 	e.want(0, "App does not answer")
-	e.rec.resting[d.ID] = true
+	e.rec.resting[d.ID] = proxy.NapAsleep
 	e.want(time.Minute)
 	if all, _ := e.st.Alerts(); len(all) != 0 {
 		t.Fatalf("left: %+v", all)
 	}
-	e.rec.resting[d.ID] = false
+	e.rec.resting[d.ID] = ""
 	e.want(time.Minute, "App does not answer") // woken, and it is down again
 	must(t, e.st.BeginDeleteProject(e.by, e.p.ID, true))
 	e.want(time.Minute)
@@ -299,7 +300,7 @@ func TestStartOfHanrel(t *testing.T) {
 	// hanrel starts again: it does not know yet that the app is down, and what
 	// needs the database crashes until that is up.
 	start := func() {
-		e.m = &Manager{Store: e.st, Key: e.m.Key, Records: e.rec, HTTP: e.m.HTTP, Born: e.now, settled: e.now.Add(settle)}
+		e.m = &Manager{Store: e.st, Key: e.m.Key, Records: e.rec, HTTP: e.m.HTTP, Born: e.now, settled: map[bool]time.Time{false: e.now.Add(settle)}}
 	}
 	start()
 	delete(e.rec.trouble, d.ID)
@@ -496,14 +497,14 @@ func TestLimitAndMerge(t *testing.T) {
 		e.now = time.Now()
 		n += len(e.look(0))
 	}
-	if n != teamPerHour/2 {
-		t.Errorf("%d messages at once, want %d", n, teamPerHour/2)
+	if n != perHour/2 {
+		t.Errorf("%d messages at once, want %d", n, perHour/2)
 	}
 	for m := range 60 {
 		e.now = start.Add(time.Duration(m) * time.Minute)
 		n += len(e.look(0))
 	}
-	if n > teamPerHour {
+	if n > perHour {
 		t.Errorf("%d messages in an hour", n)
 	}
 	// Many problems at once are few messages, and none is left out.
@@ -600,7 +601,7 @@ func TestPostIsLimited(t *testing.T) {
 	})
 	mux.HandleFunc("/echo/", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
-		_, _ = io.WriteString(w, "no webhook\n\x1b[31m\u202e "+r.URL.String()+" "+token) //nolint:gosec // G705: a test server that echoes on purpose
+		_, _ = io.WriteString(w, "no webhook\n\x1b[31m\u202e "+r.URL.String()+" "+token+" "+strings.ToLower(token)) //nolint:gosec // G705: a test server that echoes on purpose
 	})
 	e.srv.Config.Handler = mux
 	send := func(ctx context.Context, m *Manager, host, path string) string {
@@ -609,11 +610,14 @@ func TestPostIsLimited(t *testing.T) {
 		w, _, err := e.st.SaveWebhook(by, m.Key, store.Webhook{Name: "x", Format: JSON, Host: host, Kinds: Kinds}, "https://"+host+path+token)
 		must(t, err)
 		err = m.Test(ctx, w)
+		if x, serr := e.st.Webhook(store.DefaultTeam, w.ID); serr != nil || x.Error == "" || strings.Contains(x.Error+logged.String(), "no webhook") || strings.Contains(x.Error, "xxx") {
+			t.Errorf("%s: stored or logged what the other side said: %q %v", path, x.Error, serr)
+		}
 		must(t, e.st.DeleteWebhook(by, w.ID))
 		if err == nil {
 			t.Fatalf("%s: it went out", path)
 		}
-		if strings.Contains(err.Error()+logged.String(), token) {
+		if strings.Contains(strings.ToLower(err.Error()+logged.String()), strings.ToLower(token)) {
 			t.Errorf("%s: the URL shows: %v\n%s", path, err, logged.String())
 		}
 		return err.Error()
@@ -627,7 +631,7 @@ func TestPostIsLimited(t *testing.T) {
 	if got := send(ctx, e.m, "h.example.test", "/redirect/"); !strings.Contains(got, "redirects") || hits != 0 {
 		t.Errorf("redirect: %q, %d hits", got, hits)
 	}
-	if got := send(ctx, e.m, "h.example.test", "/echo/"); got != "it answered 404 Not Found: no webhook [31m [redacted] [redacted]" {
+	if got := send(ctx, e.m, "h.example.test", "/echo/"); got != "it answered 404 Not Found: no webhook [31m [redacted] [redacted] [redacted]" {
 		t.Errorf("echo: %q", got)
 	}
 	if got := send(ctx, e.m, "h.example.test", "/huge/"); len(got) > 400 || !strings.HasPrefix(got, "it answered 400 Bad Request: xxx") {
@@ -689,6 +693,9 @@ func TestUntrustedText(t *testing.T) {
 		}
 		return v.Content + v.Text
 	}
+	if got := text(JSON); strings.Contains(got, "@everyone") || strings.Contains(got, "@here") {
+		t.Errorf("json: %s", got)
+	}
 	for _, f := range []string{Discord, Slack} {
 		got := text(f)
 		for _, bad := range []string{"@everyone", "@here", "@123", "https://evil", "\n", "\u202e", "\x00"} {
@@ -706,4 +713,91 @@ func TestUntrustedText(t *testing.T) {
 	if got := text(Slack); strings.Count(got, "<") != 1 || !strings.Contains(got, "&amp;lt;") {
 		t.Errorf("slack: %s", got)
 	}
+}
+
+// An app that cannot be woken is a problem, not one that sleeps, until it is up.
+func TestAppThatDoesNotWake(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	d := e.deploy("live", "")
+	e.hook(e.by, "/a", Kinds...)
+	e.rec.resting[d.ID], e.rec.trouble[d.ID] = proxy.NapFailed, "the app exited with code 3"
+	e.want(0, "App does not wake: shop / web", "the app exited with code 3.")
+	e.rec.resting[d.ID] = proxy.NapWaking // somebody visits again
+	e.want(time.Minute)
+	e.rec.resting[d.ID] = proxy.NapFailed
+	e.want(time.Minute)
+	e.rec.resting[d.ID] = proxy.NapAsleep // hanrel started again, and knows only this
+	delete(e.rec.trouble, d.ID)
+	e.want(time.Minute)
+	e.rec.resting[d.ID] = ""
+	e.want(time.Minute, "Fine again: shop / web")
+}
+
+// Webhooks that are down take nothing from the one that works.
+func TestDeadWebhooksTakeNoBudget(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	e.m.HTTP = &http.Client{Transport: deadPaths{e.m.HTTP.Transport}}
+	for i := range 9 {
+		e.hook(e.by, fmt.Sprintf("/dead%d", i), Kinds...)
+	}
+	e.hook(e.by, "/live", Kinds...)
+	d := e.deploy("live", "")
+	start := e.now
+	e.rec.low = true
+	e.want(0, "/live Server is low")
+	for e.now.Before(start.Add(3 * time.Hour)) {
+		e.look(5 * time.Minute)
+	}
+	e.rec.trouble[d.ID] = "down"
+	e.want(time.Second, "/live App does not answer")
+}
+
+type deadPaths struct{ http.RoundTripper }
+
+func (d deadPaths) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasPrefix(r.URL.Path, "/dead") {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return d.RoundTripper.RoundTrip(r)
+}
+
+// Previews come back after production, and have their own time for it.
+func TestPreviewsSettleLater(t *testing.T) {
+	t.Parallel()
+	e := setup(t)
+	pv, err := e.st.EnsurePreview(store.Preview{ProjectID: e.p.ID, Branch: "feat", Label: "shop-git-feat"})
+	must(t, err)
+	d, err := e.st.CreateServiceDeploy(e.svc, store.Deploy{Ref: "feat", PreviewID: pv.ID})
+	must(t, err)
+	d.Status = "live"
+	must(t, e.st.UpdateDeploy(d))
+	_, _, err = e.st.SaveWebhook(e.by, e.m.Key, store.Webhook{Name: "x", Format: JSON, Host: "h", Kinds: Kinds, Previews: true}, "https://h.example.test/a")
+	must(t, err)
+	e.m.Every, e.m.Settle = 5*time.Millisecond, 200*time.Millisecond
+	e.rec.trouble[d.ID] = "not back yet"
+	production, previews := make(chan struct{}), make(chan struct{})
+	close(production)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); e.m.Run(ctx, production, previews) }()
+	count := func() int {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return len(e.got)
+	}
+	time.Sleep(400 * time.Millisecond) // production has settled
+	if n := count(); n != 0 {
+		t.Errorf("%d messages before previews are back", n)
+	}
+	close(previews)
+	for end := time.Now().Add(5 * time.Second); count() == 0 && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := count(); n != 1 {
+		t.Errorf("%d messages once they had their time", n)
+	}
+	cancel()
+	<-done
 }

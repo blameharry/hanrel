@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"maps"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -420,6 +422,11 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 	if d.diskFor(k.previewID) != nil { // not even a paused one
 		if ms, err := d.members(k); err == nil {
 			d.Router.Explain(d.publicHosts(ms), stoppedForDisk)
+			for _, m := range ms {
+				if m.public() {
+					d.setDown(m.dep.ID, stoppedForDisk)
+				}
+			}
 		}
 		return
 	}
@@ -458,6 +465,9 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 		pg.Go(func() {
 			if _, err := d.rise(ctx, m, nil); err != nil {
 				slog.Warn("wake: private service", "deploy", m.dep.ID, "err", err)
+				d.notAwake(ctx, m, start, err)
+			} else {
+				d.well(m.dep.ID)
 			}
 		})
 	}
@@ -475,6 +485,7 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 				if Refused(err) {
 					d.Router.Explain(d.publicHosts([]member{m}), refusedText(err))
 				}
+				d.notAwake(ctx, m, start, err)
 				d.haltFailed(ctx, m)
 				return
 			}
@@ -491,6 +502,9 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 			if _, err := d.rise(ctx, m, privateUp); err != nil {
 				refused.Store(refused.Load() || errors.Is(err, ErrRefused) || ctx.Err() != nil)
 				slog.Warn("wake: worker", "deploy", m.dep.ID, "err", err)
+				d.notAwake(ctx, m, start, err)
+			} else {
+				d.well(m.dep.ID)
 			}
 		})
 	}
@@ -544,6 +558,49 @@ func (d *Deployer) wakeCompanions(ctx context.Context, k groupKey) {
 	wg.Wait()
 }
 
+// riseError is redacted, and still knows how the app answered, if it did.
+type riseError struct {
+	text   string
+	answer *runtime.UnhealthyError
+}
+
+func (e *riseError) Error() string { return e.text }
+
+func (e *riseError) Unwrap() error {
+	if e.answer == nil {
+		return nil
+	}
+	return e.answer
+}
+
+// notAwake records why m, which was asleep, did not come up in the wake that
+// began at start (see Trouble). Call it before its container is stopped. A wake
+// that was given up, for nobody waited or hanrel ends, says nothing of m.
+func (d *Deployer) notAwake(ctx context.Context, m member, start time.Time, cause error) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+	if Refused(cause) {
+		d.setDown(m.dep.ID, refusedText(cause))
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), askNow)
+	defer cancel()
+	vals, err := d.SecretValues(m.dep)
+	if err != nil {
+		d.setDown(m.dep.ID, "it was asleep and did not start; why cannot be redacted")
+		return
+	}
+	why := notStarted(cause)
+	if now, err := d.Store.GetDeploy(m.dep.ID); err == nil && now.ContainerID != "" {
+		if c, _, err := d.Runner.Inspect(ctx, now.ContainerID); err == nil && c.ID != "" {
+			p, _ := d.Runner.Postmortem(ctx, c.ID, 0, io.Discard) // what it could not find out it says in p
+			why = explainFor(m.s.svc.Type, now.Config, p, cause, time.Since(start))
+		}
+	}
+	d.setDown(m.dep.ID, redact(loopbackRe.ReplaceAllString(why, "the container"), vals))
+}
+
 // rise makes m's container run and, unless it was only paused, waits until it
 // is healthy. A container that does not start or dies (its host port was
 // taken, or it needs a private service that was not up yet) is replaced once
@@ -556,7 +613,9 @@ func (d *Deployer) rise(ctx context.Context, m member, ready <-chan struct{}) (s
 		if verr != nil {
 			return errors.New("the error cannot be redacted: " + verr.Error())
 		}
-		return errors.New(redact(err.Error(), vals))
+		out := &riseError{text: redact(err.Error(), vals)}
+		out.answer, _ = errors.AsType[*runtime.UnhealthyError](err)
+		return out
 	}
 	if x.ContainerID != "" {
 		resumed, err := d.Runner.Unpause(ctx, x.ContainerID)

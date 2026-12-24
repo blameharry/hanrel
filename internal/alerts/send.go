@@ -3,6 +3,7 @@ package alerts
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +12,9 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/s3"
@@ -69,8 +72,15 @@ func Client() *http.Client {
 	return c
 }
 
-// post sends body to w. The error is fit to show: it holds what the other side
-// said, made harmless, and nothing of the URL but its host.
+// notTaken is a message that did not arrive. why is hanrel's own words, and all
+// that Error says; said is what came from the other side, with what is known of
+// the URL taken out.
+type notTaken struct{ why, said string }
+
+func (e *notTaken) Error() string { return e.why }
+
+// post sends body to w. Its error is fit to store, log and show to the team: it
+// holds nothing that the other side made up, which could be the URL.
 func (m *Manager) post(ctx context.Context, w store.Webhook, body []byte) error {
 	raw, err := m.open(w)
 	if err != nil {
@@ -94,53 +104,62 @@ func (m *Manager) post(ctx context.Context, w store.Webhook, body []byte) error 
 	})
 	resp, err := m.HTTP.Do(req) //nolint:gosec // G704: checked https, and Client dials public addresses only
 	if err != nil {
-		return errors.New(hide(why(ctx, err), raw))
+		return &notTaken{why: why(ctx, err)}
 	}
 	defer func() { _ = resp.Body.Close() }() // what was not read ends the connection
 	if resp.StatusCode/100 == 2 {
 		return nil
 	}
 	said, _ := io.ReadAll(io.LimitReader(resp.Body, maxAnswer)) // as much as came in time
-	text := fmt.Sprintf("it answered %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
-	if s := hide(string(said), raw); s != "" {
-		text += ": " + s
+	return &notTaken{
+		why:  strings.TrimSpace(fmt.Sprintf("it answered %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))),
+		said: hide(string(said), raw),
 	}
-	return errors.New(strings.TrimSpace(text))
 }
 
-// why says what went wrong on the way. It names no address: those of names that
-// only this server can look up are nobody's business.
+// why says what went wrong on the way. It quotes no error: those can hold what
+// the other side sent, or an address that only this server can look up.
 func why(ctx context.Context, err error) string {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	_, dns := errors.AsType[*net.DNSError](err)
+	_, cert := errors.AsType[*tls.CertificateVerificationError](err)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return fmt.Sprintf("it did not answer within %d seconds", int(sendTimeout.Seconds()))
-	}
-	if _, ok := errors.AsType[*net.DNSError](err); ok {
+	case errors.Is(err, s3.ErrRedirect):
+		return "it redirects, which hanrel does not follow; set the final URL"
+	case errors.Is(err, s3.ErrNotPublic):
+		return "its host is not a public address"
+	case dns:
 		return "its host has no address"
+	case cert:
+		return "its certificate is not valid"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "its host refused the connection"
 	}
-	if e, ok := errors.AsType[*net.OpError](err); ok {
-		err = e.Err
-	} else if e, ok := errors.AsType[*url.Error](err); ok {
-		err = e.Err // without the URL
-	}
-	return "it cannot be reached: " + err.Error()
+	return "the connection failed"
 }
 
 // hide takes what is secret of the URL raw out of text from outside, and cleans
-// it.
+// it. Short parts are left, being words more often: so it is for an owner only.
 func hide(text, raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return ""
 	}
 	secret := []string{raw, u.RequestURI(), u.Path, u.RawQuery}
-	for _, p := range strings.FieldsFunc(u.EscapedPath()+"/"+u.Path+"/"+u.RawQuery, func(r rune) bool { return strings.ContainsRune("/&=", r) }) {
-		if len(p) >= 12 { // shorter ones are words and names, such as "webhooks"
+	parts := strings.FieldsFunc(u.EscapedPath()+"/"+u.Path+"/"+u.RawQuery, func(r rune) bool { return strings.ContainsRune("/&=", r) })
+	for _, vs := range u.Query() {
+		parts = append(parts, vs...)
+	}
+	for _, p := range parts {
+		if len(p) >= 12 {
 			secret = append(secret, p)
 		}
 	}
+	slices.SortFunc(secret, func(a, b string) int { return len(b) - len(a) })
 	for _, s := range secret {
 		if len(s) > 1 {
-			text = strings.ReplaceAll(text, s, "[redacted]")
+			text = regexp.MustCompile("(?i)"+regexp.QuoteMeta(s)).ReplaceAllLiteralString(text, "[redacted]")
 		}
 	}
 	return clean(text, maxReason)

@@ -72,7 +72,7 @@ const gap = "\u200b"
 var escapes = map[string]*strings.Replacer{
 	Discord: strings.NewReplacer(`\`, `\\`, `*`, `\*`, `_`, `\_`, `~`, `\~`, "`", "\\`", `|`, `\|`, `[`, `\[`, `]`, `\]`, `(`, `\(`, `)`, `\)`, `<`, `\<`, `>`, `\>`, `#`, `\#`, `@`, `@`+gap, `://`, `:`+gap+`//`),
 	Slack:   strings.NewReplacer(`&`, `&amp;`, `<`, `&lt;`, `>`, `&gt;`, `@`, `@`+gap, `://`, `:`+gap+`//`),
-	JSON:    strings.NewReplacer(),
+	JSON:    strings.NewReplacer(`@`, `@`+gap), // whoever posts it to a chat mentions nobody either
 }
 
 // message returns the body for a webhook of format, and how many of items it

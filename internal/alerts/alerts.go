@@ -56,15 +56,16 @@ const (
 	keepClosed = 24 * time.Hour
 )
 
-// A team gets at most this many messages in any hour: half at once, and the
-// other half over the hour. What waits goes out with the next one.
-const teamPerHour = 20
+// A webhook gets at most this many messages in any hour: half at once, and the
+// other half over the hour. What waits goes out with the next one. Each has its
+// own, so that one that is down takes nothing from the others.
+const perHour = 20
 
 // Records is what the deployer knows and the database does not.
 // *deploy.Deployer has it.
 type Records interface {
 	Trouble(deployID string) *deploy.Unwell
-	Resting(deployID string) bool
+	Resting(deployID string) string
 	Disk() (deploy.DiskStatus, bool)
 }
 
@@ -88,11 +89,12 @@ type Manager struct {
 	clientOnce sync.Once
 	wg         sync.WaitGroup // deliveries
 
-	mu      sync.Mutex
-	settled time.Time // until then apps and databases may still be coming back
-	limits  map[string]*rate.Limiter
-	busy    map[string]bool // webhooks that are being sent to
-	tries   map[string]try
+	settled map[bool]time.Time // of previews or not: until then apps and databases may still be coming back; only Run has it
+
+	mu     sync.Mutex
+	limits map[string]*rate.Limiter // by webhook
+	busy   map[string]bool          // webhooks that are being sent to
+	tries  map[string]try
 }
 
 type try struct {
@@ -100,18 +102,17 @@ type try struct {
 	next   time.Time
 }
 
-// Run looks until ctx ends, and then waits for what is being sent. restored is
-// closed once production is back after the start.
-func (m *Manager) Run(ctx context.Context, restored <-chan struct{}) {
+// Run looks until ctx ends, and then waits for what is being sent. production
+// and previews are closed once those are back after the start.
+func (m *Manager) Run(ctx context.Context, production, previews <-chan struct{}) {
 	defer m.wg.Wait()
 	select {
-	case <-restored:
+	case <-production:
 	case <-ctx.Done():
 		return
 	}
-	m.mu.Lock()
-	m.settled = time.Now().Add(or(m.Settle, settle))
-	m.mu.Unlock()
+	back := time.Now().Add(or(m.Settle, settle))
+	m.settled = map[bool]time.Time{false: back, true: back.AddDate(100, 0, 0)} // previews: not yet
 	t := time.NewTicker(or(m.Every, LookEvery))
 	defer t.Stop()
 	for {
@@ -121,6 +122,9 @@ func (m *Manager) Run(ctx context.Context, restored <-chan struct{}) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-previews:
+			m.settled[true] = time.Now().Add(or(m.Settle, settle))
+			previews = nil
 		case <-t.C:
 		}
 	}
@@ -140,9 +144,11 @@ func (m *Manager) look(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	open := map[string]bool{}
+	open := map[string]string{}
 	for _, a := range old {
-		open[a.Key] = a.ClosedAt == nil
+		if a.ClosedAt == nil {
+			open[a.Key] = a.Title
+		}
 	}
 	seen, err := m.observe(now, open)
 	if err != nil {
@@ -158,12 +164,8 @@ func (m *Manager) look(ctx context.Context, now time.Time) error {
 // compare returns what the table is from now on, and what of it to write and to
 // delete.
 func (m *Manager) compare(old []store.Alert, seen map[string]sight, now time.Time) (all, put []store.Alert, drop []string) {
-	m.mu.Lock()
-	settled := m.settled
-	m.mu.Unlock()
-	unsettled := now.Before(settled)
 	starting := func(s sight) bool {
-		return comesBack(s.Kind) && (unsettled || (s.at.After(m.Born) && s.at.Before(settled)))
+		return comesBack(s.Kind) && (now.Before(m.settled[s.Preview]) || (s.at.After(m.Born) && s.at.Before(m.settled[s.Preview])))
 	}
 	known := map[string]bool{}
 	for _, a := range old {
@@ -175,7 +177,7 @@ func (m *Manager) compare(old []store.Alert, seen map[string]sight, now time.Tim
 		}
 		was := a
 		switch {
-		case s.state == unknown, unsettled && comesBack(a.Kind), s.state == bad && starting(s):
+		case s.state == unknown, comesBack(a.Kind) && now.Before(m.settled[a.Preview]), s.state == bad && starting(s):
 		case s.state == fine:
 			if a.ClosedAt != nil {
 				break
@@ -294,7 +296,7 @@ func (m *Manager) deliver(ctx context.Context, all []store.Alert, now time.Time)
 				return err
 			}
 		}
-		if len(items) == 0 || !m.allow(w.TeamID, now) {
+		if len(items) == 0 || !m.allow(w.ID, now) {
 			continue
 		}
 		m.mu.Lock()
@@ -342,19 +344,19 @@ func due(w store.Webhook, a store.Alert, last store.Sent, told bool, now time.Ti
 	return "", false
 }
 
-// allow takes one of the messages team may get now.
+// allow takes one of the messages a webhook may get now.
 // ponytail: in memory, so a restart of hanrel starts the hour anew. What was
 // sent is on record, so that alone sends nothing.
-func (m *Manager) allow(team string, now time.Time) bool {
+func (m *Manager) allow(id string, now time.Time) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.limits == nil {
 		m.limits = map[string]*rate.Limiter{}
 	}
-	if m.limits[team] == nil {
-		m.limits[team] = rate.NewLimiter(rate.Every(time.Hour/(teamPerHour/2)), teamPerHour/2)
+	if m.limits[id] == nil {
+		m.limits[id] = rate.NewLimiter(rate.Every(time.Hour/(perHour/2)), perHour/2)
 	}
-	return m.limits[team].AllowN(now, 1)
+	return m.limits[id].AllowN(now, 1)
 }
 
 // send sends w as many of items as fit in one message, and records them once w
@@ -406,7 +408,8 @@ func (m *Manager) Reset(webhookID string) {
 }
 
 // Test sends w a message that says it is a test, and returns why w did not take
-// it. That is fit to show, and holds nothing of the URL but its host.
+// it, with what the other side said: that is for the owner who asked, and is
+// neither stored nor logged.
 func (m *Manager) Test(ctx context.Context, w store.Webhook) error {
 	body, _ := m.message(w.Format, nil)
 	if err := m.post(ctx, w, body); err != nil {
@@ -415,6 +418,9 @@ func (m *Manager) Test(ctx context.Context, w store.Webhook) error {
 		}
 		if serr := m.Store.WebhookFailed(w, err.Error()); serr != nil {
 			slog.Error("alerts", "err", serr)
+		}
+		if e, ok := errors.AsType[*notTaken](err); ok && e.said != "" {
+			return errors.New(e.why + ": " + e.said)
 		}
 		return err
 	}

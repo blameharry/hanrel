@@ -153,7 +153,7 @@ func TestWebhookURLIsSecret(t *testing.T) {
 	if got := do(502, "POST", p+"/"+x.ID+"/test", ""); !strings.Contains(got, "it answered 404 Not Found: Unknown Webhook [redacted]") {
 		t.Errorf("test: %s", got)
 	}
-	if got := do(200, "GET", p, ""); !strings.Contains(got, `"error":"it answered 404`) || !strings.Contains(got, `"kinds":["app"]`) {
+	if got := do(200, "GET", p, ""); !strings.Contains(got, `"error":"it answered 404 Not Found"`) || !strings.Contains(got, `"kinds":["app"]`) {
 		t.Errorf("list: %s", got)
 	}
 	for _, bad := range []string{"http://example.test/" + hookSecret, "https://10.0.0.1/" + hookSecret, "https://u:" + hookSecret + "@example.test/"} {

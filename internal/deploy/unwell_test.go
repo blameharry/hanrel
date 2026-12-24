@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blameharry/hanrel/internal/proxy"
 	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -153,8 +154,8 @@ func TestTroubleWhileDown(t *testing.T) {
 	}
 	e.r.SetRunErr(nil)
 	e.reconcileAt(time.Hour)
-	if u := e.d.Trouble(dep.ID); u != nil || e.d.Resting(dep.ID) {
-		t.Fatalf("up again: %+v, resting %v", u, e.d.Resting(dep.ID))
+	if u := e.d.Trouble(dep.ID); u != nil || e.d.Resting(dep.ID) != "" {
+		t.Fatalf("up again: %+v, resting %q", u, e.d.Resting(dep.ID))
 	}
 }
 
@@ -162,11 +163,66 @@ func TestRestingWhileAsleep(t *testing.T) {
 	e := setup(t)
 	e.productionSleeps(t, store.SleepOn)
 	dep := deployOK(t, e)
-	if e.d.Resting(dep.ID) {
+	if e.d.Resting(dep.ID) != "" {
 		t.Error("awake, and resting")
 	}
 	e.idle(6 * time.Minute)
-	if !e.d.Resting(dep.ID) {
+	if e.d.Resting(dep.ID) != proxy.NapAsleep {
 		t.Error("asleep, and not resting")
+	}
+}
+
+// A wake that does not work is trouble, with its reason, until one does.
+func TestTroubleAfterFailedWake(t *testing.T) {
+	for want, breakIt := range map[string]func(e env){
+		"answered / with status 500": func(e env) { e.r.SetHealthErr(&runtime.UnhealthyError{Status: 500}) },
+		"the app exited with code 3": func(e env) {
+			e.r.SetHealthErr(errors.New("no"))
+			e.r.SetOutput("", runtime.Postmortem{Exited: true, Code: 3})
+		},
+		"short of memory":         func(e env) { e.d.Memory = func() (uint64, uint64) { return 5, 100 } },
+		"failed a firewall check": func(e env) { e.d.Egress = func(context.Context) error { return errors.New("no table") } },
+	} {
+		e := setup(t)
+		e.productionSleeps(t, store.SleepOn)
+		dep := deployOK(t, e)
+		e.asleepForLong()
+		breakIt(e)
+		_, _ = fetch(e.d.Router, e.host)
+		if u := e.d.Trouble(dep.ID); u == nil || !strings.Contains(u.Reason, want) || e.d.Resting(dep.ID) != proxy.NapFailed {
+			t.Errorf("want %q: %+v, %q", want, u, e.d.Resting(dep.ID))
+		}
+	}
+	e := setup(t)
+	pv, branch := e.preview(t, "a")
+	e.idle(time.Hour)
+	e.idle(time.Hour)
+	e.d.DiskFree = func() (DiskSpace, error) { return DiskSpace{}, nil }
+	_, _ = fetch(e.d.Router, branch)
+	if u := e.d.Trouble(pv.ID); u == nil || u.Reason != stoppedForDisk {
+		t.Errorf("disk: %+v", u)
+	}
+}
+
+// An app that was only slow is not down any more at the next look, however long
+// the wait for the next try of its start is by then.
+func TestSlowRepairIsNotDown(t *testing.T) {
+	e := setup(t)
+	dep := deployOK(t, e)
+	e.remove(t, dep.ContainerID)
+	e.r.SetRunErr(errors.New("no"))
+	for _, m := range []int{0, 2, 5, 10} {
+		e.reconcileAt(time.Duration(m) * time.Minute)
+	}
+	e.r.SetRunErr(nil)
+	e.r.SetHealthErr(errors.New("not healthy"))
+	e.reconcileAt(20 * time.Minute) // it starts, and is slow
+	if e.d.Trouble(dep.ID) == nil {
+		t.Fatal("not down")
+	}
+	e.r.SetHealthErr(nil)
+	e.reconcileAt(21 * time.Minute)
+	if u := e.d.Trouble(dep.ID); u != nil {
+		t.Errorf("still down: %+v", u)
 	}
 }

@@ -546,20 +546,20 @@ hanrel alerts list
 | Kind | Sent when |
 |---|---|
 | `deploy` | the newest deploy of a service failed. The message says whether the version before it is still live. One that a newer push took the place of is no failure |
-| `app` | a live app crashed, was ended for memory, does not pass its health check after a restart, or cannot be started again |
+| `app` | a live app crashed, was ended for memory, does not pass its health check after a restart, or cannot be started again or woken from [sleep](#sleep) |
 | `database` | a database crashed or does not start |
 | `backup` | a nightly backup failed, or its copy to the bucket did |
 | `cron` | a cron run failed |
 | `disk` | this server is low on [disk space](#disk-space); only for the team that owns it |
 
 - **All kinds are on, and previews are off,** until you switch them. Previews have no `database` or `backup` alerts.
-- **One message for one problem.** An app that crashes over and over is one message, then at most a reminder with a count every 6 hours. One that is just down gets a reminder a day. After a crash, 10 minutes without another count as fine again; if it comes back, that doubles each time, up to 6 hours. Every failed deploy is a message of its own.
-- **Several problems at once are one message**, and a team gets at most 20 in an hour. What is over that waits and goes out together; none is dropped.
+- **One message for one problem.** An app that crashes over and over is one message, then at most a reminder with a count every 6 hours. One that is just down gets a reminder a day. After a crash, 10 minutes without another count as fine again; if it comes back, that doubles each time, up to 6 hours. Every failed deploy is news, not a repeat.
+- **Several problems at once are one message**, and each webhook gets at most 20 in an hour. What is over that waits and goes out together. What waits is told as it is by then: three failed deploys of a service while its webhook is down arrive as one, the newest.
 - **What was wrong before is no news:** a new webhook, or a kind that was just switched on, does not hear of it, but for the daily reminder. What you delete, or what goes to sleep, says nothing either.
-- **Starts are quiet.** After a start of hanrel or of the server, apps and databases have until 2 minutes after everything is restored to come back. A restart neither repeats an alert nor forgets one. If hanrel is killed right after a webhook took a message, that one can come twice.
-- **If a webhook does not answer** within 10 seconds, or says no, hanrel tries again after 30 seconds, 2 minutes, 10 minutes and then every hour, and shows the reason next to the webhook. What was fine again for a day is not told any more. Nothing else in hanrel waits for a webhook.
+- **Starts are quiet.** After a start of hanrel or of the server, apps and databases have until 2 minutes after production is restored to come back, and those of previews until 2 minutes after previews are. A restart neither repeats an alert nor forgets one. If hanrel is killed right after a webhook took a message, that one can come twice.
+- **If a webhook does not answer** within 10 seconds, or says no, hanrel tries again after 30 seconds, 2 minutes, 10 minutes and then every hour, and shows the reason next to the webhook: the status code, or what went wrong on the way. What the other side wrote is shown once, to the owner who sends a test, and is not kept. What was fine again for a day is not told any more. Nothing else in hanrel waits for a webhook.
 - **The URL is a secret.** It is sealed like env values and never shown again, only its host. It must be https on a public address, checked at each connection, and redirects are not followed. So a chat server inside your network does not work.
-- Messages hold the project, the service, the time, the short reason that hanrel shows on its pages, and a link to the page. That reason can quote a line of a failed build, with the values hanrel knows redacted. Env values and app logs are never sent. Text from apps and commits can mention nobody.
+- Messages hold the project, the service, the time, the short reason that hanrel shows on its pages, and a link to the page. That reason can quote a line of a failed build, with the values hanrel knows redacted. Env values and app logs are never sent. In Discord and Slack, text from apps and commits can neither mention anyone nor add links.
 - With `json` the body is `{"source": "hanrel", "test", "text", "alerts": [{"state", "kind", "title", "subject", "preview", "reason", "since", "lastAt", "count", "url"}]}`, where `state` is `problem`, `still`, `fine`, or `over` for one that ended before it could be told.
 - **hanrel cannot report its own outage.** Let an uptime check outside this server ask for the dashboard's address, `https://api.<base-domain>`.
 - **Limit:** hanrel notices a database that ends or does not start, not one that runs and hangs. A database that is down while the firewall check fails is not told of either.

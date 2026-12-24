@@ -398,7 +398,7 @@ func Run(ctx context.Context, o Options) error {
 				slog.Warn("clean up after the restore", "err", err)
 			}
 		})
-		do(func() { alarm.Run(ctx, productionDone) })
+		do(func() { alarm.Run(ctx, productionDone, previewsDone) })
 		dbs.StartSchedule()
 		if err := apiSrv.ResumeDeletes(); err != nil {
 			slog.Error("resume the deletion of projects", "err", err)
