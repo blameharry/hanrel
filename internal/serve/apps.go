@@ -79,8 +79,9 @@ func appsAfterUpdate(ctx context.Context, st *store.Store, key []byte, d *deploy
 	if err == nil {
 		err = json.Unmarshal(raw, &was)
 	}
-	if err != nil && !none {
-		return fmt.Errorf("read which apps answered before the update: %w", err)
+	if err != nil && !none { // no reason to refuse every start from here on
+		slog.Warn("read which apps answered before the update", "err", err)
+		none = true
 	}
 	rebooted := !none && was.Boot != bootID() // so an app can be down for that
 	if none || rebooted {

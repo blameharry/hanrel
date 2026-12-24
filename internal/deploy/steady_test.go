@@ -18,6 +18,8 @@ func TestSteady(t *testing.T) {
 		answers  func(at time.Duration) bool // the app, that long after the look began
 		restarts []time.Duration             // of its container
 		unrouted bool
+		gone     bool          // its container
+		trouble  time.Duration // for so long Docker says and starts nothing
 		up       bool
 		least    time.Duration // how long it has to look
 	}{
@@ -30,7 +32,11 @@ func TestSteady(t *testing.T) {
 		{name: "slow to come", answers: func(at time.Duration) bool { return at > part(15) }, up: true, least: part(15)},
 		{name: "started again once", answers: always, restarts: []time.Duration{part(5)}, up: true, least: part(14)},
 		{name: "started again and again", answers: always, restarts: []time.Duration{part(3), part(9), part(15), part(21), part(27)}, least: w.Most},
-		{name: "has no route", answers: always, unrouted: true, least: w.Most},
+		{name: "has no route", answers: always, unrouted: true, up: true, least: w.For},
+		{name: "has no route and does not answer", answers: func(time.Duration) bool { return false }, unrouted: true, least: w.Most},
+		{name: "its container is gone", answers: always, gone: true, up: true, least: w.For},
+		{name: "has no route, and Docker is in trouble", answers: always, unrouted: true, trouble: part(20), up: true, least: part(20)},
+		{name: "its container is gone, and Docker is in trouble", answers: always, gone: true, trouble: part(22), up: true, least: w.Most}, // a new container late: it gets its time
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -38,6 +44,14 @@ func TestSteady(t *testing.T) {
 			dep := deployOK(t, e)
 			if tc.unrouted {
 				e.d.Router.SetDown(e.host)
+			}
+			if tc.gone {
+				e.r.Kill(status(t, e, dep.ID).ContainerID)
+			}
+			if tc.trouble > 0 {
+				e.r.SetInspectErr(errors.New("docker: i/o timeout"))
+				e.r.SetStopErr(errors.New("docker: i/o timeout"))
+				defer time.AfterFunc(tc.trouble, func() { e.r.SetInspectErr(nil); e.r.SetStopErr(nil) }).Stop()
 			}
 			begun := time.Now()
 			e.r.SetHealth(func(context.Context, string) error {
