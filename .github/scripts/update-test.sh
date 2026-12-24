@@ -12,6 +12,15 @@
 set -euo pipefail
 # shellcheck source=.github/scripts/update-lib.sh
 . "$(dirname "$0")/update-lib.sh"
+
+# Only here does hanrel pull the image of its helper containers itself, on a
+# Docker that was empty: rootless-setup.sh does it for the other jobs, and
+# hanrel only logs a failure.
+helper=$(sed -n 's/^const HelperImage = "\(.*\)"$/\1/p' "$(dirname "$0")/../../internal/runtime/services.go")
+[ -n "$helper" ] || fail "no HelperImage in services.go"
+for _ in {1..30}; do ! in_docker image inspect "$helper" &>/dev/null || break; sleep 2; done
+in_docker image inspect "$helper" >/dev/null || fail "hanrel did not pull $helper: $(journalctl --no-pager -u hanrel | grep 'helper image' || true)"
+pass "hanrel pulled its helper image"
 arch=$(dpkg --print-architecture)
 HANREL_TOKEN=$(cat /root/hanrel-test-token)
 export HANREL_TOKEN
