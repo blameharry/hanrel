@@ -18,8 +18,8 @@ export function Napping({ deploy: d, type }: { deploy: Deploy | null; type: Serv
 /** Why a live app was last started again after it ended by itself. Nothing if it never did. */
 export function Restarted({ deploy: d }: { deploy: Deploy | null }) {
   if (d?.status !== 'live' || !d.restarts) return null
-  const { count, outOfMemory, at, reason } = d.restarts
-  return <p className="note bad">Restarted {count === 1 ? 'once' : `${count} times`}{outOfMemory > 0 && ` (${outOfMemory} for memory)`} since it went live, last <Ago at={at} />: {reason}.</p>
+  const { count, outOfMemory, killed, at, reason } = d.restarts
+  return <p className="note bad">Restarted {count === 1 ? 'once' : `${count} times`}{outOfMemory > 0 && ` (${outOfMemory} for memory)`}{killed > 0 && ` (${killed} killed, probably for memory)`} since it went live, last <Ago at={at} />: {reason}.</p>
 }
 
 /** The files under api/ and the paths they answer. Nothing for an app without any. */

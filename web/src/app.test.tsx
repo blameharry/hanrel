@@ -788,14 +788,14 @@ test('a deploy that did not come up opens at what the app printed', async () => 
 })
 
 test('a live app that was restarted says why, on its deploy and its service', async () => {
-  const again = { ...live, restarts: { count: 2, outOfMemory: 1, at: '2026-12-23T11:00:00Z', reason: 'the app used all of its 256 MB of memory and was ended' } }
+  const again = { ...live, restarts: { count: 2, outOfMemory: 1, killed: 1, at: '2026-12-23T11:00:00Z', reason: 'the app used all of its 256 MB of memory and was ended' } }
   routes['GET /deploys/d1'] = again
   routes['GET /overview'] = [{ ...project, services: [{ ...service, live: again, latest: again }] }]
   const { unmount } = open('/projects/web/deploys/d1')
-  await screen.findByText(/^Restarted 2 times \(1 for memory\) since it went live.*used all of its 256 MB of memory/)
+  await screen.findByText(/^Restarted 2 times \(1 for memory\) \(1 killed, probably for memory\) since it went live.*used all of its 256 MB of memory/)
   unmount()
   open('/projects/web/services/web')
-  await screen.findByText(/^Restarted 2 times \(1 for memory\) since it went live.*used all of its 256 MB of memory/)
+  await screen.findByText(/^Restarted 2 times \(1 for memory\) \(1 killed, probably for memory\) since it went live.*used all of its 256 MB of memory/)
 })
 
 test('a double click sends an action once, and it can be sent again after it failed', async () => {

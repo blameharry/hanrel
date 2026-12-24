@@ -88,7 +88,7 @@ func TestPostmortem(t *testing.T) {
 				}
 				// Long enough for Docker to have restarted it: the state has forgotten.
 				time.Sleep(1500 * time.Millisecond)
-				if p, log := look(c); p.Exited != tc.exited || !p.OutOfMemory {
+				if p, log := look(c); p.Exited != tc.exited || (!p.OutOfMemory && (!p.Exited || p.Code != KilledCode)) { // see KilledCode
 					t.Errorf("%+v, output %q", p, log)
 				}
 			})

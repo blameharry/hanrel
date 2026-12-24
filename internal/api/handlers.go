@@ -576,6 +576,9 @@ func sayRestarts(out io.Writer, dep store.Deploy) {
 		if r.OutOfMemory > 0 {
 			times += fmt.Sprintf(" (%d for memory)", r.OutOfMemory)
 		}
+		if r.Killed > 0 {
+			times += fmt.Sprintf(" (%d killed, probably for memory)", r.Killed)
+		}
 		_, _ = fmt.Fprintf(out, "hanrel: restarted %s since it went live, last at %s: %s\n", times, r.At.UTC().Format(time.RFC3339), r.Reason) // the client may be gone
 	}
 }

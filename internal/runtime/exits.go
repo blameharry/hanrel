@@ -18,9 +18,17 @@ type Exits struct {
 	ID, Deploy  string // the container, and its label hanrel.deploy
 	Count       int
 	OutOfMemory int // how many of them were for memory
+	Killed      int // how many more were killed, code KilledCode, and Docker did not say why
 	Code        int // of the last one
 	At          time.Time
 }
+
+// KilledCode is the exit code of a process ended by SIGKILL, which is how the
+// kernel ends one at the memory limit. Docker does not always say so: containerd
+// tells it of the memory and of the exit apart, and when the container's cgroup is
+// gone first, the oom event never comes and State.OOMKilled stays false (1 of 200
+// kills measured on Docker 28 with crun; none came late).
+const KilledCode = 137
 
 const (
 	// exitSettle is how long after an exit it is told, unless another follows.
@@ -97,8 +105,11 @@ func exits(ctx context.Context, messages <-chan events.Message, errs <-chan erro
 				// Of the end just before, if it is told late. 137 is a process
 				// that was killed, as for memory: Docker may have the next one
 				// running by then.
-				if l.told.Count > 0 && !l.lastOOM && (l.ended || l.told.Code == 137) {
+				if l.told.Count > 0 && !l.lastOOM && (l.ended || l.told.Code == KilledCode) {
 					l.told.OutOfMemory++
+					if l.told.Code == KilledCode {
+						l.told.Killed--
+					}
 					l.lastOOM = true
 				} else {
 					l.oom = at
@@ -119,8 +130,12 @@ func exits(ctx context.Context, messages <-chan events.Message, errs <-chan erro
 				x := &l.told
 				x.ID, x.Deploy, x.Code, x.At = id, m.Actor.Attributes["hanrel.deploy"], code, at
 				x.Count++
-				if l.lastOOM = oom; oom {
+				l.lastOOM = oom
+				switch {
+				case oom:
 					x.OutOfMemory++
+				case code == KilledCode:
+					x.Killed++
 				}
 				time.AfterFunc(exitSettle, func() {
 					select {

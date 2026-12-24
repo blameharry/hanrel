@@ -190,6 +190,8 @@ func ended(c store.ServiceConfig, p runtime.Postmortem) string {
 	switch {
 	case p.OutOfMemory:
 		return fmt.Sprintf("the app used all of its %d MB of memory and was ended", limits(c).MemoryBytes>>20)
+	case p.Code == runtime.KilledCode: // hanrel's own stops are no exits of the app
+		return fmt.Sprintf("the app was killed (exit code %d), probably because it used all of its %d MB of memory", p.Code, limits(c).MemoryBytes>>20)
 	case p.Code == 127:
 		return "command not found: the app exited with code 127"
 	case p.Code == 126:

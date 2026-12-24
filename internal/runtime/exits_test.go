@@ -62,6 +62,8 @@ func TestExits(t *testing.T) {
 			{"memory", []step{{0, oom, ""}, {0, die, "137"}}, []Exits{one(1, 1, 137)}},
 			{"the oom event comes last", []step{{0, die, "137"}, {ms, oom, ""}}, []Exits{one(1, 1, 137)}},
 			{"the oom event comes after the restart", []step{{0, die, "137"}, {100 * ms, start, ""}, {ms, oom, ""}}, []Exits{one(1, 1, 137)}},
+			{"Docker never tells of the memory", []step{{0, die, "137"}, {100 * ms, start, ""}, {50 * ms, die, "1"}}, []Exits{{ID: "a", Deploy: "d_a", Count: 2, Killed: 1, Code: 1}}},
+			{"killed by hanrel", []step{{0, kill, ""}, {0, die, "137"}}, nil},
 			{"stopped by hanrel", []step{{0, kill, ""}, {ms, die, "143"}}, nil},
 			{"a crash after a stop", []step{{0, kill, ""}, {ms, die, "143"}, {ms, start, ""}, {ms, die, "3"}}, []Exits{one(1, 0, 3)}},
 			{"a child ran out of memory long before", []step{{0, start, ""}, {ms, oom, ""}, {time.Minute, die, "1"}}, []Exits{one(1, 0, 1)}},

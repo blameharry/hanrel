@@ -41,16 +41,20 @@ func (d *Deployer) RunExits() {
 	})
 }
 
-// exited records x if it was the container of a live deploy. Memory is the
-// reason if any of x was for it: what fails right after is often only the
-// consequence.
+// exited records x if it was the container of a live deploy. Memory, certain or
+// probable, is the reason if any of x was for it: what fails right after is
+// often only the consequence.
 func (d *Deployer) exited(x runtime.Exits, logged map[string]time.Time) {
 	dep, err := d.Store.GetDeploy(x.Deploy)
 	if err != nil {
 		return // of another hanrel on this Docker, or deleted
 	}
-	why := ended(dep.Config, runtime.Postmortem{Exited: true, Code: x.Code, OutOfMemory: x.OutOfMemory > 0})
-	ok, err := d.Store.RecordRestarts(dep.ID, x.ID, store.Restarts{Count: x.Count, OutOfMemory: x.OutOfMemory, At: x.At, Reason: why})
+	code := x.Code
+	if x.Killed > 0 {
+		code = runtime.KilledCode
+	}
+	why := ended(dep.Config, runtime.Postmortem{Exited: true, Code: code, OutOfMemory: x.OutOfMemory > 0})
+	ok, err := d.Store.RecordRestarts(dep.ID, x.ID, store.Restarts{Count: x.Count, OutOfMemory: x.OutOfMemory, Killed: x.Killed, At: x.At, Reason: why})
 	if err != nil {
 		slog.Error("record the restart of an app", "deploy", dep.ID, "err", err)
 		return

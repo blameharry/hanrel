@@ -51,27 +51,29 @@ func TestExitsOfContainers(t *testing.T) {
 		t.Errorf("one hanrel stopped: %+v", x)
 	}
 	crash := run("crash", "sleep 1; exit 3")
-	if x, ok := next(crash, 20*time.Second); !ok || x.Code != 3 || x.Count != 1 || x.OutOfMemory != 0 || x.Deploy != "d_crash" || time.Since(x.At).Abs() > time.Minute {
+	if x, ok := next(crash, 20*time.Second); !ok || x.Code != 3 || x.Count != 1 || x.OutOfMemory+x.Killed != 0 || x.Deploy != "d_crash" || time.Since(x.At).Abs() > time.Minute {
 		t.Errorf("a crash: %+v, %v", x, ok)
 	}
 	full := run("oom", "sleep 1; x=$(head -c 60000000 /dev/zero | tr '\\0' x); echo ${#x}")
-	if x, ok := next(full, 20*time.Second); !ok || x.OutOfMemory == 0 {
+	// Docker sometimes never says that it was memory (see KilledCode). Then it is
+	// a kill, but never one more crash.
+	if x, ok := next(full, 20*time.Second); !ok || x.Count != 1 || x.OutOfMemory+x.Killed != 1 {
 		t.Errorf("out of memory: %+v, %v", x, ok)
 	}
 
 	// Every end counts, as Docker counts its restarts, and memory stays known.
 	loop := run("loop", "[ -e /tmp/x ] && exit 1; touch /tmp/x; sleep 1; x=$(head -c 60000000 /dev/zero | tr '\\0' x); echo ${#x}")
-	count, oom := 0, 0
+	count, memory := 0, 0
 	for count < 6 {
 		x, ok := next(loop, 30*time.Second)
 		if !ok {
 			t.Fatalf("a crash loop: %d ends seen", count)
 		}
-		count, oom = count+x.Count, oom+x.OutOfMemory
+		count, memory = count+x.Count, memory+x.OutOfMemory+x.Killed
 	}
 	res, err := r.cli.ContainerInspect(ctx, loop.ID, client.ContainerInspectOptions{})
-	if err != nil || oom != 1 || res.Container.RestartCount-count < -1 || res.Container.RestartCount-count > 1 { // it goes on between the two looks
-		t.Errorf("a crash loop: %d ends, %d for memory, Docker restarted it %d times, %v", count, oom, res.Container.RestartCount, err)
+	if err != nil || memory != 1 || res.Container.RestartCount-count < -1 || res.Container.RestartCount-count > 1 { // it goes on between the two looks
+		t.Errorf("a crash loop: %d ends, %d for memory, Docker restarted it %d times, %v", count, memory, res.Container.RestartCount, err)
 	}
 
 	// hanrel stops one, and a stream is opened before it has ended.

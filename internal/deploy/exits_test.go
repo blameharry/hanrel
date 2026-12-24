@@ -52,12 +52,20 @@ func TestRestartsOfLiveApps(t *testing.T) {
 	e.r.Exit(runtime.Exits{Count: 1, ID: c, Deploy: dep.ID, Code: 3, At: at.Add(2 * time.Second)})
 	want(dep.ID, 5, "the app exited with code 3")
 
+	e.r.Exit(runtime.Exits{Count: 2, ID: c, Deploy: dep.ID, Code: 1, Killed: 1, At: at.Add(3 * time.Second)})
+	want(dep.ID, 7, "the app was killed (exit code 137), probably because it used all of its 1024 MB of memory")
+	if r := status(t, e, dep.ID).Restarts; r.Killed != 1 {
+		t.Errorf("killed: %+v", r)
+	}
+	e.r.Exit(runtime.Exits{Count: 1, ID: c, Deploy: dep.ID, Code: 3, At: at.Add(4 * time.Second)})
+	want(dep.ID, 8, "the app exited with code 3")
+
 	// The reason of the last one does not hide that one was for memory.
 	// Other changes of the deploy keep them.
 	if err := e.d.Store.UpdateDeploy(status(t, e, dep.ID)); err != nil {
 		t.Fatal(err)
 	}
-	want(dep.ID, 5, "the app exited with code 3")
+	want(dep.ID, 8, "the app exited with code 3")
 	e.d.WaitDrains()
 	select {
 	case <-done:
