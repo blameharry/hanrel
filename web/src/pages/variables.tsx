@@ -2,8 +2,8 @@ import { useState } from 'react'
 import { Link, useSearchParams } from 'wouter'
 import { ApiError, call, enc } from '../api.ts'
 import { parseEnv } from '../format.ts'
-import { problem, useAction, useEnv, useLinks } from '../queries.ts'
-import type { Environment, Overview } from '../types.ts'
+import { problem, useAction, useEnv, useLinks, useServiceLinks } from '../queries.ts'
+import type { Environment, Overview, ServiceLink } from '../types.ts'
 import { properties } from './databases.tsx'
 import { Button, Confirm, Dialog, Loaded, Problem, Section, useTitle } from '../ui.tsx'
 
@@ -49,6 +49,7 @@ export function VariablesTab({ project }: { project: Overview }) {
         )
       }}</Loaded>
       <Linked project={project.name} service={service} />
+      <Addresses project={project.name} service={service} />
       <Dialog title={adding?.key ? `Set ${adding.key}` : 'Add variables'} open={!!adding} onClose={() => setAdding(null)}>
         {adding && <Editor of={of} start={adding} close={() => setAdding(null)} />}
       </Dialog>
@@ -67,6 +68,22 @@ function Linked({ project, service }: Of) {
         <li key={l.key}><p className="mono" translate="no">{l.key}</p><div className="end"><Link href={`/projects/${project}/databases/${l.database.name}`}>{properties[l.property]} of {l.database.name}</Link></div></li>
       ))}</ul>
       <p className="note">In a preview these lead to the preview’s own databases. A variable of the same name that you set above wins.</p>
+    </div>
+  )
+}
+
+const parts: Record<ServiceLink['property'], string> = { url: 'Public URL', host: 'Host', port: 'Port', hostport: 'Host and port' }
+/** What the service gets from the addresses of others: made in hanrel.yaml or with the CLI. */
+function Addresses({ project, service }: Of) {
+  const list = useServiceLinks(project, service).data
+  if (!list?.length) return null
+  return (
+    <div className="stack" style={{ marginTop: 28 }}>
+      <h3>From services</h3>
+      <ul className="ledger plain-rows">{list.map((l) => (
+        <li key={l.key}><p className="mono" translate="no">{l.key}</p><div className="end"><span>{parts[l.property]} of <Link href={`/projects/${project}/variables?service=${enc(l.service)}`} translate="no">{l.service}</Link>{l.managed && <span className="muted">, set in hanrel.yaml</span>}</span></div></li>
+      ))}</ul>
+      <p className="note">In a preview these are the addresses of the preview’s own services. A variable of the same name that you set above wins.</p>
     </div>
   )
 }

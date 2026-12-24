@@ -46,6 +46,10 @@ func TestDatabaseCommands(t *testing.T) {
 		"db links shop --service jobs":                            "GET " + p + "/services/jobs/links",
 		"db link shop main DATABASE_URL":                          `PUT ` + p + `/services/web/links/DATABASE_URL {"database":"main","property":"url"}`,
 		"db link shop main PGHOST --service jobs --property host": `PUT ` + p + `/services/jobs/links/PGHOST {"database":"main","property":"host"}`,
+		"env links shop":                                          "GET " + p + "/services/web/service-links",
+		"env link shop API_URL api":                               `PUT ` + p + `/services/web/service-links/API_URL {"property":"url","service":"api"}`,
+		"env link shop H store --service api --property hostport": `PUT ` + p + `/services/api/service-links/H {"property":"hostport","service":"store"}`,
+		"env unlink shop API_URL":                                 "DELETE " + p + "/services/web/service-links/API_URL",
 		"db unlink shop PGHOST":                                   "DELETE " + p + "/services/web/links/PGHOST",
 	} {
 		got = ""
@@ -59,7 +63,7 @@ func TestDatabaseCommands(t *testing.T) {
 			t.Errorf("%s: %v, sent %q", args, err, got)
 		}
 	}
-	for _, args := range []string{"db list", "db nope shop", "db create shop main", "db set shop main", "db delete shop main --pids 1", "db link shop main", "db restore shop main", "db bucket shop --endpoint https://s3", "db bucket shop --remove --region r", "db backups shop main extra"} {
+	for _, args := range []string{"env link shop KEY", "env unlink shop", "db list", "db nope shop", "db create shop main", "db set shop main", "db delete shop main --pids 1", "db link shop main", "db restore shop main", "db bucket shop --endpoint https://s3", "db bucket shop --remove --region r", "db backups shop main extra"} {
 		if err := run(strings.Fields(args), strings.NewReader(""), io.Discard, io.Discard); !errors.Is(err, errUsage) {
 			t.Errorf("%s: %v, want a usage error", args, err)
 		}

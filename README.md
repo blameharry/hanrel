@@ -163,6 +163,7 @@ printf '%s' "$DATABASE_URL" | hanrel env set myapp DATABASE_URL   # value on std
 printf '%s' "$STAGING_DB_URL" | hanrel env set myapp DATABASE_URL --preview   # the preview environment
 hanrel env list myapp                          # keys only
 hanrel env rm myapp DATABASE_URL [--preview]
+hanrel env link myapp API_URL api               # the address of service api, in a preview the preview's own
 hanrel deploy myapp [--ref v1.2.0] [--wait]
 hanrel deploy myapp --dir . [--prod] [--wait]   # upload a local directory, to a preview of your own by default
 hanrel deploys myapp
@@ -183,7 +184,7 @@ printf '%s' "$CF_API_TOKEN" | hanrel dns set cloudflare   # box owner: wildcard 
 
 **When a deploy does not come up,** its error says why: the app exited, with which code and after how long; the command does not exist; or it runs and nothing answers on its port, and then which port it does listen on. The last 100 lines it printed (16 KB at most, with known secret values redacted) are kept as the deploy's runtime log: `hanrel logs DEPLOY_ID`, or Runtime on its page in the dashboard. A preview's check run on GitHub shows the error and a link, never what the app printed.
 
-`deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on its service's port, which is also passed in as `PORT`.
+`deploy --wait` polls every 500 ms and exits 1 if the deploy fails. The app listens on its service's port, which is also passed in as `PORT`. hanrel also tells each service its own address, see [Service addresses](#service-addresses).
 
 **Deploy a local directory.** `hanrel deploy myapp --dir .` uploads the directory and deploys it as a preview, with no commit and no push; `--prod` deploys it to production.
 
@@ -282,7 +283,7 @@ Rolling back never rolls back the disk. Clearing `diskPath` keeps the data; `ser
 **`VOLUME` in an image.** Each path an image declares as a `VOLUME` gets an empty volume that any user can write and that is deleted with the container. Files the image has at that path are not copied in. To keep the data, set `diskPath` to exactly that path; a disk path above it is refused.
 
 - Another web service is served at `<project>-<service>.<base-domain>`. Project names and service hosts are one namespace: a host that is already taken is refused with 409. The combined label is at most 48 characters and follows the project name rules.
-- Env belongs to one service. A service never sees another's.
+- Env belongs to one service. A service never sees another's, but it can be given another's [address](#service-addresses).
 - A push to the production branch deploys every service of the project (see [Blueprint](#blueprint)), and a push to any other branch builds a preview of all of them (see [Previews](#previews)).
 - `service set` changes only what it names, and applies at the next deploy. `service delete` stops the service and removes its route, env and images; its deploys stay listed. The name and host stay taken until its last deploy has ended. The primary service cannot be deleted.
 - API: `GET` and `POST /api/projects/{name}/services`, `GET`, `PATCH` and `DELETE /api/projects/{name}/services/{service}`, and under the latter `deploys` (`GET`, `POST`) and `env/{key}` (`PUT`), with the same actions as the project's own routes. The body of `POST` is `{"name", "type", "config"}`, and of `PATCH` the settings to change. Changes are audited as `services:create`, `services:update` and `services:delete`.
@@ -313,6 +314,8 @@ services:
         previewOnly: true      # production does without it
       - key: DATABASE_URL
         fromDatabase: {name: main}   # property: host, port, user, password or database
+      - key: SITE_URL
+        fromService: {name: web}     # its public URL; see Service addresses
       - key: SESSION_SECRET
         generate: true         # 32 random bytes, made once for production and once for previews
   - name: api
@@ -338,6 +341,48 @@ services:
 - A file that is wrong, or that cannot be read, changes nothing. It shows up as a failed deploy of the primary service, or as a failed check run on a branch.
 - **Previews** run the file of their own commit, and a branch's file reaches nothing but that branch's preview. Services it adds or gives another type exist only there and never get in production's way; they start without variables set through the API. Each preview gets its own generated values, the same on every push. CPU, memory, processes, cron timeouts and `drainSeconds` are lowered to what the same service has in production, or to the defaults if it has none, and the build log says so. A preview has at most five services more than the project, or ten. A fork pull request's `hanrel.yaml` is not read: forks run the project's own services and settings.
 - Services start side by side, in no set order. Make a service that needs another retry.
+
+## Service addresses
+
+Services of a project find each other without anything set by hand, in production and in every preview. The usual case is a static site that needs its API's URL when it is built, and an API that needs the site's for CORS:
+
+```yaml
+services:
+  - name: web
+    type: static
+    env:
+      - {key: VITE_API_URL, fromService: {name: api}}
+  - name: api
+    type: web
+    env:
+      - {key: WEB_ORIGIN, fromService: {name: web}}
+      - {key: STORE_ADDR, fromService: {name: store, property: hostport}}
+  - {name: store, type: private, port: 4000}
+```
+
+| `property` | web and static | private |
+|---|---|---|
+| `url` (the default) | `https://myapp-api.example.com` | an error: it has no public URL |
+| `host` | `myapp-api.example.com` | `store`, its name on the project network |
+| `port`, `hostport` | an error | `4000`, `store:4000` |
+
+Every service also gets these about itself:
+
+| Variable | Value |
+|---|---|
+| `HANREL_ENV` | `production` or `preview` |
+| `HANREL_SERVICE_URL` | its own public URL; web and static services only |
+
+- They are there at build time and at run time. Railpack builds get no variables at all, so there they are for the running app only.
+- **In a preview** the address is the branch's (or pull request's) host, which stays the same on every push, never the host of one deploy. A preview of a local directory has a lasting host too.
+- **In production** it is `<project>[-<service>].<base-domain>`. If the project has a verified [custom domain](#custom-domains) whose DNS points at this box, that is the primary service's address instead, because it is the origin browsers send: an API that lets in only the hanrel host would refuse the site's visitors. With several, it is the shortest, then the first by name. For another one, set the variable by hand for production. hanrel asks DNS where the domains point when a production deploy or release starts, once for all its services. If DNS does not answer, it goes by the last answer it got. A domain behind a proxy such as Cloudflare's always counts as elsewhere, because it points at the proxy: set the variable by hand there.
+- **After you switch a domain's DNS to this box, or remove a domain, redeploy the services that refer to the primary one**, and the primary itself. Verifying it alone changes nothing yet. A deploy keeps the values it was made with, and a built static site has them in its files. So a rollback brings back the addresses of that deploy, a custom domain you have removed since included: deploy again instead.
+- **A preview never gets production's address by itself.** If it does not run the other service, or runs it as a type without that address, the preview is not deployed and its error names the service and the variable. To use production's on purpose, set a value for previews: `hanrel env set --preview`.
+- A variable of the same name set by hand wins, in production and previews separately. As with `fromDatabase`, a file refuses a key that has a production value set through the API: mark it `sync: false`, and previews still get the address if you link it with `hanrel env link`.
+- Two services may refer to each other, and a service to itself. An address is known before anything is deployed. Whether something answers there yet is another matter: services start in no set order.
+- A reference stays inside its project, and in a file inside the file. A service that others refer to cannot be deleted (409) until those references are gone. That does not hold up deleting the project.
+- The values are not secrets and are not redacted from logs. Fork previews get them too: they are the addresses of that preview.
+- Without a `hanrel.yaml`: `hanrel env link NAME KEY OTHER [--service S] [--property P]`, `env links` and `env unlink`, or `GET /api/projects/{name}/services/{service}/service-links` (`env:read`), `PUT` with `{"service", "property"}` and `DELETE` on `.../service-links/{key}` (`env:write`, audited as `env:link` and `env:unlink`). They count from the next deploy.
 
 ## Deleting a project, changing its branch, deleting a team
 
@@ -778,7 +823,7 @@ Anyone on GitHub can open a pull request from a fork, so hanrel never builds for
 - Every approval and refusal is in the audit log (`previews:approve`, `<project> pr=<n> sha=<sha> by=<github:login or token:id>`).
 - A fork PR's preview is `<project>-git-pr-<n>`, never a branch host (a fork's `main` is not the project's `main`), and a renamed fork branch keeps the same preview.
 - Fork builds run in a throwaway BuildKit builder of their own, removed after the build. The installation token is only used to fetch that one ref of the base repo.
-- Fork previews get no env. `--fork-preview-env=true` gives them the preview env: only do that if you trust every commit you approve, because approved fork code can read and send out those values. With it on, a failed fork build's check run shows the error but no build log lines.
+- Fork previews get no env, except the [addresses](#service-addresses) of their own services. `--fork-preview-env=true` gives them the preview env: only do that if you trust every commit you approve, because approved fork code can read and send out those values. With it on, a failed fork build's check run shows the error but no build log lines.
 
 ## Preview URLs
 
@@ -791,7 +836,7 @@ Previews live under the preview domain, one DNS label per host:
 
 A branch URL always serves the newest deploy of that branch. A per-push (deploy) URL serves exactly that deploy and never other code: after a newer push it goes on serving the older deploy for as long as that image is kept, which is the last 3 deploys of each service while the preview is not [stopped](#teardown-and-limits). Older ones answer `410 Gone` with `This deploy was replaced. The branch URL serves the latest one.`, and so do replaced deploys of a service with a disk, which two containers must never write. A replaced deploy [sleeps](#sleep) from the start: its first request starts it. At most 4 of them are awake or paused on the box; one more takes the place of the longest idle one, or gets `503` while all are in use. Its calls to private services reach the preview's current ones. A host, once handed to a branch, pull request or deploy, is never given to anything else: a branch whose label collides with another (or with a project's own name) gets no preview.
 
-Env has two environments. Production deploys get `production` (the default for `hanrel env set` and `PUT /api/projects/{name}/env/{key}`); previews get `preview` only (`hanrel env set NAME KEY --preview`, or `?environment=preview`), never a production value. Fork pull request previews get no env at all unless the project opts in with `hanrel project set NAME --fork-preview-env=true` (`PATCH /api/projects/{name}` `{"forkPreviewEnv": true}`, audited), which warns that code from forks will see the preview env vars. Each preview runs on its own network, `hanrel-<project>_pv_<id>`, and never gets private egress, even when the project has opted in.
+Env has two environments. Production deploys get `production` (the default for `hanrel env set` and `PUT /api/projects/{name}/env/{key}`); previews get `preview` only (`hanrel env set NAME KEY --preview`, or `?environment=preview`), never a production value. Fork pull request previews get none of it unless the project opts in with `hanrel project set NAME --fork-preview-env=true` (`PATCH /api/projects/{name}` `{"forkPreviewEnv": true}`, audited), which warns that code from forks will see the preview env vars. Each preview runs on its own network, `hanrel-<project>_pv_<id>`, and never gets private egress, even when the project has opted in.
 
 Reserved project names: besides `api`, a name may not contain `-git-` or `-dpl-`, may not end in `-git` or `-dpl`, and may not have `--` as characters 3 and 4 (`xn--` and the other reserved LDH labels). Preview URLs need names of at most 48 characters. Projects created before these rules keep working; serve logs a warning for each at startup. There is no rename yet: recreate such a project under a new name before using previews.
 

@@ -99,6 +99,13 @@ type Deployer struct {
 	BaseDomain, DataDir string
 	TLS                 bool   // visitors come over https
 	PreviewDomain       string // preview hosts live under it; "" means BaseDomain
+	// AppURL is where a public host is reached, with the port if it is not the
+	// scheme's own; nil means https://host.
+	AppURL func(host string) string
+	// PointHere asks DNS which of a project's custom domains point at this box;
+	// one without a definite answer is left out. nil: nothing is asked. See
+	// domains.Manager and CheckDomains.
+	PointHere func(ctx context.Context, p store.Project) (map[string]bool, error)
 	// DrainDelay is how long a replaced container always keeps running before
 	// hanrel waits for its open requests: 2 s in serve. 0 (unit tests) stops
 	// it synchronously without waiting.
@@ -290,6 +297,13 @@ func redact(s string, vals [][]byte) string {
 // Deploy builds ref for the primary service and swaps it in. On failure the deploy is marked failed,
 // its container is stopped, and the route and live deploy are untouched.
 func (d *Deployer) Deploy(ctx context.Context, projectID, ref string) (store.Deploy, error) {
+	p, err := d.Store.ProjectByID(projectID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	if err := d.CheckDomains(ctx, p); err != nil {
+		return store.Deploy{}, err
+	}
 	dep, err := d.Prepare(projectID, ref)
 	if err != nil {
 		return store.Deploy{}, err
@@ -335,6 +349,18 @@ func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deplo
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
 	}
+	p, err := d.Store.ProjectByID(svc.ProjectID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	addresses, err := d.addressLinks(svc.ID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	known, err := d.addAddresses(slot{p: p, svc: svc}, addresses, snap)
+	if err != nil {
+		return store.Deploy{}, err
+	}
 	public, err := d.addLinks(svc, snap)
 	if err != nil {
 		return store.Deploy{}, err
@@ -346,7 +372,7 @@ func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deplo
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	dep, err := d.Store.CreateServiceDeploy(svc, store.Deploy{Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: append(slices.Sorted(maps.Keys(file)), public...)})
+	dep, err := d.Store.CreateServiceDeploy(svc, store.Deploy{Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: slices.Concat(slices.Sorted(maps.Keys(file)), known, public)})
 	if err != nil {
 		return store.Deploy{}, err
 	}

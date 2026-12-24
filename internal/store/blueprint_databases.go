@@ -96,7 +96,7 @@ func applyDatabase(tx *sql.Tx, projectID string, d DeclaredDatabase) (string, er
 	return cur.ID, err
 }
 
-// Values of database_links.managed besides 0, a link of the API's.
+// Values of managed in database_links and service_links besides 0, a link of the API's.
 const (
 	linkOfFile   = 1 // hanrel.yaml made it
 	linkRepeated = 2 // the API made it, and hanrel.yaml declares the same
@@ -128,14 +128,15 @@ func applyLinks(tx *sql.Tx, serviceID string, d Declared, ids map[string]string)
 		l := d.Links[key]
 		var value, link bool
 		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM env WHERE service_id = ?1 AND environment = 'production' AND key = ?2 AND generated = 0),
-  EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND key = ?2 AND managed = 0 AND (database_id != ?3 OR property != ?4))`, serviceID, key, ids[l.Database], l.Property).Scan(&value, &link); err != nil {
+  EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND key = ?2 AND managed = 0 AND (database_id != ?3 OR property != ?4))
+  OR EXISTS (SELECT 1 FROM service_links WHERE service_id = ?1 AND key = ?2 AND managed != 1)`, serviceID, key, ids[l.Database], l.Property).Scan(&value, &link); err != nil {
 			return err
 		}
 		if value {
 			return fmt.Errorf("%w: the file takes %s from database %s, but it already has a value set through the API; to keep that one, mark the key sync: false", validate.ErrInvalid, key, l.Database)
 		}
 		if link {
-			return fmt.Errorf("%w: the file takes %s from database %s, but the API linked it to something else; remove that link (hanrel db unlink) or change the file", validate.ErrInvalid, key, l.Database)
+			return fmt.Errorf("%w: the file takes %s from database %s, but the API linked it to something else; remove that link (hanrel db unlink or hanrel env unlink) or change the file", validate.ErrInvalid, key, l.Database)
 		}
 		if _, err := tx.Exec(`DELETE FROM env WHERE service_id = ? AND key = ? AND generated = 1`, serviceID, key); err != nil {
 			return err
