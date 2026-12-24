@@ -48,7 +48,7 @@ func TestPostmortem(t *testing.T) {
 			}
 			// Even once Docker has it running again.
 			time.Sleep(1500 * time.Millisecond)
-			if p, _ := look(c); !p.Exited || p.Code != 3 {
+			if p, _ := look(c); !p.Exited || p.Code != 3 || p.Up > 5*time.Second {
 				t.Errorf("after a restart: %+v", p)
 			}
 		})

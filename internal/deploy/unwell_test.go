@@ -41,7 +41,7 @@ func TestUnwellAfterRestart(t *testing.T) {
 		}
 	}
 	// Another failure is another reason, and so is the first one again.
-	e.r.SetOutput("", runtime.Postmortem{Exited: true, Code: 1}) // long ago: it runs
+	e.r.SetOutput("", runtime.Postmortem{Exited: true, Code: 1, Up: time.Hour}) // long ago: it runs
 	for i, tc := range []struct {
 		err  error
 		want string
@@ -51,6 +51,13 @@ func TestUnwellAfterRestart(t *testing.T) {
 		if u := e.d.Unwell(dep.ID); u == nil || !strings.Contains(u.Reason, tc.want) {
 			t.Errorf("%v: %+v", tc.err, u)
 		}
+	}
+	// One that crashes over and over runs too whenever Docker is asked.
+	e.r.SetOutput("", runtime.Postmortem{Exited: true, Code: 7, Up: 3 * time.Second})
+	e.r.SetHealth(func(context.Context, string) error { return errors.New("not healthy after 2s") })
+	e.reconcileAt(5 * time.Hour)
+	if u := e.d.Unwell(dep.ID); u == nil || !strings.HasPrefix(strings.TrimPrefix(u.Reason, "hanrel's host for it changed from app.example.test to app.apps.example.test since this deploy, so deploying it again may be enough; "), "the app exited with code 7") {
+		t.Errorf("it crashes now: %+v", u)
 	}
 	e.d.repairs.forget(routeKey(dep.ID))
 	before := *e.d.Unwell(dep.ID)

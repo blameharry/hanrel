@@ -56,8 +56,8 @@ func (d *Deployer) notWell(ctx context.Context, s slot, x store.Deploy, c runtim
 		var p runtime.Postmortem
 		if !answered {
 			p, _ = d.Runner.Postmortem(ctx, c.ID, 0, io.Discard) // what it could not find out it says in p
-			if _, running, err := d.Runner.Inspect(ctx, c.ID); err == nil && running {
-				p.Exited = false // an end of long ago, which Docker still counts
+			if p.Up > healthTimeout {                            // it ended long ago, which Docker still counts, and runs since
+				p.Exited, p.OutOfMemory = false, false
 			}
 		}
 		u.Reason = redact(loopbackRe.ReplaceAllString(explainFor(s.svc.Type, x.Config, p, cause, wait), "the container"), vals)
