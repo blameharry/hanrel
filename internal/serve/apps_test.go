@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy"
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
@@ -19,16 +20,21 @@ import (
 // for no other reason of theirs.
 func TestAppsAfterUpdate(t *testing.T) {
 	const a, b = "hanrel-a-", "hanrel-b-"
+	was := appsStay
+	appsStay = 200 * time.Millisecond
+	defer func() { appsStay = was }()
 	for _, tc := range []struct {
 		name          string
 		before, after []string // whose apps do not answer
 		unknown       bool     // the version before kept no record
 		gone          bool     // the containers are gone after the update, not only sick
+		soon          bool     // they die a moment after they are back
 		err, log      string
 	}{
 		{name: "all answer"},
 		{name: "none does", after: []string{a, b}, err: "after the update none of the apps that answered before it does: a, b"},
 		{name: "their containers are gone", after: []string{a, b}, gone: true, err: "none of the apps that answered before it does: a, b"},
+		{name: "they die at once", soon: true, err: "none of the apps that answered before it does: a, b"},
 		{name: "one does", after: []string{b}, log: "after the update 1 of the 2 apps that answered before it do not: b"},
 		{name: "one was broken before", before: []string{a}, after: []string{a}},
 		{name: "the other one breaks too", before: []string{a}, after: []string{a, b}, err: "none of the apps that answered before it does: b"},
@@ -77,11 +83,18 @@ func TestAppsAfterUpdate(t *testing.T) {
 					r.Kill(id)
 				}
 			}
+			if tc.soon {
+				defer time.AfterFunc(appsStay/4, func() {
+					for _, id := range r.Running() {
+						r.Kill(id)
+					}
+				}).Stop()
+			}
 			var log bytes.Buffer
-			was := slog.Default()
+			logger := slog.Default()
 			slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
 			err = appsAfterUpdate(context.Background(), st, key, d)
-			slog.SetDefault(was)
+			slog.SetDefault(logger)
 			if (err == nil) != (tc.err == "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
 				t.Errorf("error %v, want %q", err, tc.err)
 			}

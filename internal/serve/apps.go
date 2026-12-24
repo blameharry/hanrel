@@ -24,6 +24,10 @@ const settingAnswered = "answered at stop"
 // askTime is for all apps together, asked at once: each has 2 seconds.
 const askTime = 5 * time.Second
 
+// appsStay is how long after production is back the apps are asked: one that
+// answers once and dies is not up.
+var appsStay = 5 * time.Second // shorter in tests
+
 // recordAnswering keeps which awake apps answer now.
 func recordAnswering(st *store.Store, key []byte, d *deploy.Deployer) error {
 	apps, err := d.AwakeApps()
@@ -55,6 +59,13 @@ func appsAfterUpdate(ctx context.Context, st *store.Store, key []byte, d *deploy
 	}
 	if err != nil {
 		return fmt.Errorf("read which apps answered before the update: %w", err)
+	}
+	if len(before) == 0 {
+		return nil
+	}
+	select {
+	case <-time.After(appsStay):
+	case <-ctx.Done():
 	}
 	_, no := d.Answering(ctx, before)
 	switch {
