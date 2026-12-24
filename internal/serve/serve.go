@@ -372,13 +372,7 @@ func Run(ctx context.Context, o Options) error {
 			acting = append(acting, done)
 			go func() { defer close(done); f() }()
 		}
-		do(func() { // no run beside one from before the restart: they share a disk
-			select {
-			case <-restoring.RunsStopped():
-				d.RunCron(ctx)
-			case <-ctx.Done():
-			}
-		})
+		do(func() { d.RunCron(ctx) })
 		acting = append(acting, ctrl.Start(ctx)) // before the API serves Approve
 		// Poll mode lists linked repos every poll; webhook mode (poll 0)
 		// reconciles at startup and every 10 minutes: that finds every push
@@ -398,6 +392,7 @@ func Run(ctx context.Context, o Options) error {
 	if afterUpdate {
 		apiSrv.SetUpdating(true)
 	} else {
+		dropAnswering(st) // no update asks for it, and by the next stop it is old
 		act()
 	}
 	if o.TLS {
@@ -436,10 +431,11 @@ func Run(ctx context.Context, o Options) error {
 			err = appsAfterUpdate(ctx, st, key, d)
 		}
 		if err == nil {
-			err = notifyReady()
+			err = markReady(st, key, o.Version)
 		}
 		if err == nil {
-			err = errors.Join(st.SetSetting(key, settingReady, []byte(o.Version)), st.DropSetting(settingAnswered))
+			dropAnswering(st) // of the stop before this start
+			err = notifyReady()
 		}
 		if err != nil {
 			if ctx.Err() == nil {

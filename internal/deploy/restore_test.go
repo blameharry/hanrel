@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/blameharry/hanrel/internal/proxy"
+	"github.com/blameharry/hanrel/internal/runtime"
 	"github.com/blameharry/hanrel/internal/store"
 )
 
@@ -243,4 +244,110 @@ func (e env) isService(t *testing.T, name, service string) bool {
 	}
 	svc, err := e.d.Store.DeployService(dep)
 	return err == nil && svc.Name == service
+}
+
+// Nobody starts a run beside the container of one that a restart cut off: they
+// would share a disk. That holds for one started by hand and for a preview's.
+func TestNoRunBesideInterruptedOne(t *testing.T) {
+	e := setup(t)
+	svc := e.typed(t, "digest", store.TypeCron, store.ServiceConfig{Schedule: "0 6 * * *", DiskPath: "/data"})
+	dep := e.deployService(t, svc)
+	run, err := e.d.Store.CreateRun(dep, "schedule")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.r.Run(context.Background(), runtime.RunSpec{Name: runContainer(e.p, run), Image: dep.Image}); err != nil {
+		t.Fatal(err)
+	}
+	e = e.restarted(t, false)
+	stopping, over := make(chan struct{}), make(chan struct{})
+	was := e.r.OnDown
+	e.r.OnDown = func(name, addr string) {
+		if name == runContainer(e.p, run) { // it takes its time after SIGTERM
+			close(stopping)
+			<-over
+		}
+		was(name, addr)
+	}
+	r, err := e.d.BeginRestore(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.PrepareRun(svc, "manual"); !errors.Is(err, ErrAlreadyRunning) {
+		t.Errorf("before its stop: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- r.Production(context.Background(), nil) }()
+	<-stopping
+	if _, err := e.d.PrepareRun(svc, "manual"); !errors.Is(err, ErrAlreadyRunning) {
+		t.Errorf("while it stops: %v", err)
+	}
+	close(over)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	next, err := e.d.PrepareRun(svc, "manual")
+	if err != nil {
+		t.Fatalf("once it is gone: %v", err)
+	}
+	e.d.AbandonRun(next, "test")
+}
+
+// After a reboot a visitor wakes a sleeping site while its private service still
+// waits for a place to start: the site is served with it, not without.
+func TestWakeStartsQueuedPrivateService(t *testing.T) {
+	e := setup(t)
+	e.apps(t, "sick", restoreParallel)
+	web := e.typed(t, "site", store.TypeWeb, store.ServiceConfig{Port: 3000, Sleep: store.SleepOn})
+	site := e.deployService(t, web)
+	api := e.deployService(t, e.typed(t, "api", store.TypePrivate, store.ServiceConfig{Port: 4000}))
+	e.deployService(t, e.typed(t, "jobs", store.TypeWorker, store.ServiceConfig{})) // so the private one does not sleep
+	e = e.restarted(t, true)
+	waiting := e.sick(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	r, err := e.d.BeginRestore(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The sick ones take every place.
+	places := make(chan error, 1)
+	order := r.live
+	r.live = nil
+	for _, x := range order {
+		if x.ProjectID != e.p.ID {
+			r.live = append(r.live, x)
+		}
+	}
+	mine := &Restoration{d: e.d, held: r.held}
+	for _, x := range order {
+		if x.ProjectID == e.p.ID {
+			mine.live = append(mine.live, x)
+		}
+	}
+	full := make(chan struct{}, 1)
+	full <- struct{}{} // taken
+	go func() { places <- r.Production(ctx, nil) }()
+	for end := time.Now().Add(5 * time.Second); waiting.Load() < restoreParallel && time.Now().Before(end); time.Sleep(time.Millisecond) {
+	}
+	queued := make(chan struct{})
+	go func() {
+		defer close(queued)
+		for _, x := range mine.live {
+			if x.ID == api.ID {
+				defer r.held[x.ID]()
+				_ = e.d.restore(ctx, x.ID, &place{places: full, started: func() {}})
+			}
+		}
+	}()
+	time.Sleep(50 * time.Millisecond) // it waits for its place
+	if got := served(t, e.d.Router, "app-site.example.test"); got != containerName(site) {
+		t.Fatalf("the site serves %q", got)
+	}
+	now := status(t, e, api.ID)
+	if _, running, err := e.r.Inspect(ctx, now.ContainerID); err != nil || !running {
+		t.Errorf("the site is served without its private service: running %v, %v", running, err)
+	}
+	cancel()
+	<-queued
+	<-places
 }

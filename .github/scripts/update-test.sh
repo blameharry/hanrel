@@ -6,8 +6,8 @@
 #   update-test.sh DIR
 #
 # DIR holds the signed releases v0.0.2 (good), v0.0.3 (damages the database
-# and exits), v0.0.4 (reports ready, then dies), v0.0.5 (brings no app up) and
-# v0.0.6 (good); see sign-test-release.sh.
+# and exits), v0.0.4 (reports ready, then dies), v0.0.5 (brings no app up),
+# v0.0.6 (good) and v0.0.7 (its app is away for 5 seconds soon after the start); see sign-test-release.sh.
 set -euo pipefail
 releases=$(realpath "$1")
 arch=$(dpkg --print-architecture)
@@ -73,7 +73,11 @@ works v0.0.2 "a downgrade is refused"
 
 reverts v0.0.3 "a version that damages the database and exits"
 [ "$(cat /var/lib/hanrel/hanrel.db.failed-v0.0.3.*)" = damaged ] || fail "the failed version's database was not kept"
+since=$(date +%s)
 reverts v0.0.4 "a version that reports ready and dies"
+journalctl --sync
+journalctl --no-pager --since "@$since" -u hanrel >/tmp/dies.log
+[ "$(grep -c 'hanrel is ready' /tmp/dies.log)" -ge 2 ] || fail "it died before it was ready, so this proves nothing" # it, then v0.0.2
 
 # A second attempt at a version that failed before brings back today's data,
 # not that of the first attempt.
@@ -160,3 +164,9 @@ hanrel update --from "$releases/v0.0.6" --version v0.0.6 || fail "a box whose on
 # shellcheck disable=SC2086
 kill -CONT $frozen
 works v0.0.6 "a box whose only app was broken before is updated"
+
+# The only app is away for a moment while hanrel looks: no reason to go back.
+started=$(in_docker inspect -f '{{.State.StartedAt}}' "$container")
+hanrel update --from "$releases/v0.0.7" --version v0.0.7 || fail "a short hiccup of the only app reverted the update"
+[ "$(in_docker inspect -f '{{.State.StartedAt}}' "$container")" != "$started" ] || fail "the app was never away, so this proves nothing"
+works v0.0.7 "an update whose only app is away for a moment stands"

@@ -20,13 +20,15 @@ import (
 // for no other reason of theirs.
 func TestAppsAfterUpdate(t *testing.T) {
 	const a, b = "hanrel-a-", "hanrel-b-"
-	was := appsStay
-	appsStay = 200 * time.Millisecond
-	defer func() { appsStay = was }()
+	was := afterProduction
+	afterProduction = deploy.Window{Every: 20 * time.Millisecond, For: 200 * time.Millisecond, Most: 400 * time.Millisecond}
+	defer func() { afterProduction = was }()
 	for _, tc := range []struct {
 		name          string
 		before, after []string // whose apps do not answer
 		unknown       bool     // the version before kept no record
+		boot          string   // of the record, if not this one
+		refused       bool     // a start before this one was refused already
 		gone          bool     // the containers are gone after the update, not only sick
 		soon          bool     // they die a moment after they are back
 		err, log      string
@@ -39,6 +41,8 @@ func TestAppsAfterUpdate(t *testing.T) {
 		{name: "one was broken before", before: []string{a}, after: []string{a}},
 		{name: "the other one breaks too", before: []string{a}, after: []string{a, b}, err: "none of the apps that answered before it does: b"},
 		{name: "all were broken before", before: []string{a, b}, after: []string{a, b}},
+		{name: "rebooted since", after: []string{a, b}, boot: "another", log: "after the update these apps do not answer, and whether they did before it is not known: a, b"},
+		{name: "nobody went back", after: []string{a, b}, refused: true, log: "nobody put the old version back, so hanrel goes on: a, b"},
 		{name: "no record", after: []string{a, b}, unknown: true, log: "after the update these apps do not answer, and whether they did before it is not known: a, b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,6 +81,19 @@ func TestAppsAfterUpdate(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.boot != "" || tc.refused {
+				apps, err := d.AwakeApps()
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := answered{Apps: apps, Boot: bootID(), Refused: tc.refused}
+				if tc.boot != "" {
+					rec.Boot = tc.boot
+				}
+				if err := rec.save(st, key); err != nil {
+					t.Fatal(err)
+				}
+			}
 			broken(tc.after)
 			if tc.gone {
 				for _, id := range r.Running() {
@@ -84,7 +101,7 @@ func TestAppsAfterUpdate(t *testing.T) {
 				}
 			}
 			if tc.soon {
-				defer time.AfterFunc(appsStay/4, func() {
+				defer time.AfterFunc(afterProduction.For/3, func() {
 					for _, id := range r.Running() {
 						r.Kill(id)
 					}

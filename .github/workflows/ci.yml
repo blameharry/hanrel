@@ -108,6 +108,7 @@ jobs:
           .github/scripts/sign-test-release.sh /tmp/release v0.0.4 die
           .github/scripts/sign-test-release.sh /tmp/release v0.0.5 mute
           .github/scripts/sign-test-release.sh /tmp/release v0.0.6
+          .github/scripts/sign-test-release.sh /tmp/release v0.0.7 hiccup
       - name: Refuse tampered releases, install, deploy
         run: sudo .github/scripts/installer-test.sh /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
       - name: Update, refuse a tampered update, revert broken ones
