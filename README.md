@@ -208,7 +208,9 @@ A project runs one or more services. It is created with one, the **primary** ser
 | `cron` | none | none | its image is built; nothing runs until the schedule says so |
 | `static` | `<project>-<service>.<base-domain>` | nginx, managed by hanrel | like `web` |
 
-**The health check asks as a visitor does**, so an app may refuse hosts it does not know (Django's `ALLOWED_HOSTS`, Rails' `config.hosts`): the `Host` is the service's own public host, in a preview the preview's branch host, and for a private service `<service>:<port>`. **An app that lists its hosts has to accept its hanrel host as well as its [custom domains](#custom-domains)**; if it does not, the deploy fails and its error names the host to add. For a public host `X-Forwarded-Proto` says `https` as for visitors (`http` if hanrel runs without TLS), so an app that forces https answers with its real page. A redirect counts as an answer and is not followed.
+**The health check asks as a visitor does**, so an app may refuse hosts it does not know (Django's `ALLOWED_HOSTS`, Rails' `config.hosts`): the `Host` is the service's own public host, in a preview the preview's branch host, and for a private service `<service>:<port>`. **An app that lists its hosts has to accept its hanrel host as well as its [custom domains](#custom-domains)**. With a `healthPath`, one that refuses it fails the deploy, and the error names the host to add. Without one, any answer under 500 passes, a refusal too. For a public host `X-Forwarded-Proto` says `https` as for visitors (`http` if hanrel runs without TLS), so an app that forces https answers with its real page. A redirect counts as an answer and is not followed.
+
+**Changing `--base-domain` or turning on `--tls` changes what the check asks for.** Let the apps accept the new host first and deploy them: one that refuses it is not served for up to 60 seconds at each restart of hanrel.
 
 Web and private services reach each other at `http://<service>:<port>` on the project's own network. A private service publishes no port on the host. A running container gets its name at its next deploy after the upgrade that added this.
 

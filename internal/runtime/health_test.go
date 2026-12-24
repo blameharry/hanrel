@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -42,7 +43,7 @@ func TestWaitHealthyAsVisitor(t *testing.T) {
 		status := 0
 		if e, ok := errors.AsType[*UnhealthyError](err); ok {
 			status = e.Status
-			if e.Host != tc.as.Host {
+			if e.Host != tc.as.Host || !strings.HasSuffix(err.Error(), tc.as.Host) {
 				t.Errorf("%s: the error names the host %q", name, e.Host)
 			}
 		}

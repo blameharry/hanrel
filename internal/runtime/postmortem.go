@@ -33,7 +33,12 @@ type UnhealthyError struct {
 	Host   string
 }
 
-func (e *UnhealthyError) Error() string { return fmt.Sprintf("answered with status %d", e.Status) }
+func (e *UnhealthyError) Error() string {
+	if e.Host == "" {
+		return fmt.Sprintf("answered with status %d", e.Status)
+	}
+	return fmt.Sprintf("answered with status %d for the host %s", e.Status, e.Host)
+}
 
 var (
 	// What runc and crun say when the command is not there or cannot run.

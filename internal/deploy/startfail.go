@@ -151,7 +151,8 @@ func explain(typ string, c store.ServiceConfig, p runtime.Postmortem, cause erro
 			switch e.Status {
 			case http.StatusBadRequest, http.StatusForbidden, http.StatusMisdirectedRequest:
 				name, _, _ := strings.Cut(e.Host, ":")
-				hint = fmt.Sprintf(". If the app only accepts hosts it knows, add %s to them", name)
+				// The name may be redacted, being the value of a variable too.
+				hint = ". If the app only accepts hosts it knows, add this service's hanrel host, " + name
 			}
 		}
 		return fmt.Sprintf("the app runs, but answered %s%s with status %d for %s; a deploy needs one %s%s", path, asked, e.Status, wait, want, hint)
