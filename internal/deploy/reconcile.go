@@ -16,7 +16,7 @@ import (
 // directions, from one list of containers (runtime.Containers): at startup
 // what Docker runs and the database does not know goes (serve's orphans.go),
 // and once a minute what the database says is live and Docker does not run is
-// started again. Docker itself restarts a container that crashes, so one that
+// started again, or served again if it runs and only its route is missing. Docker itself restarts a container that crashes, so one that
 // is missing or has exited was removed or stopped by somebody else.
 
 const (
@@ -157,6 +157,10 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 		}
 		if c, ok := byID[x.ContainerID]; ok && c.Up() {
 			d.repairs.Up(x.ID, now)
+			if (previews || x.PreviewID == "") && d.unrouted(x) {
+				wg.Go(func() { d.reroute(ctx, x.ID, now) })
+				continue
+			}
 			if HasRuntimeLog(d.DataDir, x.ID) {
 				wg.Go(func() { d.dropOldOutput(ctx, x) })
 			}
@@ -295,6 +299,88 @@ func (d *Deployer) dropOldOutput(ctx context.Context, x store.Deploy) {
 	}
 }
 
+// unrouted reports whether a host of live deploy x is down or unknown. One that
+// sleeps is neither.
+func (d *Deployer) unrouted(x store.Deploy) bool {
+	s, err := d.slotOf(x)
+	return err == nil && slices.ContainsFunc(d.hosts(s, x), func(h string) bool { return !d.Router.Routed(h) })
+}
+
+// reroute gives live deploy id, whose container is up, its hosts back once it is
+// healthy. A restore that failed halfway, for one error of Docker's, leaves it
+// like that. Like repair it holds the locks of whoever would take a route away,
+// and passes over what is busy.
+func (d *Deployer) reroute(ctx context.Context, id string, now time.Time) {
+	x, err := d.Store.GetDeploy(id)
+	if err != nil {
+		return
+	}
+	unlock, ok := d.tryLock(runKey(x.ServiceID, x.PreviewID))
+	if !ok {
+		return // being deployed, restored or deleted
+	}
+	defer unlock()
+	if x, err = d.Store.GetDeploy(id); err != nil || x.Status != "live" {
+		return
+	}
+	s, err := d.slotOf(x)
+	if err != nil || (s.pv.ID != "" && s.pv.State != "active") || d.diskFor(s.pv.ID) != nil {
+		return
+	}
+	release, ok := d.hold(ctx, d.group(s.group()), member{s: s, dep: x}, true)
+	if !ok {
+		return
+	}
+	defer release()
+	if !d.unrouted(x) {
+		return
+	}
+	log := slog.With("project", s.p.Name, "service", s.svc.Name, "preview", s.pv.ID, "deploy", x.ID)
+	addr, err := d.answering(ctx, s, x)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		if key := x.ID + " route"; d.repairs.Due(key, now) { // every look tries, but does not say so
+			d.repairs.Try(key, now, err)
+			vals, verr := d.SecretValues(x)
+			if verr != nil {
+				err = errors.New("the error cannot be redacted")
+			}
+			log.Warn("a live service runs but is not served yet", "err", redact(err.Error(), vals))
+		}
+		return
+	}
+	for _, h := range d.hosts(s, x) {
+		d.Router.Set(h, addr)
+	}
+	log.Warn("a live service ran without being served; it is served again")
+}
+
+// answering returns the address of x's container, which is up, once it is
+// healthy. Nothing in its group sleeps, so one that is paused was left so.
+func (d *Deployer) answering(ctx context.Context, s slot, x store.Deploy) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, upNow) // a deploy of it waits for this
+	defer cancel()
+	if _, err := d.Runner.Unpause(ctx, x.ContainerID); err != nil {
+		return "", err
+	}
+	c, running, err := d.Runner.Inspect(ctx, x.ContainerID)
+	if err != nil {
+		return "", err
+	}
+	if !running || c.Addr == "" {
+		return "", errors.New("its container does not run")
+	}
+	if err := d.waitHealthy(ctx, s, x, c); err != nil {
+		return "", err
+	}
+	if c.Addr != x.Addr {
+		return c.Addr, d.Store.SetContainer(x.ID, c.ID, c.Addr)
+	}
+	return c.Addr, nil
+}
+
 // repairingProduction reports whether any of the projects is at work.
 func (d *Deployer) repairingProduction(projects map[string][]store.Deploy) bool {
 	d.mu.Lock()
@@ -328,7 +414,7 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 	}
 	m := member{s: s, dep: x}
 	g := d.group(s.group())
-	release, ok := d.holdDown(ctx, g, m)
+	release, ok := d.hold(ctx, g, m, false)
 	if !ok {
 		return
 	}
@@ -395,10 +481,10 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 	log.Warn("a live service was down (its container was stopped or removed outside hanrel); it runs again")
 }
 
-// holdDown reports whether m, whose slot's lock the caller holds, is down
-// though it should run: not asleep, and Docker has no container of it up. Then
+// hold reports whether m, whose slot's lock the caller holds, should run, not
+// being asleep, and Docker has its container up or, for up false, not. Then
 // nothing in its group falls asleep, and no wake touches m, until release.
-func (d *Deployer) holdDown(ctx context.Context, g *group, m member) (release func(), ok bool) {
+func (d *Deployer) hold(ctx context.Context, g *group, m member, up bool) (release func(), ok bool) {
 	if !g.mu.TryLock() {
 		return nil, false // waking, falling asleep or being switched
 	}
@@ -413,7 +499,7 @@ func (d *Deployer) holdDown(ctx context.Context, g *group, m member) (release fu
 		}
 	}
 	found, err := d.Runner.Containers(ctx) // as it is now
-	if err != nil || slices.ContainsFunc(found, func(c runtime.Found) bool { return c.ID == m.dep.ContainerID && c.Up() }) {
+	if err != nil || up != slices.ContainsFunc(found, func(c runtime.Found) bool { return c.ID == m.dep.ContainerID && c.Up() }) {
 		return nil, false
 	}
 	g.busy++

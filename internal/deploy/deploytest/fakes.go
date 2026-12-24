@@ -167,6 +167,7 @@ type Runner struct {
 
 	asked                 []string // who each health check asked as
 	exit                  func(runtime.Exits)
+	inspectErr            error
 	healthDelay           time.Duration
 	inHealth, maxInHealth int
 }
@@ -361,9 +362,19 @@ func (c *container) addr() string {
 	return c.srv.Listener.Addr().String()
 }
 
+// SetInspectErr makes Inspect fail with err (nil restores it).
+func (r *Runner) SetInspectErr(err error) {
+	r.mu.Lock()
+	r.inspectErr = err
+	r.mu.Unlock()
+}
+
 func (r *Runner) Inspect(_ context.Context, id string) (runtime.Container, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.inspectErr != nil {
+		return runtime.Container{}, false, r.inspectErr
+	}
 	c, ok := r.containers[id]
 	if !ok {
 		return runtime.Container{}, false, nil
