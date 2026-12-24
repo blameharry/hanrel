@@ -58,7 +58,8 @@ func needsStart(ctx context.Context, plan, info []byte, src string, port int) er
 }
 
 var (
-	fastAPIRe    = regexp.MustCompile(`(?m)^([A-Za-z_][A-Za-z0-9_]{0,60})[ \t]*(?::[^=\n]{1,60})?=[ \t]*(?:fastapi\.)?FastAPI\(`)
+	// fastAPIRe is what comes before "FastAPI(" on the line that makes an app.
+	fastAPIRe    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]{0,60})[ \t]*(?::[^=]{1,60})?=[ \t]*(?:fastapi\.)?$`)
 	pythonPathRe = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]{0,60}/){0,5}[A-Za-z_][A-Za-z0-9_]{0,60}\.py$`)
 )
 
@@ -111,9 +112,16 @@ func fastAPI(ctx context.Context, src string) (file, app string, err error) {
 		if left -= int64(len(data)); left < 0 {
 			return fs.SkipAll
 		}
-		if m := fastAPIRe.FindSubmatch(data); m != nil {
-			file, app = rel, strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(rel, ".py"), "/__init__"), "/", ".")+":"+string(m[1])
-			return fs.SkipAll
+		for line := range bytes.Lines(data) {
+			// The pattern is slow on what nearly matches: it only sees short pieces.
+			before, _, ok := bytes.Cut(line, []byte("FastAPI("))
+			if !ok || len(before) > 200 {
+				continue
+			}
+			if m := fastAPIRe.FindSubmatch(before); m != nil {
+				file, app = rel, strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(rel, ".py"), "/__init__"), "/", ".")+":"+string(m[1])
+				return fs.SkipAll
+			}
 		}
 		return nil
 	})
