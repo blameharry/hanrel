@@ -58,6 +58,18 @@ func (s *Server) service(w http.ResponseWriter, r *http.Request, tok store.Token
 	return p, svc, true
 }
 
+// serviceAnywhere reports whether ref names a service of p, or one that only
+// previews of p have. It writes a 404 (or 500) and returns false otherwise.
+func (s *Server) serviceAnywhere(w http.ResponseWriter, p store.Project, ref string) bool {
+	ok, err := s.st.ServiceAnywhere(p.ID, ref)
+	if err != nil {
+		internal(w, "get service", err)
+	} else if !ok {
+		writeErr(w, http.StatusNotFound, "service not found")
+	}
+	return ok && err == nil
+}
+
 // editable refuses a change to a service the production branch's hanrel.yaml
 // declares.
 func editable(w http.ResponseWriter, svc store.Service) bool {

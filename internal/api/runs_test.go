@@ -137,3 +137,78 @@ func TestRunAPI(t *testing.T) {
 		t.Fatalf("logs: %d %s", w.Code, w.Body)
 	}
 }
+
+// A service that only previews have is found by its name, or the ID of one
+// preview's, by whoever may read the project and by nobody else.
+func TestPreviewOnlyCron(t *testing.T) {
+	f := setup(t)
+	f.setupOwner(t)
+	other := f.user(t, "b@example.test", f.teamB, store.RoleOwner)
+	mk := func(p store.Project, branch string) (store.Service, store.Deploy, store.Run) {
+		t.Helper()
+		pv, err := f.st.EnsurePreview(store.Preview{ProjectID: p.ID, Branch: branch, Label: p.Name + "-git-" + branch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := store.ServiceConfig{Schedule: "* * * * *", Previews: true}
+		svcs, err := f.st.PreviewServices(pv, []store.Declared{{Name: "cleanup", Type: store.TypeCron, Config: cfg}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dep, err := f.st.CreateDeploy(store.Deploy{ProjectID: p.ID, ServiceID: svcs[0].ID, PreviewID: pv.ID, Ref: branch, Status: "live", Config: cfg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err := f.st.CreateRun(dep, "schedule")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return svcs[0], dep, run
+	}
+	svc, dep1, run1 := mk(f.a2, "one")
+	_, dep2, run2 := mk(f.a2, "two")
+	foreign, _, _ := mk(f.a, "one") // the same name in another project
+
+	ids := func(path string) string {
+		t.Helper()
+		w := f.req(t, "GET", path, f.tokA, "")
+		var got []struct{ ID string }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+		}
+		var out []string
+		for _, x := range got {
+			out = append(out, x.ID)
+		}
+		return strings.Join(out, " ")
+	}
+	const base = "/api/projects/alpha2/services/"
+	for path, want := range map[string]string{
+		base + "cleanup/runs?environment=preview":   run2.ID + " " + run1.ID,
+		base + svc.ID + "/runs?environment=preview": run1.ID,
+		base + "cleanup/deploys":                    dep2.ID + " " + dep1.ID,
+		base + svc.ID + "/deploys":                  dep1.ID,
+		"/api/projects/alpha2/services/web/deploys": "",
+		base + "web/runs?environment=preview":       "",
+	} {
+		if got := ids(path); got != want {
+			t.Errorf("%s: %q, want %q", path, got, want)
+		}
+	}
+	for _, path := range []string{"cleanup/runs?environment=preview", "cleanup/deploys", svc.ID + "/runs?environment=preview", svc.ID + "/deploys"} {
+		for who, tok := range map[string]string{"another team": f.tokB, "another project": f.tokScop} {
+			if w := f.req(t, "GET", base+path, tok, ""); w.Code != 404 {
+				t.Errorf("%s: %s: %d %s", who, path, w.Code, w.Body)
+			}
+		}
+		other.want(t, 404, "GET", base+path, "")
+	}
+	for _, path := range []string{foreign.ID + "/runs?environment=preview", foreign.ID + "/deploys", "nope/runs?environment=preview", "nope/deploys", "cleanup/runs", "cleanup"} {
+		if w := f.req(t, "GET", base+path, f.tokA, ""); w.Code != 404 {
+			t.Errorf("%s: %d %s, want 404", path, w.Code, w.Body)
+		}
+	}
+	if w := f.req(t, "POST", base+"cleanup/runs", f.tokA, ""); w.Code != 404 {
+		t.Errorf("start a run by hand: %d %s", w.Code, w.Body)
+	}
+}

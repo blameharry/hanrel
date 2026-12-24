@@ -90,6 +90,18 @@ type Deploy struct {
 	// both; nil also means the deploy predates them.
 	BuiltAt    *time.Time `json:"builtAt"`
 	FinishedAt *time.Time `json:"finishedAt"`
+	// Restarts is nil until the app ends by itself while live. RecordRestarts
+	// sets it.
+	Restarts *Restarts `json:"restarts,omitempty"`
+}
+
+// Restarts is how often a live app ended by itself and Docker started it again,
+// and when and why it last did.
+type Restarts struct {
+	Count       int       `json:"count"`
+	OutOfMemory int       `json:"outOfMemory"` // how many of them were for memory
+	At          time.Time `json:"at"`
+	Reason      string    `json:"reason"`
 }
 
 // Token.ProjectID "" means the token covers the whole team.
@@ -198,6 +210,10 @@ func migrate(db *sql.DB) error {
 		{"env", "generated", "INTEGER NOT NULL DEFAULT 0"},
 		{"services", "left_commit", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "plain_env", "TEXT NOT NULL DEFAULT '[]'"},
+		{"deploys", "restarts", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "restarts_oom", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "restarted_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "restart_reason", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
@@ -492,16 +508,33 @@ func (s *Store) UpdateDeploy(d Deploy) error {
 		d.Status, t, d.Status, t, d.Commit, d.Image, d.ContainerID, d.Addr, d.Status, d.Error, d.ID))
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env, built_at, finished_at`
+// RecordRestarts adds how often container, a live deploy's, ended by itself, and
+// keeps when and why it last did. It reports false, and changes nothing, if the deploy is
+// not live in that container or this was recorded before.
+func (s *Store) RecordRestarts(deployID, container string, r Restarts) (bool, error) {
+	err := mustAffect(s.db.Exec(`UPDATE deploys SET restarts = restarts + ?5, restarts_oom = restarts_oom + ?6, restarted_at = ?1, restart_reason = ?2
+  WHERE id = ?3 AND container_id = ?4 AND status = 'live' AND restarted_at < ?1`, r.At.UnixNano(), r.Reason, deployID, container, r.Count, r.OutOfMemory))
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env, built_at, finished_at, restarts, restarts_oom, restarted_at, restart_reason`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
-	var at, built, finished int64
+	var at, built, finished, restarted int64
+	var re Restarts
 	var env, cfg, plain string
-	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain, &built, &finished); err != nil {
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain, &built, &finished, &re.Count, &re.OutOfMemory, &restarted, &re.Reason); err != nil {
 		return d, err
 	}
 	d.CreatedAt, d.BuiltAt, d.FinishedAt = time.Unix(0, at), optionalTime(built), optionalTime(finished)
+	if re.Count > 0 {
+		re.At = time.Unix(0, restarted)
+		d.Restarts = &re
+	}
 	if err := json.Unmarshal([]byte(env), &d.Env); err != nil {
 		return d, fmt.Errorf("deploy env snapshot: %w", err)
 	}
@@ -547,9 +580,9 @@ func (s *Store) GetDeploy(id string) (Deploy, error) {
 }
 
 // ListDeploys returns up to limit deploys of a project, or of one of its
-// services when serviceID is not empty, newest first.
-func (s *Store) ListDeploys(projectID, serviceID string, limit int) ([]Deploy, error) {
-	return s.deploys(`WHERE project_id = ? AND (? = '' OR service_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?`, projectID, serviceID, serviceID, limit)
+// services (see servicesAnywhere) when idOrName is not empty, newest first.
+func (s *Store) ListDeploys(projectID, idOrName string, limit int) ([]Deploy, error) {
+	return s.deploys(`WHERE project_id = ?1 AND (?2 = '' OR service_id IN (`+servicesAnywhere+`)) ORDER BY created_at DESC, rowid DESC LIMIT ?3`, projectID, idOrName, limit)
 }
 
 // ListSlotDeploys returns every deploy, of every service, of one preview of a
