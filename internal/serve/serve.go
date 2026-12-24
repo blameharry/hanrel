@@ -310,6 +310,7 @@ func Run(ctx context.Context, o Options) error {
 
 	go d.RunSleep() // WaitDrains ends it and waits
 	go d.RunReconcile(previewsDone)
+	go d.RunExits()
 	cronDone := make(chan struct{})
 	go func() {
 		d.RunCron(ctx)

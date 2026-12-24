@@ -518,7 +518,18 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 			writeErr(w, http.StatusNotFound, "this deploy never ran, or it was replaced: its app's output is gone")
 			return
 		}
-		src = func(out io.Writer) error { return s.logs.Logs(ctx, dep.ContainerID, follow, out) }
+		// The app's own output does not say why it ended: last, where a reader
+		// ends up, or first when there is no last line.
+		src = func(out io.Writer) error {
+			if follow {
+				sayRestarts(out, "", dep)
+			}
+			err := s.logs.Logs(ctx, dep.ContainerID, follow, out)
+			if !follow { // on a line of its own, even if the output does not end in one
+				sayRestarts(out, "\n", dep)
+			}
+			return err
+		}
 	case "build":
 		f, err := os.Open(deploy.BuildLogPath(s.d.DataDir, dep.ID))
 		if errors.Is(err, os.ErrNotExist) {
@@ -546,6 +557,17 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 		return
 	}
 	stream(ctx, w, src, vals, dep.ID)
+}
+
+// sayRestarts adds hanrel's line about the restarts of dep to its runtime log.
+func sayRestarts(out io.Writer, before string, dep store.Deploy) {
+	if r := dep.Restarts; r != nil {
+		times := "once"
+		if r.Count > 1 {
+			times = fmt.Sprintf("%d times", r.Count)
+		}
+		_, _ = fmt.Fprintf(out, "%shanrel: restarted %s since it went live, last at %s: %s\n", before, times, r.At.UTC().Format(time.RFC3339), r.Reason) // the client may be gone
+	}
 }
 
 // stream sends src's lines, redacted, as server-sent events. id names it in
