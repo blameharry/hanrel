@@ -2,8 +2,10 @@ package deploy
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -46,16 +48,63 @@ func TestReconcileServesWhatRuns(t *testing.T) {
 	e.reconcileAt(0)
 	want("not healthy", http.StatusServiceUnavailable, e.host, branch)
 	e.r.SetHealthErr(nil)
+	e.r.Asked()
+	e.reconcileAt(10 * time.Second)
+	if asked := e.r.Asked(); len(asked) != 0 {
+		t.Errorf("asked again at once: %v", asked)
+	}
 
 	unlock := e.d.lock(runKey(prod.ServiceID, ""))
-	e.reconcileAt(0)
+	e.reconcileAt(time.Minute)
 	want("while it is being deployed", http.StatusServiceUnavailable, e.host)
 	want("the other one", http.StatusOK, branch, pushHost(pv))
 	unlock()
-	e.reconcileAt(0)
+	e.reconcileAt(time.Minute)
 	want("healthy", http.StatusOK, e.host)
 	if served(t, e.d.Router, e.host) != containerName(prod) || len(e.r.Specs()) != specs {
 		t.Error("it was started again, not only served")
+	}
+}
+
+// Services of one group are served in one look, however long Docker takes to
+// list containers, whatever one of them answers, and while another is repaired.
+func TestReconcileServesGroup(t *testing.T) {
+	e := setup(t)
+	deps := []store.Deploy{deployOK(t, e)}
+	hosts := []string{e.host}
+	for _, name := range []string{"a", "b", "c", "d", "sick", "down"} {
+		deps = append(deps, e.deployService(t, e.service(t, name, store.ServiceConfig{Port: 3000})))
+		hosts = append(hosts, "app-"+name+".example.test")
+	}
+	e.restoreWithErr(t)
+	sick, down := deps[5], deps[6]
+	e.r.SetHealth(func(_ context.Context, name string) error {
+		if name == containerName(sick) {
+			return errors.New("answered with status 500")
+		}
+		return nil
+	})
+	e.r.Kill(status(t, e, down.ID).ContainerID)
+	e.r.SetListDelay(30 * time.Millisecond)
+	look := func(at time.Duration) {
+		t.Helper()
+		e.reconcileAt(at)
+		for i, h := range hosts {
+			want := http.StatusOK
+			if deps[i].ID == sick.ID {
+				want = http.StatusServiceUnavailable
+			}
+			if got, _ := fetch(e.d.Router, h); got != want {
+				t.Errorf("look at %v: %s answers %d, want %d", at, h, got, want)
+			}
+		}
+	}
+	look(0)
+	e.r.SetHealth(nil)
+	look(10 * time.Second) // not due
+	e.reconcileAt(time.Minute)
+	if got, _ := fetch(e.d.Router, hosts[5]); got != http.StatusOK {
+		t.Errorf("healthy again, it answers %d", got)
 	}
 }
 
@@ -108,6 +157,34 @@ func TestReconcileLeavesUnservedAlone(t *testing.T) {
 	e.reconcileAt(0)
 	if e.d.Router.Routed(branch) {
 		t.Error("a stopped preview is served")
+	}
+}
+
+// A row that no live deploy needs is worth a warning, not a server that is down.
+func TestRestoreWithUnreadableOldDeploys(t *testing.T) {
+	e := setup(t)
+	old := deployOK(t, e)
+	dep := deployOK(t, e)
+	if err := e.d.Store.SetContainer(old.ID, "left", ""); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(e.dataDir, "hanrel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`UPDATE deploys SET config = 'not JSON' WHERE id = ?`, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO deploys SELECT 'd_stuck', project_id, ref, commit_sha, image, container_id, addr, 'starting', error, env, created_at, preview_id, service_id, config, built_at, finished_at, plain_env, restarts, restarts_oom, restarts_killed, restarted_at, restart_reason FROM deploys WHERE id = ?`, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.d.Router = proxy.NewRouter()
+	if err := e.d.Restore(context.Background()); err == nil || errors.Is(err, ErrHostsUnread) {
+		t.Errorf("restore: %v, want a warning", err)
+	}
+	if served(t, e.d.Router, e.host) != containerName(dep) {
+		t.Error("the live deploy is not served")
 	}
 }
 

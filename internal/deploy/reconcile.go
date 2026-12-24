@@ -149,6 +149,7 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 	for _, c := range found {
 		byID[c.ID], up[c.Name] = c, c.Up()
 	}
+	unrouted := map[groupKey][]string{}                             // up, but without a route
 	groups := map[string][]groupKey{}                               // previews, by project
 	down := map[bool]map[string][]store.Deploy{false: {}, true: {}} // by preview or not, then by project
 	for _, x := range live {
@@ -158,7 +159,8 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 		if c, ok := byID[x.ContainerID]; ok && c.Up() {
 			d.repairs.Up(x.ID, now)
 			if (previews || x.PreviewID == "") && d.unrouted(x) {
-				wg.Go(func() { d.reroute(ctx, x.ID, now) })
+				k := groupKey{projectID: x.ProjectID, previewID: x.PreviewID}
+				unrouted[k] = append(unrouted[k], x.ID)
 				continue
 			}
 			if HasRuntimeLog(d.DataDir, x.ID) {
@@ -168,6 +170,9 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 		}
 		preview := x.PreviewID != ""
 		down[preview][x.ProjectID] = append(down[preview][x.ProjectID], x)
+	}
+	for k, ids := range unrouted {
+		wg.Go(func() { d.rerouteGroup(ctx, k, ids, now) })
 	}
 	start := func(byProject map[string][]store.Deploy, groups map[string][]groupKey) {
 		for p := range d.projectsOf(byProject, groups) {
@@ -275,6 +280,15 @@ func (d *Deployer) repairCompanions(ctx context.Context, k groupKey, up map[stri
 // needs workerUp of it.
 const upNow = 2 * workerUp
 
+// askNow is how long an app that runs, but is not served, has for a healthy
+// answer. It is not starting, and its deploys and the rest of its group wait.
+const askNow = 2 * time.Second
+
+// lockSoon is how long a look waits for a group's lock: longer than another look
+// at the same group has it, to ask Docker for its containers, and shorter than a
+// wake.
+const lockSoon = time.Second
+
 // dropOldOutput removes what was kept of a failed start of live deploy x once x
 // is up after all: it was only slow. Otherwise hanrel logs would show that
 // failure as the reason the next time x is down.
@@ -304,6 +318,43 @@ func (d *Deployer) dropOldOutput(ctx context.Context, x store.Deploy) {
 func (d *Deployer) unrouted(x store.Deploy) bool {
 	s, err := d.slotOf(x)
 	return err == nil && slices.ContainsFunc(d.hosts(s, x), func(h string) bool { return !d.Router.Routed(h) })
+}
+
+// routeKey is what d.repairs knows the route of a deploy by.
+func routeKey(deployID string) string { return deployID + " route" }
+
+// rerouteGroup gives the live deploys ids of group k their hosts back, one after
+// another since each needs the group's lock, the ones that failed before last.
+func (d *Deployer) rerouteGroup(ctx context.Context, k groupKey, ids []string, now time.Time) {
+	key := "route " + k.projectID + " " + k.previewID
+	d.mu.Lock()
+	busy := d.repairing[key]
+	if d.repairing == nil {
+		d.repairing = map[string]bool{}
+	}
+	d.repairing[key] = true
+	d.mu.Unlock()
+	if busy {
+		return
+	}
+	defer func() {
+		d.mu.Lock()
+		delete(d.repairing, key)
+		d.mu.Unlock()
+	}()
+	var failed []string
+	for _, id := range ids {
+		if d.repairs.Tried(routeKey(id)) {
+			failed = append(failed, id)
+			continue
+		}
+		d.reroute(ctx, id, now)
+	}
+	for _, id := range failed {
+		if d.repairs.Due(routeKey(id), now) {
+			d.reroute(ctx, id, now)
+		}
+	}
 }
 
 // reroute gives live deploy id, whose container is up, its hosts back once it is
@@ -341,14 +392,12 @@ func (d *Deployer) reroute(ctx context.Context, id string, now time.Time) {
 		return
 	}
 	if err != nil {
-		if key := x.ID + " route"; d.repairs.Due(key, now) { // every look tries, but does not say so
-			d.repairs.Try(key, now, err)
-			vals, verr := d.SecretValues(x)
-			if verr != nil {
-				err = errors.New("the error cannot be redacted")
-			}
-			log.Warn("a live service runs but is not served yet", "err", redact(err.Error(), vals))
+		d.repairs.Try(routeKey(x.ID), now, err)
+		vals, verr := d.SecretValues(x)
+		if verr != nil {
+			err = errors.New("the error cannot be redacted")
 		}
+		log.Warn("a live service runs but is not served yet", "err", redact(err.Error(), vals), "next_try_in", d.repairs.Wait(routeKey(x.ID)).String())
 		return
 	}
 	for _, h := range d.hosts(s, x) {
@@ -360,7 +409,7 @@ func (d *Deployer) reroute(ctx context.Context, id string, now time.Time) {
 // answering returns the address of x's container, which is up, once it is
 // healthy. Nothing in its group sleeps, so one that is paused was left so.
 func (d *Deployer) answering(ctx context.Context, s slot, x store.Deploy) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, upNow) // a deploy of it waits for this
+	ctx, cancel := context.WithTimeout(ctx, upNow)
 	defer cancel()
 	if _, err := d.Runner.Unpause(ctx, x.ContainerID); err != nil {
 		return "", err
@@ -372,7 +421,9 @@ func (d *Deployer) answering(ctx context.Context, s slot, x store.Deploy) (strin
 	if !running || c.Addr == "" {
 		return "", errors.New("its container does not run")
 	}
-	if err := d.waitHealthy(ctx, s, x, c); err != nil {
+	hctx, stop := context.WithTimeout(ctx, askNow)
+	defer stop()
+	if err := d.waitHealthy(hctx, s, x, c); err != nil {
 		return "", err
 	}
 	if c.Addr != x.Addr {
@@ -485,8 +536,10 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 // being asleep, and Docker has its container up or, for up false, not. Then
 // nothing in its group falls asleep, and no wake touches m, until release.
 func (d *Deployer) hold(ctx context.Context, g *group, m member, up bool) (release func(), ok bool) {
-	if !g.mu.TryLock() {
-		return nil, false // waking, falling asleep or being switched
+	for end := time.Now().Add(lockSoon); !g.mu.TryLock(); time.Sleep(5 * time.Millisecond) {
+		if ctx.Err() != nil || time.Now().After(end) {
+			return nil, false // waking, falling asleep or being switched
+		}
 	}
 	defer g.mu.Unlock()
 	if g.parked.Load() || (m.public() && slices.ContainsFunc(d.hosts(m.s, m.dep), d.Router.Asleep)) {
