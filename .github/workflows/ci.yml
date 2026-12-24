@@ -124,25 +124,22 @@ jobs:
         run: sudo .github/scripts/remove-docker.sh
       - name: Build releases, some of them broken, and sign them with a throwaway key
         if: steps.plan.outputs.docker != 'false'
+        env:
+          RELEASES: ${{ matrix.part == 'install' && 'v0.0.1 v0.0.2 v0.0.3:exit v0.0.4:die' || 'v0.0.2 v0.0.5:mute v0.0.6 v0.0.7:hiccup' }}
         run: |
-          .github/scripts/sign-test-release.sh /tmp/release v0.0.1
-          .github/scripts/sign-test-release.sh /tmp/release v0.0.2
+          for r in $RELEASES; do
+            IFS=: read -r version broken <<<"$r"
+            .github/scripts/sign-test-release.sh /tmp/release "$version" "$broken"
+          done
       - name: Refuse tampered releases, install, deploy
         if: steps.plan.outputs.docker != 'false' && matrix.part == 'install'
         run: sudo .github/scripts/installer-test.sh /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
       - name: Update, refuse a tampered update, revert broken ones
         if: steps.plan.outputs.docker != 'false' && matrix.part == 'install'
-        run: |
-          .github/scripts/sign-test-release.sh /tmp/release v0.0.3 exit
-          .github/scripts/sign-test-release.sh /tmp/release v0.0.4 die
-          sudo .github/scripts/update-test.sh /tmp/release
+        run: sudo .github/scripts/update-test.sh /tmp/release
       - name: Judge an update by the apps it brings up
         if: steps.plan.outputs.docker != 'false' && matrix.part == 'apps'
-        run: |
-          .github/scripts/sign-test-release.sh /tmp/release v0.0.5 mute
-          .github/scripts/sign-test-release.sh /tmp/release v0.0.6
-          .github/scripts/sign-test-release.sh /tmp/release v0.0.7 hiccup
-          sudo .github/scripts/update-apps-test.sh /tmp/release
+        run: sudo .github/scripts/update-apps-test.sh /tmp/release
 
   # The required checks. always(): a skipped one would count as green.
   installer:
@@ -306,7 +303,15 @@ jobs:
           # Every package is in exactly one list, or nothing runs.
           sort "$lists/build" "$lists/rest" | diff <(sort "$lists/all") -
           cat "$lists/$PACKAGES"
-          xargs go test -count=1 -p 1 -tags integration -timeout 30m <"$lists/$PACKAGES"
+          # Packages whose test files are the same without the tag do not touch
+          # Docker, so they may run side by side, as in the job test. The others
+          # take turns.
+          files='{{.ImportPath}} {{.TestGoFiles}} {{.XTestGoFiles}}'
+          comm -12 <(go list -f "$files" ./... | sort) <(go list -tags integration -f "$files" ./... | sort) | cut -d ' ' -f 1 >"$lists/plain"
+          code=0
+          grep -xFf "$lists/plain" "$lists/$PACKAGES" | xargs -r go test -count=1 -tags integration -timeout 30m || code=1
+          grep -vxFf "$lists/plain" "$lists/$PACKAGES" | xargs -r go test -count=1 -p 1 -tags integration -timeout 30m || code=1
+          exit "$code"
 
   # Rootless Docker as system user hanrel on Ubuntu 24.04, the reference box,
   # with the egress policy installed as the installer ships it. Gates

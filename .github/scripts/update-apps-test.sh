@@ -4,20 +4,19 @@
 #
 #   update-apps-test.sh DIR
 #
-# DIR holds the signed releases v0.0.1, v0.0.2 (good), v0.0.5 (brings no app
+# DIR holds the signed releases v0.0.2 (good), v0.0.5 (brings no app
 # up), v0.0.6 (good) and v0.0.7 (its app is away for 5 seconds soon after the
 # start), and cosign.pub; see sign-test-release.sh.
 set -euo pipefail
 # shellcheck source=.github/scripts/update-lib.sh
 . "$(dirname "$0")/update-lib.sh"
 
-# What installer-test.sh and update-test.sh prove at length: v0.0.2 with an app.
-sh "$releases/v0.0.1/install.sh" --domain apps.example.test --no-tls --from "$releases/v0.0.1" --version v0.0.1 --trust-key "$releases/cosign.pub"
+# installer-test.sh proves the install at length.
+sh "$releases/v0.0.2/install.sh" --domain apps.example.test --no-tls --from "$releases/v0.0.2" --version v0.0.2 --trust-key "$releases/cosign.pub"
 HANREL_TOKEN=$(runuser -u hanrel -- hanrel token bootstrap --data /var/lib/hanrel)
 export HANREL_TOKEN
 hanrel project create demo --repo https://github.com/octocat/Spoon-Knife.git >/dev/null
 hanrel deploy demo --wait || fail "deploy"
-hanrel update --from "$releases/v0.0.2" --version v0.0.2
 works v0.0.2 "before"
 
 # hanrel itself is well after the update, but no app is.
