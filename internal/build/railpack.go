@@ -513,7 +513,7 @@ func (b *Builder) planRailpack(ctx context.Context, tmp, src string, r Request, 
 	}
 	if !r.HasCommand {
 		info, _, _ := readCapped(out, "info.json", maxInfo) // only for the message
-		if err := needsStart(plan, info, src, r.Port); err != nil {
+		if err := needsStart(ctx, plan, info, src, r.Port); err != nil {
 			return "", nil, err
 		}
 	}

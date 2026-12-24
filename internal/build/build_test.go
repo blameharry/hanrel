@@ -753,7 +753,7 @@ func TestRailpackNoStartCommand(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "app"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	for name, body := range map[string]string{"requirements.txt": "", "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n"} {
+	for name, body := range map[string]string{"requirements.txt": "fastapi==0.115.6\nuvicorn==0.34.0\n", "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
