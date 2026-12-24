@@ -6,9 +6,11 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/deploy/deploytest"
 	"github.com/blameharry/hanrel/internal/runtime"
+	"github.com/blameharry/hanrel/internal/store"
 )
 
 // The runtime log of a deploy that did not come up is its kept output, for
@@ -50,5 +52,36 @@ func TestFailedStartRuntimeLog(t *testing.T) {
 	}
 	if w := f.req(t, "GET", "/api/deploys/"+f.depA.ID, f.tokA, ""); strings.Contains(w.Body.String(), "runtimeLog") {
 		t.Errorf("a live deploy: %s", w.Body)
+	}
+}
+
+// Why a live app ended is where its owner looks: the deploy, the service and
+// the runtime log.
+func TestRestartsShown(t *testing.T) {
+	f := setup(t)
+	dep, err := f.st.GetDeploy(f.depA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/deploys/" + dep.ID
+	if w := f.req(t, "GET", path, f.tokA, ""); strings.Contains(w.Body.String(), "restarts") {
+		t.Errorf("before any: %s", w.Body)
+	}
+	at := time.Date(2026, 12, 24, 9, 3, 55, 0, time.UTC)
+	const why = "the app used all of its 1024 MB of memory and was ended"
+	if ok, err := f.st.RecordRestarts(dep.ID, dep.ContainerID, store.Restarts{Count: 3, OutOfMemory: 1, Reason: why, At: at}); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	for _, p := range []string{path, "/api/projects/alpha/deploys", "/api/overview"} {
+		if w := f.req(t, "GET", p, f.tokA, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"restarts":{"count":3,"outOfMemory":1,"at":"`) || !strings.Contains(w.Body.String(), `"reason":"`+why+`"`) {
+			t.Errorf("%s: %d %s", p, w.Code, w.Body)
+		}
+	}
+	const line = "data: hanrel: restarted 3 times (1 for memory) since it went live, last at 2026-12-24T09:03:55Z: " + why + "\n\n"
+	if w := f.req(t, "GET", path+"/logs", f.tokA, ""); !strings.HasPrefix(w.Body.String(), "data: secret=") || !strings.HasSuffix(w.Body.String(), "\n\n"+line) || strings.Contains(w.Body.String(), "data: \n") {
+		t.Errorf("log: %q", w.Body)
+	}
+	if w := f.req(t, "GET", path+"/logs?follow=1", f.tokA, ""); !strings.HasPrefix(w.Body.String(), line) {
+		t.Errorf("followed log: %q", w.Body)
 	}
 }

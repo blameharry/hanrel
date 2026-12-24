@@ -7,7 +7,7 @@ import type { Overview, Service, ServiceConfig, ServiceType } from '../types.ts'
 import { Button, Dialog, Empty, External, Field, Problem, Section, Status, useTitle } from '../ui.tsx'
 import { useUnsaved } from '../unsaved.ts'
 import { DeployButton } from './project.tsx'
-import { FunctionList, Napping } from './sleep.tsx'
+import { FunctionList, Napping, Restarted } from './sleep.tsx'
 import { Runs } from './run.tsx'
 
 export const kinds: Record<ServiceType, { name: string; what: string }> = {
@@ -42,6 +42,7 @@ export function ServicePage({ project, name }: { project: Overview; name: string
           {s.type === 'private' && <code translate="no">http://{s.name}:{s.config.port}</code>}
         </div>
         <Napping deploy={s.live} type={s.type} />
+        <Restarted deploy={s.live} />
       </div>
       {s.type === 'web' && s.live && <FunctionList deploy={s.live} logs={`/projects/${project.name}/deploys/${s.live.id}`} />}
       {s.type === 'cron' && <Runs key={`${s.id} runs`} project={project} service={s} />}
@@ -98,7 +99,7 @@ function shown(c: ServiceConfig, f: FieldName): ReactNode {
   switch (f) {
     case 'cpuMillis': return c.cpuMillis && c.cpuMillis !== 1000 ? `${c.cpuMillis / 1000} CPU` : null
     case 'memoryMB': return c.memoryMB && c.memoryMB !== 1024 ? megabytes(c.memoryMB) : null
-    case 'drainSeconds': return c.drainSeconds && c.drainSeconds !== 30 ? seconds(c.drainSeconds) : null
+    case 'drainSeconds': return c.drainSeconds && c.drainSeconds !== (c.diskPath ? 10 : 30) ? seconds(c.drainSeconds) : null
     case 'timeoutSeconds': return c.timeoutSeconds && c.timeoutSeconds !== 3600 ? seconds(c.timeoutSeconds) : null
     case 'command': return c.command.length ? <code translate="no">{joinArgv(c.command)}</code> : null
     case 'previewSeed': return c.previewSeed.length ? <code translate="no">{joinArgv(c.previewSeed)}</code> : null
@@ -183,12 +184,12 @@ function Fields({ project, service, type, draft: d, set, hadDisk, refusal }: { p
       {has.has('diskPath') && (
         <Fold title="Disk" start={!!d.diskPath || !!hadDisk}>
           {text('diskPath', 'Where files that must survive a deploy go. Empty: no disk.', { placeholder: '/data', pattern: '/.+', title: 'An absolute path, not /' })}
-          {d.diskPath && type !== 'cron' && <p className="note">Two copies must never write one disk, so this service is down for a few seconds on each deploy. Disks are not backed up yet.</p>}
+          {d.diskPath && type !== 'cron' && <p className="note">Two copies must never write one disk, so this service is down for a few seconds on each deploy, and for up to a minute more if the new version runs but never answers. Disks are not backed up yet.</p>}
           {!d.diskPath && hadDisk && <p className="note">The files stay on the box, out of the app’s reach. Set the path again to get them back.</p>}
         </Fold>
       )}
       <Fold title="Advanced" start={!!(d.drainSeconds || d.timeoutSeconds || d.previewSeed || d.nextCacheRedis)}>
-        {text('drainSeconds', `A replaced copy gets ${seconds(Number(d.drainSeconds) || 30)} to finish ${type === 'web' || type === 'private' ? 'open requests' : type === 'static' ? 'open downloads' : 'its work'} before it is stopped.`, whole(1, 300, '30'))}
+        {text('drainSeconds', d.diskPath.trim() ? `With a disk, the old copy is told to stop at once and gets ${seconds(Number(d.drainSeconds) || 10)} to finish ${type === 'worker' ? 'its work' : 'open requests'}. The service is down meanwhile.` : `A replaced copy gets ${seconds(Number(d.drainSeconds) || 30)} to finish ${type === 'web' || type === 'private' ? 'open requests' : type === 'static' ? 'open downloads' : 'its work'} before it is stopped.`, whole(1, 300, d.diskPath.trim() ? '10' : '30'))}
         {text('previewSeed', parseArgv(d.previewSeed) ? 'A command that runs once in each new preview with a database, before this service first starts there. For migrations and sample data. Written like the command above.' : <span className="bad">A quote is not closed.</span>, { className: 'mono', placeholder: 'npm run db:seed' })}
         {text('timeoutSeconds', `A run that takes longer than ${seconds(Number(d.timeoutSeconds) || 3600)} is ended.`, whole(1, 86400, '3600'))}
         {has.has('nextCacheRedis') && <NextCacheField project={project} service={service} value={d.nextCacheRedis} onChange={(nextCacheRedis) => set({ ...d, nextCacheRedis })} error={wrong('nextCacheRedis')} />}

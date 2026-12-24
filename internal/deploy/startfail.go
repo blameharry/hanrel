@@ -119,18 +119,7 @@ func explain(typ string, c store.ServiceConfig, p runtime.Postmortem, cause erro
 	}
 	if p.Exited {
 		var b strings.Builder
-		switch {
-		case p.OutOfMemory:
-			fmt.Fprintf(&b, "the app used all of its %d MB of memory and was ended", limits(c).MemoryBytes>>20)
-		case p.Code == 127:
-			b.WriteString("command not found: the app exited with code 127")
-		case p.Code == 126:
-			b.WriteString("the command could not be run: the app exited with code 126")
-		case p.Code < 0:
-			b.WriteString("the app exited")
-		default:
-			fmt.Fprintf(&b, "the app exited with code %d", p.Code)
-		}
+		b.WriteString(ended(c, p))
 		if p.After > 0 {
 			b.WriteString(" after " + inSeconds(p.After))
 		}
@@ -193,6 +182,21 @@ func explain(typ string, c store.ServiceConfig, p runtime.Postmortem, cause erro
 		return b + "; it listens on no port at all"
 	}
 	return b
+}
+
+// ended says how an app that Exited did.
+func ended(c store.ServiceConfig, p runtime.Postmortem) string {
+	switch {
+	case p.OutOfMemory:
+		return fmt.Sprintf("the app used all of its %d MB of memory and was ended", limits(c).MemoryBytes>>20)
+	case p.Code == 127:
+		return "command not found: the app exited with code 127"
+	case p.Code == 126:
+		return "the command could not be run: the app exited with code 126"
+	case p.Code < 0:
+		return "the app exited"
+	}
+	return fmt.Sprintf("the app exited with code %d", p.Code)
 }
 
 // inSeconds is d as people say it.
