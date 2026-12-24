@@ -597,6 +597,9 @@ func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
 		return fmt.Errorf("stop container: %w", err)
 	}
 	_, err = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: volumes})
+	if cerrdefs.IsConflict(err) && strings.Contains(err.Error(), "already in progress") {
+		err = r.removed(ctx, id, err) // by somebody else, as a deletion and a restore may at a start
+	}
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("remove container: %w", err)
 	}
@@ -609,6 +612,22 @@ func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
 	}
 	r.dropScratch(ctx, strings.TrimPrefix(res.Container.Name, "/"), mounts)
 	return nil
+}
+
+// removed waits until container id, which is being removed, is gone. It returns
+// conflict if that takes too long.
+func (r *Runtime) removed(ctx context.Context, id string, conflict error) error {
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); {
+		if _, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{}); err != nil {
+			return err // not found, as a rule
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return conflict
 }
 
 // Logs copies the container's stdout and stderr to w. With follow it blocks
