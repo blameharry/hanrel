@@ -102,13 +102,15 @@ func repoPackages(repo string, matters func(dir string) (bool, error)) (map[stri
 				pkgs[dir] = &repoPackage{bad: "it has a " + name + ", and hanrel reads package.json only"}
 			}
 		case e.Type()&fs.ModeSymlink != 0:
+			// A link to a file, or to nothing, is no package. That comes first: a
+			// repo can have any number of links, and matters remembers its packages.
+			if _, err := root.Stat(p + "/package.json"); errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				return nil
+			}
 			if ok, err := matters(p); !ok || err != nil {
 				return err
 			}
-			// A link to a file, or to nothing, is no package.
-			if _, err := root.Stat(p + "/package.json"); err == nil || !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				pkgs[p] = &repoPackage{bad: "it is a symlink"}
-			}
+			pkgs[p] = &repoPackage{bad: "it is a symlink"}
 		}
 		if len(pkgs) > maxPackages {
 			return fmt.Errorf("%w: workspace: more than %d packages", validate.ErrInvalid, maxPackages)

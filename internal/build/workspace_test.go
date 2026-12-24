@@ -423,3 +423,22 @@ func TestPackagesAreBounded(t *testing.T) {
 		})
 	}
 }
+
+// Only links to packages are asked about: what is remembered of them is then
+// bounded by the number of packages.
+func TestDanglingLinksAreForgotten(t *testing.T) {
+	repo := writeTree(t, map[string]string{"package.json": "{}", "real/package.json": "{}", "file": ""})
+	for link, to := range map[string]string{"gone": "nowhere", "to-file": "file", "to-dir": ".", "linked": "real"} {
+		if err := os.Symlink(to, filepath.Join(repo, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var asked []string
+	pkgs, err := repoPackages(repo, func(dir string) (bool, error) {
+		asked = append(asked, dir)
+		return true, nil
+	})
+	if want := []string{"linked", ".", "real", "to-dir"}; err != nil || !slices.Equal(asked, want) || len(pkgs) != len(want) {
+		t.Errorf("asked about %v, want %v; %d packages, %v", asked, want, len(pkgs), err)
+	}
+}
