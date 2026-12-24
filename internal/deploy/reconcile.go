@@ -22,6 +22,7 @@ import (
 const (
 	ReconcileEvery = time.Minute
 	maxRepairWait  = time.Hour
+	maxRouteWait   = 2 * time.Minute // asking an app that runs costs next to nothing
 )
 
 // repairSlack is how much too early a try may be: a look comes once a minute, and
@@ -51,7 +52,10 @@ func (r *Repairs) Due(id string, now time.Time) bool {
 // Try counts a try at now that ended in err. One that the box refused, for its
 // firewall, memory or disk, is none: nothing was started, and it goes ahead at
 // the first look after that is over.
-func (r *Repairs) Try(id string, now time.Time, err error) {
+func (r *Repairs) Try(id string, now time.Time, err error) { r.try(id, now, err, maxRepairWait) }
+
+// try is Try with waits of at most most.
+func (r *Repairs) try(id string, now time.Time, err error, most time.Duration) {
 	if Refused(err) {
 		return
 	}
@@ -61,7 +65,7 @@ func (r *Repairs) Try(id string, now time.Time, err error) {
 		r.all = map[string]repair{}
 	}
 	x := r.all[id]
-	x.wait = min(max(ReconcileEvery, 2*x.wait), maxRepairWait)
+	x.wait = min(max(ReconcileEvery, 2*x.wait), most)
 	x.next = now.Add(x.wait)
 	r.all[id] = x
 }
@@ -80,6 +84,13 @@ func (r *Repairs) Up(id string, now time.Time) {
 	if x, ok := r.all[id]; ok && !now.Add(repairSlack).Before(x.next.Add(x.wait)) {
 		delete(r.all, id)
 	}
+}
+
+// forget starts the waits of id over.
+func (r *Repairs) forget(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.all, id)
 }
 
 // Tried reports whether id was down and is not known to have stayed up since.
@@ -392,7 +403,7 @@ func (d *Deployer) reroute(ctx context.Context, id string, now time.Time) {
 		return
 	}
 	if err != nil {
-		d.repairs.Try(routeKey(x.ID), now, err)
+		d.repairs.try(routeKey(x.ID), now, err, maxRouteWait)
 		vals, verr := d.SecretValues(x)
 		if verr != nil {
 			err = errors.New("the error cannot be redacted")
@@ -403,6 +414,7 @@ func (d *Deployer) reroute(ctx context.Context, id string, now time.Time) {
 	for _, h := range d.hosts(s, x) {
 		d.Router.Set(h, addr)
 	}
+	d.repairs.forget(routeKey(x.ID))
 	log.Warn("a live service ran without being served; it is served again")
 }
 
