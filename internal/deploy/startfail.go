@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -144,7 +145,17 @@ func explain(typ string, c store.ServiceConfig, p runtime.Postmortem, cause erro
 		if path == "" {
 			path, want = "/", "under 500"
 		}
-		return fmt.Sprintf("the app runs, but answered %s with status %d for %s; a deploy needs one %s", path, e.Status, wait, want)
+		asked, hint := "", ""
+		if e.Host != "" {
+			asked = " for the host " + e.Host
+			switch e.Status {
+			case http.StatusBadRequest, http.StatusForbidden, http.StatusMisdirectedRequest:
+				name, _, _ := strings.Cut(e.Host, ":")
+				// The name may be redacted, being the value of a variable too.
+				hint = ". If the app only accepts hosts it knows, add this service's hanrel host, " + name
+			}
+		}
+		return fmt.Sprintf("the app runs, but answered %s%s with status %d for %s; a deploy needs one %s%s", path, asked, e.Status, wait, want, hint)
 	}
 	var here bool
 	var others []string
@@ -179,6 +190,8 @@ func ended(c store.ServiceConfig, p runtime.Postmortem) string {
 	switch {
 	case p.OutOfMemory:
 		return fmt.Sprintf("the app used all of its %d MB of memory and was ended", limits(c).MemoryBytes>>20)
+	case p.Code == runtime.KilledCode: // hanrel's own stops are no exits of the app
+		return fmt.Sprintf("the app was killed (exit code %d), probably because it used all of its %d MB of memory", p.Code, limits(c).MemoryBytes>>20)
 	case p.Code == 127:
 		return "command not found: the app exited with code 127"
 	case p.Code == 126:

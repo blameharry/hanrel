@@ -213,6 +213,7 @@ func Run(ctx context.Context, o Options) error {
 		Router:     router,
 		Key:        key,
 		BaseDomain: o.BaseDomain,
+		TLS:        o.TLS,
 		DataDir:    o.DataDir,
 		DrainDelay: 2 * time.Second,
 		Egress:     egressCheck,

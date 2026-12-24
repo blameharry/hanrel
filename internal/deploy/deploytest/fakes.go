@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -164,6 +165,7 @@ type Runner struct {
 	pausedHits  atomic.Int32
 	shared      bool // two running containers had the same volume
 
+	asked                 []string // who each health check asked as
 	exit                  func(runtime.Exits)
 	healthDelay           time.Duration
 	inHealth, maxInHealth int
@@ -371,9 +373,10 @@ func (r *Runner) Inspect(_ context.Context, id string) (runtime.Container, bool,
 
 // WaitHealthy returns the error set by SetHealthErr, else nil if a running
 // container serves addr.
-func (r *Runner) WaitHealthy(ctx context.Context, addr, _ string, _ time.Duration) error {
+func (r *Runner) WaitHealthy(ctx context.Context, addr, _ string, as runtime.Visitor, _ time.Duration) error {
 	r.mu.Lock()
 	r.inHealth++
+	r.asked = append(r.asked, strings.TrimPrefix(as.Proto+"://"+as.Host, "://"))
 	r.maxInHealth = max(r.maxInHealth, r.inHealth)
 	delay := r.healthDelay
 	r.mu.Unlock()
@@ -433,9 +436,10 @@ func (r *Runner) Jobs() []runtime.RunSpec {
 }
 
 // WaitPort is healthy like WaitHealthy, for a container that publishes no port.
-func (r *Runner) WaitPort(_ context.Context, id, _ string, _ int, _ string, _ time.Duration) error {
+func (r *Runner) WaitPort(_ context.Context, id, _ string, _ int, _, host string, _ time.Duration) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.asked = append(r.asked, host)
 	return r.up(id)
 }
 
@@ -709,6 +713,16 @@ func (r *Runner) hook() func(context.Context, string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.health
+}
+
+// Asked returns what each health check asked for, in order, and forgets it:
+// "https://host" for a published container, "name:port" for another.
+func (r *Runner) Asked() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.asked
+	r.asked = nil
+	return out
 }
 
 // SetHealthDelay makes every WaitHealthy call take d.

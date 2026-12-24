@@ -24,7 +24,7 @@ export interface Deploy {
   previewId: string; url: string; canRollback: boolean; runtimeLog?: boolean; config: ServiceConfig
   sleep?: Sleep
   /** How often the app ended by itself while live, and Docker started it again. Absent: never. */
-  restarts?: { count: number; outOfMemory: number; at: string; reason: string }
+  restarts?: { count: number; outOfMemory: number; killed: number; at: string; reason: string }
   /** A replaced preview deploy that its own address still serves. */
   served?: boolean
 }

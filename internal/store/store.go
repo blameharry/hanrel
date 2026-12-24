@@ -100,6 +100,7 @@ type Deploy struct {
 type Restarts struct {
 	Count       int       `json:"count"`
 	OutOfMemory int       `json:"outOfMemory"` // how many of them were for memory
+	Killed      int       `json:"killed"`      // how many more were killed and Docker did not say why: probably for memory
 	At          time.Time `json:"at"`
 	Reason      string    `json:"reason"`
 }
@@ -213,6 +214,7 @@ func migrate(db *sql.DB) error {
 		{"domains", "reaches", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restarts", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restarts_oom", "INTEGER NOT NULL DEFAULT 0"},
+		{"deploys", "restarts_killed", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restarted_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restart_reason", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
@@ -513,22 +515,22 @@ func (s *Store) UpdateDeploy(d Deploy) error {
 // keeps when and why it last did. It reports false, and changes nothing, if the deploy is
 // not live in that container or this was recorded before.
 func (s *Store) RecordRestarts(deployID, container string, r Restarts) (bool, error) {
-	err := mustAffect(s.db.Exec(`UPDATE deploys SET restarts = restarts + ?5, restarts_oom = restarts_oom + ?6, restarted_at = ?1, restart_reason = ?2
-  WHERE id = ?3 AND container_id = ?4 AND status = 'live' AND restarted_at < ?1`, r.At.UnixNano(), r.Reason, deployID, container, r.Count, r.OutOfMemory))
+	err := mustAffect(s.db.Exec(`UPDATE deploys SET restarts = restarts + ?5, restarts_oom = restarts_oom + ?6, restarts_killed = restarts_killed + ?7, restarted_at = ?1, restart_reason = ?2
+  WHERE id = ?3 AND container_id = ?4 AND status = 'live' AND restarted_at < ?1`, r.At.UnixNano(), r.Reason, deployID, container, r.Count, r.OutOfMemory, r.Killed))
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env, built_at, finished_at, restarts, restarts_oom, restarted_at, restart_reason`
+const deployCols = `id, project_id, ref, commit_sha, image, container_id, addr, status, error, env, created_at, preview_id, service_id, config, plain_env, built_at, finished_at, restarts, restarts_oom, restarts_killed, restarted_at, restart_reason`
 
 func scanDeploy(row interface{ Scan(...any) error }) (Deploy, error) {
 	var d Deploy
 	var at, built, finished, restarted int64
 	var re Restarts
 	var env, cfg, plain string
-	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain, &built, &finished, &re.Count, &re.OutOfMemory, &restarted, &re.Reason); err != nil {
+	if err := row.Scan(&d.ID, &d.ProjectID, &d.Ref, &d.Commit, &d.Image, &d.ContainerID, &d.Addr, &d.Status, &d.Error, &env, &at, &d.PreviewID, &d.ServiceID, &cfg, &plain, &built, &finished, &re.Count, &re.OutOfMemory, &re.Killed, &restarted, &re.Reason); err != nil {
 		return d, err
 	}
 	d.CreatedAt, d.BuiltAt, d.FinishedAt = time.Unix(0, at), optionalTime(built), optionalTime(finished)

@@ -5,6 +5,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	goruntime "runtime"
 	"slices"
@@ -35,14 +36,14 @@ func TestPrivateServiceByName(t *testing.T) {
 		t.Fatalf("inspect = %+v %v %v, want no published address", got, running, err)
 	}
 	for _, path := range []string{"", "/index.html"} {
-		if err := r.WaitPort(ctx, c.ID, netName, 8080, path, 20*time.Second); err != nil {
+		if err := r.WaitPort(ctx, c.ID, netName, 8080, path, "api:8080", 20*time.Second); err != nil {
 			t.Fatalf("WaitPort(%q): %v", path, err)
 		}
 	}
-	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/missing", 2*time.Second); err == nil {
+	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/missing", "api:8080", 2*time.Second); err == nil {
 		t.Fatal("a 404 health path passed")
 	}
-	if err := r.WaitPort(ctx, c.ID, netName, 8081, "", 2*time.Second); err == nil {
+	if err := r.WaitPort(ctx, c.ID, netName, 8081, "", "api:8080", 2*time.Second); err == nil {
 		t.Fatal("a closed port passed")
 	}
 
@@ -351,9 +352,50 @@ func TestWaitPortRedirect(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.WaitPort(ctx, c.ID, netName, 8080, "/health", 4*time.Second); (err == nil) != tc.ok {
+		if err := r.WaitPort(ctx, c.ID, netName, 8080, "/health", "api:8080", 4*time.Second); (err == nil) != tc.ok {
 			t.Errorf("%s: %v", tc.status, err)
 		}
+	}
+}
+
+func asUnhealthy(err error) *UnhealthyError {
+	if e, ok := errors.AsType[*UnhealthyError](err); ok {
+		return e
+	}
+	return &UnhealthyError{}
+}
+
+// A private service that refuses unknown hosts is asked by the name its
+// siblings use, at the address of its own container.
+func TestWaitPortHost(t *testing.T) {
+	r, id := setup(t, alpineImage)
+	ctx := context.Background()
+	netName := "hanrel-test-" + id
+	if err := r.EnsureNetwork(ctx, netName); err != nil {
+		t.Fatal(err)
+	}
+	s := spec(id, alpineImage)
+	s.Network, s.Port, s.StopGrace = netName, 0, time.Second // no alias: the name does not resolve
+	s.Entrypoint = []string{"sh", "-c", `cat >/tmp/answer <<'END'
+#!/bin/sh
+code=400
+while read -r line; do
+  line=$(printf %s "$line" | tr -d '\r')
+  [ -n "$line" ] || break
+  [ "$line" = "Host: api:8080" ] && code=200
+done
+printf 'HTTP/1.1 %s x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$code"
+END
+chmod +x /tmp/answer; exec nc -lk -p 8080 -e /tmp/answer`}
+	c, err := r.Run(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/healthz", "api:8080", 20*time.Second); err != nil {
+		t.Errorf("by its name: %v", err)
+	}
+	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/healthz", "other:8080", 3*time.Second); err == nil || *asUnhealthy(err) != (UnhealthyError{Status: 400, Host: "other:8080"}) {
+		t.Errorf("by another name, which it refuses: %v", err)
 	}
 }
 
@@ -375,7 +417,7 @@ func TestWaitPortEndlessAnswer(t *testing.T) {
 	}
 	var before, after goruntime.MemStats
 	goruntime.ReadMemStats(&before)
-	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/", 5*time.Second); err == nil {
+	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/", "api:8080", 5*time.Second); err == nil {
 		t.Fatal("a 500 passed")
 	}
 	goruntime.ReadMemStats(&after)
