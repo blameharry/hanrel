@@ -31,9 +31,12 @@ func things(t *testing.T, marks []string) [][]string {
 		{[]string{"network", "ls", "--format", "{{.Name}}"}, []string{"network", "rm"}},
 		{[]string{"images", "--format", "{{.Repository}}:{{.Tag}}"}, []string{"rmi", "-f"}},
 	} {
-		b, err := exec.Command("docker", k.list...).Output() //nolint:gosec // G204: fixed binary, literal args
+		var stderr strings.Builder
+		cmd := exec.Command("docker", k.list...) //nolint:gosec // G204: fixed binary, literal args
+		cmd.Stderr = &stderr
+		b, err := cmd.Output()
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("docker %s: %v: %s", strings.Join(k.list, " "), err, &stderr)
 		}
 		for name := range strings.FieldsSeq(string(b)) {
 			if slices.ContainsFunc(marks, func(m string) bool { return strings.Contains(name, m) }) {

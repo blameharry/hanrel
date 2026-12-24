@@ -64,6 +64,32 @@ func TestReconcileServesWhatRuns(t *testing.T) {
 	if served(t, e.d.Router, e.host) != containerName(prod) || len(e.r.Specs()) != specs {
 		t.Error("it was started again, not only served")
 	}
+	if e.d.repairs.Tried(routeKey(prod.ID)) {
+		t.Error("the next time its route is missing it would wait for the failures of this one")
+	}
+}
+
+// However long an app was not healthy, it is served within minutes once it is.
+func TestReconcileAsksOftenForRoutes(t *testing.T) {
+	e := setup(t)
+	deployOK(t, e)
+	e.restoreWithErr(t)
+	e.r.SetHealthErr(errors.New("no"))
+	asked := 0
+	for at := time.Duration(0); at < time.Hour; at += time.Minute {
+		e.r.Asked()
+		e.reconcileAt(at)
+		asked += len(e.r.Asked())
+	}
+	if asked < 28 || asked > 32 {
+		t.Errorf("asked %d times in an hour, want about every 2 minutes", asked)
+	}
+	e.r.SetHealthErr(nil)
+	e.reconcileAt(time.Hour)
+	e.reconcileAt(time.Hour + time.Minute)
+	if code, _ := fetch(e.d.Router, e.host); code != http.StatusOK {
+		t.Errorf("healthy for 2 minutes, it answers %d", code)
+	}
 }
 
 // Services of one group are served in one look, however long Docker takes to

@@ -555,7 +555,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor
 			if status != 0 {
 				return &UnhealthyError{Status: status, Host: as.Host}
 			}
-			return fmt.Errorf("not healthy after %v", timeout)
+			return fmt.Errorf("not healthy after %v", time.Since(start).Round(100*time.Millisecond)) // ctx may end before timeout
 		case <-pause():
 		}
 	}
