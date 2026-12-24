@@ -523,6 +523,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor
 		// A redirect is already a healthy answer; never follow it off host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	begun := time.Now()
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
 	status := 0
@@ -550,7 +551,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor
 			if status != 0 {
 				return &UnhealthyError{Status: status, Host: as.Host}
 			}
-			return fmt.Errorf("not healthy after %v", timeout)
+			return fmt.Errorf("not healthy after %v", time.Since(begun).Round(100*time.Millisecond)) // ctx may end before timeout
 		case <-tick.C:
 		}
 	}

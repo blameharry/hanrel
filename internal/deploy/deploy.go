@@ -40,6 +40,11 @@ var ErrPaused = errors.New("Deploys are paused because this server failed a fire
 // the newest images.
 var ErrImagePruned = errors.New("image pruned")
 
+// ErrHostsUnread means a restore could not read from the database what is live:
+// nothing at all is served then. The error of an app that did not come back is
+// never this one.
+var ErrHostsUnread = errors.New("cannot read from the database which apps are live, so none can be served")
+
 // ErrServiceDeleted means a deploy's service no longer exists.
 var ErrServiceDeleted = errors.New("the service was deleted")
 
@@ -1103,11 +1108,9 @@ func (d *Deployer) Restore(ctx context.Context) error {
 // a request wakes that one at any time.
 func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context.Context) error, err error) {
 	none := func(context.Context) error { return nil }
-	stuck, err := d.Store.InterruptedDeploys()
-	if err != nil {
-		return none, err
-	}
 	var errs []error
+	stuck, err := d.Store.InterruptedDeploys()
+	errs = append(errs, err)
 	for _, x := range stuck {
 		// A crash between Run and recording the ID leaves ContainerID empty,
 		// but the container carries the deploy's name, and Stop takes either.
@@ -1123,19 +1126,15 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 	// Superseded and failed deploys whose stop never ran: the ones above, a
 	// crash during the drain, a failed stop.
 	retired, err := d.Store.RetiredWithContainer()
-	if err != nil {
-		return none, errors.Join(append(errs, err)...)
-	}
+	errs = append(errs, err)
 	live, err := d.Store.ListLiveDeploys()
 	if err != nil {
-		return none, errors.Join(append(errs, err)...)
+		return none, errors.Join(append(errs, ErrHostsUnread, err)...)
 	}
 	// Per-push hosts of replaced preview deploys sleep, or answer the retired
 	// page, again.
 	routes, err := d.Store.DeployRoutes()
-	if err != nil {
-		return none, errors.Join(append(errs, err)...)
-	}
+	errs = append(errs, err)
 	for _, rt := range routes {
 		if x, err := d.Store.GetDeploy(rt.DeployID); err == nil && x.Status == "superseded" {
 			if s, err := d.slotOf(x); err == nil {

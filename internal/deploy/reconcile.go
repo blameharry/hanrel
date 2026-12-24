@@ -16,12 +16,13 @@ import (
 // directions, from one list of containers (runtime.Containers): at startup
 // what Docker runs and the database does not know goes (serve's orphans.go),
 // and once a minute what the database says is live and Docker does not run is
-// started again. Docker itself restarts a container that crashes, so one that
+// started again, or served again if it runs and only its route is missing. Docker itself restarts a container that crashes, so one that
 // is missing or has exited was removed or stopped by somebody else.
 
 const (
 	ReconcileEvery = time.Minute
 	maxRepairWait  = time.Hour
+	maxRouteWait   = 2 * time.Minute // asking an app that runs costs next to nothing
 )
 
 // repairSlack is how much too early a try may be: a look comes once a minute, and
@@ -51,7 +52,10 @@ func (r *Repairs) Due(id string, now time.Time) bool {
 // Try counts a try at now that ended in err. One that the box refused, for its
 // firewall, memory or disk, is none: nothing was started, and it goes ahead at
 // the first look after that is over.
-func (r *Repairs) Try(id string, now time.Time, err error) {
+func (r *Repairs) Try(id string, now time.Time, err error) { r.try(id, now, err, maxRepairWait) }
+
+// try is Try with waits of at most most.
+func (r *Repairs) try(id string, now time.Time, err error, most time.Duration) {
 	if Refused(err) {
 		return
 	}
@@ -61,7 +65,7 @@ func (r *Repairs) Try(id string, now time.Time, err error) {
 		r.all = map[string]repair{}
 	}
 	x := r.all[id]
-	x.wait = min(max(ReconcileEvery, 2*x.wait), maxRepairWait)
+	x.wait = min(max(ReconcileEvery, 2*x.wait), most)
 	x.next = now.Add(x.wait)
 	r.all[id] = x
 }
@@ -80,6 +84,13 @@ func (r *Repairs) Up(id string, now time.Time) {
 	if x, ok := r.all[id]; ok && !now.Add(repairSlack).Before(x.next.Add(x.wait)) {
 		delete(r.all, id)
 	}
+}
+
+// forget starts the waits of id over.
+func (r *Repairs) forget(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.all, id)
 }
 
 // Tried reports whether id was down and is not known to have stayed up since.
@@ -149,6 +160,7 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 	for _, c := range found {
 		byID[c.ID], up[c.Name] = c, c.Up()
 	}
+	unrouted := map[groupKey][]string{}                             // up, but without a route
 	groups := map[string][]groupKey{}                               // previews, by project
 	down := map[bool]map[string][]store.Deploy{false: {}, true: {}} // by preview or not, then by project
 	for _, x := range live {
@@ -157,6 +169,11 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 		}
 		if c, ok := byID[x.ContainerID]; ok && c.Up() {
 			d.repairs.Up(x.ID, now)
+			if (previews || x.PreviewID == "") && d.unrouted(x) {
+				k := groupKey{projectID: x.ProjectID, previewID: x.PreviewID}
+				unrouted[k] = append(unrouted[k], x.ID)
+				continue
+			}
 			if HasRuntimeLog(d.DataDir, x.ID) {
 				wg.Go(func() { d.dropOldOutput(ctx, x) })
 			}
@@ -164,6 +181,9 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 		}
 		preview := x.PreviewID != ""
 		down[preview][x.ProjectID] = append(down[preview][x.ProjectID], x)
+	}
+	for k, ids := range unrouted {
+		wg.Go(func() { d.rerouteGroup(ctx, k, ids, now) })
 	}
 	start := func(byProject map[string][]store.Deploy, groups map[string][]groupKey) {
 		for p := range d.projectsOf(byProject, groups) {
@@ -271,6 +291,15 @@ func (d *Deployer) repairCompanions(ctx context.Context, k groupKey, up map[stri
 // needs workerUp of it.
 const upNow = 2 * workerUp
 
+// askNow is how long an app that runs, but is not served, has for a healthy
+// answer. It is not starting, and its deploys and the rest of its group wait.
+const askNow = 2 * time.Second
+
+// lockSoon is how long a look waits for a group's lock: longer than another look
+// at the same group has it, to ask Docker for its containers, and shorter than a
+// wake.
+const lockSoon = time.Second
+
 // dropOldOutput removes what was kept of a failed start of live deploy x once x
 // is up after all: it was only slow. Otherwise hanrel logs would show that
 // failure as the reason the next time x is down.
@@ -293,6 +322,126 @@ func (d *Deployer) dropOldOutput(ctx context.Context, x store.Deploy) {
 	if d.waitHealthy(ctx, s, now, runtime.Container{ID: now.ContainerID, Addr: now.Addr}) == nil {
 		d.dropOutput(x.ID)
 	}
+}
+
+// unrouted reports whether a host of live deploy x is down or unknown. One that
+// sleeps is neither.
+func (d *Deployer) unrouted(x store.Deploy) bool {
+	s, err := d.slotOf(x)
+	return err == nil && slices.ContainsFunc(d.hosts(s, x), func(h string) bool { return !d.Router.Routed(h) })
+}
+
+// routeKey is what d.repairs knows the route of a deploy by.
+func routeKey(deployID string) string { return deployID + " route" }
+
+// rerouteGroup gives the live deploys ids of group k their hosts back, one after
+// another since each needs the group's lock, the ones that failed before last.
+func (d *Deployer) rerouteGroup(ctx context.Context, k groupKey, ids []string, now time.Time) {
+	key := "route " + k.projectID + " " + k.previewID
+	d.mu.Lock()
+	busy := d.repairing[key]
+	if d.repairing == nil {
+		d.repairing = map[string]bool{}
+	}
+	d.repairing[key] = true
+	d.mu.Unlock()
+	if busy {
+		return
+	}
+	defer func() {
+		d.mu.Lock()
+		delete(d.repairing, key)
+		d.mu.Unlock()
+	}()
+	var failed []string
+	for _, id := range ids {
+		if d.repairs.Tried(routeKey(id)) {
+			failed = append(failed, id)
+			continue
+		}
+		d.reroute(ctx, id, now)
+	}
+	for _, id := range failed {
+		if d.repairs.Due(routeKey(id), now) {
+			d.reroute(ctx, id, now)
+		}
+	}
+}
+
+// reroute gives live deploy id, whose container is up, its hosts back once it is
+// healthy. A restore that failed halfway, for one error of Docker's, leaves it
+// like that. Like repair it holds the locks of whoever would take a route away,
+// and passes over what is busy.
+func (d *Deployer) reroute(ctx context.Context, id string, now time.Time) {
+	x, err := d.Store.GetDeploy(id)
+	if err != nil {
+		return
+	}
+	unlock, ok := d.tryLock(runKey(x.ServiceID, x.PreviewID))
+	if !ok {
+		return // being deployed, restored or deleted
+	}
+	defer unlock()
+	if x, err = d.Store.GetDeploy(id); err != nil || x.Status != "live" {
+		return
+	}
+	s, err := d.slotOf(x)
+	if err != nil || (s.pv.ID != "" && s.pv.State != "active") || d.diskFor(s.pv.ID) != nil {
+		return
+	}
+	release, ok := d.hold(ctx, d.group(s.group()), member{s: s, dep: x}, true)
+	if !ok {
+		return
+	}
+	defer release()
+	if !d.unrouted(x) {
+		return
+	}
+	log := slog.With("project", s.p.Name, "service", s.svc.Name, "preview", s.pv.ID, "deploy", x.ID)
+	addr, err := d.answering(ctx, s, x)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		d.repairs.try(routeKey(x.ID), now, err, maxRouteWait)
+		vals, verr := d.SecretValues(x)
+		if verr != nil {
+			err = errors.New("the error cannot be redacted")
+		}
+		log.Warn("a live service runs but is not served yet", "err", redact(err.Error(), vals), "next_try_in", d.repairs.Wait(routeKey(x.ID)).String())
+		return
+	}
+	for _, h := range d.hosts(s, x) {
+		d.Router.Set(h, addr)
+	}
+	d.repairs.forget(routeKey(x.ID))
+	log.Warn("a live service ran without being served; it is served again")
+}
+
+// answering returns the address of x's container, which is up, once it is
+// healthy. Nothing in its group sleeps, so one that is paused was left so.
+func (d *Deployer) answering(ctx context.Context, s slot, x store.Deploy) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, upNow)
+	defer cancel()
+	if _, err := d.Runner.Unpause(ctx, x.ContainerID); err != nil {
+		return "", err
+	}
+	c, running, err := d.Runner.Inspect(ctx, x.ContainerID)
+	if err != nil {
+		return "", err
+	}
+	if !running || c.Addr == "" {
+		return "", errors.New("its container does not run")
+	}
+	hctx, stop := context.WithTimeout(ctx, askNow)
+	defer stop()
+	if err := d.waitHealthy(hctx, s, x, c); err != nil {
+		return "", err
+	}
+	if c.Addr != x.Addr {
+		return c.Addr, d.Store.SetContainer(x.ID, c.ID, c.Addr)
+	}
+	return c.Addr, nil
 }
 
 // repairingProduction reports whether any of the projects is at work.
@@ -328,7 +477,7 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 	}
 	m := member{s: s, dep: x}
 	g := d.group(s.group())
-	release, ok := d.holdDown(ctx, g, m)
+	release, ok := d.hold(ctx, g, m, false)
 	if !ok {
 		return
 	}
@@ -395,12 +544,14 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 	log.Warn("a live service was down (its container was stopped or removed outside hanrel); it runs again")
 }
 
-// holdDown reports whether m, whose slot's lock the caller holds, is down
-// though it should run: not asleep, and Docker has no container of it up. Then
+// hold reports whether m, whose slot's lock the caller holds, should run, not
+// being asleep, and Docker has its container up or, for up false, not. Then
 // nothing in its group falls asleep, and no wake touches m, until release.
-func (d *Deployer) holdDown(ctx context.Context, g *group, m member) (release func(), ok bool) {
-	if !g.mu.TryLock() {
-		return nil, false // waking, falling asleep or being switched
+func (d *Deployer) hold(ctx context.Context, g *group, m member, up bool) (release func(), ok bool) {
+	for end := time.Now().Add(lockSoon); !g.mu.TryLock(); time.Sleep(5 * time.Millisecond) {
+		if ctx.Err() != nil || time.Now().After(end) {
+			return nil, false // waking, falling asleep or being switched
+		}
 	}
 	defer g.mu.Unlock()
 	if g.parked.Load() || (m.public() && slices.ContainsFunc(d.hosts(m.s, m.dep), d.Router.Asleep)) {
@@ -413,7 +564,7 @@ func (d *Deployer) holdDown(ctx context.Context, g *group, m member) (release fu
 		}
 	}
 	found, err := d.Runner.Containers(ctx) // as it is now
-	if err != nil || slices.ContainsFunc(found, func(c runtime.Found) bool { return c.ID == m.dep.ContainerID && c.Up() }) {
+	if err != nil || up != slices.ContainsFunc(found, func(c runtime.Found) bool { return c.ID == m.dep.ContainerID && c.Up() }) {
 		return nil, false
 	}
 	g.busy++
