@@ -98,6 +98,8 @@ export interface Database {
 }
 export type LinkProperty = 'url' | 'host' | 'port' | 'user' | 'password' | 'database'
 /** An env var of a service that holds one property of a database. managed: hanrel.yaml set it. */
+/** A variable that is another service's address. */
+export interface ServiceLink { key: string; property: 'url' | 'host' | 'port' | 'hostport'; service: string; managed: boolean }
 export interface DatabaseLink { key: string; property: LinkProperty; database: Database; managed: boolean }
 /** error is also set on a done one whose copy to the bucket failed. remote is the address of that copy, or ''. */
 export interface Backup {

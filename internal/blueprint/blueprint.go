@@ -54,11 +54,12 @@ type Service struct {
 	Env                 []EnvVar `yaml:"env,omitempty"`
 }
 
-// EnvVar declares one env var, in exactly one of four ways: Value (not a
+// EnvVar declares one env var, in exactly one of five ways: Value (not a
 // secret: it is in the repo) with an optional PreviewValue, Sync false (set
 // through the API; required in production unless PreviewOnly), Generate (hanrel
-// makes a random value once per environment), or FromDatabase (part of the
-// address of a database of this file; in a preview, of the preview's own).
+// makes a random value once per environment), FromDatabase (part of the
+// address of a database of this file; in a preview, of the preview's own), or
+// FromService (the same of a service of this file).
 type EnvVar struct {
 	Key          string  `yaml:"key"`
 	Value        *string `yaml:"value,omitempty"`
@@ -67,9 +68,11 @@ type EnvVar struct {
 	PreviewOnly  bool    `yaml:"previewOnly,omitempty"`
 	Generate     bool    `yaml:"generate,omitempty"`
 	FromDatabase *Ref    `yaml:"fromDatabase,omitempty"`
+	FromService  *Ref    `yaml:"fromService,omitempty"`
 }
 
-// Ref names a property of a database, one of store.LinkProperties; "" is url.
+// Ref names a property of a database, one of store.LinkProperties, or of a
+// service, see store.CheckAddress; "" is url.
 type Ref struct {
 	Name     string `yaml:"name"`
 	Property string `yaml:"property,omitempty"`
@@ -99,7 +102,7 @@ func Parse(data []byte) (File, error) {
 		return File{}, bad("services: must declare 1 to %d services", maxServices)
 	}
 	names := map[string]bool{} // of services and databases: they share the network
-	engines := map[string]string{}
+	engines, types := map[string]string{}, map[string]string{}
 	if len(f.Databases) > maxDatabases {
 		return File{}, bad("databases: at most %d", maxDatabases)
 	}
@@ -125,14 +128,16 @@ func Parse(data []byte) (File, error) {
 		if names[s.Name] {
 			return File{}, bad("service %s: declared twice (services and databases share their names)", s.Name)
 		}
-		names[s.Name] = true
+		names[s.Name], types[s.Name] = true, s.Type
 		if !slices.Contains(store.ServiceTypes, s.Type) {
 			return File{}, bad("service %s: type: must be one of %s", s.Name, strings.Join(store.ServiceTypes, ", "))
 		}
 		if err := s.Validate(s.Type); err != nil {
 			return File{}, bad("service %s: %s", s.Name, reason(err))
 		}
-		if err := checkEnv(s.Env, engines); err != nil {
+	}
+	for _, s := range f.Services { // once every name is known: services may name each other
+		if err := checkEnv(s.Env, engines, types); err != nil {
 			return File{}, bad("service %s: %s", s.Name, err)
 		}
 	}
@@ -154,7 +159,7 @@ func reason(err error) string {
 
 // checkEnv names a bad entry by its key, never its value: people paste
 // secrets where they do not belong.
-func checkEnv(env []EnvVar, databases map[string]string) error {
+func checkEnv(env []EnvVar, databases, services map[string]string) error {
 	if len(env) > maxEnv {
 		return fmt.Errorf("env: at most %d entries", maxEnv)
 	}
@@ -168,14 +173,14 @@ func checkEnv(env []EnvVar, databases map[string]string) error {
 		}
 		seen[e.Key] = true
 		ways := 0
-		for _, set := range []bool{e.Value != nil, e.Sync != nil, e.Generate, e.FromDatabase != nil} {
+		for _, set := range []bool{e.Value != nil, e.Sync != nil, e.Generate, e.FromDatabase != nil, e.FromService != nil} {
 			if set {
 				ways++
 			}
 		}
 		switch {
 		case ways != 1:
-			return fmt.Errorf("env %s: needs exactly one of value, sync: false, generate: true and fromDatabase", e.Key)
+			return fmt.Errorf("env %s: needs exactly one of value, sync: false, generate: true, fromDatabase and fromService", e.Key)
 		case e.Sync != nil && *e.Sync:
 			return fmt.Errorf("env %s: sync can only be false (set the value with hanrel env set)", e.Key)
 		case e.PreviewOnly && e.Sync == nil:
@@ -189,6 +194,14 @@ func checkEnv(env []EnvVar, databases map[string]string) error {
 			}
 			if r.Property != "" && !slices.Contains(store.LinkProperties, r.Property) {
 				return fmt.Errorf("env %s: fromDatabase.property: must be one of %s", e.Key, strings.Join(store.LinkProperties, ", "))
+			}
+		}
+		if r := e.FromService; r != nil {
+			if services[r.Name] == "" {
+				return fmt.Errorf("env %s: fromService.name: is not under services in this file", e.Key)
+			}
+			if err := store.CheckAddress(services[r.Name], cmp.Or(r.Property, "url")); err != nil {
+				return fmt.Errorf("env %s: fromService: service %s: %s", e.Key, r.Name, reason(err))
 			}
 		}
 		for _, v := range []*string{e.Value, e.PreviewValue} {
@@ -225,13 +238,25 @@ func (s Service) Links() map[string]store.DeclaredLink {
 	return out
 }
 
+// ServiceLinks returns the env vars of s that come from a service.
+func (s Service) ServiceLinks() map[string]store.DeclaredServiceLink {
+	out := map[string]store.DeclaredServiceLink{}
+	for _, e := range s.Env {
+		if r := e.FromService; r != nil {
+			out[e.Key] = store.DeclaredServiceLink{Service: r.Name, Property: cmp.Or(r.Property, "url")}
+		}
+	}
+	return out
+}
+
 // Export writes the file that declares dbs and svcs as they are. env has the
 // keys that have a value, by service ID and environment, and links the
-// database links by service ID. A key with a production value is written as
-// sync: false, since values never leave the store and that value wins over a
-// link; one with a link as fromDatabase; any other as previewOnly. Applying
+// database links and addresses the service links by service ID. A key with a
+// production value is written as sync: false, since values never leave the store
+// and that value wins over a link; one with a link as fromDatabase or
+// fromService; any other as previewOnly. Applying
 // the file to the same project changes nothing it runs with.
-func Export(svcs []store.Service, env map[string]map[string][]string, dbs []store.Database, links map[string][]store.Link) ([]byte, error) {
+func Export(svcs []store.Service, env map[string]map[string][]string, dbs []store.Database, links map[string][]store.Link, addresses map[string][]store.ServiceLink) ([]byte, error) {
 	var f File
 	for _, db := range dbs {
 		f.Databases = append(f.Databases, Database{Name: db.Name, Engine: db.Engine, Version: db.Version, DatabaseChange: store.ChangeTo(db.Config)})
@@ -242,12 +267,17 @@ func Export(svcs []store.Service, env map[string]map[string][]string, dbs []stor
 		prod := env[svc.ID][store.EnvProduction]
 		keys := slices.Concat(prod, env[svc.ID][store.EnvPreview])
 		slices.Sort(keys)
-		for _, l := range links[svc.ID] {
-			if slices.Contains(prod, l.Key) {
-				continue
+		linked := func(e EnvVar) {
+			if !slices.Contains(prod, e.Key) {
+				keys = slices.DeleteFunc(keys, func(k string) bool { return k == e.Key })
+				s.Env = append(s.Env, e)
 			}
-			keys = slices.DeleteFunc(keys, func(k string) bool { return k == l.Key })
-			s.Env = append(s.Env, EnvVar{Key: l.Key, FromDatabase: &Ref{Name: l.Database.Name, Property: l.Property}})
+		}
+		for _, l := range links[svc.ID] {
+			linked(EnvVar{Key: l.Key, FromDatabase: &Ref{Name: l.Database.Name, Property: l.Property}})
+		}
+		for _, l := range addresses[svc.ID] {
+			linked(EnvVar{Key: l.Key, FromService: &Ref{Name: l.Service.Name, Property: l.Property}})
 		}
 		for _, k := range slices.Compact(keys) {
 			s.Env = append(s.Env, EnvVar{Key: k, Sync: &no, PreviewOnly: !slices.Contains(prod, k)})

@@ -75,6 +75,11 @@ func TestParseRejects(t *testing.T) {
 		"no such database":  {svc("    env: [{key: A, fromDatabase: {name: d}}]"), "not under databases"},
 		"bad property":      {"databases: [{name: d, engine: redis}]\n" + svc("    env: [{key: A, fromDatabase: {name: d, property: volume}}]"), "fromDatabase.property"},
 		"env three ways":    {"databases: [{name: d, engine: redis}]\n" + svc("    env: [{key: A, value: x, fromDatabase: {name: d}}]"), "exactly one"},
+		"no such service":   {svc("    env: [{key: A, fromService: {name: d}}]"), "env A: fromService.name: is not under services"},
+		"url of private":    {svc("    env: [{key: A, fromService: {name: p}}]") + "\n  - {name: p, type: private}", "service p: property: a private service has no public URL"},
+		"port of public":    {svc("    env: [{key: A, fromService: {name: x, property: port}}]"), "must be one of url, host"},
+		"worker's address":  {svc("    env: [{key: A, fromService: {name: j}}]") + "\n  - {name: j, type: worker}", "a worker has no address"},
+		"from two places":   {svc("    env: [{key: A, value: v, fromService: {name: x}}]"), "exactly one"},
 		"unknown key":       {svc("    privileged: true"), "privileged"},
 		"repeated key":      {svc("    port: 1\n    port: 2"), "already"},
 		"two documents":     {svc("") + "---\nservices: []", "one document"},
@@ -122,7 +127,7 @@ func TestExportRoundTrip(t *testing.T) {
 	for _, s := range f.Services {
 		svcs = append(svcs, store.Service{ID: "s_" + s.Name, Name: s.Name, Type: s.Type, Config: s.ServiceConfig})
 	}
-	out, err := Export(svcs, map[string]map[string][]string{"s_site": {store.EnvProduction: {"B", "A"}, store.EnvPreview: {"B", "C"}}}, nil, nil)
+	out, err := Export(svcs, map[string]map[string][]string{"s_site": {store.EnvProduction: {"B", "A"}, store.EnvPreview: {"B", "C"}}}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

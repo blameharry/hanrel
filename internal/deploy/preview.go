@@ -217,12 +217,16 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 	}
 	var deps []store.Deploy
 	for _, svc := range svcs {
-		dep, err := d.preparePreviewService(p, svc, pv, ref, pd, extra[svc.ID])
+		dep, err := d.preparePreviewService(p, svc, svcs, pv, ref, pd, extra[svc.ID])
 		if err != nil {
 			for _, x := range deps {
 				_, _ = d.fail(x, "deploy", errors.New("another service of this preview could not be prepared"), nil)
 			}
-			return nil, fmt.Errorf("service %s: %w", svc.Name, err)
+			err = fmt.Errorf("service %s: %w", svc.Name, err)
+			if errors.Is(err, errNoAddress) {
+				return d.refused(svc, pv.ID, ref, pd.SHA, err) // for the check run
+			}
+			return nil, err
 		}
 		d.setUpload(dep.ID, dir)
 		deps = append(deps, dep)
@@ -231,9 +235,15 @@ func (d *Deployer) PreparePreview(ctx context.Context, projectID string, pd Prev
 }
 
 // preparePreviewService records svc's deploy. Its env is what the API set for
-// previews plus extra, what the commit's hanrel.yaml says; nil without one.
-func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv store.Preview, ref string, pd PreviewDeploy, extra *previewExtra) (store.Deploy, error) {
+// previews plus extra, what the commit's hanrel.yaml says; nil without one. svcs
+// are all the services of the preview.
+func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, svcs []store.Service, pv store.Preview, ref string, pd PreviewDeploy, extra *previewExtra) (store.Deploy, error) {
 	snap, plain := map[string][]byte{}, []string(nil)
+	s := slot{p: p, svc: svc, pv: pv}
+	addresses, err := d.previewAddressLinks(svc, svcs, extra)
+	if err != nil {
+		return store.Deploy{}, err
+	}
 	if !pd.NoEnv && (!pv.Fork || p.ForkPreviewEnv) {
 		var err error
 		var values map[string][]byte
@@ -266,24 +276,34 @@ func (d *Deployer) preparePreviewService(p store.Project, svc store.Service, pv 
 			})
 			links = append(links, extra.links...)
 		}
-		public, err := d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, links, "", snap)
+		known, err := d.addAddresses(s, addresses, snap)
 		if err != nil {
 			return store.Deploy{}, err
 		}
-		plain = append(plain, public...)
+		public, err := d.addPreviewLinks(s, links, "", snap)
+		if err != nil {
+			return store.Deploy{}, err
+		}
+		plain = slices.Concat(plain, known, public)
 		if _, err := d.open(snap); err != nil {
 			return store.Deploy{}, err
 		}
 	} else if !pd.NoEnv {
-		// A fork without the preview env still gets a Redis: a container of the
+		// A fork without the preview env still gets its preview's own addresses,
+		// which are public, and a Redis: a container of the
 		// preview's own, that holds nothing and reaches nothing of the project.
+		known, err := d.addAddresses(s, addresses, snap)
+		if err != nil {
+			return store.Deploy{}, err
+		}
 		links, err := d.Store.ServiceLinks(svc.ID)
 		if err != nil {
 			return store.Deploy{}, fmt.Errorf("read database links: %w", err)
 		}
-		if plain, err = d.addPreviewLinks(slot{p: p, svc: svc, pv: pv}, links, store.Redis, snap); err != nil {
+		if plain, err = d.addPreviewLinks(s, links, store.Redis, snap); err != nil {
 			return store.Deploy{}, err
 		}
+		plain = append(plain, known...)
 	}
 	dep, err := d.Store.CreateDeploy(store.Deploy{ProjectID: p.ID, ServiceID: svc.ID, Config: svc.Config, PreviewID: pv.ID, Ref: ref, Commit: pd.SHA, Status: "building", Env: snap, PlainEnv: plain})
 	if err != nil {

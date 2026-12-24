@@ -110,6 +110,19 @@ func randomProject(t *testing.T, e env, r *rand.Rand) {
 		}
 	}
 	for _, svc := range append(svcs, web) {
+		if len(svcs) == 0 || chance() {
+			continue
+		}
+		target := svcs[r.IntN(len(svcs))] // itself too
+		for _, property := range []string{"url", "host", "port", "hostport"} {
+			if store.CheckAddress(target.Type, property) == nil && chance() {
+				if err := e.d.Store.SetServiceLink(tok, svc, target, []string{"KEY_0", "KEY_1", "DB_URL", "ADDR"}[r.IntN(4)], property); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	for _, svc := range append(svcs, web) {
 		for i := range r.IntN(4) {
 			key, where := fmt.Sprintf("KEY_%d", i), r.IntN(3)
 			for j, environment := range []string{store.EnvProduction, store.EnvPreview} {
@@ -159,6 +172,13 @@ func (e env) state(t *testing.T) map[string]string {
 		for _, l := range links {
 			to = append(to, l.Key+"="+l.Database.ID+"."+l.Property)
 		}
+		addresses, err := e.d.Store.ServiceAddresses(svc.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range addresses {
+			to = append(to, l.Key+"="+l.Service.ID+"."+l.Property)
+		}
 		out[svc.Name] = fmt.Sprintf("%s %s %s %+v %q %q", svc.ID, svc.Type, svc.Host, svc.Config, envs, to)
 	}
 	dbs, err := e.d.Store.ListDatabases(e.p.ID)
@@ -190,13 +210,16 @@ func (e env) export(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	links := map[string][]store.Link{}
+	links, addresses := map[string][]store.Link{}, map[string][]store.ServiceLink{}
 	for _, svc := range svcs {
 		if links[svc.ID], err = e.d.Store.ServiceLinks(svc.ID); err != nil {
 			t.Fatal(err)
 		}
+		if addresses[svc.ID], err = e.d.Store.ServiceAddresses(svc.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
-	out, err := blueprint.Export(svcs, keys, dbs, links)
+	out, err := blueprint.Export(svcs, keys, dbs, links, addresses)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,6 +263,9 @@ func TestExportRoundTripProperty(t *testing.T) {
 				sealed, err := e.d.Store.Env(dep.ServiceID, store.EnvPreview)
 				if err != nil {
 					t.Fatal(err)
+				}
+				for _, k := range dep.PlainEnv { // addresses, and what hanrel says of the service
+					delete(dep.Env, k)
 				}
 				for k, v := range dep.Env {
 					want, err1 := e.d.open(map[string][]byte{k: sealed[k]})

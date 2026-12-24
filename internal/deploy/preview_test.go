@@ -65,10 +65,10 @@ func TestPreviewGetsPreviewEnv(t *testing.T) {
 
 	previewOK(t, e, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("a")})
 	req, spec := e.b.Requests()[0], e.r.Specs()[0]
-	if len(req.Env) != 1 || req.Env["K"] != "pv" {
+	if len(req.Env) != 3 || req.Env["K"] != "pv" { // and HANREL_ENV and HANREL_SERVICE_URL
 		t.Fatalf("build env = %v", req.Env)
 	}
-	if spec.Env["K"] != "pv" || spec.Env["PROD_ONLY"] != "" || len(spec.Env) != 2 { // K and PORT
+	if spec.Env["K"] != "pv" || spec.Env["PROD_ONLY"] != "" || len(spec.Env) != 4 { // those and PORT
 		t.Fatalf("run env = %v", spec.Env)
 	}
 	if spec.Network != previewNet(t, e) || spec.Network == Network(e.p) {
@@ -78,7 +78,7 @@ func TestPreviewGetsPreviewEnv(t *testing.T) {
 	fork := PreviewDeploy{Preview: store.Preview{Branch: "feat", PR: 5, Fork: true}, SHA: sha("b"), FetchRef: "refs/pull/5/head"}
 	previewOK(t, e, fork)
 	req, spec = e.b.Requests()[1], e.r.Specs()[1]
-	if len(req.Env) != 0 || len(spec.Env) != 1 { // PORT only
+	if len(req.Env) != 2 || len(spec.Env) != 3 || spec.Env[envServiceURL] != "https://app-git-pr-5.example.test" { // what hanrel says of the service, and PORT
 		t.Fatalf("fork env: build %v run %v", req.Env, spec.Env)
 	}
 	if req.Ref != "refs/pull/5/head" || req.WantCommit != sha("b") || req.Scope.Kind != build.ScopeFork {
@@ -101,7 +101,7 @@ func TestPreviewGetsPreviewEnv(t *testing.T) {
 	fork.SHA = sha("d")
 	previewOK(t, e, fork)
 	req, spec = e.b.Requests()[3], e.r.Specs()[3]
-	if len(req.Env) != 1 || req.Env["K"] != "pv" || spec.Env["K"] != "pv" || spec.Env["PROD_ONLY"] != "" {
+	if len(req.Env) != 3 || req.Env["K"] != "pv" || spec.Env["K"] != "pv" || spec.Env["PROD_ONLY"] != "" {
 		t.Fatalf("forkPreviewEnv: build %v run %v", req.Env, spec.Env)
 	}
 }

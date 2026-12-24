@@ -96,6 +96,9 @@ type Deployer struct {
 	Key                 []byte
 	BaseDomain, DataDir string
 	PreviewDomain       string // preview hosts live under it; "" means BaseDomain
+	// AppURL is where a public host is reached, with the port if it is not the
+	// scheme's own; nil means https://host.
+	AppURL func(host string) string
 	// DrainDelay is how long a replaced container always keeps running before
 	// hanrel waits for its open requests: 2 s in serve. 0 (unit tests) stops
 	// it synchronously without waiting.
@@ -332,6 +335,18 @@ func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deplo
 	if err != nil {
 		return store.Deploy{}, fmt.Errorf("read env: %w", err)
 	}
+	p, err := d.Store.ProjectByID(svc.ProjectID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	addresses, err := d.addressLinks(svc.ID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	known, err := d.addAddresses(slot{p: p, svc: svc}, addresses, snap)
+	if err != nil {
+		return store.Deploy{}, err
+	}
 	public, err := d.addLinks(svc, snap)
 	if err != nil {
 		return store.Deploy{}, err
@@ -343,7 +358,7 @@ func (d *Deployer) prepareAs(svc store.Service, ref, commit string) (store.Deplo
 	if _, err := d.open(snap); err != nil { // fail before recording if the env cannot be decrypted
 		return store.Deploy{}, err
 	}
-	dep, err := d.Store.CreateServiceDeploy(svc, store.Deploy{Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: append(slices.Sorted(maps.Keys(file)), public...)})
+	dep, err := d.Store.CreateServiceDeploy(svc, store.Deploy{Ref: ref, Commit: commit, Status: "building", Env: snap, PlainEnv: slices.Concat(slices.Sorted(maps.Keys(file)), known, public)})
 	if err != nil {
 		return store.Deploy{}, err
 	}

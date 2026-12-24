@@ -460,16 +460,21 @@ func (s *Store) SetLink(by Actor, svc Service, db Database, key, property string
 		if err := unmanaged(tx, svc.ID, key); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`DELETE FROM service_links WHERE service_id = ? AND key = ?`, svc.ID, key); err != nil {
+			return err
+		}
 		return mustAffect(tx.Exec(`INSERT INTO database_links (service_id, key, database_id, property)
 SELECT ?, ?, id, ? FROM databases WHERE id = ? AND project_id = ? AND status != 'deleting'
 ON CONFLICT (service_id, key) DO UPDATE SET database_id = excluded.database_id, property = excluded.property`, svc.ID, key, property, db.ID, svc.ProjectID))
 	})
 }
 
-// unmanaged is ErrManaged if hanrel.yaml set the link of a service's key.
+// unmanaged is ErrManaged if hanrel.yaml set the link of a service's key, to a
+// database or a service.
 func unmanaged(tx *sql.Tx, serviceID, key string) error {
 	var managed bool
-	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM database_links WHERE service_id = ? AND key = ? AND managed != 0)`, serviceID, key).Scan(&managed)
+	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND key = ?2 AND managed != 0)
+  OR EXISTS (SELECT 1 FROM service_links WHERE service_id = ?1 AND key = ?2 AND managed != 0)`, serviceID, key).Scan(&managed)
 	if err == nil && managed {
 		return ErrManaged
 	}

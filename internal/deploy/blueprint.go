@@ -106,7 +106,7 @@ func (d *Deployer) declared(f *blueprint.File) ([]store.Declared, error) {
 				return nil, err
 			}
 		}
-		x.Links = s.Links()
+		x.Links, x.ServiceLinks = s.Links(), s.ServiceLinks()
 		out = append(out, x)
 	}
 	return out, nil
@@ -345,7 +345,9 @@ type previewExtra struct {
 	values   map[string][]byte // sealed, in the repo
 	generate []string          // keys to make up a value for
 	links    []store.Link      // to databases of the project's or of this file
-	note     string            // for the build log
+	// addresses are its links to services of this file.
+	addresses []addressLink
+	note      string // for the build log
 }
 
 // previewSecret is the generated value of key for a service of one preview:
@@ -464,6 +466,13 @@ func (d *Deployer) previewServices(ctx context.Context, p store.Project, pv stor
 				return nil, nil, nil, err
 			}
 			x.links = append(x.links, store.Link{Key: key, Property: l.Property, Database: db, Managed: true})
+		}
+		for _, key := range slices.Sorted(maps.Keys(decl[i].ServiceLinks)) {
+			l := decl[i].ServiceLinks[key]
+			// Parse checked it is there. svcs is in the file's order; the primary
+			// can have another name than the file's.
+			j := slices.IndexFunc(decl, func(o store.Declared) bool { return o.Name == l.Service })
+			x.addresses = append(x.addresses, addressLink{key, l.Property, svcs[j]})
 		}
 		var has store.ServiceConfig
 		if j := slices.IndexFunc(own, func(o store.Service) bool { return o.ID == svc.ID }); j >= 0 {
