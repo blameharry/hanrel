@@ -1,4 +1,4 @@
-import { reached } from './reach.ts'
+import { reached, waitsForUpdate } from './reach.ts'
 
 export class ApiError extends Error {
   constructor(public status: number, message: string, public code = '') {
@@ -55,12 +55,25 @@ export async function request(method: string, path: string, { body, signal }: Op
     hooks.signedOut()
     throw new ApiError(401, 'You are signed out.', err.code)
   }
+  // The first minute after an update. hanrel did nothing yet, so the same
+  // request again is safe, and the page says what it waits for (Updating).
+  if (err.code === 'updating') {
+    waitsForUpdate(1)
+    try { await pause(updateRetry.ms, signal) } finally { waitsForUpdate(-1) }
+    return request(method, path, { body, signal }, tries)
+  }
   if (err.code === 'reauth' && tries.reauth) {
     if (!await askReauth()) throw new Cancelled()
     return request(method, path, { body, signal }, { ...tries, reauth: false })
   }
   throw new ApiError(r.status, sentence(err.error ?? `hanrel answered ${r.status}`), err.code)
 }
+
+export const updateRetry = { ms: 2_000 }
+const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((done, fail) => {
+  const t = setTimeout(done, ms)
+  signal?.addEventListener('abort', () => { clearTimeout(t); fail(signal.reason) }, { once: true })
+})
 
 function sentence(s: string) {
   return s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?]$/.test(s) ? '' : '.')

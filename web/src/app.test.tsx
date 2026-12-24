@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import axe from 'axe-core'
 import { beforeEach, expect, test, vi } from 'vitest'
-import { setTeam } from './api.ts'
+import { setTeam, updateRetry } from './api.ts'
 import { App } from './app.tsx'
 import { makeClient } from './queries.ts'
 import type { Backup, Database, Deploy, ServiceConfig } from './types.ts'
@@ -785,6 +785,24 @@ test('a deploy that did not come up opens at what the app printed', async () => 
   await screen.findByText(/exited with code 1 after 0.8 s/)
   expect(screen.getByRole('button', { name: 'Runtime' }).getAttribute('aria-pressed')).toBe('true')
   routes['GET /deploys/d3'] = deploy('d3', { status: 'failed', error: 'build failed', builtAt: null })
+})
+
+test('signing in right after an update waits for it, and says so', async () => {
+  updateRetry.ms = 50
+  let finishing = true
+  let tries = 0
+  routes['GET /me'] = () => (tries > 0 && !finishing ? me : Response.json({ error: 'not signed in', code: 'session' }, { status: 401 }))
+  routes['POST /auth/login'] = () => { tries++; return finishing ? Response.json({ error: 'an update of hanrel is finishing', code: 'updating' }, { status: 503 }) : me }
+  open('/login')
+  await userEvent.type(await screen.findByLabelText('Email'), 'olive@acme.dev')
+  await userEvent.type(screen.getByLabelText('Password'), 'right password!')
+  await userEvent.click(screen.getByRole('button', { name: 'Sign In' }))
+  await screen.findByText(/^An update of hanrel is finishing/)
+  expect(document.querySelector('.problem')?.textContent ?? '').toBe('')
+  await waitFor(() => expect(tries).toBeGreaterThan(2))
+  finishing = false
+  await screen.findByRole('link', { name: 'Settings' })
+  await waitFor(() => expect(screen.queryByText(/^An update of hanrel is finishing/)).toBeNull())
 })
 
 test('a live app that was restarted says why, on its deploy and its service', async () => {

@@ -487,3 +487,27 @@ func TestStalePRClosedKeepsPreview(t *testing.T) {
 		t.Fatalf("closed PR's preview kept: %+v", pv)
 	}
 }
+
+// Webhook mode: a push whose webhook was refused, as in the first minute after
+// an update, is found by the listing that follows, to production and to a branch.
+func TestPollFindsPushOfRefusedWebhook(t *testing.T) {
+	f := setup(t)
+	f.gh.SetBranch(f.repo, "main", sha("1"))
+	f.reconcile(t) // before the update
+	f.gh.SetBranch(f.repo, "main", sha("2"))
+	f.gh.SetBranch(f.repo, "feat", sha("3"))
+
+	k := startPoll(t, f, 0)
+	<-k.waits
+	if n := len(f.b.Requests()); n != 0 {
+		t.Fatalf("%d builds before the listing", n)
+	}
+	k.cycle(t)
+	waitFor(t, "both builds", func() bool {
+		got := map[string]bool{}
+		for _, r := range f.b.Requests() {
+			got[r.WantCommit] = true
+		}
+		return got[sha("2")] && got[sha("3")]
+	})
+}

@@ -10,11 +10,12 @@ Requires=hanrel-egress.service
 StartLimitIntervalSec=0
 
 [Service]
-# Ready once the runtime and egress checks passed, live apps are restored,
-# and the proxy and the API answer. hanrel update relies on it.
+# Ready once the runtime and egress checks passed, every live app answers or had
+# a minute to, and the proxy and the API answer. hanrel update relies on it. The
+# API and the dashboard are up before that.
 Type=notify
-# ponytail: a fixed limit; restoring waits up to 60 s per unhealthy app, 8 at
-# a time, so about 100 broken apps would hit it.
+# ponytail: a fixed limit; apps that have to be started keep one of 8 places for
+# 10 s each unless they are healthy before, so about 700 broken ones would hit it.
 TimeoutStartSec=15min
 User=hanrel
 Group=hanrel
