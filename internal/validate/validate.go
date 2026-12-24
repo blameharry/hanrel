@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -190,35 +191,46 @@ func PublicAddr(a netip.Addr) error {
 	return nil
 }
 
+// globalUnicast6 is all of IPv6 that is handed out for the public internet. The
+// rest is refused as a whole: loopback, private, link and site local, multicast,
+// and the ranges that embed an IPv4 address, such as NAT64 (64:ff9b::/96 and
+// 64:ff9b:1::/48) and the translated ::ffff:0:0:0/96.
+var globalUnicast6 = netip.MustParsePrefix("2000::/3")
+
+// blockedPrefixes are the special ranges in what is left, from the IANA IPv4
+// and IPv6 Special-Purpose Address Registries (as of 2026-12-24): each one that
+// is not globally reachable, or embeds an IPv4 address.
 var blockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),     // "this network", routes to localhost on Linux
-	netip.MustParsePrefix("100.64.0.0/10"), // CGNAT
-	netip.MustParsePrefix("240.0.0.0/4"),   // reserved and broadcast
-	netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
-	netip.MustParsePrefix("198.18.0.0/15"), // benchmarking
-	netip.MustParsePrefix("::/96"),         // IPv4-compatible ::a.b.c.d
-	netip.MustParsePrefix("2002::/16"),     // 6to4, embeds an IPv4 address
-	netip.MustParsePrefix("2001::/32"),     // Teredo, embeds an IPv4 address
-	netip.MustParsePrefix("fec0::/10"),     // deprecated site-local
-	netip.MustParsePrefix("64:ff9b::/96"),  // NAT64, can embed any IPv4 address
-	netip.MustParsePrefix("fd00:ec2::254/128"),
-	netip.MustParsePrefix("169.254.169.254/32"),
+	netip.MustParsePrefix("0.0.0.0/8"),        // "this network", routes to localhost on Linux
+	netip.MustParsePrefix("10.0.0.0/8"),       // private
+	netip.MustParsePrefix("100.64.0.0/10"),    // CGNAT
+	netip.MustParsePrefix("127.0.0.0/8"),      // loopback
+	netip.MustParsePrefix("168.63.129.16/32"), // Azure's metadata and DNS, though not special to IANA
+	netip.MustParsePrefix("169.254.0.0/16"),   // link local, and cloud metadata
+	netip.MustParsePrefix("172.16.0.0/12"),    // private
+	netip.MustParsePrefix("192.0.0.0/24"),     // IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),     // documentation
+	netip.MustParsePrefix("192.88.99.0/24"),   // 6to4 relays, deprecated
+	netip.MustParsePrefix("192.168.0.0/16"),   // private
+	netip.MustParsePrefix("198.18.0.0/15"),    // benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"),  // documentation
+	netip.MustParsePrefix("203.0.113.0/24"),   // documentation
+	netip.MustParsePrefix("224.0.0.0/4"),      // multicast
+	netip.MustParsePrefix("240.0.0.0/4"),      // reserved and broadcast
+	netip.MustParsePrefix("2001::/23"),        // IETF protocol assignments: Teredo (embeds an IPv4 address), benchmarking, ORCHID
+	netip.MustParsePrefix("2001:db8::/32"),    // documentation
+	netip.MustParsePrefix("2002::/16"),        // 6to4, embeds an IPv4 address
+	netip.MustParsePrefix("3fff::/20"),        // documentation
 }
 
-// ponytail: covers loopback, RFC1918/ULA, link-local, CGNAT, IPv4-embedding IPv6
-// ranges, multicast, reserved and metadata; documentation ranges are not blocked.
+// blocked reports whether a is not an address of the public internet. An IPv6
+// address with a zone is in no prefix, so it is blocked.
 func blocked(a netip.Addr) bool {
 	a = a.Unmap()
-	if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
-		a.IsInterfaceLocalMulticast() || a.IsMulticast() || a.IsUnspecified() || !a.IsValid() {
+	if !a.Is4() && !globalUnicast6.Contains(a) {
 		return true
 	}
-	for _, p := range blockedPrefixes {
-		if p.Contains(a) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(blockedPrefixes, func(p netip.Prefix) bool { return p.Contains(a) })
 }
 
 // numericHost reports hosts whose last label is all digits or hex (127.1,

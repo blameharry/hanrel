@@ -255,7 +255,7 @@ func TestClosePreviewRights(t *testing.T) {
 // disk, learns no more than its name, and both teams can read who did it.
 func TestCloseBoxPreview(t *testing.T) {
 	f := setup(t)
-	bravo, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "bravo", RepoURL: "https://203.0.113.10/x/b.git"})
+	bravo, err := f.st.CreateProject(store.Project{TeamID: f.teamB, Name: "bravo", RepoURL: "https://140.82.112.3/x/b.git"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -243,7 +243,7 @@ func TestCSRF(t *testing.T) {
 		{"PUT", "/api/me/password", `{"password":"` + goodPass + `"}`},
 		{"DELETE", "/api/me/sessions", ""},
 		{"POST", "/api/setup", `{}`},
-		{"POST", "/api/projects", `{"name":"beta","repoUrl":"https://203.0.113.10/x/b.git"}`},
+		{"POST", "/api/projects", `{"name":"beta","repoUrl":"https://140.82.112.3/x/b.git"}`},
 		{"PATCH", "/api/projects/alpha", `{"forkPreviewEnv":true}`},
 		{"PUT", "/api/projects/alpha/env/KEY", `{"value":"x"}`},
 		{"POST", "/api/projects/alpha/deploys", `{}`},
