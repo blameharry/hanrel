@@ -90,12 +90,13 @@ jobs:
   # install.sh from start to finish on both architectures, on a runner with
   # its Docker removed: tampered releases are refused, the real one installs,
   # serves and deploys. The release is built here and signed with a throwaway
-  # key; nothing is published.
-  installer:
+  # key; nothing is published. In two parts, each on a clean host of its own.
+  installer-part:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        part: [install, apps]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -121,22 +122,42 @@ jobs:
       - name: Remove the runner's Docker, for a host as a fresh VM has it
         if: steps.plan.outputs.docker != 'false'
         run: sudo .github/scripts/remove-docker.sh
-      - name: Build releases, three of them broken, and sign them with a throwaway key
+      - name: Build releases, some of them broken, and sign them with a throwaway key
         if: steps.plan.outputs.docker != 'false'
         run: |
           .github/scripts/sign-test-release.sh /tmp/release v0.0.1
           .github/scripts/sign-test-release.sh /tmp/release v0.0.2
+      - name: Refuse tampered releases, install, deploy
+        if: steps.plan.outputs.docker != 'false' && matrix.part == 'install'
+        run: sudo .github/scripts/installer-test.sh /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
+      - name: Update, refuse a tampered update, revert broken ones
+        if: steps.plan.outputs.docker != 'false' && matrix.part == 'install'
+        run: |
           .github/scripts/sign-test-release.sh /tmp/release v0.0.3 exit
           .github/scripts/sign-test-release.sh /tmp/release v0.0.4 die
+          sudo .github/scripts/update-test.sh /tmp/release
+      - name: Judge an update by the apps it brings up
+        if: steps.plan.outputs.docker != 'false' && matrix.part == 'apps'
+        run: |
           .github/scripts/sign-test-release.sh /tmp/release v0.0.5 mute
           .github/scripts/sign-test-release.sh /tmp/release v0.0.6
           .github/scripts/sign-test-release.sh /tmp/release v0.0.7 hiccup
-      - name: Refuse tampered releases, install, deploy
-        if: steps.plan.outputs.docker != 'false'
-        run: sudo .github/scripts/installer-test.sh /tmp/release/v0.0.1 v0.0.1 /tmp/release/cosign.pub
-      - name: Update, refuse a tampered update, revert broken ones
-        if: steps.plan.outputs.docker != 'false'
-        run: sudo .github/scripts/update-test.sh /tmp/release
+          sudo .github/scripts/update-apps-test.sh /tmp/release
+
+  # The required checks. always(): a skipped one would count as green.
+  installer:
+    needs: installer-part
+    if: always()
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    name: installer (${{ matrix.runner }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.installer-part.result }}
 
   # Certificates and reachability detection against Pebble, Let's Encrypt's
   # test CA, which connects back to ports 80 and 443: hence root.

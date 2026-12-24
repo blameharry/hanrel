@@ -1,51 +1,19 @@
 #!/bin/bash
 # Prove hanrel update, as root, on the host installer-test.sh left behind (CI
-# job installer): v0.0.1 installed, an app "demo" live, the admin token in
+# job installer-part): v0.0.1 installed, an app "demo" live, the admin token in
 # /root/hanrel-test-token.
 #
 #   update-test.sh DIR
 #
-# DIR holds the signed releases v0.0.2 (good), v0.0.3 (damages the database
-# and exits), v0.0.4 (reports ready, then dies), v0.0.5 (brings no app up),
-# v0.0.6 (good) and v0.0.7 (its app is away for 5 seconds soon after the start); see sign-test-release.sh.
+# DIR holds the signed releases v0.0.1, v0.0.2 (good), v0.0.3 (damages the
+# database and exits) and v0.0.4 (reports ready, then dies); see
+# sign-test-release.sh. What an update makes of the apps is in update-apps-test.sh.
 set -euo pipefail
-releases=$(realpath "$1")
+# shellcheck source=.github/scripts/update-lib.sh
+. "$(dirname "$0")/update-lib.sh"
 arch=$(dpkg --print-architecture)
 HANREL_TOKEN=$(cat /root/hanrel-test-token)
 export HANREL_TOKEN
-fail() { echo "FAIL: $*" >&2; exit 1; }
-pass() { echo "ok: $*"; }
-pid() { systemctl show -p MainPID --value hanrel; }
-
-# works VERSION WHAT: that version serves the app and still has its data.
-works() {
-	local page
-	[ "$(hanrel version)" = "$1" ] || fail "$2: hanrel is $(hanrel version), want $1"
-	systemctl is-active --quiet hanrel || fail "$2: hanrel is not running"
-	page=$(curl -fsS -H "Host: demo.apps.example.test" http://127.0.0.1/) || fail "$2: the app is down"
-	grep -qi fork <<<"$page" || fail "$2: the app serves something else"
-	page=$(hanrel project list)
-	grep -q '"name": "demo"' <<<"$page" || fail "$2: the project is gone"
-	if [ "$1" != v0.0.1 ]; then floor_required "$2"; fi
-	pass "$2"
-}
-# floor_required WHAT: hanrel's user manager, and nobody else's, needs the
-# host egress floor at its next start.
-floor_required() {
-	local uid
-	uid=$(id -u hanrel)
-	systemctl show -p DropInPaths --value "user@$uid" | grep hanrel-floor.conf >/dev/null || fail "$1: the user manager does not require the floor"
-	if systemctl show -p DropInPaths --value user@0 | grep hanrel >/dev/null; then fail "$1: root's user manager is changed too"; fi
-	/usr/local/libexec/hanrel/require-host-floor || fail "$1: the floor is not loaded"
-}
-# reverts VERSION WHAT [WHY]: the update fails, says so and why, and v0.0.2 runs again.
-reverts() {
-	local out
-	if out=$(hanrel update --from "$releases/$1" --version "$1" 2>&1); then fail "$2: reported success: $out"; fi
-	grep -q "v0.0.2 is running again" <<<"$out" || fail "$2: $out"
-	[ -z "${3:-}" ] || grep -q "health check (.*$3" <<<"$out" || fail "$2: not said why: $out"
-	works v0.0.2 "$2: reverted"
-}
 
 works v0.0.1 "before"
 bad=$(mktemp -d)
@@ -106,7 +74,6 @@ works v0.0.2 "too little disk space is refused"
 
 # An older database put back by hand: the app it does not know goes, with its
 # place on the network; everything it knows is served as before.
-in_docker() { (cd / && runuser -u hanrel -- env DOCKER_HOST="unix:///run/user/$(id -u hanrel)/docker.sock" docker "$@"); }
 data=/var/lib/hanrel
 put_back() { # FILE: hanrel is stopped, and its database replaced by a copy of FILE
 	systemctl stop hanrel
@@ -148,25 +115,3 @@ done
 works v0.0.2 "a removed container is started again"
 journalctl --no-pager -n 50 -u hanrel >/tmp/reconcile.log
 grep -q 'a live service was down' /tmp/reconcile.log || fail "the repair is not in the log: $(cat /tmp/reconcile.log)"
-
-# hanrel itself is well after the update, but no app is.
-reverts v0.0.5 "a version that brings no app up" "none of the apps that answered before it does: demo"
-
-# The only app was broken before the update, so it says nothing about it: its
-# processes are stopped, and the container goes on.
-container=$(in_docker ps -q --filter name=hanrel-demo-)
-frozen=$(in_docker top "$container" -eo pid | tail -n +2)
-# shellcheck disable=SC2086 # one word per process
-kill -STOP $frozen
-if curl -fsS -m 3 -o /dev/null -H "Host: demo.apps.example.test" http://127.0.0.1/; then fail "demo is not broken"; fi
-hanrel update --from "$releases/v0.0.6" --version v0.0.6 || fail "a box whose only app was broken cannot be updated"
-[ "$(in_docker ps -q --filter name=hanrel-demo-)" = "$container" ] || fail "the broken app's container was replaced, so this proves nothing"
-# shellcheck disable=SC2086
-kill -CONT $frozen
-works v0.0.6 "a box whose only app was broken before is updated"
-
-# The only app is away for a moment while hanrel looks: no reason to go back.
-started=$(in_docker inspect -f '{{.State.StartedAt}}' "$container")
-hanrel update --from "$releases/v0.0.7" --version v0.0.7 || fail "a short hiccup of the only app reverted the update"
-[ "$(in_docker inspect -f '{{.State.StartedAt}}' "$container")" != "$started" ] || fail "the app was never away, so this proves nothing"
-works v0.0.7 "an update whose only app is away for a moment stands"
