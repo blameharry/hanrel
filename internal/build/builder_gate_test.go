@@ -816,7 +816,7 @@ func TestKilledBuilderKeepsNoSecret(t *testing.T) {
 	}
 	// Regular files only: BusyBox's grep -r follows links, so it read all of
 	// /bin/busybox once for each of its 300 names in the Alpine layer. That took
-	// minutes, and the step was over before the kill.
+	// minutes, and the step, then 120 s long, was over before the kill.
 	search := "find " + state + " -type f -exec grep -lF " + secret + " {} + 2>/dev/null || true"
 
 	var log syncBuffer
@@ -829,7 +829,7 @@ func TestKilledBuilderKeepsNoSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := dockerfileDir(t, "FROM "+alpineImage+"\nRUN --mount=type=secret,id=K,env=K sh -c 'echo len ${#K}; sleep 120'\n")
+	dir := dockerfileDir(t, "FROM "+alpineImage+"\nRUN --mount=type=secret,id=K,env=K sh -c 'echo len ${#K}; while :; do sleep 1; done'\n")
 	done := make(chan error, 1)
 	go func() {
 		done <- buildx(ctx, &log, append(bk.env(), values...), buildxArgs(name, "hanrel/bkt-kill:a", filepath.Join(dir, "Dockerfile"), dir, ids, "--progress", "plain"))
@@ -847,7 +847,7 @@ func TestKilledBuilderKeepsNoSecret(t *testing.T) {
 	}
 	select {
 	case err := <-done:
-		t.Fatalf("the step ended before the kill, so this proves nothing: %v\n%s", err, log.String())
+		t.Fatalf("the build ended before the kill, so this proves nothing: %v\n%s", err, log.String())
 	default:
 	}
 	if out, err := dockerCmd(ctx, "kill", name); err != nil {
