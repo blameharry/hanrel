@@ -1,15 +1,16 @@
 #!/bin/sh
-# CI only (job rootless): turn the ubuntu-24.04 runner into the reference
+# CI only: turn the ubuntu-24.04 runner into the reference
 # box: rootful Docker off, rootless Docker running as system user hanrel.
 # Run with sudo. Tests then run as hanrel, never as the runner uid.
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 export DEBIAN_FRONTEND=noninteractive
-# A stalled mirror once hung apt-get update for 14 min; fail fast and retry.
-printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' >/etc/apt/apt.conf.d/80hanrel-ci-timeouts
 
-apt-get update -q
+# What setup.sh installs from Ubuntu too, so that a slow mirror shows here,
+# where every try has a time limit.
+# shellcheck disable=SC2046 # one word per package
+"$repo/.github/scripts/apt-fetch.sh" git python3 $(sed -n 's/^\tapt_install --no-install-recommends \(ca-certificates .*\)$/\1/p' "$repo/install/setup.sh")
 # git and python3 are on the runner already; the local box needs them for
 # the e2e tests (git) and the egress fixtures (python3).
 apt-get install -y -q git python3
@@ -17,6 +18,21 @@ apt-get install -y -q git python3
 # makes. The runner ships its own docker-ce: replace it, rootful daemon off.
 HANREL_REPLACE_DOCKER=1 "$repo/install/setup.sh"
 systemctl disable --now docker.service docker.socket
+
+# The images every test with a builder needs, pulled here because a pull may be
+# tried again (the registry's rate limit, a lost connection) and a test may not.
+# hanrel and the tests use the daemon's copy when it has one.
+pins=$repo/internal/build/pins.go
+buildkit=moby/buildkit:$(sed -n 's/^const BuildKitVersion = "\(.*\)"$/\1/p' "$pins")-rootless@$(sed -n 's/^const buildkitImage = .*@\(sha256:[0-9a-f]*\)"$/\1/p' "$pins")
+helper=$(sed -n 's/^const HelperImage = "\(.*\)"$/\1/p' "$repo/internal/runtime/services.go")
+for image in "$buildkit" "$helper"; do
+	n=1
+	until (cd / && timeout 240 runuser -u hanrel -- env HOME=/home/hanrel DOCKER_HOST="unix:///run/user/$(id -u hanrel)/docker.sock" docker pull -q "$image"); do
+		[ "$n" -lt 5 ] || { echo "could not pull $image" >&2; exit 1; }
+		sleep $((n * 15))
+		n=$((n + 1))
+	done
+done
 
 # Egress test fixtures, run by nobody (the host floor applies to uid hanrel
 # only): HTTP on the host's private address and on loopback, HTTP and UDP
