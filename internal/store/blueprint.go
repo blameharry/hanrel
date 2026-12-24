@@ -368,6 +368,19 @@ func (s *Store) DeployService(d Deploy) (Service, error) {
 	return scanPreviewService(s.db.QueryRow(`SELECT `+previewServiceCols+` FROM preview_services WHERE id = ? AND preview_id = ? AND project_id = ?`, d.ServiceID, d.PreviewID, d.ProjectID))
 }
 
+// servicesAnywhere selects the IDs of the services of project ?1 with the ID or
+// name ?2: its own, and those only its previews have, where each preview that
+// declares the name has a service of its own.
+const servicesAnywhere = `SELECT id FROM services WHERE project_id = ?1 AND (id = ?2 OR name = ?2) AND deleting = 0
+  UNION ALL SELECT id FROM preview_services WHERE project_id = ?1 AND (id = ?2 OR name = ?2)`
+
+// ServiceAnywhere reports whether projectID or a preview of it has a service
+// with this ID or name.
+func (s *Store) ServiceAnywhere(projectID, idOrName string) (ok bool, err error) {
+	err = s.db.QueryRow(`SELECT EXISTS (`+servicesAnywhere+`)`, projectID, idOrName).Scan(&ok)
+	return ok, err
+}
+
 // OwnPreviewServices returns the services only preview previewID has.
 func (s *Store) OwnPreviewServices(previewID string) ([]Service, error) {
 	rows, err := s.db.Query(`SELECT `+previewServiceCols+` FROM preview_services WHERE preview_id = ? ORDER BY name`, previewID)

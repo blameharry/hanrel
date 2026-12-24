@@ -36,22 +36,30 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request, tok store.Token)
 }
 
 // listRuns lists a cron service's newest runs in production, or with
-// ?environment=preview in its previews.
+// ?environment=preview in its previews, which may be all that have it.
 func (s *Server) listRuns(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	_, svc, ok := s.service(w, r, tok)
+	p, ok := s.project(w, r, tok)
 	if !ok {
 		return
 	}
-	environment := r.URL.Query().Get("environment")
-	switch environment {
-	case "":
-		environment = store.EnvProduction
-	case store.EnvProduction, store.EnvPreview:
-	default:
-		writeErr(w, http.StatusBadRequest, "environment: must be production or preview")
+	environment, ok := environmentOf(w, r)
+	if !ok {
 		return
 	}
-	runs, err := s.st.ListRuns(svc.ID, environment, 50)
+	var runs []store.Run
+	var err error
+	if environment == store.EnvPreview {
+		if !s.serviceAnywhere(w, p, r.PathValue("service")) {
+			return
+		}
+		runs, err = s.st.ListPreviewRuns(p.ID, r.PathValue("service"), 50)
+	} else {
+		_, svc, ok := s.service(w, r, tok)
+		if !ok {
+			return
+		}
+		runs, err = s.st.ListRuns(svc.ID, environment, 50)
+	}
 	if err != nil {
 		internal(w, "list runs", err)
 		return

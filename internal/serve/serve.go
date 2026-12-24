@@ -285,6 +285,7 @@ func Run(ctx context.Context, o Options) error {
 	dbs.MemoryFree, dbs.Turn = d.MemoryFree, d.InTurn
 	d.DiskFree, dbs.DiskLow = dbs.FreeDisk, d.DiskLow
 	go d.RunDisk() // like RunSleep; from before anything is restored
+	go d.RunExits()
 	// In the background: one broken database must not hold up anyone's apps or
 	// the API. An app that needs one that is still starting tries again.
 	if _, err := dbs.Restore(); err != nil {

@@ -84,7 +84,8 @@ func TestReleaseAPI(t *testing.T) {
 	}
 }
 
-// A service only a branch has is not one of the project's: no route finds it.
+// A service only a branch has is not one of the project's: no route finds it,
+// but the one that lists its deploys (and its runs: TestPreviewOnlyCron).
 func TestPreviewOnlyService(t *testing.T) {
 	f := setup(t)
 	pv, err := f.st.EnsurePreview(store.Preview{ProjectID: f.a.ID, Branch: "feat", Label: "alpha-git-feat"})
@@ -100,7 +101,11 @@ func TestPreviewOnlyService(t *testing.T) {
 			if !strings.Contains(rt.path, ref) {
 				continue
 			}
-			if w := f.req(t, rt.method, rt.path, f.tokA, rt.body); w.Code != 404 {
+			want := 404
+			if rt.method == "GET" && strings.HasSuffix(rt.path, "/deploys") {
+				want = 200
+			}
+			if w := f.req(t, rt.method, rt.path, f.tokA, rt.body); w.Code != want {
 				t.Errorf("%s %s: %d %s", rt.method, rt.path, w.Code, w.Body)
 			}
 		}

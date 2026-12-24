@@ -320,17 +320,17 @@ func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.
 }
 
 // listDeploys lists the newest deploys, previews included, of the project or
-// of the one service the route names.
+// of the one service the route names, which may be one only previews have.
 func (s *Server) listDeploys(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, svc, ok := s.service(w, r, tok)
+	p, ok := s.project(w, r, tok)
 	if !ok {
 		return
 	}
-	id := ""
-	if r.PathValue("service") != "" {
-		id = svc.ID
+	ref := r.PathValue("service")
+	if ref != "" && !s.serviceAnywhere(w, p, ref) {
+		return
 	}
-	ds, err := s.st.ListDeploys(p.ID, id, 50)
+	ds, err := s.st.ListDeploys(p.ID, ref, 50)
 	if err != nil {
 		internal(w, "list deploys", err)
 		return
@@ -522,7 +522,21 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 			writeErr(w, http.StatusNotFound, "this deploy never ran, or it was replaced: its app's output is gone")
 			return
 		}
-		src = func(out io.Writer) error { return s.logs.Logs(ctx, dep.ContainerID, follow, out) }
+		// The app's own output does not say why it ended: last, where a reader
+		// ends up, or first when there is no last line.
+		src = func(out io.Writer) error {
+			if follow {
+				sayRestarts(out, dep)
+				return s.logs.Logs(ctx, dep.ContainerID, follow, out)
+			}
+			end := &lineEnd{w: out}
+			err := s.logs.Logs(ctx, dep.ContainerID, follow, end)
+			if end.open {
+				_, _ = io.WriteString(out, "\n") // the client may be gone
+			}
+			sayRestarts(out, dep)
+			return err
+		}
 	case "build":
 		f, err := os.Open(deploy.BuildLogPath(s.d.DataDir, dep.ID))
 		if errors.Is(err, os.ErrNotExist) {
@@ -550,6 +564,33 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 		return
 	}
 	stream(ctx, w, src, vals, dep.ID)
+}
+
+// sayRestarts adds hanrel's line about the restarts of dep to its runtime log.
+func sayRestarts(out io.Writer, dep store.Deploy) {
+	if r := dep.Restarts; r != nil {
+		times := "once"
+		if r.Count > 1 {
+			times = fmt.Sprintf("%d times", r.Count)
+		}
+		if r.OutOfMemory > 0 {
+			times += fmt.Sprintf(" (%d for memory)", r.OutOfMemory)
+		}
+		_, _ = fmt.Fprintf(out, "hanrel: restarted %s since it went live, last at %s: %s\n", times, r.At.UTC().Format(time.RFC3339), r.Reason) // the client may be gone
+	}
+}
+
+// lineEnd notes whether what is written through it ends in the middle of a line.
+type lineEnd struct {
+	w    io.Writer
+	open bool
+}
+
+func (l *lineEnd) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		l.open = p[len(p)-1] != '\n'
+	}
+	return l.w.Write(p)
 }
 
 // stream sends src's lines, redacted, as server-sent events. id names it in

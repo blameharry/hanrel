@@ -164,6 +164,7 @@ type Runner struct {
 	pausedHits  atomic.Int32
 	shared      bool // two running containers had the same volume
 
+	exit                  func(runtime.Exits)
 	healthDelay           time.Duration
 	inHealth, maxInHealth int
 }
@@ -568,6 +569,27 @@ func (r *Runner) SetImageLabel(ref, value string) {
 		r.labels = map[string]string{}
 	}
 	r.labels[ref] = value
+}
+
+// Exits passes on what Exit is called with.
+func (r *Runner) Exits(ctx context.Context, since time.Time, each func(runtime.Exits)) (time.Time, error) {
+	r.mu.Lock()
+	r.exit = each
+	r.mu.Unlock()
+	<-ctx.Done()
+	return since, ctx.Err()
+}
+
+// Exit tells the caller of Exits, if there is one yet, of x.
+func (r *Runner) Exit(x runtime.Exits) bool {
+	r.mu.Lock()
+	each := r.exit
+	r.mu.Unlock()
+	if each == nil {
+		return false
+	}
+	each(x)
+	return true
 }
 
 // Containers returns every container, killed and halted ones as exited.
