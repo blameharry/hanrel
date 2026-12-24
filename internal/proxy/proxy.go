@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/certmagic"
@@ -50,6 +51,7 @@ type Router struct {
 	handlers map[string]http.Handler // hosts hanrel answers itself (the API and the dashboard)
 	aliases  map[string]string       // custom domain to the host whose route it serves
 	rp       *httputil.ReverseProxy
+	starting atomic.Bool // see Starting
 
 	holdTimeout, leaveGrace time.Duration
 }
@@ -131,6 +133,14 @@ func (r *Router) WaitIdle(ctx context.Context, upstreamAddr string) error {
 		}
 	}
 }
+
+// Starting makes hosts the router does not know answer 503 instead of 404, until
+// Started: hanrel has not read yet which there are, and a 404 can be cached or
+// drop a live site from a search index.
+func (r *Router) Starting() { r.starting.Store(true) }
+
+// Started says that every host there is has its route, if only a down one.
+func (r *Router) Started() { r.starting.Store(false) }
 
 // SetDown makes host answer 503 until the next Set: its container is stopped
 // and the address may already belong to another one.
@@ -275,6 +285,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.WriteString(w, RetiredBody) // client went away; nothing to do
 		return
 	}
+	starting := r.starting.Load() // before the look: what is unknown after Started is unknown for good
 	up, end, ok := r.begin(req.Host)
 	if up == asleepRoute {
 		if !r.hold(w, req) {
@@ -287,11 +298,11 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	defer end()
 	if ok && up == "" {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Retry-After", "5")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, "This service is restarting.") // client went away; nothing to do
+		unavailable(w, http.StatusServiceUnavailable, 5*time.Second, "This service is restarting.")
+		return
+	}
+	if !ok && starting {
+		unavailable(w, http.StatusServiceUnavailable, 5*time.Second, "This server is starting.")
 		return
 	}
 	if !ok {

@@ -1112,20 +1112,19 @@ func (d *Deployer) RestoreProduction(ctx context.Context) (previews func(context
 		}
 	}
 	// What sleeps is found first and for previews too: a request wakes it from
-	// here on. The previews that are to be restored are down until their turn.
+	// here on. Everything that is to be restored is down until it is up, and what
+	// has no route after that is unknown: no slow app holds that up.
 	asleep, err := d.restoreAsleep(ctx, live)
 	errs = append(errs, err) // what it could not check is restored instead
 	live = slices.DeleteFunc(live, func(x store.Deploy) bool { return asleep[x.ID] })
 	for _, x := range live {
-		if x.PreviewID == "" {
-			continue
-		}
-		if s, err := d.slotOf(x); err == nil && s.pv.State == "active" {
+		if s, err := d.slotOf(x); err == nil && (s.pv.ID == "" || s.pv.State == "active") {
 			for _, h := range d.hosts(s, x) {
 				d.Router.SetDown(h)
 			}
 		}
 	}
+	d.Router.Started() // not after an error above: then nobody knows the hosts
 	part := func(ctx context.Context, preview bool) []error {
 		errs := d.restoreAll(ctx, slices.DeleteFunc(slices.Clone(live), func(x store.Deploy) bool { return (x.PreviewID != "") != preview }))
 		for _, x := range retired {

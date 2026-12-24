@@ -278,6 +278,10 @@ func Run(ctx context.Context, o Options) error {
 	} else if n > 0 {
 		slog.Info("cleared what killed builds left behind", "builds", n)
 	}
+	router.Starting() // RestoreProduction ends it
+	if o.TLS {
+		router.SetDown(pc.APIHost) // until its handler is set, after the restore
+	}
 	errc := make(chan error, 3) // two servers and the self check
 	go func() { errc <- proxy.Serve(ctx, router, pc, certs) }()
 
