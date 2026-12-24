@@ -21,8 +21,10 @@ import (
 type Unwell struct {
 	At     time.Time `json:"at"`
 	Reason string    `json:"reason"`
-	kind   int       // of the failure: the status of the answer, 0 for none
+	kind   int       // of the failure: the status of the answer, 0 for none, or kindExited
 }
+
+const kindExited = -1
 
 // Unwell returns what is known against live deploy id, nil if nothing is.
 func (d *Deployer) Unwell(id string) *Unwell {
@@ -46,20 +48,24 @@ func (d *Deployer) well(id string) {
 // It records nothing if ctx ends.
 func (d *Deployer) notWell(ctx context.Context, s slot, x store.Deploy, c runtime.Container, wait time.Duration, vals [][]byte, cause error) {
 	u := Unwell{At: time.Now()}
-	answer, answered := errors.AsType[*runtime.UnhealthyError](cause)
-	if answered {
+	var p runtime.Postmortem
+	if answer, ok := errors.AsType[*runtime.UnhealthyError](cause); ok {
 		u.kind = answer.Status
+	} else {
+		p, _ = d.Runner.Postmortem(ctx, c.ID, 0, io.Discard) // what it could not find out it says in p
+		// Docker counts an end of long ago too, and cause can be of that one. It
+		// has an app that crashes now running again within moments, so that it
+		// runs says nothing, only for how long.
+		if p.Up > healthTimeout {
+			p.Exited, p.OutOfMemory = false, false
+		}
+		if p.Exited {
+			u.kind = kindExited
+		}
 	}
 	if was := d.Unwell(x.ID); was != nil && was.kind == u.kind {
 		u.Reason = was.Reason
 	} else {
-		var p runtime.Postmortem
-		if !answered {
-			p, _ = d.Runner.Postmortem(ctx, c.ID, 0, io.Discard) // what it could not find out it says in p
-			if p.Up > healthTimeout {                            // it ended long ago, which Docker still counts, and runs since
-				p.Exited, p.OutOfMemory = false, false
-			}
-		}
 		u.Reason = redact(loopbackRe.ReplaceAllString(explainFor(s.svc.Type, x.Config, p, cause, wait), "the container"), vals)
 		if moved := d.moved(s, x); moved != "" {
 			u.Reason = moved + "; " + u.Reason
@@ -97,6 +103,13 @@ func (d *Deployer) moved(s slot, x store.Deploy) string {
 	label, _, _ := strings.Cut(hosts[0], ".")
 	if before, _, _ := strings.Cut(u.Hostname(), "."); before != label || u.Hostname() == hosts[0] {
 		return ""
+	}
+	environment := store.EnvProduction
+	if s.pv.ID != "" {
+		environment = store.EnvPreview
+	}
+	if file, err := d.Store.BlueprintEnv(s.svc.ID, environment); err != nil || file[store.EnvSelfURL] != nil {
+		return "" // hanrel.yaml's own value
 	}
 	if custom, err := d.Store.ListDomains(s.p.ID); err != nil || slices.ContainsFunc(custom, func(c store.Domain) bool { return c.Host == u.Hostname() }) {
 		return ""
