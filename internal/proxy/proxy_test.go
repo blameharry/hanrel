@@ -507,3 +507,29 @@ func TestProductionFallsBackWithoutWildcard(t *testing.T) {
 		}
 	}
 }
+
+// Until the routes are known, no host can be told that it does not exist.
+func TestStarting(t *testing.T) {
+	r := NewRouter()
+	r.Starting()
+	r.SetDown("known.test")
+	r.SetAlias("custom.test", "app.test")
+	for host, body := range map[string]string{"app.test": "This server is starting.", "custom.test": "This server is starting.", "known.test": "This service is restarting."} {
+		rec := do(t, r, host, nil)
+		if h := rec.Header(); rec.Code != 503 || rec.Body.String() != body || h.Get("Retry-After") != "5" || h.Get("Cache-Control") != "no-store" {
+			t.Errorf("%s while starting: %d %q %v", host, rec.Code, rec.Body, h)
+		}
+	}
+	// Port 80 with TLS on: the same, not a redirect.
+	rec := httptest.NewRecorder()
+	r.httpsRedirect().ServeHTTP(rec, httptest.NewRequest("GET", "http://app.test/", nil))
+	if rec.Code != 503 {
+		t.Errorf("port 80 while starting: %d", rec.Code)
+	}
+	r.Started()
+	for host, code := range map[string]int{"app.test": 404, "custom.test": 404, "known.test": 503} {
+		if rec := do(t, r, host, nil); rec.Code != code {
+			t.Errorf("%s once started: %d, want %d", host, rec.Code, code)
+		}
+	}
+}
