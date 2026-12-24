@@ -730,7 +730,10 @@ func TestRestoreProductionFirst(t *testing.T) {
 	}
 	n := len(e.r.Specs())
 	e.d.Router = proxy.NewRouter()
-	previews, err := e.d.RestoreProduction(context.Background())
+	restoring, err := e.d.BeginRestore(context.Background())
+	if err == nil {
+		err = restoring.Production(context.Background(), nil)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -750,7 +753,7 @@ func TestRestoreProductionFirst(t *testing.T) {
 	if err := e.d.TeardownPreview(context.Background(), stale[1].PreviewID); err != nil {
 		t.Fatal(err)
 	}
-	if err := previews(context.Background()); err != nil {
+	if err := restoring.Previews(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if served(t, e.d.Router, host("ba")) != containerName(pushed) || e.d.Router.Has(host("bb")) || served(t, e.d.Router, host("bc")) != containerName(stale[2]) {

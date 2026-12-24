@@ -245,11 +245,14 @@ func TestPreviewDatabaseHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	has := func() bool { return slices.Contains(e.r.Running(), left.ID) }
-	previews, err := e.d.RestoreProduction(context.Background())
+	restoring, err := e.d.BeginRestore(context.Background())
+	if err == nil {
+		err = restoring.Production(context.Background(), nil)
+	}
 	if err != nil || !has() {
 		t.Fatalf("production waited for a preview's seed: %v", err)
 	}
-	if err := previews(context.Background()); err != nil || has() {
+	if err := restoring.Previews(context.Background()); err != nil || has() {
 		t.Fatalf("the seed of an interrupted deploy still runs: %v", err)
 	}
 	dbs.take()

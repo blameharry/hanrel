@@ -42,7 +42,7 @@ func previewOK(t *testing.T, e env, pd PreviewDeploy) store.Deploy {
 	return dep
 }
 
-func must(l string, err error) string {
+func must[T any](l T, err error) T {
 	if err != nil {
 		panic(err)
 	}

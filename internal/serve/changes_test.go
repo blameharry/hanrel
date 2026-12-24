@@ -62,3 +62,44 @@ func TestServerChangesAreAudited(t *testing.T) {
 		t.Fatalf("leave to remove containers: %s", got)
 	}
 }
+
+// Only a version that was never ready here, after another one, can still go back.
+func TestUpdating(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "hanrel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	key := make([]byte, 32)
+	start := func(version string, ready bool) bool {
+		t.Helper()
+		got, err := updating(st, key, version)
+		if err == nil {
+			err = auditServer(st, key, Options{Version: version}.running())
+		}
+		if err == nil && ready {
+			err = markReady(st, key, version)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if start("v1", false) { // v1 did not know settingReady
+		t.Error("the first start of all")
+	}
+	for _, tc := range []struct {
+		what, version string
+		ready, want   bool
+	}{
+		{"an update from a version without a record", "v2", false, true},
+		{"it dies and starts again", "v2", true, true},
+		{"a restart", "v2", true, false},
+		{"the next update", "v3", true, true},
+		{"a restart of that", "v3", true, false},
+	} {
+		if got := start(tc.version, tc.ready); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.what, got, tc.want)
+		}
+	}
+}

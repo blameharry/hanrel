@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -108,6 +109,8 @@ type Server struct {
 	EraseCert   func(host string) error
 	// Domains manages custom domains; nil answers 503 on their routes.
 	Domains *domains.Manager
+
+	updating atomic.Bool // see SetUpdating
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -201,6 +204,17 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 // Wait blocks until every background deploy and rollback has finished.
 func (s *Server) Wait() { s.wg.Wait() }
 
+// SetUpdating refuses everything that changes something, signing in and webhooks
+// included, for as long as an update may still put the old version and its
+// database back.
+func (s *Server) SetUpdating(on bool) { s.updating.Store(on) }
+
+// finishing is what is said meanwhile. The dashboard goes by the code.
+func finishing(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "an update of hanrel is finishing, which takes up to a minute or two; try again in a moment", "code": "updating"})
+}
+
 // Shutdown cancels background deploys and rollbacks (each records itself
 // failed) and waits for them until ctx ends. Call it after the HTTP server has
 // stopped and before the store closes.
@@ -263,6 +277,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
+	// Before anything else, so that no route can miss it: a safe method changes
+	// nothing.
+	if s.updating.Load() && !safeMethod(r.Method) {
+		finishing(w)
+		return
+	}
 	// GitHub authenticates webhooks by signature, not bearer token, and its
 	// payloads can exceed the 1 MiB API cap.
 	if r.Method == http.MethodPost && r.URL.Path == webhookPath {

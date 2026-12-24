@@ -506,7 +506,7 @@ func (r *Runtime) exited(ctx context.Context, addr string) bool {
 // sends it, "" for none.
 type Visitor struct{ Host, Proto string }
 
-// WaitHealthy polls GET http://addr<path> as a visitor every 25 ms until a healthy
+// WaitHealthy polls GET http://addr<path> as a visitor until a healthy
 // response arrives: under 400, or under 500 on "/" when path is "". It fails when the timeout passes or the container has exited.
 func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -523,9 +523,13 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor
 		// A redirect is already a healthy answer; never follow it off host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	begun := time.Now()
-	tick := time.NewTicker(25 * time.Millisecond)
-	defer tick.Stop()
+	// Every 25 ms at first, then ever less often, to a quarter of a second after
+	// 10 s: any number of apps may be asked at once, and what is slow by then is
+	// not made noticeably slower.
+	start := time.Now()
+	pause := func() <-chan time.Time {
+		return time.After(min(max(25*time.Millisecond, time.Since(start)/40), 250*time.Millisecond))
+	}
 	status := 0
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
@@ -551,8 +555,8 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor
 			if status != 0 {
 				return &UnhealthyError{Status: status, Host: as.Host}
 			}
-			return fmt.Errorf("not healthy after %v", time.Since(begun).Round(100*time.Millisecond)) // ctx may end before timeout
-		case <-tick.C:
+			return fmt.Errorf("not healthy after %v", time.Since(start).Round(100*time.Millisecond)) // ctx may end before timeout
+		case <-pause():
 		}
 	}
 }
@@ -593,6 +597,9 @@ func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
 		return fmt.Errorf("stop container: %w", err)
 	}
 	_, err = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: volumes})
+	if cerrdefs.IsConflict(err) && strings.Contains(err.Error(), "already in progress") {
+		err = r.removed(ctx, id, err) // by somebody else, as a deletion and a restore may at a start
+	}
 	if err != nil && !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("remove container: %w", err)
 	}
@@ -605,6 +612,22 @@ func (r *Runtime) stop(ctx context.Context, id string, volumes bool) error {
 	}
 	r.dropScratch(ctx, strings.TrimPrefix(res.Container.Name, "/"), mounts)
 	return nil
+}
+
+// removed waits until container id, which is being removed, is gone. It returns
+// conflict if that takes too long.
+func (r *Runtime) removed(ctx context.Context, id string, conflict error) error {
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); {
+		if _, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{}); err != nil {
+			return err // not found, as a rule
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return conflict
 }
 
 // Logs copies the container's stdout and stderr to w. With follow it blocks

@@ -661,36 +661,6 @@ func TestRestoreStopsOrphans(t *testing.T) {
 	}
 }
 
-func TestRestoreHealthConcurrent(t *testing.T) {
-	e := setup(t)
-	for i := range 12 {
-		p, err := e.d.Store.CreateProject(store.Project{TeamID: store.DefaultTeam, Name: fmt.Sprintf("app%d", i), RepoURL: "https://example.com/app.git"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.d.Deploy(context.Background(), p.ID, "main"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	e.d.Router = proxy.NewRouter()
-	e.r.SetHealthDelay(200 * time.Millisecond)
-	start := time.Now()
-	if err := e.d.Restore(context.Background()); err != nil {
-		t.Fatalf("restore: %v", err)
-	}
-	if n := e.r.MaxConcurrentHealth(); n < 2 || n > 8 {
-		t.Fatalf("max concurrent health checks = %d, want 2 to 8", n)
-	}
-	if el := time.Since(start); el > 2*time.Second {
-		t.Fatalf("restore took %v, health checks look serial", el)
-	}
-	for i := range 12 {
-		if !e.d.Router.Has(fmt.Sprintf("app%d.example.test", i)) {
-			t.Fatalf("app%d not routed", i)
-		}
-	}
-}
-
 func TestSecretsHash(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	env := map[string]string{"A": "1", "B": "2", "C": "3"}

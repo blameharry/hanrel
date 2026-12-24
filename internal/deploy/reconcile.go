@@ -109,11 +109,17 @@ func (r *Repairs) Wait(id string) time.Duration {
 }
 
 // RunReconcile reconciles every minute until WaitDrains is called. Call it
-// after RestoreProduction; previews are left alone until restored is closed.
-func (d *Deployer) RunReconcile(restored <-chan struct{}) {
+// after BeginRestore. What a restore may still have to start is left to it: it
+// begins once production is closed, with previews once theirs is too.
+func (d *Deployer) RunReconcile(production, previews <-chan struct{}) {
 	d.tracked(func(ctx context.Context) {
 		var wg sync.WaitGroup
 		defer wg.Wait()
+		select {
+		case <-ctx.Done():
+			return
+		case <-production:
+		}
 		t := time.NewTicker(ReconcileEvery)
 		defer t.Stop()
 		for {
@@ -121,13 +127,13 @@ func (d *Deployer) RunReconcile(restored <-chan struct{}) {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				previews := false
+				too := false
 				select {
-				case <-restored:
-					previews = true
+				case <-previews:
+					too = true
 				default:
 				}
-				d.reconcile(ctx, now, previews, &wg)
+				d.reconcile(ctx, now, too, &wg)
 			}
 		}
 	})

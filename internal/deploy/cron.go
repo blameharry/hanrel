@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/cron"
@@ -281,6 +282,8 @@ func (d *Deployer) stopRun(key string) {
 // them, for stopInterruptedRun.
 // ponytail: a run does not survive a hanrel restart; adopting the running
 // container would, if long jobs and upgrades ever collide in practice.
+// From here on their services count as running, so that nobody starts another run
+// beside a container that is still there, on the same disk: see endInterruptedRuns.
 func (d *Deployer) failInterruptedRuns() ([]store.Run, error) {
 	runs, err := d.Store.RunningRuns()
 	if err != nil {
@@ -289,8 +292,46 @@ func (d *Deployer) failInterruptedRuns() ([]store.Run, error) {
 	for _, r := range runs {
 		r.Status, r.Error = store.RunFailed, "interrupted by restart"
 		d.finishRun(r)
+		j := &job{done: make(chan struct{})}
+		j.ctx, j.cancel = context.WithCancel(context.Background())
+		d.mu.Lock()
+		if d.jobs == nil {
+			d.jobs = map[string]*job{}
+		}
+		if key := runKey(r.ServiceID, r.PreviewID); d.jobs[key] == nil {
+			d.jobs[key] = j
+		}
+		d.mu.Unlock()
 	}
 	return runs, nil
+}
+
+// endInterruptedRuns stops the containers of runs, at once, and frees each service
+// for its next run once its own are gone. One that cannot be stopped is freed
+// too: Docker's own look at the disk is then all that is left (runtime.volumeFree).
+func (d *Deployer) endInterruptedRuns(ctx context.Context, runs []store.Run) error {
+	bySlot := map[string][]store.Run{}
+	for _, r := range runs {
+		key := runKey(r.ServiceID, r.PreviewID)
+		bySlot[key] = append(bySlot[key], r)
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+	for key, rs := range bySlot {
+		wg.Go(func() {
+			defer d.endRun(key)
+			for _, r := range rs {
+				if err := d.stopInterruptedRun(ctx, r); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func (d *Deployer) stopInterruptedRun(ctx context.Context, r store.Run) error {

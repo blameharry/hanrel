@@ -15,6 +15,45 @@ import (
 // settingServer holds what serve last ran as.
 const settingServer = "server"
 
+// settingReady holds the version that was last ready.
+const settingReady = "server ready"
+
+// updating reports whether version starts for the first time after another one
+// ran here, and has not been ready yet: hanrel update may still put the other one
+// and its database back. Call it before auditServer.
+func updating(st *store.Store, key []byte, version string) (bool, error) {
+	was, err := st.Setting(key, settingReady)
+	if err == nil {
+		return string(was) != version, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return false, fmt.Errorf("read which version was ready: %w", err)
+	}
+	raw, err := st.Setting(key, settingServer) // a version from before settingReady
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil // the first start of all
+	}
+	ran := map[string]string{}
+	if err == nil {
+		err = json.Unmarshal(raw, &ran)
+	}
+	if err != nil {
+		return false, fmt.Errorf("read what the server last ran as: %w", err)
+	}
+	// Kept, since auditServer overwrites it: this one may start twice before it
+	// is ready.
+	return ran["version"] != version, st.SetSetting(key, settingReady, []byte(ran["version"]))
+}
+
+// markReady keeps that version was ready. A restart of it writes nothing: a full
+// disk must not stop one.
+func markReady(st *store.Store, key []byte, version string) error {
+	if was, err := st.Setting(key, settingReady); err == nil && string(was) == version {
+		return nil
+	}
+	return st.SetSetting(key, settingReady, []byte(version))
+}
+
 // running is what of o a change of belongs in the audit log: the release, and
 // what an admin decides on the box's own command line. None of it is a secret.
 func (o Options) running() map[string]string {
