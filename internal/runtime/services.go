@@ -318,6 +318,7 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 		return fmt.Errorf("health probe: %w", err)
 	}
 	defer r.discard(ctx, probe)
+	status := 0 // of its last answer
 	for {
 		res, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 		if err == nil {
@@ -331,7 +332,10 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 				if httpPath == "" {
 					ok, err = r.exec(ctx, probe, []string{"nc", "-z", "-w", "1", addr, strconv.Itoa(port)})
 				} else {
-					ok, err = r.httpOK(ctx, probe, addr, port, httpPath, host)
+					var n int
+					if n, err = r.httpStatus(ctx, probe, addr, port, httpPath, host); n != 0 {
+						status, ok = n, n < 400
+					}
 				}
 				if ok {
 					return nil
@@ -342,6 +346,9 @@ func (r *Runtime) WaitPort(ctx context.Context, id, network string, port int, ht
 		}
 		select {
 		case <-ctx.Done():
+			if status != 0 {
+				return &UnhealthyError{Status: status, Host: host}
+			}
 			if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 				return fmt.Errorf("port %d not healthy after %v: %w", port, timeout, err)
 			}
@@ -376,21 +383,21 @@ func (r *Runtime) exec(ctx context.Context, id string, cmd []string) (bool, erro
 	}
 }
 
-// httpOK sends one GET for host through nc in the probe container and reports whether
-// the answer's status is under 400.
-func (r *Runtime) httpOK(ctx context.Context, probe, addr string, port int, httpPath, host string) (bool, error) {
+// httpStatus sends one GET for host through nc in the probe container and returns
+// the answer's status, 0 without one.
+func (r *Runtime) httpStatus(ctx context.Context, probe, addr string, port int, httpPath, host string) (int, error) {
 	e, err := r.cli.ExecCreate(ctx, probe, client.ExecCreateOptions{Cmd: []string{"nc", "-w", "2", addr, strconv.Itoa(port)}, AttachStdin: true, AttachStdout: true})
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	conn, err := r.cli.ExecAttach(ctx, e.ID, client.ExecAttachOptions{})
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	defer conn.Close()
 	_ = conn.Conn.SetDeadline(time.Now().Add(3 * time.Second)) // nc gives up after 2 s; this bounds a stuck daemon
 	if _, err := fmt.Fprintf(conn.Conn, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: hanrel-health\r\nConnection: close\r\n\r\n", httpPath, host); err != nil {
-		return false, err
+		return 0, err
 	}
 	pr, pw := io.Pipe()
 	defer func() { _ = pr.Close() }() // ends the copy below
@@ -398,24 +405,28 @@ func (r *Runtime) httpOK(ctx context.Context, probe, addr string, port int, http
 		_, err := stdcopy.StdCopy(pw, io.Discard, conn.Reader)
 		_ = pw.CloseWithError(err)
 	}()
-	return statusOK(pr), nil
+	return statusOf(pr), nil
 }
 
 // maxStatusLine is all of a health answer that is ever read into memory.
 const maxStatusLine = 1 << 10
 
-// statusOK reports whether r starts with an HTTP/1 status line under 400. The
+// statusOf returns the status of the HTTP/1 answer r starts with, 0 if it is
+// none or an interim one (under 200). The
 // answer comes from user code, so nothing past that line is read: headers and
 // body could be endless.
-func statusOK(r io.Reader) bool {
+func statusOf(r io.Reader) int {
 	line, err := bufio.NewReaderSize(io.LimitReader(r, maxStatusLine), maxStatusLine).ReadString('\n')
 	if err != nil {
-		return false // nothing listens yet, it is not HTTP, or the line is too long
+		return 0 // nothing listens yet, it is not HTTP, or the line is too long
 	}
 	version, rest, _ := strings.Cut(line, " ")
 	code, _, _ := strings.Cut(strings.TrimSpace(rest), " ")
 	n, err := strconv.Atoi(code)
-	return err == nil && strings.HasPrefix(version, "HTTP/1.") && len(code) == 3 && n >= 200 && n < 400
+	if err != nil || !strings.HasPrefix(version, "HTTP/1.") || len(code) != 3 || n < 200 {
+		return 0
+	}
+	return n
 }
 
 // WaitUp succeeds once container id has run for d without exiting or

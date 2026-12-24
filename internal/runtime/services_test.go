@@ -5,6 +5,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	goruntime "runtime"
 	"slices"
@@ -357,6 +358,13 @@ func TestWaitPortRedirect(t *testing.T) {
 	}
 }
 
+func asUnhealthy(err error) *UnhealthyError {
+	if e, ok := errors.AsType[*UnhealthyError](err); ok {
+		return e
+	}
+	return &UnhealthyError{}
+}
+
 // A private service that refuses unknown hosts is asked by the name its
 // siblings use, at the address of its own container.
 func TestWaitPortHost(t *testing.T) {
@@ -386,8 +394,8 @@ chmod +x /tmp/answer; exec nc -lk -p 8080 -e /tmp/answer`}
 	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/healthz", "api:8080", 20*time.Second); err != nil {
 		t.Errorf("by its name: %v", err)
 	}
-	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/healthz", "other:8080", 3*time.Second); err == nil {
-		t.Error("by another name: it refuses that, and passed")
+	if err := r.WaitPort(ctx, c.ID, netName, 8080, "/healthz", "other:8080", 3*time.Second); err == nil || *asUnhealthy(err) != (UnhealthyError{Status: 400, Host: "other:8080"}) {
+		t.Errorf("by another name, which it refuses: %v", err)
 	}
 }
 

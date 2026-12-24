@@ -21,30 +21,30 @@ func (e *endless) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func TestStatusOK(t *testing.T) {
-	for in, want := range map[string]bool{
-		"HTTP/1.1 200 OK\r\nA: b\r\n\r\n": true,
-		"HTTP/1.0 204\r\n":                true,
-		"HTTP/1.1 302 Found\r\n":          true,
-		"HTTP/1.1 400 Bad Request\r\n":    false,
-		"HTTP/1.1 503 x\r\n":              false,
-		"HTTP/1.1 100 Continue\r\n":       false,
-		"HTTP/1.1 2000 x\r\n":             false,
-		"HTTP/1.1 -20 x\r\n":              false,
-		"HTTP/2 200\r\n":                  false,
-		"SSH-2.0-OpenSSH_9.6\r\n":         false,
-		"HTTP/1.1 200 OK":                 false, // cut off
-		"":                                false,
+func TestStatusOf(t *testing.T) {
+	for in, want := range map[string]int{
+		"HTTP/1.1 200 OK\r\nA: b\r\n\r\n": 200,
+		"HTTP/1.0 204\r\n":                204,
+		"HTTP/1.1 302 Found\r\n":          302,
+		"HTTP/1.1 400 Bad Request\r\n":    400,
+		"HTTP/1.1 503 x\r\n":              503,
+		"HTTP/1.1 100 Continue\r\n":       0,
+		"HTTP/1.1 2000 x\r\n":             0,
+		"HTTP/1.1 -20 x\r\n":              0,
+		"HTTP/2 200\r\n":                  0,
+		"SSH-2.0-OpenSSH_9.6\r\n":         0,
+		"HTTP/1.1 200 OK":                 0, // cut off
+		"":                                0,
 	} {
-		if got := statusOK(strings.NewReader(in)); got != want {
-			t.Errorf("%q = %v", in, got)
+		if got := statusOf(strings.NewReader(in)); got != want {
+			t.Errorf("%q = %d", in, got)
 		}
 	}
 	// An app cannot make hanrel read, or hold, more than the status line's cap.
-	for head, want := range map[string]bool{"HTTP/1.1 200 OK\r\nX: ": true, "HTTP/1.1 200 ": false} {
+	for head, want := range map[string]int{"HTTP/1.1 200 OK\r\nX: ": 200, "HTTP/1.1 200 ": 0} {
 		e := &endless{head: head}
-		if got := statusOK(e); got != want || e.read > maxStatusLine {
-			t.Errorf("endless after %q = %v, read %d bytes", head, got, e.read)
+		if got := statusOf(e); got != want || e.read > maxStatusLine {
+			t.Errorf("endless after %q = %d, read %d bytes", head, got, e.read)
 		}
 	}
 }

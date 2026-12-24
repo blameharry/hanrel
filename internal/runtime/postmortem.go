@@ -26,8 +26,12 @@ type NotStartedError struct{ Why string }
 func (e *NotStartedError) Error() string { return e.Why }
 
 // UnhealthyError means a container answered its health check, but not well
-// enough, until the time ran out. Status is its last answer.
-type UnhealthyError struct{ Status int }
+// enough, until the time ran out. Status is its last answer, Host whom it was
+// asked for ("" is its address).
+type UnhealthyError struct {
+	Status int
+	Host   string
+}
 
 func (e *UnhealthyError) Error() string { return fmt.Sprintf("answered with status %d", e.Status) }
 

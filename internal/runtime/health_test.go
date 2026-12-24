@@ -42,6 +42,9 @@ func TestWaitHealthyAsVisitor(t *testing.T) {
 		status := 0
 		if e, ok := errors.AsType[*UnhealthyError](err); ok {
 			status = e.Status
+			if e.Host != tc.as.Host {
+				t.Errorf("%s: the error names the host %q", name, e.Host)
+			}
 		}
 		if status != tc.status || (err == nil) != (tc.status == 0) {
 			t.Errorf("%s: %v, want status %d", name, err, tc.status)

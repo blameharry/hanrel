@@ -548,7 +548,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor
 		select {
 		case <-ctx.Done():
 			if status != 0 {
-				return &UnhealthyError{Status: status}
+				return &UnhealthyError{Status: status, Host: as.Host}
 			}
 			return fmt.Errorf("not healthy after %v", timeout)
 		case <-tick.C:

@@ -208,7 +208,7 @@ A project runs one or more services. It is created with one, the **primary** ser
 | `cron` | none | none | its image is built; nothing runs until the schedule says so |
 | `static` | `<project>-<service>.<base-domain>` | nginx, managed by hanrel | like `web` |
 
-**The health check asks as a visitor does**, so an app may refuse hosts it does not know (Django's `ALLOWED_HOSTS`, Rails' `config.hosts`): the `Host` is the service's own public host, in a preview the preview's branch host, and for a private service `<service>:<port>`. An app that lists its hosts has to list that one too, also when visitors use a [custom domain](#custom-domains). For a public host `X-Forwarded-Proto` says `https` as for visitors (`http` if hanrel runs without TLS), so an app that forces https answers with its real page. A redirect counts as an answer and is not followed.
+**The health check asks as a visitor does**, so an app may refuse hosts it does not know (Django's `ALLOWED_HOSTS`, Rails' `config.hosts`): the `Host` is the service's own public host, in a preview the preview's branch host, and for a private service `<service>:<port>`. **An app that lists its hosts has to accept its hanrel host as well as its [custom domains](#custom-domains)**; if it does not, the deploy fails and its error names the host to add. For a public host `X-Forwarded-Proto` says `https` as for visitors (`http` if hanrel runs without TLS), so an app that forces https answers with its real page. A redirect counts as an answer and is not followed.
 
 Web and private services reach each other at `http://<service>:<port>` on the project's own network. A private service publishes no port on the host. A running container gets its name at its next deploy after the upgrade that added this.
 
@@ -834,6 +834,8 @@ hanrel domains verify shop www.example.com   # once the record is in place
 hanrel domains list shop
 hanrel domains remove shop www.example.com
 ```
+
+If the app checks the host (`ALLOWED_HOSTS`, `config.hosts`), let it accept the custom domain and keep its hanrel host, which [health checks](#services) ask for.
 
 A custom domain serves the production deploy of the project's primary service, through every later deploy and rollback. The API is `POST` and `GET /api/projects/{name}/domains`, `POST .../domains/{host}/verify` and `DELETE .../domains/{host}` (`projects:update`, and `projects:read` to list), audited as `domains:add`, `domains:verify` and `domains:remove`. `GET .../domains/{host}/status` (`projects:read`) looks at the DNS and the certificate now and changes nothing: whether the TXT record of a pending domain is there, and for a verified one whether it points to this box, which addresses the box has, and whether its certificate is active or why it could not be obtained (`dns`, `connection`, `unauthorized`, `caa`, `rateLimited` or `other`; the full error is in serve's log). The dashboard does all of it under a project's **Domains**.
 
