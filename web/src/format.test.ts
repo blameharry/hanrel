@@ -2,7 +2,7 @@ import { expect, test } from 'vitest'
 import { ago, bytes, commitUrl, duration, joinArgv, parseArgv, parseEnv, plain, projectName, scheduleWords, seconds, spans, when } from './format.ts'
 import { nextPage } from './pages/auth.tsx'
 import type { Deploy, Project } from './types.ts'
-import { marks } from './ui.tsx'
+import { markLabel, marks } from './ui.tsx'
 
 const deploy = (o: Partial<Deploy>): Deploy => ({ id: 'd', projectId: 'p', serviceId: 's', ref: 'main', commit: '', status: 'live', error: '', createdAt: '2026-12-23T10:00:00Z', builtAt: null, finishedAt: null, previewId: '', url: '', canRollback: false, config: {} as Deploy['config'], ...o })
 const at = (s: number) => new Date(Date.parse('2026-12-23T10:00:00Z') + s * 1000).toISOString()
@@ -16,15 +16,23 @@ test('spans', () => {
 })
 
 test('durations and times', () => {
-  expect([400, 13400, 61000, -5].map(duration)).toEqual(['0.4s', '13s', '1m 1s', '0.0s'])
+  expect([400, 13400, 61000, 59700, 119700, -5].map(duration)).toEqual(['0.4s', '13s', '1m 1s', '1m 0s', '2m 0s', '0.0s'])
   const now = Date.parse(at(0))
   expect(ago(at(-10), now)).toBe('just now')
   expect(ago(at(-7200), now)).toMatch(/2/)
 })
 
 test('marks never crowd the ruler', () => {
-  for (const s of [20, 45, 90, 400, 3000, 9000]) expect(marks(s * 1000).length).toBeLessThanOrEqual(7)
-  expect(marks(20_000)).toEqual([5, 10, 15, 20])
+  for (const s of [20, 45, 86, 90, 400, 3000, 9000, 86400]) {
+    expect(marks(s * 1000).length).toBeGreaterThan(1)
+    expect(marks(s * 1000).length).toBeLessThanOrEqual(4)
+  }
+  const labels = (s: number) => marks(s * 1000).map(markLabel)
+  expect(labels(20)).toEqual(['5s', '10s', '15s', '20s'])
+  expect(labels(86)).toEqual(['30s', '1m'])
+  expect(labels(110)).toEqual(['30s', '1m', '1m 30s'])
+  expect(labels(5 * 60)).toEqual(['2m', '4m'])
+  expect(labels(40 * 60)).toEqual(['10m', '20m', '30m', '40m'])
 })
 
 const parsed = (text: string) => { const { pairs, bad } = parseEnv(text); return bad.length ? { bad } : Object.fromEntries(pairs.map((p) => [p.key, p.value])) }

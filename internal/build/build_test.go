@@ -746,6 +746,33 @@ func TestRailpackPython(t *testing.T) { railpackServes(t, "python-http", "python
 func TestRailpackGo(t *testing.T)     { railpackServes(t, "go-http", "go") }
 func TestRailpackNode(t *testing.T)   { railpackServes(t, "node-http", "node") }
 
+// Railpack finds no main.py at the root of this app, and its image would run a
+// shell. With a command of the service's own it builds.
+func TestRailpackNoStartCommand(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "app"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"requirements.txt": "", "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(t, dir, "git", "init", "-q", "-b", "main")
+	commit(t, dir)
+	b, _ := railpackBuilder(t)
+	var log bytes.Buffer
+	req := build.Request{RepoURL: dir, Ref: "main", ImageTag: tag(t), CacheKey: "t-" + randHex(t), SecretsHash: randHex(t), Port: 3000, Log: &log}
+	_, err := b.Build(t.Context(), req)
+	if err == nil || !strings.HasSuffix(err.Error(), "since app/main.py has a FastAPI app: uvicorn app.main:app --host 0.0.0.0 --port 3000") {
+		t.Fatalf("%v\n%s", err, log.String())
+	}
+	req.HasCommand = true
+	if _, err := b.Build(t.Context(), req); err != nil {
+		t.Fatalf("with a command: %v\n%s", err, log.String())
+	}
+}
+
 func TestRailpackUnplannable(t *testing.T) {
 	dir := fixtureRepo(t, "unplannable")
 	b, _ := railpackBuilder(t)

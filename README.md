@@ -704,6 +704,7 @@ export default function handler(req: VercelRequest, res: VercelResponse) {
 Railpack notes:
 
 - Everything else Railpack can plan builds through Railpack v0.46.1, pinned: Node servers (Express and friends, with a `start` script), Astro, Remix and React Router, SvelteKit, Nuxt, TanStack Start, Angular SSR, Python, Go, Ruby, PHP, Rust, Java (Maven, Gradle), Elixir, Deno, .NET, Gleam, Zig, C++, shell scripts and Procfiles.
+- If Railpack finds no way to start the app and the service has no `command`, the deploy fails before the build and says so, with an example. A FastAPI app in `app/main.py` needs `uvicorn app.main:app --host 0.0.0.0 --port 3000`. A command runs without a shell, so `$PORT` stays as it is: write the number, or use `sh -c`.
 - `railpack prepare` runs in a locked down container (see `docs/privileges.md`), never on the host. Railpack's builder and runtime images are pinned by digest; a plan naming one hanrel has no digest for is refused.
 - Env vars are available to the running app, not during Railpack builds; use a Dockerfile, or a framework hanrel builds itself, if you need build-time env. The build log names the skipped keys (never the values). Caches and layers are per project, keyed by an unguessable per-project value derived from the master key (see `docs/privileges.md`).
 - hanrel takes the Linux file capabilities off every program in a Railpack image, as the last step of the build. A container has no capabilities, and the kernel refuses to start a program whose file asks for one. FrankenPHP, which serves PHP apps, is one.
