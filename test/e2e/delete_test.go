@@ -182,13 +182,7 @@ func TestDeleteProject(t *testing.T) {
 	if now := things(t, slices.Concat(keeperMarks, teamMark)); !slices.EqualFunc(now, kept, slices.Equal) {
 		t.Errorf("the other project has %v, had %v", now, kept)
 	}
-	req, _ := http.NewRequest("GET", h.proxy+"/", nil)
-	req.Host = keeper + ".localtest"
-	if resp, err := http.DefaultClient.Do(req); err != nil {
-		t.Error(err)
-	} else if _ = resp.Body.Close(); resp.StatusCode != http.StatusOK {
-		t.Errorf("the other project answers %d", resp.StatusCode)
-	}
+	h.backSoon(t, keeper+".localtest")
 	backups, err := os.ReadDir(filepath.Join(dir, "backups"))
 	if err != nil || len(backups) != 2 {
 		t.Errorf("final backups: %v %v", backups, err)

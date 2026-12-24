@@ -527,6 +527,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 		src = func(out io.Writer) error {
 			if follow {
 				sayRestarts(out, dep)
+				s.sayUnwell(out, dep)
 				return s.logs.Logs(ctx, dep.ContainerID, follow, out)
 			}
 			end := &lineEnd{w: out}
@@ -535,6 +536,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request, tok store.To
 				_, _ = io.WriteString(out, "\n") // the client may be gone
 			}
 			sayRestarts(out, dep)
+			s.sayUnwell(out, dep)
 			return err
 		}
 	case "build":
@@ -580,6 +582,13 @@ func sayRestarts(out io.Writer, dep store.Deploy) {
 			times += fmt.Sprintf(" (%d killed, probably for memory)", r.Killed)
 		}
 		_, _ = fmt.Fprintf(out, "hanrel: restarted %s since it went live, last at %s: %s\n", times, r.At.UTC().Format(time.RFC3339), r.Reason) // the client may be gone
+	}
+}
+
+// sayUnwell adds why live dep did not pass its last health check, if so.
+func (s *Server) sayUnwell(out io.Writer, dep store.Deploy) {
+	if u := s.d.Unwell(dep.ID); u != nil && dep.Status == "live" {
+		_, _ = fmt.Fprintf(out, "hanrel: not healthy when last asked at %s: %s\n", u.At.UTC().Format(time.RFC3339), u.Reason) // the client may be gone
 	}
 }
 

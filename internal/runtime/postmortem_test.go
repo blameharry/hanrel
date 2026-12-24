@@ -48,11 +48,24 @@ func TestPostmortem(t *testing.T) {
 			}
 			// Even once Docker has it running again.
 			time.Sleep(1500 * time.Millisecond)
-			if p, _ := look(c); !p.Exited || p.Code != 3 {
+			if p, _ := look(c); !p.Exited || p.Code != 3 || p.Up > 5*time.Second {
 				t.Errorf("after a restart: %+v", p)
 			}
 		})
 	}
+	t.Run("crashes over and over", func(t *testing.T) {
+		c, err := start("loop", alpineImage, 3000, nil, "sh", "-c", "sleep 0.5; exit 7")
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		for range 20 { // whether it runs or waits when Docker is asked
+			if p, _ := look(c); !p.Exited || p.Code != 7 || p.Up > 5*time.Second {
+				t.Errorf("%+v", p)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
 	t.Run("command not found", func(t *testing.T) {
 		_, err := start("missing", alpineImage, 3000, nil, "no-such-command", "--port", "3000")
 		if e, ok := errors.AsType[*NotStartedError](err); !ok || e.Why != `command not found: the image has no "no-such-command"` {

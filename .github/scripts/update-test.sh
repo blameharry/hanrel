@@ -6,7 +6,8 @@
 #   update-test.sh DIR
 #
 # DIR holds the signed releases v0.0.2 (good), v0.0.3 (damages the database
-# and exits) and v0.0.4 (reports ready, then dies); see sign-test-release.sh.
+# and exits), v0.0.4 (reports ready, then dies), v0.0.5 (brings no app up),
+# v0.0.6 (good) and v0.0.7 (its app is away for 5 seconds soon after the start); see sign-test-release.sh.
 set -euo pipefail
 releases=$(realpath "$1")
 arch=$(dpkg --print-architecture)
@@ -37,11 +38,12 @@ floor_required() {
 	if systemctl show -p DropInPaths --value user@0 | grep hanrel >/dev/null; then fail "$1: root's user manager is changed too"; fi
 	/usr/local/libexec/hanrel/require-host-floor || fail "$1: the floor is not loaded"
 }
-# reverts VERSION WHAT: the update fails, says so, and v0.0.2 runs again.
+# reverts VERSION WHAT [WHY]: the update fails, says so and why, and v0.0.2 runs again.
 reverts() {
 	local out
 	if out=$(hanrel update --from "$releases/$1" --version "$1" 2>&1); then fail "$2: reported success: $out"; fi
 	grep -q "v0.0.2 is running again" <<<"$out" || fail "$2: $out"
+	[ -z "${3:-}" ] || grep -q "health check (.*$3" <<<"$out" || fail "$2: not said why: $out"
 	works v0.0.2 "$2: reverted"
 }
 
@@ -71,7 +73,11 @@ works v0.0.2 "a downgrade is refused"
 
 reverts v0.0.3 "a version that damages the database and exits"
 [ "$(cat /var/lib/hanrel/hanrel.db.failed-v0.0.3.*)" = damaged ] || fail "the failed version's database was not kept"
+since=$(date +%s)
 reverts v0.0.4 "a version that reports ready and dies"
+journalctl --sync
+journalctl --no-pager --since "@$since" -u hanrel >/tmp/dies.log
+[ "$(grep -c 'hanrel is ready' /tmp/dies.log)" -ge 2 ] || fail "it died before it was ready, so this proves nothing" # it, then v0.0.2
 
 # A second attempt at a version that failed before brings back today's data,
 # not that of the first attempt.
@@ -142,3 +148,25 @@ done
 works v0.0.2 "a removed container is started again"
 journalctl --no-pager -n 50 -u hanrel >/tmp/reconcile.log
 grep -q 'a live service was down' /tmp/reconcile.log || fail "the repair is not in the log: $(cat /tmp/reconcile.log)"
+
+# hanrel itself is well after the update, but no app is.
+reverts v0.0.5 "a version that brings no app up" "none of the apps that answered before it does: demo"
+
+# The only app was broken before the update, so it says nothing about it: its
+# processes are stopped, and the container goes on.
+container=$(in_docker ps -q --filter name=hanrel-demo-)
+frozen=$(in_docker top "$container" -eo pid | tail -n +2)
+# shellcheck disable=SC2086 # one word per process
+kill -STOP $frozen
+if curl -fsS -m 3 -o /dev/null -H "Host: demo.apps.example.test" http://127.0.0.1/; then fail "demo is not broken"; fi
+hanrel update --from "$releases/v0.0.6" --version v0.0.6 || fail "a box whose only app was broken cannot be updated"
+[ "$(in_docker ps -q --filter name=hanrel-demo-)" = "$container" ] || fail "the broken app's container was replaced, so this proves nothing"
+# shellcheck disable=SC2086
+kill -CONT $frozen
+works v0.0.6 "a box whose only app was broken before is updated"
+
+# The only app is away for a moment while hanrel looks: no reason to go back.
+started=$(in_docker inspect -f '{{.State.StartedAt}}' "$container")
+hanrel update --from "$releases/v0.0.7" --version v0.0.7 || fail "a short hiccup of the only app reverted the update"
+[ "$(in_docker inspect -f '{{.State.StartedAt}}' "$container")" != "$started" ] || fail "the app was never away, so this proves nothing"
+works v0.0.7 "an update whose only app is away for a moment stands"

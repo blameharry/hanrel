@@ -223,10 +223,29 @@ func TestRestoreWithoutDatabase(t *testing.T) {
 	if err := e.d.Store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.d.RestoreProduction(context.Background()); !errors.Is(err, ErrHostsUnread) {
+	if _, err := e.d.BeginRestore(context.Background()); !errors.Is(err, ErrHostsUnread) {
 		t.Errorf("restore: %v", err)
 	}
 	if code, _ := fetch(e.d.Router, e.host); code != http.StatusServiceUnavailable {
 		t.Errorf("the host answers %d, want 503", code)
+	}
+}
+
+// An app that sleeps is not expected to answer, but one that fell asleep over an
+// update is woken to find out.
+func TestAnsweringAndSleep(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	deployOK(t, e)
+	awake, err := e.d.AwakeApps()
+	if err != nil || len(awake) != 1 || awake[0].Name != "app" {
+		t.Fatalf("awake: %+v, %v", awake, err)
+	}
+	e.idle(6 * time.Minute)
+	if apps, err := e.d.AwakeApps(); err != nil || len(apps) != 0 {
+		t.Errorf("asleep, but %+v, %v", apps, err)
+	}
+	if yes, no := e.d.Answering(context.Background(), awake); len(yes) != 1 || len(no) != 0 {
+		t.Errorf("woken: %+v answer, %+v do not", yes, no)
 	}
 }

@@ -479,6 +479,7 @@ func (d *Deployer) wake(ctx context.Context, k groupKey, g *group) {
 				return
 			}
 			up.Store(true)
+			d.well(m.dep.ID)
 			for _, h := range d.publicHosts([]member{m}) {
 				d.Router.Set(h, addr)
 			}

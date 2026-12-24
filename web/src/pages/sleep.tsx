@@ -22,6 +22,12 @@ export function Restarted({ deploy: d }: { deploy: Deploy | null }) {
   return <p className="note bad">Restarted {count === 1 ? 'once' : `${count} times`}{outOfMemory > 0 && ` (${outOfMemory} for memory)`}{killed > 0 && ` (${killed} killed, probably for memory)`} since it went live, last <Ago at={at} />: {reason}.</p>
 }
 
+/** Why a live app that is served does not pass its health check. Nothing if it does. */
+export function Unhealthy({ deploy: d }: { deploy: Deploy | null }) {
+  if (d?.status !== 'live' || !d.unhealthy) return null
+  return <p className="note bad">It is served, but did not pass its health check, last asked <Ago at={d.unhealthy.at} />: {d.unhealthy.reason}.</p>
+}
+
 /** The files under api/ and the paths they answer. Nothing for an app without any. */
 export function FunctionList({ deploy: d, logs }: { deploy: Deploy; logs?: string }) {
   const { data } = useFunctions(d.id, d.status === 'live' || d.status === 'superseded')

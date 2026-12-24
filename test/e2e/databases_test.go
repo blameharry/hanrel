@@ -108,7 +108,9 @@ func TestDatabases(t *testing.T) {
 	stopServe = stop2 // the cleanups above stop whichever serve runs
 	h2.token = h.token
 	h2.available(t, base+"/main")
-	expectVersion(t, h2, "redis=3 postgres=true user=app")
+	if body := h2.backSoon(t, project+".localtest"); body != "redis=3 postgres=true user=app" {
+		t.Fatalf("after a restart the app says %q", body)
+	}
 
 	for _, name := range []string{"main", "cache"} {
 		h2.call(t, "DELETE", base+"/"+name+"?confirm="+name, nil, nil)

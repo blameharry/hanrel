@@ -16,7 +16,7 @@ import { goOn, useLeaveGuard } from './unsaved.ts'
 import { RunPage } from './pages/run.tsx'
 import { SettingsPage } from './pages/settings.tsx'
 import { useBox, useNetwork, problem, useAction, useMe, useOverview, usePasskeys } from './queries.ts'
-import { useReachable } from './reach.ts'
+import { useReachable, useUpdating } from './reach.ts'
 import type { Me, Network, Team } from './types.ts'
 import { Copy, Button, Confirm, Dialog, Empty, Field, Loaded, Mark, Menu, Problem, Toasts, useNow } from './ui.tsx'
 
@@ -33,6 +33,7 @@ class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
 export function App() {
   return (
     <Boundary>
+      <Updating />
       <Switch>
         <Route path="/login" component={LoginPage} />
         <Route path="/setup" component={SetupPage} />
@@ -142,6 +143,12 @@ function Top({ me, team, choose }: { me: Me; team: Team; choose: (t: Team) => vo
       </Menu>
     </header>
   )
+}
+
+/** Why a button takes so long right after an update, signing in included. */
+function Updating() {
+  const now = useUpdating()
+  return <div role="status">{now && <p className="down">An update of hanrel is finishing. What you did goes through by itself once it is done, in a minute or two at most. Keep this page open.</p>}</div>
 }
 
 /** Says so when hanrel stops answering, and keeps asking until it is back. */

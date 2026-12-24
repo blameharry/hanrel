@@ -455,7 +455,18 @@ func (r *Runner) Jobs() []runtime.RunSpec {
 }
 
 // WaitPort is healthy like WaitHealthy, for a container that publishes no port.
-func (r *Runner) WaitPort(_ context.Context, id, _ string, _ int, _, host string, _ time.Duration) error {
+func (r *Runner) WaitPort(ctx context.Context, id, _ string, _ int, _, host string, _ time.Duration) error {
+	if hook := r.hook(); hook != nil {
+		r.mu.Lock()
+		name := ""
+		if c := r.containers[id]; c != nil {
+			name = c.spec.Name
+		}
+		r.mu.Unlock()
+		if err := hook(ctx, name); err != nil {
+			return err
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.asked = append(r.asked, host)

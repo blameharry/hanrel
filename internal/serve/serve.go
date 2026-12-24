@@ -195,6 +195,10 @@ func Run(ctx context.Context, o Options) error {
 			slog.Warn("pull the helper image; it is tried again when it is needed", "err", err)
 		}
 	}()
+	afterUpdate, err := updating(st, key, o.Version)
+	if err != nil {
+		return err
+	}
 	if err := auditServer(st, key, o.running()); err != nil {
 		return fmt.Errorf("audit log: %w", err)
 	}
@@ -278,7 +282,7 @@ func Run(ctx context.Context, o Options) error {
 	} else if n > 0 {
 		slog.Info("cleared what killed builds left behind", "builds", n)
 	}
-	router.Starting() // RestoreProduction ends it
+	router.Starting() // BeginRestore ends it
 	if o.TLS {
 		router.SetDown(pc.APIHost) // until its handler is set, after the restore
 	}
@@ -296,7 +300,7 @@ func Run(ctx context.Context, o Options) error {
 	if _, err := dbs.Restore(); err != nil {
 		slog.Warn("restore databases", "err", err)
 	}
-	previews, err := d.RestoreProduction(ctx)
+	restoring, err := d.BeginRestore(ctx)
 	if errors.Is(err, deploy.ErrHostsUnread) {
 		// Before it says that it is ready: an update then puts the old version
 		// and its database back.
@@ -314,12 +318,20 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		slog.Warn("restore", "err", err)
 	}
-	// Previews come back beside everything else: however many of them do not
-	// come up, production is served, deployed and scheduled meanwhile.
-	previewsDone := make(chan struct{})
+	// What was live comes back beside everything else, each app for itself: one
+	// that does not answer keeps neither the API nor any other app waiting.
+	productionDone, previewsDone := make(chan struct{}), make(chan struct{})
+	started := make(chan struct{})
+	go func() {
+		defer close(productionDone)
+		if err := restoring.Production(ctx, func() { close(started) }); err != nil && ctx.Err() == nil {
+			slog.Warn("restore production", "err", err)
+		}
+	}()
 	go func() {
 		defer close(previewsDone)
-		if err := previews(ctx); err != nil && ctx.Err() == nil {
+		<-started // production first; it does not wait for apps that do not answer
+		if err := restoring.Previews(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("restore previews", "err", err)
 		}
 	}()
@@ -331,21 +343,8 @@ func Run(ctx context.Context, o Options) error {
 	}()
 
 	go d.RunSleep() // WaitDrains ends it and waits
-	go d.RunReconcile(previewsDone)
-	cronDone := make(chan struct{})
-	go func() {
-		d.RunCron(ctx)
-		close(cronDone)
-	}()
-	ctrlDone := ctrl.Start(ctx) // before the API serves Approve
-	// Poll mode lists linked repos every poll; webhook mode (poll 0)
-	// reconciles at startup and every 10 minutes. Both feed ctrl's queue.
-	pollDone := make(chan struct{})
-	go func() {
-		ctrl.Poll(ctx, poll)
-		close(pollDone)
-	}()
-	dbs.StartSchedule()
+	go d.RunReconcile(productionDone, previewsDone)
+	dbs.StartServers()
 	apiSrv := api.New(d, rt)
 	apiSrv.Settle, apiSrv.PreviewClosed = ctrl.Settle, ctrl.PreviewClosed
 	apiSrv.GitHub, apiSrv.GitHubPoll, apiSrv.Enqueue, apiSrv.Approve, apiSrv.ForkPull, apiSrv.Assign = gh, o.GitHubPoll, ctrl.Enqueue, ctrl.Approve, ctrl.ForkPull, ctrl.Reassign
@@ -361,8 +360,40 @@ func Run(ctx context.Context, o Options) error {
 	apiSrv.Egress = egressNow.get
 	apiSrv.Disk = d.Disk
 	apiSrv.Leftovers = listLeftovers
-	if err := apiSrv.ResumeDeletes(); err != nil {
-		slog.Error("resume the deletion of projects", "err", err)
+	// Everything that changes something by itself, in the database or outside. If
+	// this start is the first after an update it waits until hanrel is ready: an
+	// update that goes back takes the database with it, and what was built, posted
+	// to GitHub or backed up meanwhile would be known to nobody. Waking what
+	// sleeps, serving and repairing go on.
+	var acting []<-chan struct{} // ended by ctx
+	act := func() {
+		do := func(f func()) {
+			done := make(chan struct{})
+			acting = append(acting, done)
+			go func() { defer close(done); f() }()
+		}
+		do(func() { d.RunCron(ctx) })
+		acting = append(acting, ctrl.Start(ctx)) // before the API serves Approve
+		// Poll mode lists linked repos every poll; webhook mode (poll 0)
+		// reconciles at startup and every 10 minutes: that finds every push
+		// whose webhook was refused meanwhile. Both feed ctrl's queue.
+		do(func() { ctrl.Poll(ctx, poll) })
+		do(func() {
+			<-previewsDone
+			if err := restoring.CleanUp(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("clean up after the restore", "err", err)
+			}
+		})
+		dbs.StartSchedule()
+		if err := apiSrv.ResumeDeletes(); err != nil {
+			slog.Error("resume the deletion of projects", "err", err)
+		}
+	}
+	if afterUpdate {
+		apiSrv.SetUpdating(true)
+	} else {
+		dropAnswering(st) // no update asks for it, and by the next stop it is old
+		act()
 	}
 	if o.TLS {
 		// Over HTTPS only (port 80 redirects), so a token never crosses the
@@ -378,16 +409,47 @@ func Run(ctx context.Context, o Options) error {
 	if apiLn != nil {
 		go func() { errc <- serveAPI(ctx, apiSrv, apiLn, certs) }()
 	}
-	if apiLn != nil {
+	slog.Info("hanrel serving", "api", apiAddrOf(apiLn, o.APIAddr), "http", pc.HTTPListener.Addr().String(), "https", o.HTTPSAddr, "tls", o.TLS)
+	readyDone := make(chan struct{})
+	wasReady := false // read once readyDone is closed
+	go func() {
+		defer close(readyDone)
+		if apiLn == nil {
+			return
+		}
+		select {
+		case <-productionDone:
+		case <-ctx.Done():
+			return
+		}
 		addrs := []net.Addr{pc.HTTPListener.Addr(), apiLn.Addr()}
 		if pc.HTTPSListener != nil {
 			addrs = append(addrs, pc.HTTPSListener.Addr())
 		}
-		if err := errors.Join(selfCheck(ctx, addrs...), notifyReady()); err != nil && ctx.Err() == nil {
-			errc <- err // stops serve: systemd sees a failed start
+		err := selfCheck(ctx, addrs...)
+		if err == nil && afterUpdate {
+			err = appsAfterUpdate(ctx, st, key, d)
 		}
-	}
-	slog.Info("hanrel serving", "api", apiAddrOf(apiLn, o.APIAddr), "http", pc.HTTPListener.Addr().String(), "https", o.HTTPSAddr, "tls", o.TLS)
+		if err == nil {
+			err = markReady(st, key, o.Version)
+		}
+		if err == nil {
+			dropAnswering(st) // of the stop before this start
+			err = notifyReady()
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				errc <- err // stops serve: systemd sees a failed start
+			}
+			return
+		}
+		wasReady = true
+		slog.Info("hanrel is ready: every live app answers or had its time to")
+		if afterUpdate {
+			act()
+			apiSrv.SetUpdating(false)
+		}
+	}()
 	var errs []error
 	for range 2 {
 		err := <-errc
@@ -416,22 +478,24 @@ func Run(ctx context.Context, o Options) error {
 		slog.Warn("shutdown", "err", err)
 		settled = false
 	}
-	if !finished(bctx, ctrlDone, pollDone) {
-		slog.Warn("shutdown: GitHub builds still running")
+	if !finished(bctx, readyDone) || !finished(bctx, acting...) { // acting is complete once ready is done
+		slog.Warn("shutdown: GitHub builds or cron runs still running") // the next start fails any that did not end
 		settled = false
 	}
 	if !finished(bctx, leftoversDone) {
 		settled = false
 	}
-	if !finished(bctx, previewsDone) {
-		slog.Warn("shutdown: previews still being restored")
-		settled = false
-	}
-	if !finished(bctx, cronDone) { // stopped with ctx; Restore fails any that did not end
-		slog.Warn("shutdown: cron runs still running")
+	if !finished(bctx, productionDone, previewsDone) {
+		slog.Warn("shutdown: apps still being restored")
 		settled = false
 	}
 	d.WaitDrains() // bounded: no deploy can start a new drain now
+	// Not by a version that was never ready: what the one before it kept counts.
+	if settled && wasReady {
+		if err := recordAnswering(st, key, d); err != nil {
+			slog.Warn("record which apps answer, for an update", "err", err)
+		}
+	}
 	return errors.Join(errs...)
 }
 

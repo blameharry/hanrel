@@ -106,17 +106,20 @@ func TestProxyServesDuringRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("proxy never answered: %v", err)
 	}
-	// The API starts only after Restore returns, and Restore waits for the
-	// app, which sleeps 3s before listening.
-	if apiCode, err := get(apiURL, "api.localtest"); err == nil {
-		t.Fatalf("API answered %d right after the proxy first answered %d: the proxy waited for Restore", apiCode, code)
+	// The API does not wait for the app either, which sleeps 3s before listening.
+	apiCode := 0
+	for end := time.Now().Add(2 * time.Second); apiCode != http.StatusUnauthorized && time.Now().Before(end); {
+		apiCode, _ = get(apiURL, "api.localtest")
+	}
+	if again, err := get(proxyURL, host); apiCode != http.StatusUnauthorized || err != nil || again != http.StatusServiceUnavailable {
+		t.Fatalf("the API answers %d while the app answers %d (%v), want 401 and 503", apiCode, again, err)
 	}
 	if code != http.StatusServiceUnavailable {
 		t.Fatalf("a live app answers %d before it can be healthy, want 503", code)
 	}
 	t.Logf("proxy answered %d during Restore", code)
 
-	// Restore then routes the app and the API comes up.
+	// Restore then routes the app.
 	for time.Now().Before(deadline) {
 		if code, err = get(proxyURL, host); err == nil && code == http.StatusOK {
 			break

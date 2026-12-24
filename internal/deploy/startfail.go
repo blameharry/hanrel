@@ -110,6 +110,11 @@ func notStarted(err error) string {
 // explain says in plain words why a container that started is not up. cause is
 // the health check's error.
 func explain(typ string, c store.ServiceConfig, p runtime.Postmortem, cause error) string {
+	return explainFor(typ, c, p, cause, healthTimeout)
+}
+
+// explainFor is explain of a health check that waited for so long.
+func explainFor(typ string, c store.ServiceConfig, p runtime.Postmortem, cause error, waited time.Duration) string {
 	port := c.Port
 	if p.Unseen {
 		if typ == store.TypeWorker {
@@ -136,7 +141,7 @@ func explain(typ string, c store.ServiceConfig, p runtime.Postmortem, cause erro
 	if typ == store.TypeWorker {
 		return "the worker did not come up: " + cause.Error()
 	}
-	wait := inSeconds(healthTimeout)
+	wait := inSeconds(waited)
 	if p.OutOfMemory {
 		return fmt.Sprintf("a process of the app used all of its %d MB of memory and was ended, and nothing answered on port %d for %s", limits(c).MemoryBytes>>20, port, wait)
 	}

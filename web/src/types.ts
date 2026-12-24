@@ -25,6 +25,8 @@ export interface Deploy {
   sleep?: Sleep
   /** How often the app ended by itself while live, and Docker started it again. Absent: never. */
   restarts?: { count: number; outOfMemory: number; killed: number; at: string; reason: string }
+  /** Live and served, but it did not pass its health check when hanrel last asked, as after a restart. */
+  unhealthy?: { at: string; reason: string }
   /** A replaced preview deploy that its own address still serves. */
   served?: boolean
 }
