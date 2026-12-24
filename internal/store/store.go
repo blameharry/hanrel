@@ -547,9 +547,9 @@ func (s *Store) GetDeploy(id string) (Deploy, error) {
 }
 
 // ListDeploys returns up to limit deploys of a project, or of one of its
-// services when serviceID is not empty, newest first.
-func (s *Store) ListDeploys(projectID, serviceID string, limit int) ([]Deploy, error) {
-	return s.deploys(`WHERE project_id = ? AND (? = '' OR service_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?`, projectID, serviceID, serviceID, limit)
+// services (see servicesAnywhere) when idOrName is not empty, newest first.
+func (s *Store) ListDeploys(projectID, idOrName string, limit int) ([]Deploy, error) {
+	return s.deploys(`WHERE project_id = ?1 AND (?2 = '' OR service_id IN (`+servicesAnywhere+`)) ORDER BY created_at DESC, rowid DESC LIMIT ?3`, projectID, idOrName, limit)
 }
 
 // ListSlotDeploys returns every deploy, of every service, of one preview of a

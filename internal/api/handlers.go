@@ -316,17 +316,17 @@ func (s *Server) createDeploy(w http.ResponseWriter, r *http.Request, tok store.
 }
 
 // listDeploys lists the newest deploys, previews included, of the project or
-// of the one service the route names.
+// of the one service the route names, which may be one only previews have.
 func (s *Server) listDeploys(w http.ResponseWriter, r *http.Request, tok store.Token) {
-	p, svc, ok := s.service(w, r, tok)
+	p, ok := s.project(w, r, tok)
 	if !ok {
 		return
 	}
-	id := ""
-	if r.PathValue("service") != "" {
-		id = svc.ID
+	ref := r.PathValue("service")
+	if ref != "" && !s.serviceAnywhere(w, p, ref) {
+		return
 	}
-	ds, err := s.st.ListDeploys(p.ID, id, 50)
+	ds, err := s.st.ListDeploys(p.ID, ref, 50)
 	if err != nil {
 		internal(w, "list deploys", err)
 		return

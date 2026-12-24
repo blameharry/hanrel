@@ -81,6 +81,12 @@ func (s *Store) ListRuns(serviceID, environment string, limit int) ([]Run, error
 	return s.runs(`WHERE service_id = ?1 AND (?2 = '' OR (preview_id = '') = (?2 = 'production')) ORDER BY started_at DESC, rowid DESC LIMIT ?3`, serviceID, environment, limit)
 }
 
+// ListPreviewRuns returns up to limit runs in previews of a service of
+// projectID (see servicesAnywhere), newest first.
+func (s *Store) ListPreviewRuns(projectID, idOrName string, limit int) ([]Run, error) {
+	return s.runs(`WHERE project_id = ?1 AND preview_id != '' AND service_id IN (`+servicesAnywhere+`) ORDER BY started_at DESC, rowid DESC LIMIT ?3`, projectID, idOrName, limit)
+}
+
 // RunningRuns returns the runs recorded as running, across all teams.
 func (s *Store) RunningRuns() ([]Run, error) { return s.runs(`WHERE status = 'running'`) }
 
