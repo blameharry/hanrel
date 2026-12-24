@@ -20,7 +20,7 @@ RUN {{.Setup}}
 {{- if .Bun}}
 COPY --from=bun /bun /usr/local/bin/bun
 {{- end}}
-{{- if .App}}
+{{- if .Workspace}}
 # A workspace has a node_modules in its packages too.
 COPY --from=deps /app ./
 {{- else}}

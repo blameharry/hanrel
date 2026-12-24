@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -328,6 +329,17 @@ func (d *Deployer) SecretValues(dep store.Deploy) ([][]byte, error) {
 	return vals, nil
 }
 
+// HasSecrets reports whether dep ran with a value that is not public: more than
+// its own addresses and what its repo says.
+func HasSecrets(dep store.Deploy) bool {
+	for k := range dep.Env {
+		if !slices.Contains(dep.PlainEnv, k) {
+			return true
+		}
+	}
+	return false
+}
+
 func redact(s string, vals [][]byte) string {
 	var b strings.Builder
 	w := secrets.Redactor(&b, vals)
@@ -569,8 +581,15 @@ func (d *Deployer) execute(ctx context.Context, s slot, dep store.Deploy) (store
 }
 
 // build runs the builder, bounded by BuildTimeout, with its output redacted
-// into the 0600 log file Prepare created.
-func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok string, vals [][]byte) (build.Result, error) {
+// into the 0600 log file Prepare created. A panic fails this deploy only: what
+// a repo holds must never end the process, and every team's apps with it.
+func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok string, vals [][]byte) (_ build.Result, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("a build panicked", "deploy", dep.ID, "panic", redact(fmt.Sprint(p), vals), "stack", string(debug.Stack()))
+			err = errors.New("hanrel ran into an internal error; the server's log has the details")
+		}
+	}()
 	p := s.p
 	f, err := os.OpenFile(BuildLogPath(d.DataDir, dep.ID), os.O_WRONLY|os.O_APPEND, 0) //nolint:gosec // path is DataDir plus a store generated deploy ID
 	if err != nil {
@@ -588,7 +607,8 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	defer release()
 	bctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	w := secrets.Redactor(&cappedWriter{w: f, left: maxBuildLog}, vals)
+	out := &lastOutput{}
+	w := secrets.Redactor(io.MultiWriter(out, &cappedWriter{w: f, left: maxBuildLog}), vals)
 	if name := dep.Config.NextCacheRedis; name != "" && env[nextRedisKey] == "" {
 		_, _ = fmt.Fprintf(w, "hanrel: nextCacheRedis: the service has no link to a Redis %s with its URL or password, so the Next.js cache stays on disk\n", name)
 	}
@@ -605,7 +625,7 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	}
 	res, err := d.Builder.Build(bctx, build.Request{
 		Dir: d.upload(dep.ID), RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, RootDir: dep.Config.RootDir, Dockerfile: dep.Config.Dockerfile,
-		Static: s.svc.Type == store.TypeStatic, PublishDir: dep.Config.PublishPath, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
+		Static: s.svc.Type == store.TypeStatic, PublishDir: dep.Config.PublishPath, HasCommand: len(dep.Config.Command) > 0, Port: dep.Config.Port, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
 		ActionKey: actionKey(d.Key, s.svc.ID, s.pv.ID),
 		Scope:     s.scope(dep), Log: w,
@@ -613,10 +633,24 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	if err != nil && errors.Is(bctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		err = fmt.Errorf("timed out after %v: %w", timeout, err)
 	}
+	werr := w.Close()
+	if errors.Is(err, build.ErrBuildx) {
+		// out is redacted already. Of a fork build that had env the error, which a
+		// public check run shows, says nothing the build printed: that could be a
+		// value transformed past the redactor (see ghsync's failureSummary).
+		why := ""
+		if bctx.Err() == nil && (!s.pv.Fork || !HasSecrets(dep)) {
+			why = build.Reason(string(out.b))
+		}
+		if why != "" {
+			why += ": "
+		}
+		err = fmt.Errorf("%s%w; for the build log: hanrel logs %s --build", why, err, dep.ID)
+	}
 	if err != nil && CutOff(ctx) {
 		err = ErrDiskLow
 	}
-	return res, errors.Join(err, w.Close(), f.Close())
+	return res, errors.Join(err, werr, f.Close())
 }
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)

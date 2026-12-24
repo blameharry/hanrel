@@ -18,9 +18,8 @@ export const when = (iso: string) => full.format(new Date(iso))
 export function duration(ms: number) {
   const s = ms / 1000
   if (s < 10) return `${Math.max(s, 0).toFixed(1)}s`
-  if (s < 60) return `${Math.round(s)}s`
-  const m = Math.floor(s / 60)
-  return `${m}m ${Math.round(s - m * 60)}s`
+  const whole = Math.round(s)
+  return whole < 60 ? `${whole}s` : `${Math.floor(whole / 60)}m ${whole % 60}s`
 }
 
 const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`

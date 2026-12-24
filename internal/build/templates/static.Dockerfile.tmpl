@@ -17,11 +17,14 @@ WORKDIR /app
 ENV HANREL_CACHE_KEY={{.CacheKey}} COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NEXT_TELEMETRY_DISABLED=1{{.PMEnv}}
 {{template "install" .}}
 COPY . .
+{{- if .App}}
+WORKDIR /app{{.App}}
+{{- end}}
 ARG HANREL_SECRETS_HASH
 RUN {{range .Secrets}}--mount=type=secret,id={{.}},env={{.}} {{end}}{{if .Corepack}}--mount=type=cache,id={{.CacheKey}}-corepack,target=/root/.cache/node/corepack,sharing=shared {{end}}\
     {{.BuildCmd}}
 {{- if .Publish}}
-RUN ["cp", "-R", "--", "/app/{{.Publish}}", "/hanrel-out"]
+RUN ["cp", "-R", "--", "/app{{.App}}/{{.Publish}}", "/hanrel-out"]
 RUN ["chmod", "-R", "a+rX", "/hanrel-out"]
 {{- else}}
 RUN for d in out dist build; do if [ -f "$d/index.html" ]; then cp -R "$d" /hanrel-out && chmod -R a+rX /hanrel-out; exit; fi; done; \

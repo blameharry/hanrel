@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/blameharry/hanrel/internal/validate"
 )
 
 func nodePlan(t *testing.T) []byte {
@@ -280,7 +282,7 @@ func TestRailpackCacheKeyPassed(t *testing.T) {
 func TestPlannerSpec(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "leak")
 	const id = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	s := plannerSpec(id, "/s", "/o")
+	s := plannerSpec(id, "/s", "/o", false)
 	if !reflect.DeepEqual(s.Env, []string{"HOME=/root"}) {
 		t.Errorf("Env %v", s.Env)
 	}
@@ -493,5 +495,36 @@ func TestShareRead(t *testing.T) {
 	}
 	if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o600 {
 		t.Errorf("symlink target outside dir changed to %v", fi.Mode().Perm())
+	}
+}
+
+func TestFreezeInstall(t *testing.T) {
+	const env = `"YARN_ENABLE_IMMUTABLE_INSTALLS":"true"`
+	npm, yarn := map[string]string{"package-lock.json": "{}"}, map[string]string{"yarn.lock": ""}
+	for _, tc := range []struct {
+		cmd       string
+		files     map[string]string
+		own       string // railpack.json
+		ok, immut bool
+	}{
+		{"npm ci", npm, "", true, false},
+		{"npm ci", yarn, "", false, false},
+		// Railpack picks these by engines or mise.toml, next to npm's lockfile.
+		{"yarn install --frozen-lockfile", npm, "", false, false},
+		{"yarn install --check-cache", npm, "", false, false},
+		{"bun install --frozen-lockfile", npm, "", false, false},
+		{"pnpm install", npm, "", false, false},
+		{"yarn install --frozen-lockfile", yarn, "", true, false},
+		{"yarn install --check-cache", yarn, "", true, true},
+		{"bun install --frozen-lockfile", map[string]string{"bun.lock": ""}, "", true, false},
+		{"pnpm install --frozen-lockfile --prefer-offline", map[string]string{"pnpm-lock.yaml": ""}, "", true, false},
+		{"pnpm install", npm, `{"cmd":"pnpm install"}`, true, false},
+		{"yarn install --check-cache", npm, `"yarn install --check-cache"`, true, false},
+	} {
+		plan := []byte(`{"steps":[{"name":"install","commands":[{"path":"/x"},{"cmd":"` + tc.cmd + `"}]}]}`)
+		out, err := freezeInstall(plan, writeTree(t, tc.files), tc.own)
+		if (err == nil) != tc.ok || err != nil && !errors.Is(err, validate.ErrInvalid) || strings.Contains(string(out), env) != tc.immut {
+			t.Errorf("%s with %v: %v %s", tc.cmd, tc.files, err, out)
+		}
 	}
 }

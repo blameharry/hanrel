@@ -124,9 +124,9 @@ export function useNow(active: boolean) {
 
 export const Ago = ({ at }: { at: string }) => <time dateTime={at} title={when(at)}>{ago(at)}</time>
 
-/** The seconds marks for a tape that is max ms long: at most six. */
+/** The seconds marks for a tape that is max ms long: at most four, so that their labels fit. */
 export function marks(max: number) {
-  const step = [5, 10, 20, 30, 60, 120, 300, 600].find((s) => (max / 1000) / s <= 6) ?? 1200
+  const step = [5, 10, 15, 30, 60, 120, 300, 600, 1200].find((s) => max / 1000 / s <= 4) ?? Math.ceil(max / 1000 / 4 / 1800) * 1800
   return Array.from({ length: Math.floor(max / 1000 / step) }, (_, i) => (i + 1) * step)
 }
 
@@ -150,8 +150,11 @@ export function Tape({ deploy, max }: { deploy: Deploy; max: number }) {
   )
 }
 
+/** A mark as people say it: "45s", "1m", "1m 30s". */
+export const markLabel = (s: number) => [s >= 60 && `${Math.floor(s / 60)}m`, s % 60 > 0 && `${s % 60}s`].filter(Boolean).join(' ')
+
 export function Ruler({ max }: { max: number }) {
-  return <span className="ruler" aria-hidden="true">{marks(max).map((m) => <span key={m} style={{ left: `${(m * 1000 / max) * 100}%` }}>{m < 60 ? `${m}s` : `${m / 60}m`}</span>)}</span>
+  return <span className="ruler" aria-hidden="true">{marks(max).map((m) => <span key={m} style={{ left: `${(m * 1000 / max) * 100}%` }}>{markLabel(m)}</span>)}</span>
 }
 
 export function Tabs({ label, items }: { label: string; items: [href: string, text: string][] }) {

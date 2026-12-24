@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -952,6 +953,81 @@ func TestDeployRedactsToken(t *testing.T) {
 	dep, err = e.d.Deploy(context.Background(), p.ID, sha)
 	if err == nil || !strings.Contains(dep.Error, "installation suspended") || len(e.b.Requests()) != 3 {
 		t.Fatalf("token failure: %v %+v builds %d", err, dep, len(e.b.Requests()))
+	}
+}
+
+// A failed build says what failed and which command shows the log, without the
+// values hanrel knows.
+func TestBuildFailureSaysWhy(t *testing.T) {
+	e := setup(t)
+	e.setEnv(t, "TOKEN", "s3cr3t-value ")
+	e.b.Output = "#9 [build 5/6] RUN npm run build\n#9 0.214 Error: no access with s3cr3t-value \n#9 0.300 npm error code 1\n#9 ERROR: process \"npm run build\" did not complete successfully: exit code: 1\nERROR: failed to solve: exit code: 1\n"
+	e.b.SetErr(fmt.Errorf("%w: exit status 1", build.ErrBuildx))
+	dep, err := e.d.Deploy(t.Context(), e.p.ID, "main")
+	want := "build: Error: no access with [redacted]: docker buildx build: exit status 1; for the build log: hanrel logs " + dep.ID + " --build"
+	if err == nil || err.Error() != want || status(t, e, dep.ID).Error != want {
+		t.Errorf("error %v\nwant  %s", err, want)
+	}
+	// An error of hanrel's own says it all already.
+	e.b.SetErr(errors.New("no Dockerfile"))
+	if _, err := e.d.Deploy(t.Context(), e.p.ID, "main"); err == nil || err.Error() != "build: no Dockerfile" {
+		t.Errorf("error %v", err)
+	}
+}
+
+// What a repo holds can fail its own deploy, never the process.
+func TestBuildPanicFailsTheDeploy(t *testing.T) {
+	e := setup(t)
+	live := deployOK(t, e)
+	e.setEnv(t, "TOKEN", "s3cr3t-value")
+	var log bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	good := e.d.Builder
+	e.d.Builder = blockingBuilder{Builder: good, build: func(context.Context, build.Request) (build.Result, error) {
+		panic("with s3cr3t-value")
+	}}
+	dep, err := e.d.Deploy(t.Context(), e.p.ID, "main")
+	if err == nil || status(t, e, dep.ID).Status != "failed" || dep.Error != "build: hanrel ran into an internal error; the server's log has the details" {
+		t.Errorf("%v, %+v", err, dep)
+	}
+	if out := log.String(); !strings.Contains(out, dep.ID) || !strings.Contains(out, "TestBuildPanicFailsTheDeploy") || strings.Contains(out, "s3cr3t-value") {
+		t.Errorf("the log lacks the stack or has a secret:\n%s", out)
+	}
+	e.d.Builder = good
+	if status(t, e, live.ID).Status != "live" {
+		t.Error("the live deploy is gone")
+	}
+	deployOK(t, e) // nothing is left locked
+}
+
+// The error of a fork build is public. One that had env says nothing it printed,
+// which could be a value the redactor does not recognise.
+func TestForkBuildFailureKeepsOutput(t *testing.T) {
+	for _, env := range []bool{false, true} {
+		e := setup(t)
+		if env {
+			on := true
+			_, tok, err := e.d.Store.CreateToken(store.Token{TeamID: store.DefaultTeam})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.setPreviewEnv(t, "K", "pv-secret")
+			if _, err := e.d.Store.ChangeProject(store.Actor{TokenID: tok.ID, TeamID: tok.TeamID}, e.p.ID, store.ProjectChange{ForkPreviewEnv: &on}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.b.Output = "#9 0.2 Error: cHYtc2VjcmV0\n#9 ERROR: exit code: 1\n"
+		e.b.SetErr(fmt.Errorf("%w: exit status 1", build.ErrBuildx))
+		deps, err := e.d.PreparePreview(t.Context(), e.p.ID, PreviewDeploy{Preview: store.Preview{Branch: "feat", PR: 5, Fork: true}, SHA: strings.Repeat("b", 40), FetchRef: "refs/pull/5/head"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dep, _ := e.d.Execute(t.Context(), deps[0])
+		if dep.Status != "failed" || strings.Contains(dep.Error, "cHYtc2VjcmV0") == env || !strings.Contains(dep.Error, "hanrel logs "+dep.ID+" --build") {
+			t.Errorf("with env %v: %q", env, dep.Error)
+		}
 	}
 }
 
