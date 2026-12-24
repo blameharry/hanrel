@@ -74,8 +74,13 @@ type Request struct {
 	RootDir, Dockerfile string
 	// Static builds a static site whatever the repo looks like, served from
 	// PublishDir, a path below RootDir ("" is found, see detectStatic).
-	Static      bool
-	PublishDir  string
+	Static     bool
+	PublishDir string
+	// HasCommand: the service has a command of its own, so the image needs none.
+	// Port is where the app has to listen, 0 for a worker or cron job; it is only
+	// used in what hanrel says.
+	HasCommand  bool
+	Port        int
 	Env         map[string]string // decrypted; keys pass validate.EnvKey; never written to disk
 	CacheKey    string            // ^[a-z0-9_-]{1,64}$, deploy's per-project HMAC (unguessable, not the project ID)
 	SecretsHash string            // hex HMAC from deploy, changes when any env value changes

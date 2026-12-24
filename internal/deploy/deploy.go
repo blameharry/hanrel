@@ -588,7 +588,7 @@ func (d *Deployer) build(ctx context.Context, s slot, dep store.Deploy, tok stri
 	}
 	res, err := d.Builder.Build(bctx, build.Request{
 		Dir: d.upload(dep.ID), RepoURL: p.RepoURL, Ref: dep.Ref, FetchRef: fetch, GitToken: tok, WantCommit: want, RootDir: dep.Config.RootDir, Dockerfile: dep.Config.Dockerfile,
-		Static: s.svc.Type == store.TypeStatic, PublishDir: dep.Config.PublishPath, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
+		Static: s.svc.Type == store.TypeStatic, PublishDir: dep.Config.PublishPath, HasCommand: len(dep.Config.Command) > 0, Port: dep.Config.Port, ImageTag: "hanrel/" + p.Name + ":" + dep.ID,
 		Env: env, CacheKey: cacheKey(d.Key, p.ID), SecretsHash: secretsHash(d.Key, p.ID, env),
 		ActionKey: actionKey(d.Key, s.svc.ID, s.pv.ID),
 		Scope:     s.scope(dep), Log: w,
