@@ -259,6 +259,7 @@ func TestOwnPackagesNeedALockfile(t *testing.T) {
 		"registry in pnpm's file":     {app(alone, files{"pnpm-workspace.yaml": "registries:\n  '@corp': https://npm.corp.example\n"}), "", "whose pnpm-workspace.yaml names"},
 		"registry, no lockfile":       {app(public, files{"package-lock.json": "-", "apps/y/package.json": fn, ".npmrc": "registry=https://npm.corp.example"}), "", "whose .npmrc names a registry"},
 		"registry, the app's own too": {app(alone, files{".npmrc": "registry=https://npm.corp.example", "apps/x/.npmrc": "registry=https://npm.corp.example"}), "apps/x", ""},
+		"a token for npm":             {app(alone, files{".npmrc": "//registry.npmjs.org/:_authToken=${NPM_TOKEN}"}), "apps/x", ""},
 		"other settings":              {app(alone, files{".npmrc": "engine-strict=true"}), "apps/x", ""},
 		"registry, in the workspace":  {app(vite, files{".npmrc": "registry=https://npm.corp.example"}), ".", ""},
 
@@ -394,25 +395,31 @@ func TestPackagesAreBounded(t *testing.T) {
 		big.WriteString(`,"` + strconv.FormatInt(int64(i), 16) + `":""`)
 	}
 	big.WriteString("}}")
+	const all, none = `{"workspaces":["d*"]}`, `{"workspaces":["lib"]}`
 	for name, tc := range map[string]struct {
-		body   string
-		copies int
-		want   string // "" is allowed
+		root, body string
+		copies     int
+		want       string // "" is allowed
 	}{
-		"large":           {big.String(), maxPackageBytes/big.Len() + 1, "larger than 32 MB together"},
-		"large but fewer": {big.String(), 5, ""},
-		"many":            {"{}", maxPackages + 1, "more than 20000 packages"},
+		"large":                   {all, big.String(), maxPackageBytes/big.Len() + 1, "larger than 32 MB together"},
+		"large but few":           {all, big.String(), 5, ""},
+		"large, not of the app's": {none, big.String(), 100, ""},
+		"many":                    {all, "{}", maxPackages + 1, "more than 20000 packages"},
+		"many, not of the app's":  {none, "{}", maxPackages + 1, ""},
 	} {
-		repo := writeTree(t, map[string]string{"package.json": "{}", "big": tc.body})
-		for i := range tc.copies {
-			dir := filepath.Join(repo, "d"+strconv.Itoa(i))
-			if err := errors.Join(os.Mkdir(dir, 0o750), os.Link(filepath.Join(repo, "big"), filepath.Join(dir, "package.json"))); err != nil {
-				t.Fatal(err)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			repo := writeTree(t, map[string]string{"package.json": tc.root, "big": tc.body})
+			for i := range tc.copies {
+				dir := filepath.Join(repo, "d"+strconv.Itoa(i))
+				if err := errors.Join(os.Mkdir(dir, 0o750), os.Link(filepath.Join(repo, "big"), filepath.Join(dir, "package.json"))); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		_, _, err := inWorkspace(repo, repo, "", Detected{Kind: KindStatic, PM: PMNpm})
-		if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), tc.want)) {
-			t.Errorf("%s: %v", name, err)
-		}
+			_, _, err := inWorkspace(repo, repo, "", Detected{Kind: KindStatic, PM: PMNpm})
+			if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), tc.want)) {
+				t.Error(err)
+			}
+		})
 	}
 }

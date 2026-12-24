@@ -25,8 +25,8 @@ const (
 	maxManifest      = 1 << 20
 	maxLockfile      = 32 << 20
 	maxManifests     = 5000
-	maxPackages      = 20_000     // package.json files of a repo, workspace or not
-	maxPackageBytes  = 32 << 20   // all of them together: they are kept while the app is planned, at several times this
+	maxPackages      = 20_000     // packages that matter to an app
+	maxPackageBytes  = 32 << 20   // their package.json files together: they are kept while the app is planned, at several times this
 	maxGlobs         = 1000       // patterns that name a workspace's packages
 	maxGlob          = 200        // bytes of one
 	maxMatching      = 20_000_000 // path parts matched against parts of patterns, in one build
@@ -49,9 +49,11 @@ type repoPackage struct {
 	bad         string          // why hanrel cannot read it, "" if it can
 }
 
-// repoPackages finds the packages of the repo by their directory. The repo is
-// attacker controlled: nothing outside it is read, sizes and counts are capped.
-func repoPackages(repo string) (map[string]*repoPackage, error) {
+// repoPackages finds the packages of the repo that matters picks, by their
+// directory; the others are not even read, for a repo can have any number of
+// fixtures. The repo is attacker controlled: nothing outside it is read, sizes
+// and counts are capped.
+func repoPackages(repo string, matters func(dir string) (bool, error)) (map[string]*repoPackage, error) {
 	root, err := os.OpenRoot(repo)
 	if err != nil {
 		return nil, err
@@ -73,6 +75,9 @@ func repoPackages(repo string) (map[string]*repoPackage, error) {
 				return fs.SkipDir
 			}
 		case name == "package.json":
+			if ok, err := matters(dir); !ok || err != nil {
+				return err
+			}
 			fi, err := e.Info()
 			if err != nil {
 				return err
@@ -81,7 +86,7 @@ func repoPackages(repo string) (map[string]*repoPackage, error) {
 				size += fi.Size()
 			}
 			if size > maxPackageBytes {
-				return fmt.Errorf("%w: repo: its package.json files are larger than %d MB together", validate.ErrInvalid, maxPackageBytes>>20)
+				return fmt.Errorf("%w: workspace: its package.json files are larger than %d MB together", validate.ErrInvalid, maxPackageBytes>>20)
 			}
 			pkg, err := readPackage(filepath.Join(repo, filepath.FromSlash(dir)))
 			if err != nil {
@@ -89,17 +94,24 @@ func repoPackages(repo string) (map[string]*repoPackage, error) {
 			}
 			pkgs[dir] = pkg
 		case name == "package.yaml", name == "package.json5": // pnpm reads these too
-			if pkgs[dir] == nil {
+			ok, err := matters(dir)
+			if err != nil {
+				return err
+			}
+			if ok && pkgs[dir] == nil {
 				pkgs[dir] = &repoPackage{bad: "it has a " + name + ", and hanrel reads package.json only"}
 			}
 		case e.Type()&fs.ModeSymlink != 0:
+			if ok, err := matters(p); !ok || err != nil {
+				return err
+			}
 			// A link to a file, or to nothing, is no package.
 			if _, err := root.Stat(p + "/package.json"); err == nil || !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 				pkgs[p] = &repoPackage{bad: "it is a symlink"}
 			}
 		}
 		if len(pkgs) > maxPackages {
-			return fmt.Errorf("%w: repo: more than %d packages", validate.ErrInvalid, maxPackages)
+			return fmt.Errorf("%w: workspace: more than %d packages", validate.ErrInvalid, maxPackages)
 		}
 		return nil
 	})
@@ -333,14 +345,7 @@ func inWorkspace(repo, src, rootDir string, d Detected) (string, Detected, error
 	if d.PM == "" {
 		return src, d, nil
 	}
-	pkgs, err := repoPackages(repo)
-	if err != nil {
-		return "", Detected{}, err
-	}
 	app, left := path.Clean(rootDir), maxMatching // path.Clean("") is "."
-	if pkgs[app] == nil {                         // repoPackages does not look there
-		return "", Detected{}, fmt.Errorf("%w: %s: an app cannot be in a node_modules, .next or .git directory", validate.ErrInvalid, app)
-	}
 	own, err := readWorkspace(repo, app)
 	if err != nil {
 		return "", Detected{}, err
@@ -363,16 +368,30 @@ func inWorkspace(repo, src, rootDir string, d Detected) (string, Detected, error
 			in = append(in, w)
 		}
 	}
-	for dir, pkg := range pkgs {
+	known := map[string]bool{} // the packages of these workspaces
+	pkgs, err := repoPackages(repo, func(dir string) (bool, error) {
 		for _, w := range in {
 			member, err := w.has(dir, &left)
 			if err != nil {
-				return "", Detected{}, err
+				return false, err
 			}
-			if pkg.bad != "" && (member || dir == w.dir) {
-				return "", Detected{}, fmt.Errorf("%w: %s: hanrel cannot tell which package of the workspace this is: %s", validate.ErrInvalid, dir, pkg.bad)
+			if member {
+				known[dir] = true
 			}
-			pkg.known = pkg.known || member
+		}
+		// Taken out of its workspace, an app may depend on directories of its own.
+		return known[dir] || dir == app || len(in) == 2 && (dir == in[1].dir || strings.HasPrefix(dir, app+"/")), nil
+	})
+	if err != nil {
+		return "", Detected{}, err
+	}
+	if pkgs[app] == nil { // repoPackages does not look there
+		return "", Detected{}, fmt.Errorf("%w: %s: an app cannot be in a node_modules, .next or .git directory", validate.ErrInvalid, app)
+	}
+	for dir, pkg := range pkgs {
+		pkg.known = known[dir]
+		if pkg.bad != "" && (pkg.known || dir == app || dir == in[len(in)-1].dir) {
+			return "", Detected{}, fmt.Errorf("%w: %s: hanrel cannot tell which package of the workspace this is: %s", validate.ErrInvalid, dir, pkg.bad)
 		}
 	}
 
@@ -440,7 +459,8 @@ func sameRegistries(repo, dir, app string) error {
 		if err != nil {
 			return err
 		}
-		if registryRe[name].Match(root) && !bytes.Equal(root, own) {
+		// A token for the public registry changes nothing.
+		if registryRe[name].Match(bytes.ReplaceAll(root, []byte("//registry.npmjs.org/:"), nil)) && !bytes.Equal(root, own) {
 			return fmt.Errorf("%w: %s is installed without its workspace, whose %s names a registry that would then not be used: put the same %s in %s, or build the workspace's directory", validate.ErrInvalid, app, name, name, app)
 		}
 	}
