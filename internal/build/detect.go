@@ -1,6 +1,7 @@
 package build
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +48,9 @@ type Detected struct {
 	Build          bool   // static and functions: run the build script
 	HasBuildScript bool   // next, static and functions: scripts.build exists
 	Workspace      bool   // what is built is the root of a workspace: the install needs the manifests of all its packages
+	Source         bool   // a package of the workspace has a script the install runs: it needs the source, not just the manifests
+	OwnPackages    bool   // the install needs packages of the repo itself, which its lockfile covers: it must be frozen
+	LeftWorkspace  bool   // built without the workspace it is a package of, which has no lockfile
 	AppDir         string // the app's directory below that workspace, "" for its root or an app of its own
 	Branches       bool   // next only: the build cache is shared by a project's branch previews
 	Publish        string // static only: the directory to serve; "" is found
@@ -231,15 +235,17 @@ func inRepo(dir, rel string, wantDir bool) (string, error) {
 	return dir, nil
 }
 
+// pmLockfiles are the lockfiles of each package manager.
+var pmLockfiles = map[PM][]string{
+	PMPnpm: {"pnpm-lock.yaml"},
+	PMYarn: {"yarn.lock"}, PMYarnBerry: {"yarn.lock"},
+	PMBun: {"bun.lock", "bun.lockb"},
+	PMNpm: {"package-lock.json", "npm-shrinkwrap.json"},
+}
+
 // packageManager picks the PM from the packageManager field, else from
 // lockfiles, else npm. lock reports whether the chosen PM's lockfile exists.
 func packageManager(dir string, field *string) (pm PM, lock bool, err error) {
-	locks := map[PM][]string{
-		PMPnpm: {"pnpm-lock.yaml"},
-		PMYarn: {"yarn.lock"}, PMYarnBerry: {"yarn.lock"},
-		PMBun: {"bun.lock", "bun.lockb"},
-		PMNpm: {"package-lock.json", "npm-shrinkwrap.json"},
-	}
 	if field != nil {
 		m := packageManagerRe.FindStringSubmatch(*field)
 		if m == nil {
@@ -256,10 +262,10 @@ func packageManager(dir string, field *string) (pm PM, lock bool, err error) {
 		default:
 			return "", false, fmt.Errorf("%w: package.json packageManager: must be npm, pnpm, yarn or bun", validate.ErrInvalid)
 		}
-		return pm, anyRegular(dir, locks[pm]), nil
+		return pm, anyRegular(dir, pmLockfiles[pm]), nil
 	}
 	for _, p := range []PM{PMPnpm, PMYarn, PMBun, PMNpm} {
-		if anyRegular(dir, locks[p]) {
+		if anyRegular(dir, pmLockfiles[p]) {
 			if p == PMYarn && isRegular(dir, ".yarnrc.yml") {
 				p = PMYarnBerry
 			}
@@ -288,7 +294,8 @@ func isRegular(dir, name string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// readCapped reads dir/name if it is a regular file of at most max bytes.
+// readCapped reads dir/name if it is a regular file of at most max bytes, without
+// a byte order mark: npm accepts one in package.json.
 // Symlinks and non-regular files are absent (ok false); a larger file is an
 // error. The opened file is checked to be the one Lstat saw.
 func readCapped(dir, name string, max int64) (data []byte, ok bool, err error) {
@@ -316,5 +323,5 @@ func readCapped(dir, name string, max int64) (data []byte, ok bool, err error) {
 	if int64(len(data)) > max {
 		return nil, false, tooBig
 	}
-	return data, true, nil
+	return bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), true, nil
 }

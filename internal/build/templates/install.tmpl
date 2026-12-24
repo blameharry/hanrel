@@ -5,6 +5,10 @@ copied, so a source edit keeps this layer cached. */ -}}
 {{if .Workspace -}}
 # Every package.json and lockfile of the workspace, gathered by hanrel.
 COPY --from=hanrel manifests/ ./
+{{- if .Source}}
+# One of them has a script that the install runs, such as prepare: tsc.
+COPY . .
+{{- end}}
 {{- else -}}
 COPY package.json package-lock.json* npm-shrinkwrap.json* pnpm-lock.yaml* pnpm-workspace.yaml* yarn.lock* bun.lock* bun.lockb* .npmrc* .yarnrc* ./
 {{- end}}

@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/blameharry/hanrel/internal/validate"
 )
 
 func nodePlan(t *testing.T) []byte {
@@ -275,7 +277,7 @@ func TestRailpackCacheKeyPassed(t *testing.T) {
 func TestPlannerSpec(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "leak")
 	const id = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	s := plannerSpec(id, "/s", "/o")
+	s := plannerSpec(id, "/s", "/o", false)
 	if !reflect.DeepEqual(s.Env, []string{"HOME=/root"}) {
 		t.Errorf("Env %v", s.Env)
 	}
@@ -488,5 +490,26 @@ func TestShareRead(t *testing.T) {
 	}
 	if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o600 {
 		t.Errorf("symlink target outside dir changed to %v", fi.Mode().Perm())
+	}
+}
+
+func TestFreezeInstall(t *testing.T) {
+	plan := func(cmd string) []byte {
+		return []byte(`{"steps":[{"name":"install","commands":[{"path":"/x"},{"cmd":"` + cmd + `"}]}]}`)
+	}
+	const env = `"YARN_ENABLE_IMMUTABLE_INSTALLS":"true"`
+	if out, err := freezeInstall(plan("yarn install --check-cache"), ""); err != nil || !strings.Contains(string(out), env) {
+		t.Errorf("%v %s", err, out)
+	}
+	if out, err := freezeInstall(plan("yarn install --check-cache"), `"yarn install --check-cache"`); err != nil || strings.Contains(string(out), env) {
+		t.Errorf("the repo's own command: %v %s", err, out)
+	}
+	if _, err := freezeInstall(plan("pnpm install"), ""); !errors.Is(err, validate.ErrInvalid) {
+		t.Errorf("pnpm without a lockfile: %v", err)
+	}
+	for cmd, own := range map[string]string{"pnpm install": `{"cmd":"pnpm install"}`, "npm ci": ""} {
+		if _, err := freezeInstall(plan(cmd), own); err != nil {
+			t.Errorf("%s: %v", cmd, err)
+		}
 	}
 }

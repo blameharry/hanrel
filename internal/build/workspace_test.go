@@ -1,10 +1,12 @@
 package build
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -118,6 +120,10 @@ func TestNextWorkspaceRender(t *testing.T) {
 	if strings.Contains(df, "COPY package.json") {
 		t.Error("copies the root's package files only")
 	}
+	d.Source = true
+	if b, err := renderDockerfile(d, "p_abc", nil); err != nil || !strings.Contains(string(b), "manifests/ ./\n# One of them has a script that the install runs, such as prepare: tsc.\nCOPY . .\nRUN ") {
+		t.Errorf("no source for the install scripts: %v\n%s", err, b)
+	}
 	d.AppDir = "apps/web\nRUN x"
 	if _, err := renderDockerfile(d, "p_abc", nil); !errors.Is(err, validate.ErrInvalid) {
 		t.Fatalf("an app dir that breaks out of its line: %v", err)
@@ -133,9 +139,16 @@ func TestIsMember(t *testing.T) {
 		{"apps/*", "apps/web", true}, {"apps/*", "apps/a/web", false}, {"apps/**", "apps/a/web", true}, {"**", "a/b", true},
 		{"./web/", "web", true}, {"web", "webx", false}, {"a.b", "axb", false}, {"packages/*", "examples/demo", false},
 		{"apps/* !apps/old", "apps/old", false}, {"!apps/web apps/*", "apps/web", true}, {"{apps,libs}/*", "apps/web", true}, {"", "apps/web", false},
+		{"{apps,libs}/*", "tools/web", false}, {"{a,b}/{c,d}", "b/c", true}, {"[ab]/x", "b/x", true}, {"[ab]/x", "c/x", false},
 	} {
-		if got := isMember(strings.Fields(tc.globs), tc.dir); got != tc.want {
-			t.Errorf("%q names %s: %v, want %v", tc.globs, tc.dir, got, tc.want)
+		list, _ := json.Marshal(strings.Fields(tc.globs))
+		w, err := readWorkspace(writeTree(t, map[string]string{"package.json": `{"workspaces":` + string(list) + `}`}), ".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		left := maxMatching
+		if got, err := w.has(tc.dir, &left); got != tc.want || err != nil {
+			t.Errorf("%q names %s: %v, want %v; %v", tc.globs, tc.dir, got, tc.want, err)
 		}
 	}
 }
@@ -154,14 +167,15 @@ func TestWorkspaceHostilePatterns(t *testing.T) {
 		"worst within limits": {many(1000, `"`+strings.Repeat("**/*/", 39)+`x"`), false},
 		"stars":               {many(1000, `"`+strings.Repeat("*a", 99)+`"`), false},
 		"bad class":           {many(1, `'a\'`), false},
+		"many braces":         {many(1, `"`+strings.Repeat("{a,b}", 30)+`"`), true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := strings.TrimSuffix(strings.Repeat("a/", 100), "/")
 			repo := writeTree(t, map[string]string{"pnpm-workspace.yaml": tc.file, dir + "/package.json": nextPkg})
 			start := time.Now()
-			_, ok, err := workspaceOf(repo, dir)
-			if ok || errors.Is(err, validate.ErrInvalid) != tc.bad || (err != nil) != tc.bad {
-				t.Errorf("member %v, error %v", ok, err)
+			_, d, err := inWorkspace(repo, filepath.Join(repo, dir), dir, Detected{Kind: KindNext, PM: PMNpm})
+			if d.Workspace || errors.Is(err, validate.ErrInvalid) != tc.bad || (err != nil) != tc.bad {
+				t.Errorf("%+v, error %v", d, err)
 			}
 			if took := time.Since(start); took > 5*time.Second {
 				t.Errorf("took %v", took)
@@ -169,80 +183,146 @@ func TestWorkspaceHostilePatterns(t *testing.T) {
 		})
 	}
 	list := writeTree(t, map[string]string{"package.json": `{"workspaces":["` + strings.Repeat("a", 201) + `"]}`, "web/package.json": nextPkg})
-	if _, _, err := workspaceOf(list, "web"); !errors.Is(err, validate.ErrInvalid) {
+	if _, err := readWorkspace(list, "."); !errors.Is(err, validate.ErrInvalid) {
 		t.Errorf("a long pattern in package.json: %v", err)
 	}
 }
 
-// No install may ask the public registry for a name of the repo's own packages:
-// whoever registers it there would get code into the build. A package of a
-// workspace builds from the workspace, whatever builds it, or not at all.
-func TestOwnPackagesStayOffTheRegistry(t *testing.T) {
+// An install that needs a package of the repo itself has a lockfile that covers
+// it, or is refused: the public registry may have another one of that name.
+func TestOwnPackagesNeedALockfile(t *testing.T) {
 	const (
 		root   = `{"private":true,"workspaces":["apps/*","lib"]}`
+		lib    = `{"name":"@acme/lib","version":"1.2.0"}`
 		vite   = `{"scripts":{"build":"vite build"},"dependencies":{"@acme/lib":"*"},"devDependencies":{"vite":"8.4.6"}}`
+		public = `{"scripts":{"build":"vite build"},"devDependencies":{"vite":"8.4.6"}}`
 		fn     = `{"dependencies":{"@acme/lib":"*"}}`
 		server = `{"scripts":{"start":"node s.js"},"dependencies":{"@acme/lib":"*"}}`
+		lock   = `{"packages":{"node_modules/@acme/lib":{"resolved":"lib","link":true}}}`
 	)
-	app := func(pkg string, more map[string]string) map[string]string {
-		files := map[string]string{"package.json": root, "package-lock.json": "{}", "lib/package.json": `{"name":"@acme/lib"}`, "apps/x/package.json": pkg}
+	type files map[string]string
+	app := func(pkg string, more files) files {
+		f := files{"package.json": root, "package-lock.json": lock, "lib/package.json": lib, "apps/x/package.json": pkg}
 		for k, v := range more {
-			files[k] = v
+			if f[k] = v; v == "-" {
+				delete(f, k)
+			}
 		}
-		return files
+		return f
 	}
-	own := map[string]string{"apps/x/package-lock.json": "{}"}
-	outside := func(lib, pkg string) map[string]string {
-		return map[string]string{"package.json": `{"workspaces":["lib"]}`, "lib/package.json": lib, "apps/x/package.json": pkg}
+	yarn := func(spec, version, yarnLock string) files {
+		return app(strings.Replace(vite, `"*"`, `"`+spec+`"`, 1), files{"package-lock.json": "-", "yarn.lock": yarnLock, "lib/package.json": `{"name":"@acme/lib","version":"` + version + `"}`})
 	}
+	bom := "\ufeff"
 	for name, tc := range map[string]struct {
-		files map[string]string
-		kind  Kind
-		src   string
-		err   string // "" builds from src
+		files files
+		src   string // where it builds, "" if err
+		err   string
 	}{
-		"static":                        {app(vite, nil), KindStatic, ".", ""},
-		"functions":                     {app(fn, map[string]string{"apps/x/api/a.js": ""}), KindFunctions, ".", ""},
-		"next":                          {app(nextPkg, nil), KindNext, ".", ""},
-		"railpack":                      {app(server, nil), KindRailpack, "", "Railpack"},
-		"railpack, public packages":     {app(`{"scripts":{"start":"x"}}`, nil), KindRailpack, "", "Railpack"},
-		"railpack, own lockfile":        {app(server, own), KindRailpack, "", "@acme/lib"},
-		"own lockfile":                  {app(vite, own), KindStatic, "", "@acme/lib"},
-		"own lockfile, alias":           {app(`{"scripts":{"build":"x"},"optionalDependencies":{"vite":"1","l":"npm:@acme/lib@1"},"devDependencies":{"vite":"1"}}`, own), KindStatic, "", "@acme/lib"},
-		"own lockfile, a path":          {app(strings.Replace(vite, `"*"`, `"file:./lib"`, 1), own), KindStatic, "apps/x", ""},
-		"own lockfile, public packages": {app(strings.Replace(vite, "@acme/lib", "react", 1), own), KindStatic, "apps/x", ""},
-		"not a member, private package": {outside(`{"name":"@acme/lib","private":true}`, vite), KindStatic, "", "@acme/lib"},
-		"not a member, published":       {outside(`{"name":"@acme/lib"}`, vite), KindStatic, "apps/x", ""},
-		"not a member, railpack":        {outside(`{"name":"other","private":true}`, server), KindRailpack, "apps/x", ""},
-		"another language in a member":  {map[string]string{"package.json": root, "apps/x/go.mod": ""}, KindRailpack, "apps/x", ""},
+		"static":                      {app(vite, nil), ".", ""},
+		"functions":                   {app(fn, files{"apps/x/api/a.js": ""}), ".", ""},
+		"next":                        {app(nextPkg, nil), ".", ""},
+		"byte order marks":            {app(bom+vite, files{"package.json": bom + root, "lib/package.json": bom + lib}), ".", ""},
+		"byte order mark, no lock":    {app(bom+vite, files{"package.json": bom + root, "package-lock.json": "-"}), "", `"@acme/lib"`},
+		"settings only for pnpm":      {app(vite, files{"pnpm-workspace.yaml": "onlyBuiltDependencies: [x]"}), ".", ""},
+		"no lockfile":                 {app(vite, files{"package-lock.json": "-"}), "", "Commit your lockfile"},
+		"lockfile of another manager": {app(vite, files{"package-lock.json": "-", "bun.lock": lock, "package.json": `{"packageManager":"pnpm@10.0.0","workspaces":["apps/*","lib"]}`}), "", "no lockfile of pnpm"},
+		"not in the lockfile":         {app(vite, files{"package-lock.json": `{"packages":{"node_modules/@acme/lib-x":{},"node_modules/lib":{}}}`}), "", "Update your lockfile"},
+		"through another package":     {app(strings.Replace(vite, "@acme/lib", "ui", 1), files{"apps/ui/package.json": `{"name":"ui","dependencies":{"@acme/lib":"*"}}`, "package-lock.json": `"node_modules/ui"`}), "", `apps/ui depends on "@acme/lib"`},
+		"no version":                  {app(vite, files{"lib/package.json": `{"name":"@acme/lib"}`, "package-lock.json": "-"}), "", `"@acme/lib"`},
+		"workspace:, no lockfile":     {app(strings.Replace(vite, `"*"`, `"workspace:*"`, 1), files{"package-lock.json": "-"}), "", `"@acme/lib"`},
+		"alias":                       {app(`{"scripts":{"build":"x"},"optionalDependencies":{"l":"npm:@acme/lib@1"},"devDependencies":{"vite":"1"}}`, files{"package-lock.json": "-"}), "", `"@acme/lib"`},
+		"needs none, no lockfile":     {app(public, files{"package-lock.json": "-"}), ".", ""},
+		"only another needs it":       {app(public, files{"package-lock.json": "-", "apps/y/package.json": fn}), "apps/x", ""},
+
+		"railpack, member":            {app(server, nil), "", "set rootDir to the workspace's directory"},
+		"railpack, public packages":   {app(`{"scripts":{"start":"x"},"dependencies":{"express":"5"}}`, nil), "apps/x", ""},
+		"railpack, python with tools": {app(`{"devDependencies":{"prettier":"3"}}`, files{"apps/x/main.py": "", "apps/x/requirements.txt": ""}), "apps/x", ""},
+
+		"own lockfile covers it":        {app(vite, files{"apps/x/package-lock.json": `"node_modules/@acme/lib"`}), "apps/x", ""},
+		"own lockfile does not":         {app(vite, files{"apps/x/package-lock.json": "{}"}), "", "Update your lockfile"},
+		"own lockfile, a path":          {app(strings.Replace(vite, `"*"`, `"file:./lib"`, 1), files{"apps/x/package-lock.json": "{}"}), "apps/x", ""},
+		"own lockfile, public packages": {app(public, files{"apps/x/package-lock.json": "{}"}), "apps/x", ""},
+		"its own workspace":             {app(`{"workspaces":["a"],"scripts":{"build":"x"},"dependencies":{"vite":"1"}}`, files{"package.json": `{"workspaces":["lib"]}`, "apps/x/a/package.json": fn}), "", `apps/x/a depends on "@acme/lib"`},
+		"not a member":                  {app(vite, files{"package.json": `{"workspaces":["lib"]}`}), "", "apps/x has no lockfile"},
+		"not in the braces":             {app(vite, files{"package.json": `{"workspaces":["{libs,lib}"]}`}), "", "apps/x has no lockfile"},
+		"in the braces":                 {app(vite, files{"package.json": `{"workspaces":["{lib,apps/*}"]}`}), ".", ""},
+
+		"yarn 1, *":               {yarn("*", "1.2.0", ""), ".", ""},
+		"yarn 1, ^":               {yarn("^1.0.0", "1.2.0", ""), ".", ""},
+		"yarn 1, ~":               {yarn("~1.2.0", "1.2.3", ""), ".", ""},
+		"yarn 1, exact":           {yarn("1.2.0", "1.2.0", ""), ".", ""},
+		"yarn 1, ^ too new":       {yarn("^1.3.0", "1.2.9", ""), "", "yarn 1"},
+		"yarn 1, ^ other major":   {yarn("^1.0.0", "2.0.0", ""), "", "yarn 1"},
+		"yarn 1, ~ other minor":   {yarn("~1.1.0", "1.2.0", ""), "", "yarn 1"},
+		"yarn 1, ^ below 1":       {yarn("^0.1.0", "0.1.0", ""), "", "yarn 1"},
+		"yarn 1, range":           {yarn(">=1.0.0", "1.2.0", ""), "", "yarn 1"},
+		"yarn 1, latest":          {yarn("latest", "1.2.0", ""), "", "yarn 1"},
+		"yarn 1, prerelease":      {yarn("*", "1.2.0-rc.1", ""), "", "yarn 1"},
+		"yarn 1, build metadata":  {yarn("*", "1.2.0+b", ""), "", "yarn 1"},
+		"yarn 1, no version":      {yarn("*", "", ""), "", "yarn 1"},
+		"yarn 1, in the lockfile": {yarn("*", "1.2.0", "\"@acme/lib@*\":\n  version \"1.2.0\"\n"), "", "yarn 1"},
+
+		"a member is not JSON":    {app(vite, files{"lib/package.json": "{"}), "", "lib: hanrel cannot tell"},
+		"a fixture is not JSON":   {app(vite, files{"lib/test/package.json": "{"}), ".", ""},
+		"a member is YAML":        {app(vite, files{"lib/package.json": "-", "lib/package.yaml": "name: x"}), "", "package.json only"},
+		"the root is not JSON":    {app(vite, files{"package.json": "{"}), "", "not valid JSON"},
+		"odd workspaces":          {app(vite, files{"package.json": `{"workspaces":"apps"}`}), "", "workspaces must be"},
+		"unknown pattern syntax":  {app(vite, files{"package.json": `{"workspaces":["apps/!(y)"]}`}), "", "syntax"},
+		"pnpm's file is not YAML": {app(vite, files{"pnpm-workspace.yaml": "a: b: c"}), "", "not valid YAML"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo := writeTree(t, tc.files)
 			src := filepath.Join(repo, "apps/x")
 			d, err := detect(src, "")
-			if err != nil || d.Kind != tc.kind {
-				t.Fatalf("detected %+v, %v", d, err)
+			if err != nil {
+				t.Fatal(err)
 			}
 			got, d, err := inWorkspace(repo, src, "apps/x", d)
 			if tc.err != "" {
-				if !errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), tc.err) || !strings.Contains(err.Error(), "apps/x") {
+				if !errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), tc.err) {
 					t.Fatalf("%s, %+v, error %v", got, d, err)
 				}
 				return
 			}
-			if err != nil || got != filepath.Join(repo, tc.src) || d.Workspace != (tc.src == ".") {
+			if err != nil || got != filepath.Join(repo, tc.src) || d.Workspace != (tc.src == ".") || d.LeftWorkspace != (name == "only another needs it") {
 				t.Fatalf("%s, %+v, error %v", got, d, err)
 			}
 		})
 	}
 }
 
-func TestStaticAndFunctionsWorkspaceRender(t *testing.T) {
-	// Without a lockfile pnpm would ask the registry for the workspace's packages.
-	b, err := renderDockerfile(Detected{Kind: KindStatic, PM: PMPnpm, Workspace: true, Build: true, HasBuildScript: true}, "p_abc", nil)
-	if err != nil || !strings.Contains(string(b), "pnpm install --link-workspace-packages\n") {
-		t.Errorf("%v\n%s", err, b)
+// What decides who is a member, and the members themselves, are never links.
+func TestWorkspaceLinks(t *testing.T) {
+	for link, bad := range map[string]bool{"lib": true, "pnpm-workspace.yaml": true, "apps/y": true, "apps/README.md": false, "apps/gone": false, "docs/y": false} {
+		repo := writeTree(t, map[string]string{"package.json": `{"workspaces":["apps/*","lib"]}`, "package-lock.json": "{}", "real/package.json": "{}", "real/file": "", "apps/x/package.json": nextPkg, "docs/a": ""})
+		to := map[string]string{"pnpm-workspace.yaml": "real/file", "apps/README.md": "real/file", "apps/gone": "nowhere"}[link]
+		if to == "" {
+			to = "real"
+		}
+		if err := os.Symlink(strings.Repeat("../", strings.Count(link, "/"))+to, filepath.Join(repo, link)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := inWorkspace(repo, filepath.Join(repo, "apps/x"), "apps/x", Detected{Kind: KindNext, PM: PMNpm}); errors.Is(err, validate.ErrInvalid) != bad || (err != nil) != bad {
+			t.Errorf("a linked %s: %v", link, err)
+		}
 	}
+}
+
+// More fixtures than a workspace may have packages do not matter to an app that
+// needs none of them.
+func TestManyFixtures(t *testing.T) {
+	files := map[string]string{"apps/x/package.json": nextPkg, "apps/x/package-lock.json": "{}"}
+	for i := range maxManifests + 1 {
+		files["test/f"+strconv.Itoa(i)+"/package.json"] = "{}"
+	}
+	repo := writeTree(t, files)
+	if _, _, err := inWorkspace(repo, filepath.Join(repo, "apps/x"), "apps/x", Detected{Kind: KindNext, PM: PMNpm, Lockfile: true}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestStaticAndFunctionsWorkspaceRender(t *testing.T) {
 	for _, tc := range []struct {
 		d    Detected
 		want []string

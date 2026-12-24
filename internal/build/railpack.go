@@ -82,10 +82,18 @@ func (b *Builder) ensurePlanner(ctx context.Context, log io.Writer) (string, err
 // one, railpack#867). Caps dropped, no-new-privileges and the image's USER
 // 65532 come from RunOnce and the image. No env from hanrel: railpack forwards
 // GITHUB_TOKEN to mise and builds mise's own HOME, so HOME is inert here.
-func plannerSpec(image, src, out string) runtime.OnceSpec {
+//
+// frozen is for apps that need packages of their own repo: Railpack runs npm
+// install even with a lockfile, unless told otherwise. A command in the repo's
+// railpack.json still wins.
+func plannerSpec(image, src, out string, frozen bool) runtime.OnceSpec {
+	cmd := []string{"prepare", "/src", "--plan-out", "/out/plan.json", "--info-out", "/out/info.json"}
+	if frozen {
+		cmd = append(cmd, "--env", "RAILPACK_NODE_NPM_INSTALL=npm ci")
+	}
 	return runtime.OnceSpec{
 		Image:          image,
-		Cmd:            []string{"prepare", "/src", "--plan-out", "/out/plan.json", "--info-out", "/out/info.json"},
+		Cmd:            cmd,
 		Binds:          []string{src + ":/src:ro", out + ":/out:rw"},
 		Env:            []string{"HOME=/root"},
 		Network:        "bridge",
@@ -99,11 +107,11 @@ var errPlannerTimeout = fmt.Errorf("railpack prepare: timed out after %s", plann
 
 // prepare runs railpack prepare on src in the planner container and returns
 // plan.json. out must be a fresh dir the container uid can write.
-func (b *Builder) prepare(ctx context.Context, image, src, out string, log io.Writer) ([]byte, error) {
+func (b *Builder) prepare(ctx context.Context, image, src, out string, frozen bool, log io.Writer) ([]byte, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, plannerTimeout, errPlannerTimeout)
 	defer cancel()
 	// The planner prints attacker-influenced output: cap what reaches the log.
-	code, err := b.Runtime.RunOnce(ctx, plannerSpec(image, src, out), &capWriter{w: log, left: maxPlannerLog})
+	code, err := b.Runtime.RunOnce(ctx, plannerSpec(image, src, out, frozen), &capWriter{w: log, left: maxPlannerLog})
 	if cerr := plannerCtxErr(ctx); cerr != nil {
 		return nil, cerr
 	}
@@ -281,6 +289,58 @@ func postProcess(plan []byte, cacheKey string) ([]byte, error) {
 	return json.Marshal(m)
 }
 
+// freezeInstall makes Railpack's own install commands stick to the lockfile:
+// yarn 2 and later get a setting, and pnpm without its lockfile is refused
+// (Railpack also picks it by engines or mise.toml, when the lockfile is npm's).
+// A command that is in the repo's railpack.json is the repo's choice.
+func freezeInstall(plan []byte, railpackJSON string) ([]byte, error) {
+	var m map[string]any
+	if err := json.Unmarshal(plan, &m); err != nil {
+		return nil, fmt.Errorf("railpack plan: %w", err)
+	}
+	top, err := fields(m, "steps")
+	if err != nil {
+		return nil, err
+	}
+	steps, err := list(top["steps"], "steps")
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range steps {
+		step, ok := s.(map[string]any)
+		if !ok {
+			return nil, errors.New("railpack plan: step is not an object")
+		}
+		f, err := fields(step, "commands", "variables")
+		if err != nil {
+			return nil, err
+		}
+		cmds, err := list(f["commands"], "step commands")
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cmds {
+			obj, _ := c.(map[string]any)
+			cmd, _ := obj["cmd"].(string)
+			if cmd == "" || strings.Contains(railpackJSON, cmd) {
+				continue
+			}
+			switch cmd {
+			case "pnpm install":
+				return nil, fmt.Errorf("%w: the app needs packages of its own repo, and Railpack would install it with pnpm, for which there is no lockfile: name the package manager in package.json's packageManager and commit its lockfile", validate.ErrInvalid)
+			case "yarn install --check-cache":
+				vars, _ := f["variables"].(map[string]any)
+				if vars == nil {
+					vars = map[string]any{}
+				}
+				vars["YARN_ENABLE_IMMUTABLE_INSTALLS"] = "true"
+				step["variables"] = vars
+			}
+		}
+	}
+	return json.Marshal(m)
+}
+
 const fileCapsStep = "hanrel:file-capabilities"
 
 // fileCapsCmd takes the file capabilities off every program in the image. The
@@ -414,7 +474,7 @@ func railpackArgs(r Request) []string {
 // the planner runs as uid 65532 (a subuid on the host under rootless), so src
 // is made world readable and out world writable. Nothing outside the temp
 // dir can reach either.
-func (b *Builder) planRailpack(ctx context.Context, tmp, src string, r Request, log io.Writer) (string, []string, error) {
+func (b *Builder) planRailpack(ctx context.Context, tmp, src string, r Request, frozen bool, log io.Writer) (string, []string, error) {
 	out, gen := filepath.Join(tmp, "plan-out"), filepath.Join(tmp, "gen")
 	for _, d := range []string{out, gen} {
 		if err := os.Mkdir(d, 0o700); err != nil {
@@ -431,9 +491,18 @@ func (b *Builder) planRailpack(ctx context.Context, tmp, src string, r Request, 
 	if err != nil {
 		return "", nil, err
 	}
-	plan, err := b.prepare(ctx, image, src, out, log)
+	plan, err := b.prepare(ctx, image, src, out, frozen, log)
 	if err != nil {
 		return "", nil, err
+	}
+	if frozen {
+		own, _, err := readCapped(src, "railpack.json", maxPlan)
+		if err != nil {
+			return "", nil, err
+		}
+		if plan, err = freezeInstall(plan, string(own)); err != nil {
+			return "", nil, err
+		}
 	}
 	if plan, err = postProcess(plan, r.CacheKey); err != nil {
 		return "", nil, err

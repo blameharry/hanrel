@@ -22,6 +22,8 @@ func TestReason(t *testing.T) {
 		"tsc":             {step("src/a.ts(1,7): error TS2322: Type 'string' is wrong.", "npm error Lifecycle script `build` failed"), "src/a.ts(1,7): error TS2322: Type 'string' is wrong."},
 		"hanrel's own":    {step("vite v8 building", "hanrel: no out, dist or build directory with an index.html after the build"), "hanrel: no out, dist or build directory with an index.html after the build"},
 		"unknown words":   {step("compiling", "./main.go:3:2: undefined: x"), "./main.go:3:2: undefined: x"},
+		"after a warning": {step("warning: module not found, using fallback", "[WARN] x: not found", "src/a.ts(1,7): error TS2322: no."), "src/a.ts(1,7): error TS2322: no."},
+		"invisible":       {step("Error: a\u202eb\u200bc"), "Error: abc"},
 		"silent step":     {step(), `process "/bin/sh -c npm run build" did not complete successfully: exit code: 1`},
 		"no step":         {"#1 DONE 0.0s\nERROR: failed to build: failed to solve: failed to read dockerfile: open x: no such file or directory\n", "failed to read dockerfile: open x: no such file or directory"},
 		"nothing":         {"#1 DONE 0.0s\n", ""},

@@ -183,6 +183,9 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 	if src, d, err = inWorkspace(repo, src, r.RootDir, d); err != nil {
 		return Result{}, err
 	}
+	if d.LeftWorkspace {
+		_, _ = fmt.Fprintf(log, "hanrel: the workspace has no lockfile, so %s is installed and built without it\n", r.RootDir)
+	}
 	if d.PM != "" {
 		_, _ = fmt.Fprintf(log, "hanrel: detected %s (%s)\n", d.Kind, d.PM)
 	} else {
@@ -214,7 +217,7 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		if b.Runtime == nil {
 			return Result{}, ErrNoBuildPlan
 		}
-		if dockerfile, extra, err = b.planRailpack(ctx, tmp, src, r, log); err != nil {
+		if dockerfile, extra, err = b.planRailpack(ctx, tmp, src, r, d.OwnPackages, log); err != nil {
 			return Result{}, err
 		}
 	default:
@@ -234,6 +237,9 @@ func (b *Builder) Build(ctx context.Context, r Request) (Result, error) {
 		builder, env = name, b.Builders.env()
 	}
 	if err := buildx(ctx, log, append(slices.Clip(env), values...), buildxArgs(builder, r.ImageTag, dockerfile, src, ids, extra...)); err != nil {
+		if d.LeftWorkspace {
+			err = fmt.Errorf("%w (built without its workspace, which has no lockfile: if it needs something installed at the workspace's root, commit your lockfile)", err)
+		}
 		return Result{}, err
 	}
 	return Result{Image: r.ImageTag, Commit: commit}, nil

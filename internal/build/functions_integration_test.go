@@ -4,9 +4,11 @@ package build_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -69,15 +71,25 @@ func TestBuildFunctions(t *testing.T) {
 	}
 }
 
+const workspaceLock = `{"lockfileVersion":3,"requires":true,"packages":{
+"":{"workspaces":["lib","site","fn","bad"],"dependencies":{"@hanrel-test/lib":"*"}},
+"lib":{"name":"@hanrel-test/lib","version":"1.0.0","dependencies":{"is-number":"7.0.0"}},
+"site":{"dependencies":{"@hanrel-test/lib":"*"}},"fn":{"dependencies":{"@hanrel-test/lib":"*"}},"bad":{},
+"node_modules/@hanrel-test/lib":{"resolved":"lib","link":true},"node_modules/site":{"resolved":"site","link":true},
+"node_modules/fn":{"resolved":"fn","link":true},"node_modules/bad":{"resolved":"bad","link":true},
+"node_modules/is-number":{"version":"7.0.0","resolved":"https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz","integrity":"sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng=="}}}`
+
 // The packages of a workspace have dependencies of their own and use each
-// other. @hanrel-test/lib is on no registry: a build that asked for it fails.
+// other. @hanrel-test/lib is on no registry, and what it exports is made by its
+// prepare script, during the install.
 func TestBuildWorkspacePackages(t *testing.T) {
 	dir := t.TempDir()
 	for name, body := range map[string]string{
 		"package.json":      `{"private":true,"type":"module","workspaces":["lib","site","fn","bad"],"scripts":{"build":"npm run build -w site"},"dependencies":{"@hanrel-test/lib":"*"}}`,
 		"api/root.js":       "import { five } from '@hanrel-test/lib';\nexport const GET = () => new Response('root ' + five);",
 		"public/index.html": "root site",
-		"lib/package.json":  `{"name":"@hanrel-test/lib","version":"1.0.0","type":"module","exports":"./index.js","dependencies":{"is-number":"7.0.0"}}`,
+		"lib/package.json":  `{"name":"@hanrel-test/lib","version":"1.0.0","type":"module","exports":"./dist/index.js","scripts":{"prepare":"mkdir -p dist && cp index.js dist/"},"dependencies":{"is-number":"7.0.0"}}`,
+		"package-lock.json": workspaceLock,
 		"lib/index.js":      "import isNumber from 'is-number';\nexport const five = isNumber(5) ? 'five' : '';",
 		"site/package.json": `{"name":"site","private":true,"type":"module","scripts":{"build":"node build.js"},"dependencies":{"@hanrel-test/lib":"*"}}`,
 		"site/build.js":     "import { mkdirSync, writeFileSync } from 'node:fs';\nimport { five } from '@hanrel-test/lib';\nmkdirSync('dist', { recursive: true });\nwriteFileSync('dist/index.html', 'site ' + five);",
@@ -129,5 +141,102 @@ func TestBuildWorkspacePackages(t *testing.T) {
 				t.Errorf("%d %q, want %q", code, body, tc.want)
 			}
 		})
+	}
+}
+
+// The same in a Next.js app at the root of a workspace.
+func TestBuildNextWorkspaceRoot(t *testing.T) {
+	dir := fixtureRepo(t, "next-npm")
+	edit := func(name string, change func(m map[string]any)) {
+		t.Helper()
+		var m map[string]any
+		b, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // G304: the test's own repo
+		if err == nil {
+			err = json.Unmarshal(b, &m)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		change(m)
+		b, _ = json.Marshal(m)
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := func(m map[string]any) {
+		m["workspaces"] = []string{"lib"}
+		m["dependencies"].(map[string]any)["@hanrel-test/lib"] = "*"
+	}
+	edit("package.json", root)
+	edit("package-lock.json", func(m map[string]any) {
+		pkgs := m["packages"].(map[string]any)
+		root(pkgs[""].(map[string]any))
+		pkgs["lib"] = map[string]any{"name": "@hanrel-test/lib", "version": "1.0.0"}
+		pkgs["node_modules/@hanrel-test/lib"] = map[string]any{"resolved": "lib", "link": true}
+	})
+	if err := os.Mkdir(filepath.Join(dir, "lib"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"lib/package.json": `{"name":"@hanrel-test/lib","version":"1.0.0","main":"dist/index.js","scripts":{"prepare":"mkdir -p dist && cp index.js dist/"}}`,
+		"lib/index.js":     "module.exports = 'from lib';",
+		"app/page.tsx":     "// @ts-nocheck\nimport lib from '@hanrel-test/lib';\nexport default function Page() { return <p>{lib}</p>; }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit(t, dir)
+	var log bytes.Buffer
+	b := &build.Builder{AllowLocal: true}
+	img := tag(t)
+	if _, err := b.Build(t.Context(), build.Request{RepoURL: dir, Ref: "main", ImageTag: img, CacheKey: "t-" + randHex(t), SecretsHash: randHex(t), Log: &log}); err != nil {
+		t.Fatalf("Build: %v\n%s", err, log.String())
+	}
+	if code, body := serveImage(t, img, "")("/"); code != 200 || !strings.Contains(body, "from lib") {
+		t.Errorf("%d %s", code, body)
+	}
+}
+
+// Railpack runs npm install by itself, lockfile or not. An app that needs a
+// package of its repo gets npm ci, unless the repo has a command of its own.
+func TestRailpackWorkspaceInstallsFrozen(t *testing.T) {
+	for _, own := range []bool{false, true} {
+		dir := t.TempDir()
+		files := map[string]string{
+			"package.json":      `{"private":true,"workspaces":["lib"],"scripts":{"start":"node server.js"},"dependencies":{"@hanrel-test/lib":"*"}}`,
+			"package-lock.json": `{"lockfileVersion":3,"requires":true,"packages":{"":{"workspaces":["lib"],"dependencies":{"@hanrel-test/lib":"*"}},"lib":{"name":"@hanrel-test/lib","version":"1.0.0"},"node_modules/@hanrel-test/lib":{"resolved":"lib","link":true}}}`,
+			"lib/package.json":  `{"name":"@hanrel-test/lib","version":"1.0.0"}`,
+			"lib/index.js":      "module.exports = 'from lib';",
+			"server.js":         "const s = require('@hanrel-test/lib'); require('http').createServer((q, r) => r.end(s)).listen(process.env.PORT);",
+		}
+		want, not := "npm ci", "npm install"
+		if own {
+			files["railpack.json"] = `{"steps":{"install":{"commands":[{"src":".","dest":"."},"npm install --no-audit"]}}}`
+			want, not = "npm install --no-audit", "npm ci"
+		}
+		for name, body := range files {
+			if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run(t, dir, "git", "init", "-q", "-b", "main")
+		commit(t, dir)
+		b, _ := railpackBuilder(t)
+		img := tag(t)
+		log, err := buildRailpack(t, b, dir, img, "t-"+randHex(t))
+		if err != nil {
+			t.Fatalf("Build: %v\n%s", err, log)
+		}
+		steps := strings.Join(regexp.MustCompile(`(?m)^#[0-9]+ npm .*$`).FindAllString(log, -1), "\n") // the commands buildx ran
+		if !strings.Contains(steps, want) || strings.Contains(steps, not) {
+			t.Errorf("own command %v: want %q, not %q:\n%s", own, want, not, log)
+		}
+		if _, body := serveImage(t, img, "")("/"); body != "from lib" {
+			t.Errorf("%q", body)
+		}
 	}
 }
