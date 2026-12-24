@@ -9,7 +9,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 mkdir "$tmp/bin" "$tmp/repo"
-export PATH="$tmp/bin:$PATH" GITHUB_OUTPUT=$tmp/output GITHUB_REPOSITORY=o/r
+export PATH="$tmp/bin:$PATH" GITHUB_OUTPUT=$tmp/output GITHUB_REPOSITORY=o/r GITHUB_BASE_REF=main
 script() { cat >"$tmp/bin/$1"; chmod +x "$tmp/bin/$1"; }
 
 cd "$tmp/repo"
@@ -37,6 +37,9 @@ pr() {
 }
 write() { for f; do mkdir -p "$(dirname "$f")"; echo 2 >"$f"; done; }
 pr "Markdown only" false write README.md docs/a/x.md docs/new.md
+# Stacked on a code branch: once retargeted to main, nothing runs again.
+GITHUB_BASE_REF=feature pr "Markdown only, into another branch" true write README.md
+GITHUB_BASE_REF='' pr "Markdown only, base unknown" true write README.md
 pr "code" true write cmd/main.go
 pr "Markdown and code" true write README.md cmd/main.go
 pr "a script in docs" true write docs/tool.sh
@@ -44,6 +47,8 @@ pr "Markdown elsewhere" true write test/e2e/testdata/README.md
 pr "code renamed to Markdown" true git mv cmd/main.go docs/main.md
 pr "code removed" true git rm -q cmd/main.go
 pr "a strange name" true write $'docs/a\nb.md'
+pr "a symlink named like Markdown" true ln -s ../cmd/main.go docs/link.md
+pr "Markdown turned into a symlink" true ln -sf cmd/main.go README.md
 pr "nothing" true true
 g checkout -q pr
 plan pull_request true "no merge commit"

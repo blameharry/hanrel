@@ -719,7 +719,7 @@ Railpack notes:
 
 `main` is protected, for everybody: a change gets in through a pull request with all 13 required checks green, and nobody can bypass that.
 
-CI on a pull request leaves out the work of the Docker jobs (not the checks themselves) when only Markdown at the top or in `docs/` changed. On `main` it leaves it out when that exact tree was already green in full in the pull request, and says which run that was; `lint`, `test`, `web` (without its walk through the dashboard), `acme` and `bench` always run. `languages` and `reboot` run on pull requests that touch what they depend on, and always on `main`. Before tagging a release, check that its tree had a full run: `.github/scripts/full-run.sh <commit>` prints the run, or fails. If it fails, start one by hand (`gh workflow run ci.yml --ref main`).
+CI on a pull request into `main` leaves out the work of the Docker jobs (not the checks themselves) when only Markdown at the top or in `docs/` changed; one into another branch always runs everything. On `main` it leaves it out when that exact tree was already green in full in the pull request, and says which run that was; `lint`, `test`, `web` (without its walk through the dashboard), `acme` and `bench` always run. `languages` and `reboot` run on pull requests that touch what they depend on, and always on `main`. Before tagging a release, check that its tree had a full run: `.github/scripts/full-run.sh <commit>` prints the run, or fails. If it fails, start one by hand (`gh workflow run ci.yml --ref main`).
 
 ```sh
 go test -race ./...                    # unit tests, no Docker

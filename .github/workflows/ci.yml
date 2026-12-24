@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: read
-  actions: read # plan.sh looks for a green run of the same tree
 
 # A newer commit cancels the run in progress for the same pull request, a newer
 # manual run the one on the same branch; the two never cancel each other.
@@ -98,6 +97,9 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
         part: [install, apps]
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      actions: read # plan.sh looks for a green run of the same tree
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -178,6 +180,9 @@ jobs:
   # The dashboard. Install scripts stay off: nothing in the tree needs one.
   web:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # plan.sh looks for a green run of the same tree
     timeout-minutes: 30
     defaults:
       run:
@@ -256,6 +261,9 @@ jobs:
       matrix:
         packages: [build, rest]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # plan.sh looks for a green run of the same tree
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -324,6 +332,9 @@ jobs:
       matrix:
         part: [gates, egress, rest]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # plan.sh looks for a green run of the same tree
     # The tests' own timeout, 15m for each binary, ends a hang in a goroutine dump.
     timeout-minutes: 40
     # Each part sets the one with its name; "all" is every test there is.
@@ -402,6 +413,9 @@ jobs:
         # sharp and the image are native code: the newest release on arm64 too.
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: read # plan.sh looks for a green run of the same tree
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -441,6 +455,9 @@ jobs:
 
   nextjs-older:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # plan.sh looks for a green run of the same tree
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
