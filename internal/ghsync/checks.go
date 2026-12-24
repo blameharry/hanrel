@@ -143,7 +143,7 @@ func (c *Controller) checkRun(p store.Project, pv store.Preview, stack []store.D
 	cr.Conclusion, cr.Title = "failure", "Preview failed"
 	failed := slices.DeleteFunc(ms, func(m member) bool { return m.dep.Status != "failed" })
 	for _, m := range failed {
-		part := c.failureSummary(m.dep, pv.Fork && hasSecrets(m.dep), maxSummary/len(failed)-100)
+		part := c.failureSummary(m.dep, pv.Fork && deploy.HasSecrets(m.dep), maxSummary/len(failed)-100)
 		if len(stack) > 1 {
 			part = "**" + m.name + "** failed.\n\n" + part
 		}
@@ -151,17 +151,6 @@ func (c *Controller) checkRun(p store.Project, pv store.Preview, stack []store.D
 	}
 	cr.Summary = strings.Join(parts, "\n")
 	return cr
-}
-
-// hasSecrets reports whether dep ran with a value that is not public: more than
-// its own addresses and what its repo says.
-func hasSecrets(dep store.Deploy) bool {
-	for k := range dep.Env {
-		if !slices.Contains(dep.PlainEnv, k) {
-			return true
-		}
-	}
-	return false
 }
 
 // failureSummary is dep's error and the last 50 lines of its build log, both

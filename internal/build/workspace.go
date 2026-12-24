@@ -1,6 +1,7 @@
 package build
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -32,7 +34,7 @@ const (
 // lockfiles and manifests are what a package manager reads to install.
 var (
 	lockfiles = []string{"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"}
-	manifests = []string{"package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs"}
+	manifests = []string{"package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", ".pnpmfile.cjs"}
 )
 
 // repoPackage is a directory of the repo with a package.json.
@@ -321,6 +323,9 @@ func inWorkspace(repo, src, rootDir string, d Detected) (string, Detected, error
 		return "", Detected{}, err
 	}
 	app, left := path.Clean(rootDir), maxMatching // path.Clean("") is "."
+	if pkgs[app] == nil {                         // repoPackages does not look there
+		return "", Detected{}, fmt.Errorf("%w: %s: an app cannot be in a node_modules, .next or .git directory", validate.ErrInvalid, app)
+	}
 	own, err := readWorkspace(repo, app)
 	if err != nil {
 		return "", Detected{}, err
@@ -390,8 +395,41 @@ func inWorkspace(repo, src, rootDir string, d Detected) (string, Detected, error
 		return "", Detected{}, alone.refuse(fmt.Sprintf(". Railpack installs %s without its workspace: with the lockfile committed, set rootDir to the workspace's directory (none if that is the repo root), give its package.json a build script, and set the service's command, such as node %s/server.js; or use a Dockerfile", app, app))
 	case alone != nil:
 		return "", Detected{}, alone.refuse("")
+	case len(in) == 2:
+		return src, d, sameRegistries(repo, in[1].dir, app)
 	}
 	return src, d, nil
+}
+
+// registryRe finds, for each file that package managers read settings from, one
+// that names a registry. A comment that does counts too.
+var registryRe = map[string]*regexp.Regexp{
+	".npmrc":              regexp.MustCompile(`(?i)registry`),
+	".yarnrc":             regexp.MustCompile(`(?i)registry`),
+	".yarnrc.yml":         regexp.MustCompile(`(?i)registry`),
+	"bunfig.toml":         regexp.MustCompile(`(?i)registry|scopes`),
+	"pnpm-workspace.yaml": regexp.MustCompile(`(?i)registr(y|ies)["']?\s*:`),
+}
+
+// sameRegistries refuses an app that is installed without its workspace in dir,
+// if the workspace has registries of its own: without them a private package
+// would be asked for at the public registry. The settings are not carried along,
+// since they can name other files, plugins and tokens.
+func sameRegistries(repo, dir, app string) error {
+	for _, name := range slices.Sorted(maps.Keys(registryRe)) {
+		root, _, err := readDecider(filepath.Join(repo, filepath.FromSlash(dir)), name)
+		if err != nil {
+			return err
+		}
+		own, _, err := readDecider(filepath.Join(repo, filepath.FromSlash(app)), name)
+		if err != nil {
+			return err
+		}
+		if registryRe[name].Match(root) && !bytes.Equal(root, own) {
+			return fmt.Errorf("%w: %s is installed without its workspace, whose %s names a registry that would then not be used: put the same %s in %s, or build the workspace's directory", validate.ErrInvalid, app, name, name, app)
+		}
+	}
+	return nil
 }
 
 // missing is a dependency on a package of the repo that no lockfile settles.
@@ -417,6 +455,11 @@ func where(dir string) string {
 // whether w.dir is a package of a workspace that is installed without it.
 func unlocked(w workspace, pkgs map[string]*repoPackage, d *Detected, takenOut bool, left *int) (*missing, error) {
 	d.Workspace, d.Source, d.OwnPackages = len(w.globs) > 0, false, false
+	below := func(dir string) bool { return dir == w.dir || strings.HasPrefix(dir, w.dir+"/") }
+	local := false // it takes something from a directory of its own
+	for dir, pkg := range pkgs {
+		local = local || takenOut && pkg.local && below(dir)
+	}
 	named, installed := map[string][]string{}, []string{}
 	for _, dir := range slices.Sorted(maps.Keys(pkgs)) {
 		if pkgs[dir].known {
@@ -427,8 +470,7 @@ func unlocked(w workspace, pkgs map[string]*repoPackage, d *Detected, takenOut b
 			return nil, err
 		}
 		// What it takes from directories of its own brings dependencies too.
-		local := takenOut && pkgs[w.dir].local && strings.HasPrefix(dir, w.dir+"/")
-		if in || dir == w.dir || local {
+		if in || dir == w.dir || local && below(dir) {
 			installed = append(installed, dir)
 		}
 		d.Source = d.Source || in && pkgs[dir].scripts

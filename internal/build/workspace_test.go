@@ -195,6 +195,7 @@ func TestOwnPackagesNeedALockfile(t *testing.T) {
 		lib    = `{"name":"@acme/lib","version":"1.2.0"}`
 		vite   = `{"scripts":{"build":"vite build"},"dependencies":{"@acme/lib":"*"},"devDependencies":{"vite":"8.4.6"}}`
 		public = `{"scripts":{"build":"vite build"},"devDependencies":{"vite":"8.4.6"}}`
+		alone  = `{"scripts":{"start":"node s.js"},"dependencies":{"@corp/secret":"*"}}`
 		fn     = `{"dependencies":{"@acme/lib":"*"}}`
 		server = `{"scripts":{"start":"node s.js"},"dependencies":{"@acme/lib":"*"}}`
 		lock   = `{"packages":{"node_modules/@acme/lib":{"resolved":"lib","link":true}}}`
@@ -247,6 +248,19 @@ func TestOwnPackagesNeedALockfile(t *testing.T) {
 		"peers, taken out":       {app(`{"scripts":{"start":"x"},"peerDependencies":{"@acme/lib":">=1"}}`, nil), "", `"@acme/lib"`},
 		"directories, taken out": {app(`{"scripts":{"start":"x"},"dependencies":{"ui":"file:./ui"}}`, files{"apps/x/ui/package.json": `{"name":"ui","dependencies":{"@acme/lib":"*"}}`}), "", `apps/x/ui depends on "@acme/lib"`},
 		"directories, unlocked":  {app(`{"scripts":{"build":"x"},"dependencies":{"ui":"file:./ui","vite":"8"}}`, files{"package-lock.json": "-", "apps/x/ui/package.json": `{"name":"ui","dependencies":{"@acme/lib":"*"}}`, "apps/y/package.json": fn}), "", "Commit your lockfile"},
+
+		"its workspace's directories, taken out": {app(`{"scripts":{"start":"x"},"workspaces":["p"]}`, files{"apps/x/p/package.json": `{"name":"p","dependencies":{"ui":"file:../ui"}}`, "apps/x/ui/package.json": `{"name":"ui","dependencies":{"@acme/lib":"*"}}`}), "", `apps/x/ui depends on "@acme/lib"`},
+
+		// Taken out, it would not see the registries of the workspace.
+		"registry in .npmrc":          {app(alone, files{".npmrc": "@corp:registry=https://npm.corp.example\n"}), "", "whose .npmrc names a registry"},
+		"registry in .yarnrc":         {app(alone, files{".yarnrc": `"@corp:registry" "https://npm.corp.example"`}), "", "whose .yarnrc names"},
+		"registry in .yarnrc.yml":     {app(alone, files{".yarnrc.yml": "npmScopes: {corp: {npmRegistryServer: 'https://npm.corp.example'}}"}), "", "whose .yarnrc.yml names"},
+		"registry in bunfig.toml":     {app(alone, files{"bunfig.toml": "[install.scopes]\ncorp = \"https://npm.corp.example\"\n"}), "", "whose bunfig.toml names"},
+		"registry in pnpm's file":     {app(alone, files{"pnpm-workspace.yaml": "registries:\n  '@corp': https://npm.corp.example\n"}), "", "whose pnpm-workspace.yaml names"},
+		"registry, no lockfile":       {app(public, files{"package-lock.json": "-", "apps/y/package.json": fn, ".npmrc": "registry=https://npm.corp.example"}), "", "whose .npmrc names a registry"},
+		"registry, the app's own too": {app(alone, files{".npmrc": "registry=https://npm.corp.example", "apps/x/.npmrc": "registry=https://npm.corp.example"}), "apps/x", ""},
+		"other settings":              {app(alone, files{".npmrc": "engine-strict=true"}), "apps/x", ""},
+		"registry, in the workspace":  {app(vite, files{".npmrc": "registry=https://npm.corp.example"}), ".", ""},
 
 		// Nothing is taken out of a workspace here: it is the user's own install.
 		"not a member":               {app(vite, files{"package.json": `{"workspaces":["lib"]}`}), "apps/x", ""},
@@ -342,5 +356,30 @@ func TestStaticAndFunctionsWorkspaceRender(t *testing.T) {
 		if strings.Contains(string(b), "COPY package.json") {
 			t.Errorf("%+v copies the root's package files only", tc.d)
 		}
+	}
+}
+
+// repoPackages does not look into these, and a rootDir can name them.
+func TestAppInSkippedDirectory(t *testing.T) {
+	for _, dir := range []string{"node_modules/foo", "a/.next/foo", ".git/foo"} {
+		repo := writeTree(t, map[string]string{"package.json": `{"workspaces":["**"]}`, dir + "/package.json": `{"scripts":{"start":"x","build":"x"}}`, dir + "/package-lock.json": "{}"})
+		for _, static := range []bool{false, true} {
+			_, err := (&Builder{WorkDir: t.TempDir()}).Build(t.Context(), Request{Dir: repo, RootDir: dir, Static: static, ImageTag: "hanrel/x:d1", CacheKey: "k", SecretsHash: "ab"})
+			if !errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), dir) {
+				t.Errorf("%s: %v", dir, err)
+			}
+		}
+	}
+}
+
+// bun reads its registries from bunfig.toml.
+func TestInstallSeesBunfig(t *testing.T) {
+	b, err := renderDockerfile(Detected{Kind: KindStatic, PM: PMBun, Build: true, HasBuildScript: true}, "p_abc", nil)
+	if err != nil || !strings.Contains(string(b), " bunfig.toml* ./\n") {
+		t.Errorf("%v\n%s", err, b)
+	}
+	dst := t.TempDir()
+	if err := copyManifests(writeTree(t, map[string]string{"bunfig.toml": "x"}), dst); err != nil || !isRegular(dst, "bunfig.toml") {
+		t.Errorf("not among the workspace's manifests: %v", err)
 	}
 }

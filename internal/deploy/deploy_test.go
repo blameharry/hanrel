@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1002,6 +1003,33 @@ func TestBuildFailureSaysWhy(t *testing.T) {
 	if _, err := e.d.Deploy(t.Context(), e.p.ID, "main"); err == nil || err.Error() != "build: no Dockerfile" {
 		t.Errorf("error %v", err)
 	}
+}
+
+// What a repo holds can fail its own deploy, never the process.
+func TestBuildPanicFailsTheDeploy(t *testing.T) {
+	e := setup(t)
+	live := deployOK(t, e)
+	e.setEnv(t, "TOKEN", "s3cr3t-value")
+	var log bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	good := e.d.Builder
+	e.d.Builder = blockingBuilder{Builder: good, build: func(context.Context, build.Request) (build.Result, error) {
+		panic("with s3cr3t-value")
+	}}
+	dep, err := e.d.Deploy(t.Context(), e.p.ID, "main")
+	if err == nil || status(t, e, dep.ID).Status != "failed" || dep.Error != "build: hanrel ran into an internal error; the server's log has the details" {
+		t.Errorf("%v, %+v", err, dep)
+	}
+	if out := log.String(); !strings.Contains(out, dep.ID) || !strings.Contains(out, "TestBuildPanicFailsTheDeploy") || strings.Contains(out, "s3cr3t-value") {
+		t.Errorf("the log lacks the stack or has a secret:\n%s", out)
+	}
+	e.d.Builder = good
+	if status(t, e, live.ID).Status != "live" {
+		t.Error("the live deploy is gone")
+	}
+	deployOK(t, e) // nothing is left locked
 }
 
 // The error of a fork build is public. One that had env says nothing it printed,
