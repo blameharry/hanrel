@@ -1,7 +1,7 @@
 import { Link } from 'wouter'
 import { useFunctions } from '../queries.ts'
 import type { Deploy, ServiceType } from '../types.ts'
-import { External, Section } from '../ui.tsx'
+import { Ago, External, Section } from '../ui.tsx'
 
 /** What sleeping means for a deploy, in one line. Nothing while it is awake. */
 export function Napping({ deploy: d, type }: { deploy: Deploy | null; type: ServiceType }) {
@@ -13,6 +13,13 @@ export function Napping({ deploy: d, type }: { deploy: Deploy | null; type: Serv
     : d.sleep === 'asleep' ? (type === 'private' ? 'Nobody has visited this project for a while. It wakes together with the web services.' : own ? `${own}, and wakes on the next visit.` : 'Nobody has visited for a while. The next visit wakes it, usually within a second.')
     : own && `${own}.`
   return words ? <p className="muted">{words}</p> : null
+}
+
+/** Why a live app was last started again after it ended by itself. Nothing if it never did. */
+export function Restarted({ deploy: d }: { deploy: Deploy | null }) {
+  if (d?.status !== 'live' || !d.restarts) return null
+  const { count, outOfMemory, at, reason } = d.restarts
+  return <p className="note bad">Restarted {count === 1 ? 'once' : `${count} times`}{outOfMemory > 0 && ` (${outOfMemory} for memory)`} since it went live, last <Ago at={at} />: {reason}.</p>
 }
 
 /** The files under api/ and the paths they answer. Nothing for an app without any. */
