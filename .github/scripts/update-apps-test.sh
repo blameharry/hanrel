@@ -4,9 +4,9 @@
 #
 #   update-apps-test.sh DIR
 #
-# DIR holds the signed releases v0.0.2 (good), v0.0.5 (brings no app
-# up), v0.0.6 (good) and v0.0.7 (its app is away for 5 seconds soon after the
-# start), and cosign.pub; see sign-test-release.sh.
+# DIR holds the signed releases v0.0.2 (good), v0.0.5 (brings no app up) and
+# v0.0.6 (good), and cosign.pub; see sign-test-release.sh. update-test.sh has the
+# case of an app that is away for a moment, since it has the time.
 set -euo pipefail
 # shellcheck source=.github/scripts/update-lib.sh
 . "$(dirname "$0")/update-lib.sh"
@@ -34,9 +34,3 @@ hanrel update --from "$releases/v0.0.6" --version v0.0.6 || fail "a box whose on
 # shellcheck disable=SC2086
 kill -CONT $frozen
 works v0.0.6 "a box whose only app was broken before is updated"
-
-# The only app is away for a moment while hanrel looks: no reason to go back.
-started=$(in_docker inspect -f '{{.State.StartedAt}}' "$container")
-hanrel update --from "$releases/v0.0.7" --version v0.0.7 || fail "a short hiccup of the only app reverted the update"
-[ "$(in_docker inspect -f '{{.State.StartedAt}}' "$container")" != "$started" ] || fail "the app was never away, so this proves nothing"
-works v0.0.7 "an update whose only app is away for a moment stands"

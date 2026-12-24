@@ -125,7 +125,7 @@ jobs:
       - name: Build releases, some of them broken, and sign them with a throwaway key
         if: steps.plan.outputs.docker != 'false'
         env:
-          RELEASES: ${{ matrix.part == 'install' && 'v0.0.1 v0.0.2 v0.0.3:exit v0.0.4:die' || 'v0.0.2 v0.0.5:mute v0.0.6 v0.0.7:hiccup' }}
+          RELEASES: ${{ matrix.part == 'install' && 'v0.0.1 v0.0.2 v0.0.3:exit v0.0.4:die v0.0.7:hiccup' || 'v0.0.2 v0.0.5:mute v0.0.6' }}
         run: |
           for r in $RELEASES; do
             IFS=: read -r version broken <<<"$r"

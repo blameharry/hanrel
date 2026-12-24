@@ -6,8 +6,9 @@
 #   update-test.sh DIR
 #
 # DIR holds the signed releases v0.0.1, v0.0.2 (good), v0.0.3 (damages the
-# database and exits) and v0.0.4 (reports ready, then dies); see
-# sign-test-release.sh. What an update makes of the apps is in update-apps-test.sh.
+# database and exits), v0.0.4 (reports ready, then dies) and v0.0.7 (its app is
+# away for 5 seconds soon after the start); see sign-test-release.sh. The rest of
+# what an update makes of the apps is in update-apps-test.sh.
 set -euo pipefail
 # shellcheck source=.github/scripts/update-lib.sh
 . "$(dirname "$0")/update-lib.sh"
@@ -115,3 +116,10 @@ done
 works v0.0.2 "a removed container is started again"
 journalctl --no-pager -n 50 -u hanrel >/tmp/reconcile.log
 grep -q 'a live service was down' /tmp/reconcile.log || fail "the repair is not in the log: $(cat /tmp/reconcile.log)"
+
+# The only app is away for a moment while hanrel looks: no reason to go back.
+container=$(in_docker ps -q --filter name=hanrel-demo-)
+started=$(in_docker inspect -f '{{.State.StartedAt}}' "$container")
+hanrel update --from "$releases/v0.0.7" --version v0.0.7 || fail "a short hiccup of the only app reverted the update"
+[ "$(in_docker inspect -f '{{.State.StartedAt}}' "$container")" != "$started" ] || fail "the app was never away, so this proves nothing"
+works v0.0.7 "an update whose only app is away for a moment stands"
