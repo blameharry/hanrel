@@ -506,7 +506,7 @@ func (r *Runtime) exited(ctx context.Context, addr string) bool {
 // sends it, "" for none.
 type Visitor struct{ Host, Proto string }
 
-// WaitHealthy polls GET http://addr<path> as a visitor every 25 ms until a healthy
+// WaitHealthy polls GET http://addr<path> as a visitor until a healthy
 // response arrives: under 400, or under 500 on "/" when path is "". It fails when the timeout passes or the container has exited.
 func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -523,8 +523,13 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor
 		// A redirect is already a healthy answer; never follow it off host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	tick := time.NewTicker(25 * time.Millisecond)
-	defer tick.Stop()
+	// Every 25 ms at first, then ever less often, to a quarter of a second after
+	// 10 s: any number of apps may be asked at once, and what is slow by then is
+	// not made noticeably slower.
+	start := time.Now()
+	pause := func() <-chan time.Time {
+		return time.After(min(max(25*time.Millisecond, time.Since(start)/40), 250*time.Millisecond))
+	}
 	status := 0
 	for {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
@@ -551,7 +556,7 @@ func (r *Runtime) WaitHealthy(ctx context.Context, addr, path string, as Visitor
 				return &UnhealthyError{Status: status, Host: as.Host}
 			}
 			return fmt.Errorf("not healthy after %v", timeout)
-		case <-tick.C:
+		case <-pause():
 		}
 	}
 }

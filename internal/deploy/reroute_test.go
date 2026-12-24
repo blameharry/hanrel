@@ -197,7 +197,7 @@ func TestRestoreWithoutDatabase(t *testing.T) {
 	if err := e.d.Store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.d.RestoreProduction(context.Background()); !errors.Is(err, ErrHostsUnread) {
+	if _, err := e.d.BeginRestore(context.Background()); !errors.Is(err, ErrHostsUnread) {
 		t.Errorf("restore: %v", err)
 	}
 	if code, _ := fetch(e.d.Router, e.host); code != http.StatusServiceUnavailable {

@@ -813,7 +813,10 @@ func TestSleepingPreviewWakesBeforeItsTurn(t *testing.T) {
 		}
 		e.d = &Deployer{Store: e.d.Store, Builder: e.b, Runner: e.r, Router: proxy.NewRouter(), Key: e.d.Key, BaseDomain: "example.test", DataDir: e.dataDir}
 		e.calls()
-		previews, err := e.d.RestoreProduction(context.Background())
+		restoring, err := e.d.BeginRestore(context.Background())
+		if err == nil {
+			err = restoring.Production(context.Background(), nil)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -827,7 +830,7 @@ func TestSleepingPreviewWakesBeforeItsTurn(t *testing.T) {
 		if sleep == store.SleepOff && code != http.StatusServiceUnavailable {
 			t.Fatalf("a preview to be restored answers %d before its turn", code)
 		}
-		if err := previews(context.Background()); err != nil {
+		if err := restoring.Previews(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		if served(t, e.d.Router, branch) != containerName(pv) || len(e.r.Running()) != 2 {
