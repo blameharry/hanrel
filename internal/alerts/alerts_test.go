@@ -653,7 +653,7 @@ func TestPostIsLimited(t *testing.T) {
 
 func TestCheckURL(t *testing.T) {
 	for raw, ok := range map[string]bool{
-		"https://discord.com/api/webhooks/1/abc": true, "https://chat.example.test:8443/hooks/x?thread=1": true, "https://203.0.113.5/x": true,
+		"https://discord.com/api/webhooks/1/abc": true, "https://chat.example.test:8443/hooks/x?thread=1": true, "https://1.1.1.1/x": true,
 		"http://discord.com/api": false, "https://u:p@example.test/x": false, "https://127.0.0.1/x": false, "https://10.1.2.3/x": false, "https://[::1]/x": false, "https://169.254.169.254/latest": false,
 		"https://": false, "https://a b/x": false, "https://example.test/#x": false, "ftp://example.test": false, "https://example.test/\nx": false, "": false, "https://example.test/" + strings.Repeat("x", 3000): false,
 	} {
