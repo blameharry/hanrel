@@ -38,7 +38,52 @@ func (d *Deployer) Unwell(id string) *Unwell {
 func (d *Deployer) well(id string) {
 	d.mu.Lock()
 	delete(d.unwell, id)
+	delete(d.down, id)
 	d.mu.Unlock()
+}
+
+// Trouble returns why live deploy id does not serve, or is served without passing its
+// health check, as far as is known: nil if nothing is. That it is down is kept
+// in memory only too, and for every kind of service.
+func (d *Deployer) Trouble(id string) *Unwell {
+	d.mu.Lock()
+	u, ok := d.down[id]
+	d.mu.Unlock()
+	if ok {
+		return &u
+	}
+	return d.Unwell(id)
+}
+
+// setDown records why x, which is down, could not be started again.
+func (d *Deployer) setDown(id, why string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.down == nil {
+		d.down = map[string]Unwell{}
+	}
+	d.down[id] = Unwell{At: time.Now(), Reason: why}
+}
+
+// stayedUp forgets that x was down once it has been up for long enough, however
+// it came up.
+func (d *Deployer) stayedUp(id string) {
+	if !d.repairs.Tried(id) {
+		d.mu.Lock()
+		delete(d.down, id)
+		d.mu.Unlock()
+	}
+}
+
+// Resting reports whether live deploy id sleeps, or is stopped until somebody
+// asks for it: then it is not meant to answer.
+func (d *Deployer) Resting(id string) bool {
+	x, err := d.Store.GetDeploy(id)
+	if err != nil {
+		return false
+	}
+	s, err := d.slotOf(x)
+	return err == nil && d.Nap(s.p, s.svc, x) != ""
 }
 
 // notWell records why x's container c did not pass its health check within wait.

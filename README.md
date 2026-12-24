@@ -21,6 +21,7 @@ Security rules are non-negotiable: read [SECURITY-RULES.md](SECURITY-RULES.md). 
 - Env values per environment (production and preview), sealed with AES-256-GCM under a 0600 key file, never returned by the API, and redacted from build and runtime logs.
 - Scoped, expiring API tokens (only SHA-256 hashes stored) and an append-only audit log.
 - A host routing proxy on ports 80 and 443. Production hosts get Let's Encrypt certificates on demand, only for hosts with a live deploy; previews are served from a DNS-01 wildcard certificate (Cloudflare), optionally on a separate preview domain.
+- Alerts to Discord, Slack or any webhook when a deploy, an app, a database, a backup or a cron run fails, and once more when it is fine again (see [Alerts](#alerts)).
 - Egress policy: builds and containers reach the public internet only (see [Private network egress](#private-network-egress)).
 
 ## Install
@@ -176,6 +177,7 @@ hanrel token create [--project myapp] --actions deploys:create,deploys:read [--t
 hanrel token list
 hanrel token revoke TOKEN_ID
 hanrel audit
+printf '%s' "$DISCORD_WEBHOOK" | hanrel alerts add --name ops   # say there what breaks; owners only
 hanrel previews list myapp
 hanrel previews close myapp my-branch             # ends that preview and deletes its databases and disks; the next push makes it again, empty
 hanrel previews approve myapp 42 [--sha COMMIT]   # build exactly that commit of fork PR 42; without --sha it shows the head and asks
@@ -531,6 +533,38 @@ To get space back, `hanrel leftovers` lists volumes no project has, and `docker 
 
 What is bounded without this: container output (30 MB each), build logs (10 MiB each, the newest 50 of each service, and of each service in each preview; they go with the service or preview), cron logs, production images (10 per service), previews (3 images per service, none once stopped), builder caches (5 GB each), the Next.js cache, preview Postgres (`--preview-postgres-gb`) and backups.
 
+## Alerts
+
+hanrel tells a team's webhooks when something of theirs breaks, and once more when it is fine again. Add one under Settings, Alerts, or with the CLI:
+
+```sh
+printf '%s' "$URL" | hanrel alerts add [--name ops] [--format discord|slack|json] [--kinds app,backup] [--previews]
+hanrel alerts test WEBHOOK_ID     # send a test, and see what the other side answers if it fails
+hanrel alerts list
+```
+
+| Kind | Sent when |
+|---|---|
+| `deploy` | the newest deploy of a service failed. The message says whether the version before it is still live. One that a newer push took the place of is no failure |
+| `app` | a live app crashed, was ended for memory, does not pass its health check after a restart, or cannot be started again |
+| `database` | a database crashed or does not start |
+| `backup` | a nightly backup failed, or its copy to the bucket did |
+| `cron` | a cron run failed |
+| `disk` | this server is low on [disk space](#disk-space); only for the team that owns it |
+
+- **All kinds are on, and previews are off,** until you switch them. Previews have no `database` or `backup` alerts.
+- **One message for one problem.** An app that crashes over and over is one message, then at most a reminder with a count every 6 hours. One that is just down gets a reminder a day. After a crash, 10 minutes without another count as fine again; if it comes back, that doubles each time, up to 6 hours. Every failed deploy is a message of its own.
+- **Several problems at once are one message**, and a team gets at most 20 in an hour. What is over that waits and goes out together; none is dropped.
+- **What was wrong before is no news:** a new webhook, or a kind that was just switched on, does not hear of it, but for the daily reminder. What you delete, or what goes to sleep, says nothing either.
+- **Starts are quiet.** After a start of hanrel or of the server, apps and databases have until 2 minutes after everything is restored to come back. A restart neither repeats an alert nor forgets one. If hanrel is killed right after a webhook took a message, that one can come twice.
+- **If a webhook does not answer** within 10 seconds, or says no, hanrel tries again after 30 seconds, 2 minutes, 10 minutes and then every hour, and shows the reason next to the webhook. What was fine again for a day is not told any more. Nothing else in hanrel waits for a webhook.
+- **The URL is a secret.** It is sealed like env values and never shown again, only its host. It must be https on a public address, checked at each connection, and redirects are not followed. So a chat server inside your network does not work.
+- Messages hold the project, the service, the time, the short reason that hanrel shows on its pages, and a link to the page. That reason can quote a line of a failed build, with the values hanrel knows redacted. Env values and app logs are never sent. Text from apps and commits can mention nobody.
+- With `json` the body is `{"source": "hanrel", "test", "text", "alerts": [{"state", "kind", "title", "subject", "preview", "reason", "since", "lastAt", "count", "url"}]}`, where `state` is `problem`, `still`, `fine`, or `over` for one that ended before it could be told.
+- **hanrel cannot report its own outage.** Let an uptime check outside this server ask for the dashboard's address, `https://api.<base-domain>`.
+- **Limit:** hanrel notices a database that ends or does not start, not one that runs and hangs. A database that is down while the firewall check fails is not told of either.
+- API: `GET` and `POST /api/alerts/webhooks`, `PATCH` and `DELETE /api/alerts/webhooks/{id}`, `POST /api/alerts/webhooks/{id}/test`. Audited with the host as `alerts:create`, `alerts:update`, `alerts:delete` and `alerts:test`.
+
 ## Private network egress
 
 By default a project's containers and every build reach the public internet only: private ranges (your VPC, other hosts on your LAN), cloud metadata and the host itself are refused. A project that needs a private database or service can opt in:
@@ -564,6 +598,8 @@ Every API request carries `Authorization: Bearer <token>`. A token belongs to on
 | `logs:read` | stream build and runtime logs, redacted |
 | `tokens:create` | create and revoke tokens |
 | `audit:read` | read the team audit log (team wide tokens only) |
+| `alerts:read` | list the team's alert webhooks: the host of each URL, never the URL (team wide tokens only) |
+| `alerts:write` | add, change, test and remove them; its holder sends what breaks in the team anywhere. Owners only, with the same confirmation as `projects:delete` (team wide tokens only) |
 | `settings:admin` | box settings such as the GitHub App, and closing a preview of any team that holds up a low disk (unscoped tokens of the default team only; anyone else gets 404) |
 | `previews:read` | list a project's previews |
 | `previews:approve` | approve a fork pull request's preview build |

@@ -136,3 +136,37 @@ func TestUnwellSleeps(t *testing.T) {
 		t.Error("did not wake")
 	}
 }
+
+// Why a live app is down is known until it has stayed up, and says nothing of
+// one that sleeps.
+func TestTroubleWhileDown(t *testing.T) {
+	e := setup(t)
+	dep := deployOK(t, e)
+	if u := e.d.Trouble(dep.ID); u != nil {
+		t.Fatalf("healthy: %+v", u)
+	}
+	e.remove(t, dep.ContainerID)
+	e.r.SetRunErr(errors.New("no space left"))
+	e.reconcileAt(0)
+	if u := e.d.Trouble(dep.ID); u == nil || !strings.Contains(u.Reason, "no space left") {
+		t.Fatalf("down: %+v", u)
+	}
+	e.r.SetRunErr(nil)
+	e.reconcileAt(time.Hour)
+	if u := e.d.Trouble(dep.ID); u != nil || e.d.Resting(dep.ID) {
+		t.Fatalf("up again: %+v, resting %v", u, e.d.Resting(dep.ID))
+	}
+}
+
+func TestRestingWhileAsleep(t *testing.T) {
+	e := setup(t)
+	e.productionSleeps(t, store.SleepOn)
+	dep := deployOK(t, e)
+	if e.d.Resting(dep.ID) {
+		t.Error("awake, and resting")
+	}
+	e.idle(6 * time.Minute)
+	if !e.d.Resting(dep.ID) {
+		t.Error("asleep, and not resting")
+	}
+}

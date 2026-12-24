@@ -5,6 +5,7 @@ import { when } from '../format.ts'
 import { problem, useAction, useAudit, useBox, useDropTeam, useInvites, useKeptBackups, useMembers, useNetwork, useOverview, useTokens } from '../queries.ts'
 import type { AuditEntry, Me, Member, Team } from '../types.ts'
 import { Ago, Button, Confirm, Copy, Dialog, Empty, Field, Loaded, Once, Problem, Section, Tabs, useTitle } from '../ui.tsx'
+import { Alerts } from './alerts.tsx'
 import { Irreversible, KeptBackups } from './backups.tsx'
 import { OwnerOnly } from './databases.tsx'
 import { GitHubSettings } from './github.tsx'
@@ -14,17 +15,18 @@ export function SettingsPage({ tab, team, me }: { tab: string; team: Team; me: M
   const owner = team.role === 'owner'
   const box = useBox().data
   const kept = useKeptBackups().data
-  const items: [string, string][] = [['/settings', 'Team'], ['/settings/tokens', 'API tokens'], ...(owner ? [['/settings/audit', 'Audit log'] as [string, string]] : []), ['/settings/github', 'GitHub'], ...(tab === 'backups' || kept?.length ? [['/settings/backups', 'Backups'] as [string, string]] : []), ...(box?.boxOwner ? [['/settings/box', 'Box'] as [string, string]] : [])]
+  const items: [string, string][] = [['/settings', 'Team'], ['/settings/tokens', 'API tokens'], ...(owner ? [['/settings/audit', 'Audit log'] as [string, string]] : []), ['/settings/alerts', 'Alerts'], ['/settings/github', 'GitHub'], ...(tab === 'backups' || kept?.length ? [['/settings/backups', 'Backups'] as [string, string]] : []), ...(box?.boxOwner ? [['/settings/box', 'Box'] as [string, string]] : [])]
   return (
     <>
       <div className="head"><h1>Settings</h1><Tabs label="Settings" items={items} /></div>
       {tab === '' && <TeamSettings team={team} me={me} />}
       {tab === 'tokens' && <Tokens />}
       {tab === 'audit' && (owner ? <Audit /> : <p>Only owners of this team can read its audit log.</p>)}
+      {tab === 'alerts' && <Alerts team={team} />}
       {tab === 'github' && <Section title="GitHub"><GitHubSettings /></Section>}
       {tab === 'box' && <BoxSettings me={me} />}
       {tab === 'backups' && <KeptBackups />}
-      {!['', 'tokens', 'audit', 'github', 'box', 'backups'].includes(tab) && <Empty title="Nothing at this address" />}
+      {!['', 'tokens', 'audit', 'alerts', 'github', 'box', 'backups'].includes(tab) && <Empty title="Nothing at this address" />}
     </>
   )
 }
@@ -113,9 +115,9 @@ const actionGroups: [string, [string, string][]][] = [
   ['Deploys', [['deploys:read', 'See deploys'], ['deploys:create', 'Deploy'], ['deploys:upload', 'Deploy a local directory, and so run any code with the variables'], ['deploys:rollback', 'Roll back'], ['logs:read', 'Read logs'], ['previews:read', 'See previews'], ['previews:approve', 'Approve fork previews']]],
   ['Databases', [['databases:read', 'See databases and backups'], ['databases:write', 'Create, change and link databases, and back them up'], ['databases:delete', 'Delete databases and backups, and restore over a database'], ['backups:target', 'Choose the bucket backups are copied to']]],
   ['Variables', [['env:read', 'See variable names'], ['env:write', 'Set and remove variables']]],
-  ['Team', [['tokens:create', 'Create and revoke tokens'], ['audit:read', 'Read the audit log'], ['settings:admin', 'Change box settings']]],
+  ['Team', [['tokens:create', 'Create and revoke tokens'], ['audit:read', 'Read the audit log'], ['alerts:read', 'See where alerts go'], ['alerts:write', 'Choose where alerts go, and send a test'], ['settings:admin', 'Change box settings']]],
 ]
-const ownerOnly = ['audit:read', 'settings:admin', 'databases:delete', 'backups:target', 'projects:branch', 'projects:delete']
+const ownerOnly = ['alerts:write', 'audit:read', 'settings:admin', 'databases:delete', 'backups:target', 'projects:branch', 'projects:delete']
 
 function Tokens() {
   const q = useTokens()
@@ -175,6 +177,7 @@ const actionWords: Record<string, string> = {
   'databases:create': 'Created a database', 'databases:update': 'Changed a database', 'databases:delete': 'Deleted a database', 'databases:link': 'Linked a database', 'databases:unlink': 'Unlinked a database', 'databases:delete-volume': 'Deleted an old volume',
   'databases:backup': 'Backed up a database', 'databases:restore': 'Restored a database', 'backups:delete': 'Deleted a backup', 'backups:target': 'Changed the backup bucket',
   'domains:add': 'Added a domain', 'domains:verify': 'Asked to verify a domain', 'domains:remove': 'Removed a domain', 'domains:release': 'Released a domain',
+  'alerts:create': 'Added an alert webhook', 'alerts:update': 'Changed an alert webhook', 'alerts:delete': 'Removed an alert webhook', 'alerts:test': 'Sent a test alert',
   'tokens:create': 'Created a token', 'tokens:bootstrap': 'Made an admin token on the box', 'tokens:revoke': 'Revoked a token', 'members:join': 'Joined', 'members:role': 'Changed a role', 'members:remove': 'Removed a member', 'invites:create': 'Invited', 'invites:revoke': 'Cancelled an invite', 'teams:create': 'Created a team', 'teams:rename': 'Renamed the team', 'resets:create': 'Made a reset link',
   'github:app': 'Connected GitHub', 'github:assign': 'Assigned an installation', 'settings:dns': 'Set the DNS token', 'previews:approve': 'Approved a fork preview',
   'deploys:push': 'Deployed by a push', 'previews:deploy': 'Deployed a preview by a push', 'previews:teardown': 'Removed a preview', 'previews:stop': 'Stopped a preview', 'blueprint:apply': 'Applied hanrel.yaml', 'github:unlink': 'Unlinked a repo', 'github:suspend': 'Suspended the installation', 'github:unsuspend': 'Resumed the installation',

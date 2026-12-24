@@ -316,6 +316,11 @@ func (s *Store) GetDatabase(projectID, idOrName string) (Database, error) {
 	return scanDatabase(s.db.QueryRow(`SELECT `+databaseCols+` FROM databases d WHERE d.project_id = ? AND (d.id = ? OR d.name = ?)`, projectID, idOrName, idOrName))
 }
 
+// DatabaseByID finds a database of any project, for hanrel's own use.
+func (s *Store) DatabaseByID(id string) (Database, error) {
+	return scanDatabase(s.db.QueryRow(`SELECT `+databaseCols+` FROM databases d WHERE d.id = ?`, id))
+}
+
 // ListDatabases returns a project's databases by name, or every project's when
 // projectID is "".
 func (s *Store) ListDatabases(projectID string) ([]Database, error) {

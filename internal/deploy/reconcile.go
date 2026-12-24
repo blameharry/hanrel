@@ -175,6 +175,7 @@ func (d *Deployer) reconcile(ctx context.Context, now time.Time, previews bool, 
 		}
 		if c, ok := byID[x.ContainerID]; ok && c.Up() {
 			d.repairs.Up(x.ID, now)
+			d.stayedUp(x.ID)
 			if (previews || x.PreviewID == "") && (d.unrouted(x) || d.Unwell(x.ID) != nil) {
 				k := groupKey{projectID: x.ProjectID, previewID: x.PreviewID}
 				unrouted[k] = append(unrouted[k], x.ID)
@@ -517,7 +518,7 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 		if x.ContainerID != "" {
 			err = d.Runner.Stop(ctx, x.ContainerID)
 		}
-		log.Error("a live service is down and cannot be started again: "+imageMissing, "err", errors.Join(err, d.loseImage(x)))
+		log.Error("a live service is down and cannot be started again: "+ImageMissing, "err", errors.Join(err, d.loseImage(x)))
 		return
 	}
 	d.wakeCompanions(ctx, s.group())
@@ -538,6 +539,7 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 	}
 	if err != nil {
 		if Refused(err) {
+			d.setDown(x.ID, "it is down, and this server does not let it start now, for its memory, its disk space or a failed firewall check")
 			log.Error("a live service is down, and this server does not let it start now", "err", err, "next_try_in", ReconcileEvery.String())
 			return
 		}
@@ -558,6 +560,7 @@ func (d *Deployer) repair(ctx context.Context, id string, now time.Time) {
 			}
 		}
 		err = errors.New(redact(d.startFailure(ctx, s, x, c, vals, err).Error(), vals))
+		d.setDown(x.ID, err.Error())
 		log.Error("a live service is down, and starting it again did not work", "err", err, "next_try_in", d.repairs.Wait(x.ID).String(), "output", "hanrel logs "+x.ID)
 		return
 	}

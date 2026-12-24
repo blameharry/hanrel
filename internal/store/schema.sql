@@ -165,6 +165,9 @@ CREATE TABLE IF NOT EXISTS databases (
   managed_by TEXT NOT NULL DEFAULT '',   -- 'blueprint' makes it read only in the API
   created_at INTEGER NOT NULL,
   skip_final   INTEGER NOT NULL DEFAULT 0, -- deleting: take no final backup
+  restarts       INTEGER NOT NULL DEFAULT 0, -- how often it ended by itself, and Docker started it again
+  restarted_at   INTEGER NOT NULL DEFAULT 0, -- the last time
+  restart_reason TEXT NOT NULL DEFAULT '',
   UNIQUE (project_id, name)
 );
 
@@ -457,3 +460,54 @@ CREATE TABLE IF NOT EXISTS domains (
   PRIMARY KEY (project_id, host)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS domains_verified ON domains(host) WHERE verified_at != 0;
+
+-- Where a team's alerts go (internal/alerts). url is sealed, and never leaves
+-- the server but to its own host. kinds is JSON of each kind that is on to when
+-- it was switched on, and previews when previews were (0: they are off): what
+-- was open before is no news.
+CREATE TABLE IF NOT EXISTS webhooks (
+  id         TEXT PRIMARY KEY,
+  team_id    TEXT NOT NULL REFERENCES teams(id),
+  name       TEXT NOT NULL,
+  format     TEXT NOT NULL CHECK (format IN ('discord', 'slack', 'json')),
+  host       TEXT NOT NULL,
+  url        BLOB NOT NULL,
+  kinds      TEXT NOT NULL,
+  previews   INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  sent_at    INTEGER NOT NULL DEFAULT 0, -- the last message it took
+  failed_at  INTEGER NOT NULL DEFAULT 0, -- the last one it did not; 0 once it takes one again
+  error      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS webhooks_team ON webhooks(team_id);
+
+-- What is wrong now, and for a day what was. key names the thing, such as
+-- 'app s_1/'. since also tells one time that it was wrong from the next.
+CREATE TABLE IF NOT EXISTS alerts (
+  key        TEXT PRIMARY KEY,
+  team_id    TEXT NOT NULL,
+  project_id TEXT NOT NULL, -- '' is the server's own
+  kind       TEXT NOT NULL,
+  preview    INTEGER NOT NULL,
+  title      TEXT NOT NULL,
+  subject    TEXT NOT NULL,
+  reason     TEXT NOT NULL,
+  path       TEXT NOT NULL, -- of its page in the dashboard
+  since      INTEGER NOT NULL,
+  last_at    INTEGER NOT NULL, -- when it last happened again
+  count      INTEGER NOT NULL,
+  gone_at    INTEGER NOT NULL DEFAULT 0, -- first seen fine, but not for long enough yet
+  closed_at  INTEGER NOT NULL DEFAULT 0, -- fine again
+  returns    INTEGER NOT NULL DEFAULT 0  -- how often it was wrong again soon after
+);
+
+-- What each webhook was last told of an alert.
+CREATE TABLE IF NOT EXISTS alerts_sent (
+  webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+  key        TEXT NOT NULL REFERENCES alerts(key) ON DELETE CASCADE,
+  since      INTEGER NOT NULL,
+  at         INTEGER NOT NULL,
+  closed     INTEGER NOT NULL DEFAULT 0, -- it was told that it is fine again
+  old        INTEGER NOT NULL DEFAULT 0, -- it was told nothing: this was open before
+  PRIMARY KEY (webhook_id, key)
+);

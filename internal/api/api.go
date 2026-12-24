@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"github.com/blameharry/hanrel/internal/alerts"
 	"github.com/blameharry/hanrel/internal/build"
 	"github.com/blameharry/hanrel/internal/data"
 	"github.com/blameharry/hanrel/internal/deploy"
@@ -46,6 +47,7 @@ var allActions = []string{
 	"env:read", "env:write", "logs:read", "tokens:create", "audit:read",
 	"settings:admin", "previews:read", "previews:approve",
 	"databases:read", "databases:write", "databases:delete", "backups:target",
+	"alerts:read", "alerts:write",
 }
 
 // AllActions returns the actions of an admin token: every action, including
@@ -107,6 +109,9 @@ type Server struct {
 	// (proxy.Certs.Erase); nil: there are none.
 	DropBuilder func(ctx context.Context, s build.Scope) error
 	EraseCert   func(host string) error
+	// Alerts sends alerts to the teams' webhooks; nil answers 503 on the routes
+	// that need it.
+	Alerts *alerts.Manager
 	// Domains manages custom domains; nil answers 503 on their routes.
 	Domains *domains.Manager
 
@@ -135,6 +140,7 @@ type Server struct {
 	loginIPs, loginAccounts ipLimiter
 	totpTries               ipLimiter // per user, 10 in 15 minutes
 	flows                   flows
+	alertTests              ipLimiter // per team: each makes the server call an address somebody typed
 	reauths                 ipLimiter // per user; apart from login, which anyone can use up
 	wg                      sync.WaitGroup
 	mu                      sync.Mutex // guards closed and every wg.Add, so none races wg.Wait
@@ -195,6 +201,7 @@ func New(d *deploy.Deployer, logs LogSource) *Server {
 	s.dashboardRoutes()
 	s.serviceRoutes()
 	s.databaseRoutes()
+	s.alertRoutes()
 	// Default deny: anything without an action mapping, including a known
 	// path with the wrong method, is forbidden.
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeErr(w, http.StatusForbidden, "forbidden") })

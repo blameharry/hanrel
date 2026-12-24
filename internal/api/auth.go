@@ -44,8 +44,8 @@ var memberActions = []string{
 	"deploys:create", "deploys:upload", "deploys:read", "deploys:rollback",
 	"env:read", "env:write", "logs:read", "tokens:create",
 	"previews:read", "previews:approve",
-	"databases:read", "databases:write",
-	// never projects:delete, projects:branch, databases:delete or backups:target
+	"databases:read", "databases:write", "alerts:read",
+	// never projects:delete, projects:branch, databases:delete, backups:target or alerts:write
 }
 
 // effectiveActions is what t can do now: an admin token's "*" is every

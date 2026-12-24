@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/blameharry/hanrel/internal/runtime"
@@ -16,6 +17,16 @@ const exitsRetry = 5 * time.Second
 // sameExit is how long hanrel's own log says nothing more of an app that keeps
 // ending for the same reason.
 const sameExit = time.Hour
+
+// DatabaseEnded says how a database with so much memory ended.
+func DatabaseEnded(memoryMB int64, x runtime.Exits) string {
+	code := x.Code
+	if x.Killed > 0 {
+		code = runtime.KilledCode
+	}
+	why := ended(store.ServiceConfig{MemoryMB: memoryMB}, runtime.Postmortem{Exited: true, Code: code, OutOfMemory: x.OutOfMemory > 0})
+	return strings.Replace(why, "the app", "the database", 1)
+}
 
 // RunExits records why live apps end by themselves, until WaitDrains is called.
 // Docker starts them again within moments, so nothing else would say so.
@@ -45,6 +56,12 @@ func (d *Deployer) RunExits() {
 // probable, is the reason if any of x was for it: what fails right after is
 // often only the consequence.
 func (d *Deployer) exited(x runtime.Exits, logged map[string]time.Time) {
+	if x.Deploy == "" {
+		if d.OtherExited != nil {
+			d.OtherExited(x)
+		}
+		return
+	}
 	dep, err := d.Store.GetDeploy(x.Deploy)
 	if err != nil {
 		return // of another hanrel on this Docker, or deleted

@@ -33,6 +33,7 @@ beforeEach(() => {
     'GET /projects/web/services/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
     'GET /projects/web/previews': [{ id: 'pv', branch: 'redesign', url: 'https://web-git-redesign.acme.dev', state: 'active', pr: 0, openPrs: [12], fork: false, approved: false, headSha: 'abc', lastPushAt: '2026-12-23T10:00:00Z' }],
     'GET /tokens': [{ id: 't_1', name: 'CI', projectId: '', actions: ['deploys:create'], userName: 'Olive', createdAt: null, expiresAt: '2027-03-01T00:00:00Z' }],
+    'GET /alerts/webhooks': [{ id: 'wh_1', name: 'Ops', format: 'discord', host: 'discord.com', kinds: ['app', 'deploy'], previews: false, createdAt: '2026-12-23T10:00:00Z', sentAt: null, failedAt: '2026-12-23T10:00:00Z', error: 'it answered 404 Not Found: Unknown Webhook' }],
     'GET /audit': [{ id: 1, actor: 'u_1', actorName: 'Olive', action: 'auth:login', target: 'password', ip: '127.0.0.1', at: '2026-12-23T10:00:00Z' }],
     'GET /github/repos': [{ repo: 'acme/docs', defaultBranch: 'main', private: true, project: '' }], 'GET /deploys/d3': deploy('d3', { status: 'failed', error: 'build failed', builtAt: null }),
   }
@@ -60,7 +61,7 @@ async function accessible() {
 
 test.each([
   ['/', 'web'], ['/new', 'acme/docs'], ['/projects/web', 'build failed'], ['/projects/web/previews', 'redesign'], ['/projects/web/variables', 'API_KEY'],
-  ['/projects/web/settings', 'Production branch'], ['/projects/web/domains', 'Add a domain'], ['/projects/web/databases', 'No databases yet'], ['/projects/web/new-database', 'Hand its address to'], ['/projects/web/deploys/d3', 'The build failed'], ['/settings', 'olive@acme.dev'], ['/settings/tokens', 'CI'], ['/settings/audit', 'Signed in'],
+  ['/projects/web/settings', 'Production branch'], ['/projects/web/domains', 'Add a domain'], ['/projects/web/databases', 'No databases yet'], ['/projects/web/new-database', 'Hand its address to'], ['/projects/web/deploys/d3', 'The build failed'], ['/settings', 'olive@acme.dev'], ['/settings/tokens', 'CI'], ['/settings/audit', 'Signed in'], ['/settings/alerts', 'it answered 404 Not Found'],
   ['/settings/box', 'New team'], ['/account', 'Authenticator app'], ['/login', 'Sign in to hanrel'], ['/nowhere', 'Nothing at this address'],
 ])('%s renders and passes axe', async (path, text) => {
   open(path)
@@ -1800,4 +1801,28 @@ test('a member sees kept backups and who may use them; a team without any has no
   open('/settings')
   await screen.findByRole('heading', { name: 'Members' })
   expect(screen.queryByRole('link', { name: 'Backups' })).toBeNull()
+})
+
+test('an owner adds a webhook, tests it and sees why it failed', async () => {
+  const bodies: unknown[] = []
+  routes['POST /alerts/webhooks'] = (b: unknown) => { bodies.push(b); return { id: 'wh_2', alreadyOpen: 2 } }
+  routes['POST /alerts/webhooks/wh_1/test'] = () => Response.json({ error: 'the test did not arrive: it answered 404 Not Found: Unknown Webhook' }, { status: 502 })
+  open('/settings/alerts')
+  await userEvent.click(await screen.findByRole('button', { name: 'Send a test to Ops' }))
+  await screen.findByText('The test did not arrive: it answered 404 Not Found: Unknown Webhook.')
+  await userEvent.click(screen.getByRole('button', { name: 'Add Webhook' }))
+  await userEvent.type(screen.getByLabelText('Webhook URL'), 'https://discord.com/api/webhooks/1/x')
+  await userEvent.click(screen.getByLabelText('A cron run fails'))
+  await accessible()
+  await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Add Webhook' }))
+  await screen.findByText(/2 problems were there before and will not be sent/)
+  const kinds = ['deploy', 'app', 'database', 'backup', ...(me.teams[0]!.id === 'default' ? ['disk'] : [])]
+  expect(bodies).toEqual([{ url: 'https://discord.com/api/webhooks/1/x', kinds, previews: false }])
+})
+
+test('a member sees the webhooks and can change none', async () => {
+  routes['GET /me'] = { ...me, teams: [{ ...me.teams[0], role: 'member' }] }
+  open('/settings/alerts')
+  await screen.findByText('Ops')
+  for (const name of ['Add Webhook', 'Send a test to Ops', 'Edit Ops', 'Remove Ops']) expect(screen.queryByRole('button', { name })).toBeNull()
 })
