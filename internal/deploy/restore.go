@@ -34,8 +34,6 @@ type Restoration struct {
 	// anything can arrive, so that no restore waits for a build. Whoever wants
 	// one hurries the restore (see hurried).
 	held map[string]func()
-
-	runsStopped chan struct{}
 }
 
 // Restore is a whole restore, one part after the other.
@@ -53,7 +51,7 @@ func (d *Deployer) Restore(ctx context.Context) error {
 // any deploy. It waits for no app. With ErrHostsUnread there is no Restoration;
 // any other error is of something it did without.
 func (d *Deployer) BeginRestore(ctx context.Context) (*Restoration, error) {
-	r := &Restoration{d: d, held: map[string]func(){}, runsStopped: make(chan struct{})}
+	r := &Restoration{d: d, held: map[string]func(){}}
 	var errs []error
 	var err error
 	r.stuck, err = d.Store.InterruptedDeploys()
@@ -115,45 +113,28 @@ func (d *Deployer) BeginRestore(ctx context.Context) (*Restoration, error) {
 
 // Production brings every live production deploy back: its container is rerun if
 // it does not run, then routed once healthy, or once the health check gives up.
-// It stops the containers of retired and interrupted production deploys and cron
-// runs too. started, if not nil, is called once each app runs or has had its time
+// It stops the containers of retired and interrupted production deploys, and of
+// every interrupted cron run, too. started, if not nil, is called once each app runs or has had its time
 // to start, answering or not.
 func (r *Restoration) Production(ctx context.Context, started func()) error {
 	var wg sync.WaitGroup
 	var err error
-	wg.Go(func() {
-		defer close(r.runsStopped)
-		err = r.stopRuns(ctx, false)
-	})
+	wg.Go(func() { err = r.d.endInterruptedRuns(ctx, r.runs) })
 	rest := r.part(ctx, false, started)
 	wg.Wait()
 	return errors.Join(err, rest)
 }
 
-// RunsStopped is closed once no container of a production cron run from before
-// the restart is left. A run of the same service would share its disk.
-func (r *Restoration) RunsStopped() <-chan struct{} { return r.runsStopped }
-
 // Previews does for previews what Production does. A request wakes one that
 // sleeps at any time.
 func (r *Restoration) Previews(ctx context.Context) error {
-	return errors.Join(r.part(ctx, true, nil), r.stopRuns(ctx, true), r.d.stopSeeds(ctx, r.stuck))
+	return errors.Join(r.part(ctx, true, nil), r.d.stopSeeds(ctx, r.stuck))
 }
 
 // CleanUp finishes deletions of services that were cut off, and removes what
 // belongs to containers that are gone.
 func (r *Restoration) CleanUp(ctx context.Context) error {
 	return errors.Join(r.d.resumeDeletes(ctx), r.d.sweepVolumes(ctx))
-}
-
-func (r *Restoration) stopRuns(ctx context.Context, preview bool) error {
-	var errs []error
-	for _, x := range r.runs {
-		if (x.PreviewID != "") == preview {
-			errs = append(errs, r.d.stopInterruptedRun(ctx, x))
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // part restores production or the previews, every app at once: only those that
@@ -266,6 +247,9 @@ func (d *Deployer) restore(ctx context.Context, id string, p *place) error {
 		return err
 	}
 	s, err := d.slotOf(x)
+	if errors.Is(err, ErrServiceDeleted) {
+		return nil // meanwhile
+	}
 	if err != nil {
 		return err
 	}
@@ -278,8 +262,14 @@ func (d *Deployer) restore(ctx context.Context, id string, p *place) error {
 		return nil // the scheduler starts its runs
 	}
 	if s.svc.Type == store.TypePrivate {
-		// A request may be waking the services around it, and it with them.
-		// From here on a wake leaves it alone, and does not wait for it.
+		// Its place first: until it has one, a request that wakes the services
+		// around it starts it too, and waits for it. From then on a wake leaves
+		// it alone.
+		hctx, done := d.hurried(ctx, s.lockKey())
+		release := p.take(d, hctx)
+		done()
+		defer release()
+		p = nil
 		g := d.group(s.group())
 		g.mu.Lock()
 		g.busy++

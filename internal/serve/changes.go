@@ -45,6 +45,15 @@ func updating(st *store.Store, key []byte, version string) (bool, error) {
 	return ran["version"] != version, st.SetSetting(key, settingReady, []byte(ran["version"]))
 }
 
+// markReady keeps that version was ready. A restart of it writes nothing: a full
+// disk must not stop one.
+func markReady(st *store.Store, key []byte, version string) error {
+	if was, err := st.Setting(key, settingReady); err == nil && string(was) == version {
+		return nil
+	}
+	return st.SetSetting(key, settingReady, []byte(version))
+}
+
 // running is what of o a change of belongs in the audit log: the release, and
 // what an admin decides on the box's own command line. None of it is a secret.
 func (o Options) running() map[string]string {

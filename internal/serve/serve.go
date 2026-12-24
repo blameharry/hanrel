@@ -372,13 +372,7 @@ func Run(ctx context.Context, o Options) error {
 			acting = append(acting, done)
 			go func() { defer close(done); f() }()
 		}
-		do(func() { // no run beside one from before the restart: they share a disk
-			select {
-			case <-restoring.RunsStopped():
-				d.RunCron(ctx)
-			case <-ctx.Done():
-			}
-		})
+		do(func() { d.RunCron(ctx) })
 		acting = append(acting, ctrl.Start(ctx)) // before the API serves Approve
 		// Poll mode lists linked repos every poll; webhook mode (poll 0)
 		// reconciles at startup and every 10 minutes: that finds every push
@@ -432,10 +426,10 @@ func Run(ctx context.Context, o Options) error {
 		}
 		err := selfCheck(ctx, addrs...)
 		if err == nil {
-			err = notifyReady()
+			err = markReady(st, key, o.Version)
 		}
 		if err == nil {
-			err = st.SetSetting(key, settingReady, []byte(o.Version))
+			err = notifyReady()
 		}
 		if err != nil {
 			if ctx.Err() == nil {
