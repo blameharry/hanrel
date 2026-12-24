@@ -415,10 +415,14 @@ func (s *Store) MarkServiceDeleting(id string) error {
 	if primary {
 		return ErrPrimary
 	}
+	if err := unreferenced(tx, id); err != nil {
+		return err
+	}
 	for _, q := range []string{
 		`UPDATE services SET deleting = 1 WHERE id = ?`,
 		`UPDATE deploys SET status = 'superseded' WHERE service_id = ? AND status = 'live'`,
 		`DELETE FROM database_links WHERE service_id = ?`,
+		`DELETE FROM service_links WHERE service_id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err

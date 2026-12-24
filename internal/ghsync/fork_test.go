@@ -150,7 +150,7 @@ func TestForkApproveReadUserDenied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.FetchRef != "refs/pull/6/head" || req.WantCommit != sha("a") || req.Scope != (build.Scope{Kind: build.ScopeFork, ID: live.PreviewID + "_" + sha("a")[:12]}) || len(req.Env) != 0 || req.GitToken == "" {
+	if req.FetchRef != "refs/pull/6/head" || req.WantCommit != sha("a") || req.Scope != (build.Scope{Kind: build.ScopeFork, ID: live.PreviewID + "_" + sha("a")[:12]}) || len(req.Env) != 2 || req.Env["HANREL_ENV"] != "preview" || req.GitToken == "" {
 		t.Fatalf("request = %+v", req)
 	}
 	if pv.ApprovedSHA != sha("a") || pv.ApprovedBy != "github:writer" {
@@ -323,6 +323,22 @@ func TestForkNeverClaimsBranchHost(t *testing.T) {
 	}
 	if !f.c.Deployer.Router.Has("web-git-pr-7.preview.test") || f.c.Deployer.Router.Has("web-git-main.preview.test") {
 		t.Fatal("routes wrong")
+	}
+}
+
+// A fork without the preview env has nothing to hide: what hanrel tells every
+// service about itself is public, so the check run shows the build log.
+func TestForkFailureShowsLogWithoutEnv(t *testing.T) {
+	f := setup(t)
+	f.gh.SetPermission(f.repo, "writer", "write")
+	f.setEnv(t, store.EnvPreview, "TOKEN", "previewsecret123")
+	f.b.Output = "npm error missing script\n"
+	f.b.SetErr(errors.New("exit status 1"))
+	f.forkPR(t, 6, "feat", sha("a"))
+	f.clickApprove(t, f.run(t, sha("a")), "writer")
+	f.c.wg.Wait()
+	if cr := f.lastRun(t, sha("a")); cr.Conclusion != "failure" || !strings.Contains(cr.Summary, "npm error missing script") || strings.Contains(cr.Summary, "had the preview env") {
+		t.Fatalf("check run = %+v", cr)
 	}
 }
 

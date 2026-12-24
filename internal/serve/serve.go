@@ -251,6 +251,7 @@ func Run(ctx context.Context, o Options) error {
 	if certs != nil {
 		dom.Certs, dom.DNS = certs, dns != nil
 	}
+	d.PointHere = dom.PointHere
 	if err := dom.Load(); err != nil {
 		return fmt.Errorf("custom domains: %w", err)
 	}
@@ -265,6 +266,7 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
+	d.AppURL = appURL(o.TLS, pc.HTTPListener.Addr().String(), o.HTTPSAddr)
 	if o.Deployer != nil {
 		o.Deployer(d)
 	}
@@ -334,7 +336,7 @@ func Run(ctx context.Context, o Options) error {
 		apiSrv.EraseCert = certs.Erase
 	}
 	apiSrv.Web = web.Handler()
-	apiSrv.AppURL = appURL(o.TLS, pc.HTTPListener.Addr().String(), o.HTTPSAddr)
+	apiSrv.AppURL = d.AppURL
 	apiSrv.Domains = dom
 	apiSrv.Network = network(o, previewDomain, dns != nil)
 	apiSrv.Egress = egressNow.get
@@ -541,7 +543,7 @@ func pollInterval(poll bool, interval time.Duration) (time.Duration, error) {
 	return interval, nil
 }
 
-// appURL is where the dashboard links an app host: https with TLS, else
+// appURL is where an app host is reached: https with TLS, else
 // http, with the port unless it is the scheme's own.
 func appURL(tls bool, httpAddr, httpsAddr string) func(host string) string {
 	scheme, addr, usual := "http", httpAddr, "80"

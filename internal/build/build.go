@@ -443,8 +443,9 @@ func buildEnv(kind Kind, env map[string]string, log io.Writer) map[string]string
 	if kind != KindRailpack {
 		return env
 	}
-	if len(env) > 0 {
-		_, _ = fmt.Fprintf(log, "hanrel: env vars %s are available to the running app, not during Railpack builds; use a Dockerfile, or a framework hanrel builds itself, if you need build-time env\n", strings.Join(slices.Sorted(maps.Keys(env)), ", "))
+	keys := slices.DeleteFunc(slices.Sorted(maps.Keys(env)), func(k string) bool { return strings.HasPrefix(k, "HANREL_") }) // hanrel's own: nobody set them
+	if len(keys) > 0 {
+		_, _ = fmt.Fprintf(log, "hanrel: env vars %s are available to the running app, not during Railpack builds; use a Dockerfile, or a framework hanrel builds itself, if you need build-time env\n", strings.Join(keys, ", "))
 	}
 	return nil
 }

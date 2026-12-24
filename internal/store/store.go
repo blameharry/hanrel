@@ -210,6 +210,7 @@ func migrate(db *sql.DB) error {
 		{"env", "generated", "INTEGER NOT NULL DEFAULT 0"},
 		{"services", "left_commit", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "plain_env", "TEXT NOT NULL DEFAULT '[]'"},
+		{"domains", "reaches", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restarts", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restarts_oom", "INTEGER NOT NULL DEFAULT 0"},
 		{"deploys", "restarted_at", "INTEGER NOT NULL DEFAULT 0"},
@@ -672,6 +673,7 @@ func (s *Store) SetEnv(serviceID, environment, key string, sealed []byte) error 
 	res, err := s.db.Exec(`INSERT INTO env (service_id, environment, key, sealed) SELECT ?1, ?2, ?3, ?4
   WHERE NOT EXISTS (SELECT 1 FROM blueprint_env WHERE service_id = ?1 AND environment = ?2 AND key = ?3)
     AND NOT EXISTS (SELECT 1 FROM database_links WHERE service_id = ?1 AND ?2 = 'production' AND key = ?3 AND managed != 0)
+    AND NOT EXISTS (SELECT 1 FROM service_links WHERE service_id = ?1 AND ?2 = 'production' AND key = ?3 AND managed != 0)
   ON CONFLICT (service_id, environment, key) DO UPDATE SET sealed = excluded.sealed, generated = 0`, serviceID, environment, key, sealed)
 	if err := mustAffect(res, err); errors.Is(err, ErrNotFound) {
 		return ErrManaged
@@ -700,6 +702,11 @@ func (s *Store) Env(serviceID, environment string) (map[string][]byte, error) {
 // preview starts from, since its branch's file may set others.
 func (s *Store) OwnEnv(serviceID, environment string) (map[string][]byte, error) {
 	return s.envOf(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ?`, serviceID, environment)
+}
+
+// GeneratedEnv returns those of OwnEnv that hanrel made up and nobody replaced.
+func (s *Store) GeneratedEnv(serviceID, environment string) (map[string][]byte, error) {
+	return s.envOf(`SELECT key, sealed FROM env WHERE service_id = ? AND environment = ? AND generated = 1`, serviceID, environment)
 }
 
 // BlueprintEnv returns the values the production branch's hanrel.yaml sets.

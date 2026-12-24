@@ -153,6 +153,11 @@ func TestRailpackBuildGetsNoEnv(t *testing.T) {
 		t.Errorf("Next build env %v, want the project env", got)
 	}
 
+	log.Reset()
+	if buildEnv(KindRailpack, map[string]string{"HANREL_ENV": "preview"}, &log); log.Len() != 0 {
+		t.Errorf("hanrel's own variables are reported as skipped: %q", log.String())
+	}
+
 	m := decodePlan(t, nodePlan(t))
 	m["secrets"] = []any{"API_KEY"}
 	for _, st := range steps(t, m) {

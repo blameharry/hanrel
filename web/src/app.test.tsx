@@ -27,7 +27,7 @@ beforeEach(() => {
   routes = {
     'GET /auth/state': { setup: false, github: true }, 'GET /me': me, 'GET /overview': [project], 'GET /me/passkeys': [],
     'GET /box': { baseDomain: 'acme.dev', previewDomain: 'acme.dev', boxOwner: true, githubPoll: false, dns: false, github: { slug: 'h', installUrl: 'https://github.com/apps/h/installations/new' } },
-    'GET /projects/web/domains': [], 'GET /projects/web/databases': [], 'GET /projects/web/backups': [], 'GET /backups': [], 'GET /projects/web/preview-servers': [], 'GET /projects/web/databases/main/restores': [], 'GET /projects/web/databases/main/volumes': [], 'GET /projects/web/services/web/links': [], 'GET /projects/web/services/api/links': [],
+    'GET /projects/web/domains': [], 'GET /projects/web/databases': [], 'GET /projects/web/backups': [], 'GET /backups': [], 'GET /projects/web/preview-servers': [], 'GET /projects/web/databases/main/restores': [], 'GET /projects/web/databases/main/volumes': [], 'GET /projects/web/services/web/links': [], 'GET /projects/web/services/api/links': [], 'GET /projects/web/services/web/service-links': [], 'GET /projects/web/services/api/service-links': [],
     'GET /network': { mode: 'internal', tls: true, dnsProvider: 'cloudflare', github: 'poll', version: 'v1.2.3' },
     'GET /projects/web/deploys': [live, deploy('d2', {}), deploy('d3', { status: 'failed', error: 'build failed', builtAt: null, canRollback: false }), deploy('d4', { status: 'live', previewId: 'pv', ref: 'redesign', canRollback: false })],
     'GET /projects/web/services/web/env': [{ key: 'API_KEY', environment: 'production' }], 'GET /members': [{ ...user, role: 'owner', joinedAt: '2026-12-23T10:00:00Z' }], 'GET /invites': [],
@@ -1150,6 +1150,14 @@ test('the variables of a service show what it gets from databases', async () => 
   open('/projects/web/variables')
   await screen.findByRole('heading', { name: 'From databases' })
   expect(screen.getByRole('link', { name: 'Connection URL of main' }).getAttribute('href')).toBe('/projects/web/databases/main')
+  await accessible()
+})
+
+test('the variables of a service show the addresses it gets from others', async () => {
+  routes['GET /projects/web/services/web/service-links'] = [{ key: 'VITE_API_URL', property: 'url', service: 'api', managed: true }]
+  open('/projects/web/variables')
+  const heading = await screen.findByRole('heading', { name: 'From services' })
+  expect(heading.parentElement!.textContent).toContain('VITE_API_URLPublic URL of api, set in hanrel.yaml')
   await accessible()
 })
 

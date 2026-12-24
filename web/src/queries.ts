@@ -2,7 +2,7 @@ import { QueryClient, useMutation, useQueries, useQuery, useQueryClient, type Qu
 import { useEffect, useRef } from 'react'
 import { ApiError, Cancelled, currentTeam, enc, get } from './api.ts'
 import { running } from './format.ts'
-import type { AsideVolume, AuditEntry, Backup, BackupTarget, Box, Database, DatabaseLink, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, PreviewServer, Project, Repo, Restore, Run, Service, Token } from './types.ts'
+import type { AsideVolume, AuditEntry, Backup, BackupTarget, Box, Database, DatabaseLink, Deploy, Domain, DomainStatus, EnvKey, Environment, Functions, Invite, Me, Member, Network, Overview, Passkey, Preview, PreviewServer, Project, Repo, Restore, Run, Service, ServiceLink, Token } from './types.ts'
 import { toast } from './ui.tsx'
 
 /** Cached data shows at once and refreshes behind it, so navigation never waits. */
@@ -95,6 +95,7 @@ export const useBackupTarget = (name: string) => useQuery({
   queryFn: (c) => get<BackupTarget>(`/projects/${enc(name)}/backup-target`)(c).catch((e: Error) => { if (e instanceof ApiError && e.status === 404) return null; throw e }),
 })
 const links = (project: string, service: string) => ({ queryKey: key('links', project, service), queryFn: get<DatabaseLink[]>(`/projects/${enc(project)}/services/${enc(service)}/links`) })
+export const useServiceLinks = (project: string, service: string) => useQuery({ queryKey: key('service-links', project, service), queryFn: get<ServiceLink[]>(`/projects/${enc(project)}/services/${enc(service)}/service-links`) })
 export const useLinks = (project: string, service: string) => useQuery(links(project, service))
 /** Every link of a project, with the service it belongs to. undefined until all are loaded. */
 export function useAllLinks(project: string, services: { name: string }[]) {
