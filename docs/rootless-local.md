@@ -1,7 +1,7 @@
 # Rootless tests locally
 
 `scripts/rootless-local.sh` runs any `go test -c` binary the way the CI
-`rootless` job does: as user `hanrel` against rootless Docker on Ubuntu 24.04,
+`rootless-part` jobs do: as user `hanrel` against rootless Docker on Ubuntu 24.04,
 set up by the unchanged `.github/scripts/rootless-setup.sh`.
 
 ```sh
@@ -9,7 +9,7 @@ set up by the unchanged `.github/scripts/rootless-setup.sh`.
 GOOS=linux GOARCH=arm64 go test -c -tags rootless -o /tmp/build.test ./internal/build/
 # run it: <pkg-dir> is copied in as the cwd (for testdata), args go to the binary
 scripts/rootless-local.sh run internal/build /tmp/build.test -test.v -test.run TestRailpackGate
-# what the CI rootless job runs: every rootless build test, then egress and every e2e flow
+# what the CI rootless-part jobs run between them: every rootless build test, then egress and every e2e flow
 scripts/rootless-local.sh run internal/build /tmp/build.test -test.v -test.timeout 18m
 GOOS=linux GOARCH=arm64 go test -c -tags rootless,integration -o /tmp/e2e.test ./test/e2e
 scripts/rootless-local.sh run test/e2e /tmp/e2e.test -test.v -test.timeout 20m

@@ -3,20 +3,22 @@ name: reboot
 # An installed box must come back from a reboot by itself, and must not start
 # anything without its egress policy. A real VM: containers cannot show the
 # boot order, kernel modules or AppArmor. Separate from ci because only
-# changes to what runs at boot can break it.
+# changes to what runs at boot can break it: on a pull request it runs for those
+# alone, on main always.
 on:
   push:
     branches: [main]
-    paths: &paths
+  pull_request:
+    paths:
       - 'install/**'
       - 'internal/serve/**'
       - 'internal/egress/**'
+      - '!internal/**_test.go'
       - 'scripts/build-release.sh'
       - '.github/scripts/reboot-*.sh'
       - '.github/scripts/sign-*.sh'
+      - '.github/scripts/apt-fetch.sh'
       - '.github/workflows/reboot.yml'
-  pull_request:
-    paths: *paths
   workflow_dispatch:
 
 permissions:
@@ -46,6 +48,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/noble.img
@@ -54,7 +57,7 @@ jobs:
         run: |
           [ -e /tmp/noble.img ] || curl -fsSL --retry 5 -o /tmp/noble.img "$IMAGE"
           echo "$IMAGE_SHA256  /tmp/noble.img" | sha256sum -c -
-          sudo apt-get update -q
+          sudo .github/scripts/apt-fetch.sh qemu-system-x86 qemu-utils cloud-image-utils
           sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
       - name: Build a release and sign it with a throwaway key
         run: .github/scripts/sign-test-release.sh /tmp/release v0.0.1

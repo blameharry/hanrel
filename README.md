@@ -107,7 +107,7 @@ The API address also serves the dashboard: `https://api.<base-domain>`, or `http
 
 It covers projects, connecting GitHub and deploying a repo, the deploy timeline, live build and runtime logs, rollback, services (web, private, worker, cron and static, with limits and disks), databases with their links, backups (also those of deleted projects) and restores, cron runs with their logs and Run Now, sleep, functions, previews, variables, custom domains, team, tokens, audit log and account security. **Deploy** on a project is a full release, like `hanrel deploy NAME --all`: it applies `hanrel.yaml` if the repo has one. What that file declares is read only here. `Cmd K` or `Ctrl K` jumps anywhere. Everything it does is a call to the same API the CLI uses, so hanrel works the same with it closed.
 
-The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests, against a fake API. The CI job `dashboard` walks through the built one in Chromium against a real `hanrel serve` (`web/smoke.mjs`): owner setup, sign in, import, deploy, rollback, variables, a database. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
+The source is in `web/` (React, TypeScript, Vite). `npm run dev` there serves it on `http://localhost:5173` against a hanrel on port 7070; `npm test` runs its tests, against a fake API. The CI job `web` walks through the built one in Chromium against a real `hanrel serve` (`web/smoke.mjs`): owner setup, sign in, import, deploy, rollback, variables, a database. The build goes to `internal/web/dist`, which is not committed: a binary built without it works, but serves a note instead of the dashboard.
 
 A GitHub App created before this release needs one change to return you to the dashboard after you install it: set its Setup URL to `https://api.<base-domain>/new`.
 
@@ -719,6 +719,8 @@ Railpack notes:
 
 `main` is protected, for everybody: a change gets in through a pull request with all 13 required checks green, and nobody can bypass that.
 
+CI on a pull request into `main` leaves out the work of the Docker jobs (not the checks themselves) when only Markdown at the top or in `docs/` changed; one into another branch always runs everything. On `main` it leaves it out when that exact tree was already green in full in the pull request, and says which run that was; `lint`, `test`, `web` (without its walk through the dashboard), `acme` and `bench` always run. `languages` and `reboot` run on pull requests that touch what they depend on, and always on `main`. Before tagging a release, check that its tree had a full run: `.github/scripts/full-run.sh <commit>` prints the run, or fails. If it fails, start one by hand (`gh workflow run ci.yml --ref main`).
+
 ```sh
 go test -race ./...                    # unit tests, no Docker
 go test -tags integration ./...        # Docker tests, including the end-to-end tests in test/e2e
@@ -728,9 +730,9 @@ node --test internal/build/templates/*.test.mjs   # the Next.js config wrapper a
 (cd web && npx playwright-core install --only-shell chromium) && go test -tags integration,browser -run "^TestDashboard$" -v ./test/e2e   # the dashboard in a real browser; build web/ first
 ```
 
-On a rootful daemon with AppArmor (GitHub's ubuntu runners) the tests that start a rootless BuildKit builder, including every end-to-end test, skip: Docker's default AppArmor profile blocks the builder and hanrel never runs it unconfined. They run on Docker Desktop and in the rootless job.
+On a rootful daemon with AppArmor (GitHub's ubuntu runners) the tests that start a rootless BuildKit builder, including every end-to-end test, skip: Docker's default AppArmor profile blocks the builder and hanrel never runs it unconfined. They run on Docker Desktop and in the rootless jobs.
 
-The `rootless` tag needs rootless Docker as user `hanrel` with the egress policy loaded, as the CI `rootless` job sets it up; [docs/rootless-local.md](docs/rootless-local.md) runs the same on a dev machine:
+The `rootless` tag needs rootless Docker as user `hanrel` with the egress policy loaded, as the CI job `rootless-part` sets it up (three runners, split in `.github/scripts/rootless-part.sh`; the check `rootless` is green only if every test ran exactly once over all of them); [docs/rootless-local.md](docs/rootless-local.md) runs the same on a dev machine:
 
 ```sh
 GOOS=linux GOARCH=arm64 go test -c -tags rootless -o /tmp/build.test ./internal/build/
