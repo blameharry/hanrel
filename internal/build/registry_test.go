@@ -84,8 +84,8 @@ func newHostileRegistry(t *testing.T) *hostileRegistry {
 }
 
 // The package managers that people have, against a registry with a hostile
-// package of the workspace's name: hanrel refuses the install, or it takes the
-// workspace's copy and the registry never hears the name.
+// package of the workspace's name: without a lockfile hanrel refuses the install,
+// and with one it is never worse than in the user's own checkout.
 func TestHostileRegistry(t *testing.T) {
 	tools := t.TempDir()
 	// Nothing here may read the config, and so the tokens, of whoever runs the
@@ -131,6 +131,13 @@ func TestHostileRegistry(t *testing.T) {
 	}
 	if out, err := sh(t, tools, env, install...); err != nil {
 		t.Fatalf("install the package managers: %v\n%s", err, out)
+	}
+	installed := func(dir string) (got string) {
+		for _, at := range []string{"node_modules/@acme/lib", "app/node_modules/@acme/lib"} {
+			b, _ := os.ReadFile(filepath.Join(dir, at, "package.json")) //nolint:gosec // G304: the test's own directory
+			got += string(b)
+		}
+		return got
 	}
 	specs := []string{"*", "1.0.0", "~1.0.0", "^1.0.0", ">=1", "latest", "^99.0.0", "workspace:*"}
 	for _, p := range pms {
@@ -195,21 +202,24 @@ func TestHostileRegistry(t *testing.T) {
 					}
 					reg.asked.Store(0)
 					out, err := run(ctx, frozen...)
-					got := ""
-					for _, at := range []string{"node_modules/@acme/lib", "app/node_modules/@acme/lib"} {
-						b, _ := os.ReadFile(filepath.Join(ctx, at, "package.json")) //nolint:gosec // G304: the test's own directory
-						got += string(b)
+					copied := installed(ctx)
+					asked := reg.asked.Load()
+					bad := strings.Contains(copied, "hostile")
+					if planErr != nil || !d.Lockfile || !d.OwnPackages {
+						t.Errorf("%s: with a lockfile: %+v, %v", name, d, planErr)
 					}
-					bad := strings.Contains(got, "hostile")
-					if planErr != nil {
-						if p.pm != PMYarn {
-							t.Errorf("%s: refused with a lockfile that covers it: %v", name, planErr)
+					if p.pm == PMYarn && (bad || asked > 0) {
+						// yarn 1 installs what its lockfile lacks even when that is frozen.
+						// It does the same in the user's own checkout.
+						reg.asked.Store(0)
+						_, _ = run(repo, frozen...)
+						if reg.asked.Load() == 0 || bad && !strings.Contains(installed(repo), "hostile") {
+							t.Errorf("%s: worse than the user's own install", name)
 						}
-						t.Logf("%s: refused; the install would ask %d times, hostile: %v", name, reg.asked.Load(), bad)
 						continue
 					}
-					if !d.Lockfile || !d.OwnPackages || err != nil || bad || got == "" || reg.asked.Load() != 0 {
-						t.Errorf("%s: asked the registry %d times, hostile: %v, %+v, %v\n%s", name, reg.asked.Load(), bad, d, err, out)
+					if err != nil || bad || copied == "" || asked != 0 {
+						t.Errorf("%s: asked the registry %d times, hostile: %v, %v\n%s", name, asked, bad, err, out)
 					}
 					allowed++
 					// A range changed since the lockfile was made: the frozen install fails.
@@ -217,20 +227,33 @@ func TestHostileRegistry(t *testing.T) {
 					if err := os.WriteFile(filepath.Join(repo, "app/package.json"), []byte(stale), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := plan(); err != nil {
-						continue // refused
-					}
 					ctx = t.TempDir()
 					if err := copyManifests(repo, ctx); err != nil {
 						t.Fatal(err)
 					}
 					out, err = run(ctx, frozen...)
-					for _, at := range []string{"node_modules/@acme/lib", "app/node_modules/@acme/lib"} {
-						if b, _ := os.ReadFile(filepath.Join(ctx, at, "package.json")); strings.Contains(string(b), "hostile") { //nolint:gosec // G304: the test's own directory
-							t.Errorf("%s: a stale lockfile let the hostile package in: %v\n%s", name, err, out)
-						}
+					if p.pm != PMYarn && strings.Contains(installed(ctx), "hostile") {
+						t.Errorf("%s: a stale lockfile let the hostile package in: %v\n%s", name, err, out)
 					}
 				}
+			}
+			// A package on its own, whose lockfile lacks the dependency: nothing is
+			// installed. That is why a lockfile of its own is enough for hanrel.
+			manager := ""
+			if major != "" {
+				manager = `"packageManager":"yarn@` + major + `",`
+			}
+			alone := writeTree(t, map[string]string{"package.json": `{` + manager + `"name":"alone","private":true}`})
+			if p.pm == PMBun || p.pm == PMYarn { // they write no lockfile, or an empty one, for no dependencies
+				_ = os.WriteFile(filepath.Join(alone, pmLockfiles[p.pm][0]), []byte(map[PM]string{PMBun: `{"lockfileVersion":1,"workspaces":{"":{"name":"alone"}},"packages":{}}`}[p.pm]), 0o600)
+			} else if out, err := run(alone, p.lock...); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if err := os.WriteFile(filepath.Join(alone, "package.json"), []byte(`{`+manager+`"name":"alone","private":true,"dependencies":{"@acme/lib":"*"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := run(alone, frozen...); err == nil || installed(alone) != "" {
+				t.Errorf("%s alone installed what its lockfile lacks: %v\n%s", p.name, err, out)
 			}
 			if allowed == 0 {
 				t.Errorf("%s: nothing was allowed", p.name)

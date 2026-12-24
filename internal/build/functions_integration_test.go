@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/blameharry/hanrel/internal/build"
+	"github.com/blameharry/hanrel/internal/validate"
 )
 
 // The repo a Vercel user has: a built front end, TypeScript functions that
@@ -201,7 +202,8 @@ func TestBuildNextWorkspaceRoot(t *testing.T) {
 // Railpack runs npm install by itself, lockfile or not. An app that needs a
 // package of its repo gets npm ci, unless the repo has a command of its own.
 func TestRailpackWorkspaceInstallsFrozen(t *testing.T) {
-	for _, own := range []bool{false, true} {
+	for _, kind := range []string{"", "own command", "yarn by engines"} {
+		own := kind == "own command"
 		dir := t.TempDir()
 		files := map[string]string{
 			"package.json":      `{"private":true,"workspaces":["lib"],"scripts":{"start":"node server.js"},"dependencies":{"@hanrel-test/lib":"*"}}`,
@@ -214,6 +216,9 @@ func TestRailpackWorkspaceInstallsFrozen(t *testing.T) {
 		if own {
 			files["railpack.json"] = `{"steps":{"install":{"commands":[{"src":".","dest":"."},"npm install --no-audit"]}}}`
 			want, not = "npm install --no-audit", "npm ci"
+		}
+		if kind == "yarn by engines" { // Railpack takes it over npm's lockfile
+			files["package.json"] = strings.Replace(files["package.json"], "{", `{"engines":{"yarn":"1.x"},`, 1)
 		}
 		for name, body := range files {
 			if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o750); err != nil {
@@ -228,6 +233,12 @@ func TestRailpackWorkspaceInstallsFrozen(t *testing.T) {
 		b, _ := railpackBuilder(t)
 		img := tag(t)
 		log, err := buildRailpack(t, b, dir, img, "t-"+randHex(t))
+		if kind == "yarn by engines" {
+			if !errors.Is(err, validate.ErrInvalid) || !strings.Contains(err.Error(), "Railpack would install it with yarn") {
+				t.Errorf("%v\n%s", err, log)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatalf("Build: %v\n%s", err, log)
 		}

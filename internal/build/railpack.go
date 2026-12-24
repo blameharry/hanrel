@@ -289,11 +289,23 @@ func postProcess(plan []byte, cacheKey string) ([]byte, error) {
 	return json.Marshal(m)
 }
 
-// freezeInstall makes Railpack's own install commands stick to the lockfile:
-// yarn 2 and later get a setting, and pnpm without its lockfile is refused
-// (Railpack also picks it by engines or mise.toml, when the lockfile is npm's).
-// A command that is in the repo's railpack.json is the repo's choice.
-func freezeInstall(plan []byte, railpackJSON string) ([]byte, error) {
+// railpackInstalls are the install commands Railpack gives an app that needs
+// packages of its repo, and what they run.
+var railpackInstalls = map[string]PM{
+	"npm ci":       PMNpm,
+	"pnpm install": PMPnpm, // without its lockfile
+	"pnpm install --frozen-lockfile --prefer-offline": PMPnpm,
+	"yarn install --frozen-lockfile":                  PMYarn,
+	"yarn install --check-cache":                      PMYarnBerry,
+	"bun install --frozen-lockfile":                   PMBun,
+}
+
+// freezeInstall makes sure that the install Railpack planned for the app in dir
+// sticks to a lockfile. Railpack picks the package manager its own way, also by
+// engines or mise.toml, so the one it runs must have its lockfile there. yarn 2
+// and later get a setting, for they are not frozen by themselves. A command that
+// is in the repo's railpack.json is the repo's choice.
+func freezeInstall(plan []byte, dir, railpackJSON string) ([]byte, error) {
 	var m map[string]any
 	if err := json.Unmarshal(plan, &m); err != nil {
 		return nil, fmt.Errorf("railpack plan: %w", err)
@@ -325,10 +337,14 @@ func freezeInstall(plan []byte, railpackJSON string) ([]byte, error) {
 			if cmd == "" || strings.Contains(railpackJSON, cmd) {
 				continue
 			}
-			switch cmd {
-			case "pnpm install":
-				return nil, fmt.Errorf("%w: the app needs packages of its own repo, and Railpack would install it with pnpm, for which there is no lockfile: name the package manager in package.json's packageManager and commit its lockfile", validate.ErrInvalid)
-			case "yarn install --check-cache":
+			pm, ok := railpackInstalls[cmd]
+			if !ok {
+				continue
+			}
+			if cmd == "pnpm install" || !anyRegular(dir, pmLockfiles[pm]) {
+				return nil, fmt.Errorf("%w: the app needs packages of its own repo, and Railpack would install it with %s, for which there is no lockfile: name the package manager in package.json's packageManager and commit its lockfile", validate.ErrInvalid, pm)
+			}
+			if pm == PMYarnBerry {
 				vars, _ := f["variables"].(map[string]any)
 				if vars == nil {
 					vars = map[string]any{}
@@ -500,7 +516,7 @@ func (b *Builder) planRailpack(ctx context.Context, tmp, src string, r Request, 
 		if err != nil {
 			return "", nil, err
 		}
-		if plan, err = freezeInstall(plan, string(own)); err != nil {
+		if plan, err = freezeInstall(plan, src, string(own)); err != nil {
 			return "", nil, err
 		}
 	}

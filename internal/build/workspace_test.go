@@ -43,7 +43,6 @@ func TestInWorkspace(t *testing.T) {
 		"the root of a workspace":       {map[string]string{"package.json": `{"workspaces":["lib"],` + nextPkg[1:], "package-lock.json": "{}", "lib/package.json": "{}"}, "", ".", "", PMNpm, true},
 		"npm workspaces below the root": {map[string]string{"js/package.json": `{"workspaces":["apps/*"]}`, "js/package-lock.json": "{}", "js/apps/web/package.json": nextPkg}, "js/apps/web", "js", "apps/web", PMNpm, true},
 		"packageManager of the root":    {map[string]string{"package.json": `{"workspaces":{"packages":["web"]},"packageManager":"yarn@4.1.0"}`, "web/package.json": nextPkg}, "web", ".", "web", PMYarnBerry, false},
-		"not a member":                  {map[string]string{"pnpm-workspace.yaml": "packages: ['packages/*']", "pnpm-lock.yaml": "", "examples/demo/package.json": nextPkg}, "examples/demo", "examples/demo", "", PMNpm, false},
 		"member of the outer workspace": {map[string]string{"package.json": `{"workspaces":["js/**"]}`, "package-lock.json": "{}", "js/pnpm-workspace.yaml": "onlyBuiltDependencies: [x]", "js/web/package.json": nextPkg}, "js/web", ".", "js/web", PMNpm, true},
 		"own lockfile":                  {map[string]string{"pnpm-workspace.yaml": "packages: [web]", "web/package.json": nextPkg, "web/package-lock.json": "{}"}, "web", "web", "", PMNpm, true},
 		"no workspace":                  {map[string]string{"package.json": "{}", "package-lock.json": "{}", "web/package.json": nextPkg}, "web", "web", "", PMNpm, false},
@@ -171,7 +170,7 @@ func TestWorkspaceHostilePatterns(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := strings.TrimSuffix(strings.Repeat("a/", 100), "/")
-			repo := writeTree(t, map[string]string{"pnpm-workspace.yaml": tc.file, dir + "/package.json": nextPkg})
+			repo := writeTree(t, map[string]string{"pnpm-lock.yaml": "", "pnpm-workspace.yaml": tc.file, dir + "/package.json": nextPkg})
 			start := time.Now()
 			_, d, err := inWorkspace(repo, filepath.Join(repo, dir), dir, Detected{Kind: KindNext, PM: PMNpm})
 			if d.Workspace || errors.Is(err, validate.ErrInvalid) != tc.bad || (err != nil) != tc.bad {
@@ -210,9 +209,6 @@ func TestOwnPackagesNeedALockfile(t *testing.T) {
 		}
 		return f
 	}
-	yarn := func(spec, version, yarnLock string) files {
-		return app(strings.Replace(vite, `"*"`, `"`+spec+`"`, 1), files{"package-lock.json": "-", "yarn.lock": yarnLock, "lib/package.json": `{"name":"@acme/lib","version":"` + version + `"}`})
-	}
 	bom := "\ufeff"
 	for name, tc := range map[string]struct {
 		files files
@@ -224,52 +220,53 @@ func TestOwnPackagesNeedALockfile(t *testing.T) {
 		"next":                        {app(nextPkg, nil), ".", ""},
 		"byte order marks":            {app(bom+vite, files{"package.json": bom + root, "lib/package.json": bom + lib}), ".", ""},
 		"byte order mark, no lock":    {app(bom+vite, files{"package.json": bom + root, "package-lock.json": "-"}), "", `"@acme/lib"`},
-		"settings only for pnpm":      {app(vite, files{"pnpm-workspace.yaml": "onlyBuiltDependencies: [x]"}), ".", ""},
 		"no lockfile":                 {app(vite, files{"package-lock.json": "-"}), "", "Commit your lockfile"},
-		"lockfile of another manager": {app(vite, files{"package-lock.json": "-", "bun.lock": lock, "package.json": `{"packageManager":"pnpm@10.0.0","workspaces":["apps/*","lib"]}`}), "", "no lockfile of pnpm"},
-		"not in the lockfile":         {app(vite, files{"package-lock.json": `{"packages":{"node_modules/@acme/lib-x":{},"node_modules/lib":{}}}`}), "", "Update your lockfile"},
-		"through another package":     {app(strings.Replace(vite, "@acme/lib", "ui", 1), files{"apps/ui/package.json": `{"name":"ui","dependencies":{"@acme/lib":"*"}}`, "package-lock.json": `"node_modules/ui"`}), "", `apps/ui depends on "@acme/lib"`},
+		"lockfile of another manager": {app(vite, files{"package-lock.json": "-", "bun.lock": lock, "package.json": `{"packageManager":"pnpm@10.0.0"}`, "pnpm-workspace.yaml": "packages: ['apps/*', lib]"}), "", "no lockfile of pnpm"},
 		"no version":                  {app(vite, files{"lib/package.json": `{"name":"@acme/lib"}`, "package-lock.json": "-"}), "", `"@acme/lib"`},
 		"workspace:, no lockfile":     {app(strings.Replace(vite, `"*"`, `"workspace:*"`, 1), files{"package-lock.json": "-"}), "", `"@acme/lib"`},
-		"alias":                       {app(`{"scripts":{"build":"x"},"optionalDependencies":{"l":"npm:@acme/lib@1"},"devDependencies":{"vite":"1"}}`, files{"package-lock.json": "-"}), "", `"@acme/lib"`},
 		"needs none, no lockfile":     {app(public, files{"package-lock.json": "-"}), ".", ""},
 		"only another needs it":       {app(public, files{"package-lock.json": "-", "apps/y/package.json": fn}), "apps/x", ""},
+
+		"through another package": {app(strings.Replace(vite, "@acme/lib", "ui", 1), files{"package-lock.json": "-", "apps/ui/package.json": `{"name":"ui","dependencies":{"@acme/lib":"*"}}`}), "", `apps/ui depends on "@acme/lib"`},
+		"yarn 1":                  {app(vite, files{"package-lock.json": "-", "yarn.lock": ""}), ".", ""},
+		"a member is YAML":        {app(vite, files{"lib/package.json": "-", "lib/package.yaml": "name: x"}), "", "package.json only"},
+
+		// Each package manager has its own list of packages.
+		"npm, with settings for pnpm":  {app(vite, files{"pnpm-workspace.yaml": "onlyBuiltDependencies: [x]"}), ".", ""},
+		"npm, with a list for pnpm":    {app(vite, files{"package.json": `{"workspaces":["lib"]}`, "pnpm-workspace.yaml": "packages: ['apps/*', lib]"}), "apps/x", ""},
+		"npm, with a bad pnpm file":    {app(vite, files{"pnpm-workspace.yaml": "a: b: c"}), ".", ""},
+		"pnpm, with a list for others": {app(vite, files{"package-lock.json": "-", "pnpm-lock.yaml": "", "pnpm-workspace.yaml": "packages: [lib]"}), "apps/x", ""},
+		"pnpm, nothing else says so":   {app(vite, files{"package-lock.json": "-", "package.json": "{}", "pnpm-workspace.yaml": "packages: ['apps/*', lib]"}), "", "no lockfile of pnpm"},
+		"pnpm, its own list":           {app(vite, files{"package-lock.json": "-", "pnpm-lock.yaml": "", "package.json": "{}", "pnpm-workspace.yaml": "packages: ['apps/*', lib]"}), ".", ""},
+		"pnpm, a bad file":             {app(vite, files{"package-lock.json": "-", "pnpm-lock.yaml": "", "pnpm-workspace.yaml": "a: b: c"}), "", "not valid YAML"},
+
+		// Packages of a workspace are peers of each other without any harm, but
+		// npm fetches the peers of one that is taken out.
+		"peers":                  {app(public, files{"package-lock.json": "-", "apps/theme/package.json": `{"name":"theme","peerDependencies":{"@acme/lib":">=1"}}`}), ".", ""},
+		"peers, with a lockfile": {app(vite, files{"package-lock.json": "-", "yarn.lock": "", "apps/theme/package.json": `{"name":"theme","peerDependencies":{"@acme/lib":">=1"}}`}), ".", ""},
+		"peers, taken out":       {app(`{"scripts":{"start":"x"},"peerDependencies":{"@acme/lib":">=1"}}`, nil), "", `"@acme/lib"`},
+		"directories, taken out": {app(`{"scripts":{"start":"x"},"dependencies":{"ui":"file:./ui"}}`, files{"apps/x/ui/package.json": `{"name":"ui","dependencies":{"@acme/lib":"*"}}`}), "", `apps/x/ui depends on "@acme/lib"`},
+		"directories, unlocked":  {app(`{"scripts":{"build":"x"},"dependencies":{"ui":"file:./ui","vite":"8"}}`, files{"package-lock.json": "-", "apps/x/ui/package.json": `{"name":"ui","dependencies":{"@acme/lib":"*"}}`, "apps/y/package.json": fn}), "", "Commit your lockfile"},
+
+		// Nothing is taken out of a workspace here: it is the user's own install.
+		"not a member":               {app(vite, files{"package.json": `{"workspaces":["lib"]}`}), "apps/x", ""},
+		"not in the braces":          {app(vite, files{"package.json": `{"workspaces":["{libs,lib}"]}`}), "apps/x", ""},
+		"a fixture has a dep's name": {app(public, files{"package-lock.json": "-", "test/vite/package.json": `{"name":"vite"}`}), ".", ""},
+		"its own workspace":          {app(`{"workspaces":["a","b"],"scripts":{"build":"x"},"dependencies":{"vite":"1"}}`, files{"package.json": "{}", "apps/x/b/package.json": lib, "apps/x/a/package.json": fn}), "", `apps/x/a depends on "@acme/lib"`},
 
 		"railpack, member":            {app(server, nil), "", "set rootDir to the workspace's directory"},
 		"railpack, public packages":   {app(`{"scripts":{"start":"x"},"dependencies":{"express":"5"}}`, nil), "apps/x", ""},
 		"railpack, python with tools": {app(`{"devDependencies":{"prettier":"3"}}`, files{"apps/x/main.py": "", "apps/x/requirements.txt": ""}), "apps/x", ""},
 
-		"own lockfile covers it":        {app(vite, files{"apps/x/package-lock.json": `"node_modules/@acme/lib"`}), "apps/x", ""},
-		"own lockfile does not":         {app(vite, files{"apps/x/package-lock.json": "{}"}), "", "Update your lockfile"},
 		"own lockfile, a path":          {app(strings.Replace(vite, `"*"`, `"file:./lib"`, 1), files{"apps/x/package-lock.json": "{}"}), "apps/x", ""},
 		"own lockfile, public packages": {app(public, files{"apps/x/package-lock.json": "{}"}), "apps/x", ""},
-		"its own workspace":             {app(`{"workspaces":["a"],"scripts":{"build":"x"},"dependencies":{"vite":"1"}}`, files{"package.json": `{"workspaces":["lib"]}`, "apps/x/a/package.json": fn}), "", `apps/x/a depends on "@acme/lib"`},
-		"not a member":                  {app(vite, files{"package.json": `{"workspaces":["lib"]}`}), "", "apps/x has no lockfile"},
-		"not in the braces":             {app(vite, files{"package.json": `{"workspaces":["{libs,lib}"]}`}), "", "apps/x has no lockfile"},
 		"in the braces":                 {app(vite, files{"package.json": `{"workspaces":["{lib,apps/*}"]}`}), ".", ""},
 
-		"yarn 1, *":               {yarn("*", "1.2.0", ""), ".", ""},
-		"yarn 1, ^":               {yarn("^1.0.0", "1.2.0", ""), ".", ""},
-		"yarn 1, ~":               {yarn("~1.2.0", "1.2.3", ""), ".", ""},
-		"yarn 1, exact":           {yarn("1.2.0", "1.2.0", ""), ".", ""},
-		"yarn 1, ^ too new":       {yarn("^1.3.0", "1.2.9", ""), "", "yarn 1"},
-		"yarn 1, ^ other major":   {yarn("^1.0.0", "2.0.0", ""), "", "yarn 1"},
-		"yarn 1, ~ other minor":   {yarn("~1.1.0", "1.2.0", ""), "", "yarn 1"},
-		"yarn 1, ^ below 1":       {yarn("^0.1.0", "0.1.0", ""), "", "yarn 1"},
-		"yarn 1, range":           {yarn(">=1.0.0", "1.2.0", ""), "", "yarn 1"},
-		"yarn 1, latest":          {yarn("latest", "1.2.0", ""), "", "yarn 1"},
-		"yarn 1, prerelease":      {yarn("*", "1.2.0-rc.1", ""), "", "yarn 1"},
-		"yarn 1, build metadata":  {yarn("*", "1.2.0+b", ""), "", "yarn 1"},
-		"yarn 1, no version":      {yarn("*", "", ""), "", "yarn 1"},
-		"yarn 1, in the lockfile": {yarn("*", "1.2.0", "\"@acme/lib@*\":\n  version \"1.2.0\"\n"), "", "yarn 1"},
-
-		"a member is not JSON":    {app(vite, files{"lib/package.json": "{"}), "", "lib: hanrel cannot tell"},
-		"a fixture is not JSON":   {app(vite, files{"lib/test/package.json": "{"}), ".", ""},
-		"a member is YAML":        {app(vite, files{"lib/package.json": "-", "lib/package.yaml": "name: x"}), "", "package.json only"},
-		"the root is not JSON":    {app(vite, files{"package.json": "{"}), "", "not valid JSON"},
-		"odd workspaces":          {app(vite, files{"package.json": `{"workspaces":"apps"}`}), "", "workspaces must be"},
-		"unknown pattern syntax":  {app(vite, files{"package.json": `{"workspaces":["apps/!(y)"]}`}), "", "syntax"},
-		"pnpm's file is not YAML": {app(vite, files{"pnpm-workspace.yaml": "a: b: c"}), "", "not valid YAML"},
+		"a member is not JSON":   {app(vite, files{"lib/package.json": "{"}), "", "lib: hanrel cannot tell"},
+		"a fixture is not JSON":  {app(vite, files{"lib/test/package.json": "{"}), ".", ""},
+		"the root is not JSON":   {app(vite, files{"package.json": "{"}), "", "not valid JSON"},
+		"odd workspaces":         {app(vite, files{"package.json": `{"workspaces":"apps"}`}), "", "workspaces must be"},
+		"unknown pattern syntax": {app(vite, files{"package.json": `{"workspaces":["apps/!(y)"]}`}), "", "syntax"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo := writeTree(t, tc.files)
@@ -294,7 +291,7 @@ func TestOwnPackagesNeedALockfile(t *testing.T) {
 
 // What decides who is a member, and the members themselves, are never links.
 func TestWorkspaceLinks(t *testing.T) {
-	for link, bad := range map[string]bool{"lib": true, "pnpm-workspace.yaml": true, "apps/y": true, "apps/README.md": false, "apps/gone": false, "docs/y": false} {
+	for link, bad := range map[string]bool{"lib": true, "pnpm-workspace.yaml": false, "apps/y": true, "apps/README.md": false, "apps/gone": false, "docs/y": false} {
 		repo := writeTree(t, map[string]string{"package.json": `{"workspaces":["apps/*","lib"]}`, "package-lock.json": "{}", "real/package.json": "{}", "real/file": "", "apps/x/package.json": nextPkg, "docs/a": ""})
 		to := map[string]string{"pnpm-workspace.yaml": "real/file", "apps/README.md": "real/file", "apps/gone": "nowhere"}[link]
 		if to == "" {

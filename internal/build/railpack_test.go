@@ -494,22 +494,32 @@ func TestShareRead(t *testing.T) {
 }
 
 func TestFreezeInstall(t *testing.T) {
-	plan := func(cmd string) []byte {
-		return []byte(`{"steps":[{"name":"install","commands":[{"path":"/x"},{"cmd":"` + cmd + `"}]}]}`)
-	}
 	const env = `"YARN_ENABLE_IMMUTABLE_INSTALLS":"true"`
-	if out, err := freezeInstall(plan("yarn install --check-cache"), ""); err != nil || !strings.Contains(string(out), env) {
-		t.Errorf("%v %s", err, out)
-	}
-	if out, err := freezeInstall(plan("yarn install --check-cache"), `"yarn install --check-cache"`); err != nil || strings.Contains(string(out), env) {
-		t.Errorf("the repo's own command: %v %s", err, out)
-	}
-	if _, err := freezeInstall(plan("pnpm install"), ""); !errors.Is(err, validate.ErrInvalid) {
-		t.Errorf("pnpm without a lockfile: %v", err)
-	}
-	for cmd, own := range map[string]string{"pnpm install": `{"cmd":"pnpm install"}`, "npm ci": ""} {
-		if _, err := freezeInstall(plan(cmd), own); err != nil {
-			t.Errorf("%s: %v", cmd, err)
+	npm, yarn := map[string]string{"package-lock.json": "{}"}, map[string]string{"yarn.lock": ""}
+	for _, tc := range []struct {
+		cmd       string
+		files     map[string]string
+		own       string // railpack.json
+		ok, immut bool
+	}{
+		{"npm ci", npm, "", true, false},
+		{"npm ci", yarn, "", false, false},
+		// Railpack picks these by engines or mise.toml, next to npm's lockfile.
+		{"yarn install --frozen-lockfile", npm, "", false, false},
+		{"yarn install --check-cache", npm, "", false, false},
+		{"bun install --frozen-lockfile", npm, "", false, false},
+		{"pnpm install", npm, "", false, false},
+		{"yarn install --frozen-lockfile", yarn, "", true, false},
+		{"yarn install --check-cache", yarn, "", true, true},
+		{"bun install --frozen-lockfile", map[string]string{"bun.lock": ""}, "", true, false},
+		{"pnpm install --frozen-lockfile --prefer-offline", map[string]string{"pnpm-lock.yaml": ""}, "", true, false},
+		{"pnpm install", npm, `{"cmd":"pnpm install"}`, true, false},
+		{"yarn install --check-cache", npm, `"yarn install --check-cache"`, true, false},
+	} {
+		plan := []byte(`{"steps":[{"name":"install","commands":[{"path":"/x"},{"cmd":"` + tc.cmd + `"}]}]}`)
+		out, err := freezeInstall(plan, writeTree(t, tc.files), tc.own)
+		if (err == nil) != tc.ok || err != nil && !errors.Is(err, validate.ErrInvalid) || strings.Contains(string(out), env) != tc.immut {
+			t.Errorf("%s with %v: %v %s", tc.cmd, tc.files, err, out)
 		}
 	}
 }
