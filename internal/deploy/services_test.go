@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -761,5 +762,35 @@ func TestRestoreProductionFirst(t *testing.T) {
 	}
 	if n := len(e.r.Running()); n != restoreParallel+1 { // production, and the previews but the one torn down
 		t.Fatalf("%d containers run, want %d", n, restoreParallel+1)
+	}
+}
+
+// A build knows whether the service starts by a command of its own, and where
+// it has to listen: an image without a start command is refused by that.
+func TestBuildKnowsHowTheServiceStarts(t *testing.T) {
+	e := setup(t)
+	for i, tc := range []struct {
+		typ    string
+		config store.ServiceConfig
+		port   int
+	}{
+		{store.TypeWeb, store.ServiceConfig{Port: 4000}, 4000},
+		{store.TypeWorker, store.ServiceConfig{}, 0},
+		{store.TypeCron, store.ServiceConfig{Schedule: "0 0 1 1 *"}, 0},
+		{store.TypeWorker, store.ServiceConfig{Command: []string{"python", "w.py"}}, 0},
+	} {
+		svc, err := e.d.Store.CreateService(store.Service{ProjectID: e.p.ID, Name: fmt.Sprint("s", i), Type: tc.typ, Config: tc.config})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dep, err := e.d.PrepareService(svc, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = e.d.Execute(t.Context(), dep)
+		reqs := e.b.Requests()
+		if r := reqs[len(reqs)-1]; r.HasCommand != (len(tc.config.Command) > 0) || r.Port != tc.port {
+			t.Errorf("%s: command %v, port %d", tc.typ, r.HasCommand, r.Port)
+		}
 	}
 }

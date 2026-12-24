@@ -184,6 +184,26 @@ func expectVersion(t *testing.T, h harness, want string) {
 	}
 }
 
+// backSoon waits until host is served after a restart of serve, which is up
+// before its apps are, and returns what it says. A healthy app whose container
+// went on running needs a moment only: more than a few seconds is a fault.
+func (h harness) backSoon(t *testing.T, host string) string {
+	t.Helper()
+	const limit = 5 * time.Second
+	begun := time.Now()
+	for {
+		code, body := h.getHost(t, host)
+		if code == http.StatusOK {
+			t.Logf("%s is served %v after the API was up", host, time.Since(begun).Round(time.Millisecond))
+			return body
+		}
+		if code != http.StatusServiceUnavailable || time.Since(begun) > limit {
+			t.Fatalf("%s answers %d %q %v after a restart", host, code, body, time.Since(begun).Round(time.Millisecond))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // cleanup removes every container, image and network this test created.
 // They carry the label hanrel=1; only the ones of this test's deploys go.
 // It runs after serve has stopped and reads the deploys from its store.
@@ -395,7 +415,9 @@ func TestEndToEnd(t *testing.T) {
 	h2, stop2 := startServe(t, dir)
 	t.Cleanup(func() { _ = stop2() })
 	h2.token = h.token
-	expectVersion(t, h2, "version=1")
+	if body := h2.backSoon(t, project+".localtest"); body != "version=1" {
+		t.Fatalf("after a restart the app says %q", body)
+	}
 	h2.call(t, "GET", "/api/projects/"+project+"/deploys", nil, &ds)
 	if len(ds) != 3 || ds[0].ID != rb.ID || ds[0].Status != "live" {
 		t.Fatalf("deploys after restart = %+v", ds)

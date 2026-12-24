@@ -51,7 +51,7 @@ function route(file) {
 // a named import from a CommonJS package work.
 let esm = false;
 try {
-  esm = JSON.parse(readFileSync(join(app, "package.json"), "utf8")).type === "module";
+  esm = JSON.parse(readFileSync(join(app, "package.json"), "utf8").replace(/^\uFEFF/, "")).type === "module";
 } catch {} // none; hanrel refused one that is not JSON
 const ext = (file) => (/\.m[jt]s$/.test(file) || (esm && !/\.c[jt]s$/.test(file)) ? ".hanrel.mjs" : ".hanrel.cjs");
 

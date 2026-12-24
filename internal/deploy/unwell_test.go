@@ -42,7 +42,7 @@ func TestUnwellAfterRestart(t *testing.T) {
 		}
 	}
 	// Another failure is another reason, and so is the first one again.
-	e.r.SetOutput("", runtime.Postmortem{Exited: true, Code: 1}) // long ago: it runs
+	e.r.SetOutput("", runtime.Postmortem{Exited: true, Code: 1, Up: time.Hour}) // long ago: it runs
 	for i, tc := range []struct {
 		err  error
 		want string
@@ -52,6 +52,19 @@ func TestUnwellAfterRestart(t *testing.T) {
 		if u := e.d.Unwell(dep.ID); u == nil || !strings.Contains(u.Reason, tc.want) {
 			t.Errorf("%v: %+v", tc.err, u)
 		}
+	}
+	// One that crashes over and over runs too whenever Docker is asked.
+	e.r.SetOutput("", runtime.Postmortem{Exited: true, Code: 7, Up: 3 * time.Second})
+	e.r.SetHealth(func(context.Context, string) error { return errors.New("container exited before becoming healthy") })
+	e.reconcileAt(5 * time.Hour)
+	if u := e.d.Unwell(dep.ID); u == nil || !strings.HasPrefix(strings.TrimPrefix(u.Reason, "hanrel's host for it changed from app.example.test to app.apps.example.test since this deploy, so deploying it again may be enough; "), "the app exited with code 7") {
+		t.Errorf("it crashes now: %+v", u)
+	}
+	// Then it hangs, though the error can still be about the crash.
+	e.r.SetOutput("", runtime.Postmortem{Exited: true, Code: 7, Up: time.Hour})
+	e.reconcileAt(6 * time.Hour)
+	if u := e.d.Unwell(dep.ID); u == nil || !strings.Contains(u.Reason, "the app runs, but nothing answered") {
+		t.Errorf("it hangs now: %+v", u)
 	}
 	e.d.repairs.forget(routeKey(dep.ID))
 	before := *e.d.Unwell(dep.ID)
@@ -224,5 +237,27 @@ func TestSlowRepairIsNotDown(t *testing.T) {
 	e.reconcileAt(21 * time.Minute)
 	if u := e.d.Trouble(dep.ID); u != nil {
 		t.Errorf("still down: %+v", u)
+	}
+}
+
+// Only a host that hanrel gave can have changed: not one from hanrel.yaml, even
+// if it begins like hanrel's.
+func TestMovedNotFromFile(t *testing.T) {
+	e := setup(t)
+	e.b.SetFile("", `services: [{name: web, type: web, env: [{key: HANREL_SERVICE_URL, value: "https://app.company.test"}]}]`)
+	rel, err := e.d.PrepareRelease(context.Background(), e.p.ID, "main", "", nil)
+	if err != nil || len(rel.Deploys) != 1 {
+		t.Fatalf("%+v, %v", rel, err)
+	}
+	dep, err := e.d.Execute(context.Background(), rel.Deploys[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := e.d.slotOf(dep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := e.d.moved(s, dep); got != "" {
+		t.Error(got)
 	}
 }

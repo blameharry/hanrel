@@ -147,9 +147,11 @@ form { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 .tape .length { font-size: 13px; padding-left: 8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tape-row { margin-bottom: 6px; } .tape-row .tape { height: 34px; } .tape-row .bar { height: 24px; }
 .scale { padding-right: 60px; }
-.ruler { position: relative; display: block; height: 22px; }
-.ruler span { position: absolute; transform: translateX(-50%); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ruler { position: relative; display: block; height: 22px; container-type: inline-size; }
+.ruler span { position: absolute; white-space: nowrap; transform: translateX(-50%); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .ruler span::after { content: ''; position: absolute; left: 50%; top: 18px; width: 1px; height: 6px; background: var(--edge); }
+/* Four labels need this much. */
+@container (max-width: 220px) { .ruler span:nth-child(odd):not(:only-child) { display: none; } }
 
 .now { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px 24px; }
 .now .stack { gap: 8px; }

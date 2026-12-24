@@ -84,6 +84,9 @@ type Postmortem struct {
 	Exited bool
 	Code   int
 	After  time.Duration
+	// Up is how long it has been running now, 0 if it does not: one that Exited
+	// may be long since back.
+	Up time.Duration
 	// OutOfMemory: the kernel ended one of its processes at the memory limit,
 	// the main one if it Exited.
 	OutOfMemory bool
@@ -129,6 +132,9 @@ func (r *Runtime) Postmortem(ctx context.Context, id string, lines int, log io.W
 		}
 	case res.Container.RestartCount > 0:
 		p.Exited, p.Code, p.After = true, code, after
+		if start, err := time.Parse(time.RFC3339Nano, st.StartedAt); err == nil {
+			p.Up = time.Since(start)
+		}
 	default:
 		pctx, cancel := context.WithTimeout(ctx, portsTime)
 		defer cancel()
