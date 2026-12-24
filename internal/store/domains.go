@@ -2,6 +2,7 @@ package store
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -25,15 +26,18 @@ type Domain struct {
 	// Token is what the owner publishes to prove control of Host.
 	Token      string
 	VerifiedAt time.Time // zero: pending
-	CreatedAt  time.Time
+	// Reaches is whether Host points at this box, as DNS last said: a domain is
+	// verified before it moves here.
+	Reaches   bool
+	CreatedAt time.Time
 }
 
-const domainCols = `project_id, host, challenge, token, verified_at, created_at`
+const domainCols = `project_id, host, challenge, token, verified_at, created_at, reaches`
 
 func scanDomain(row interface{ Scan(...any) error }) (Domain, error) {
 	var d Domain
 	var verified, created int64
-	if err := row.Scan(&d.ProjectID, &d.Host, &d.Challenge, &d.Token, &verified, &created); err != nil {
+	if err := row.Scan(&d.ProjectID, &d.Host, &d.Challenge, &d.Token, &verified, &created, &d.Reaches); err != nil {
 		return d, err
 	}
 	if verified != 0 {
@@ -83,7 +87,7 @@ func (s *Store) AddDomain(projectID, host, challenge string) (Domain, error) {
 	if n >= maxDomains {
 		return Domain{}, ErrTooMany
 	}
-	if _, err := tx.Exec(`INSERT INTO domains (`+domainCols+`) VALUES (?, ?, ?, ?, 0, ?)`, d.ProjectID, d.Host, d.Challenge, d.Token, d.CreatedAt.UnixNano()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO domains (`+domainCols+`) VALUES (?, ?, ?, ?, 0, ?, 0)`, d.ProjectID, d.Host, d.Challenge, d.Token, d.CreatedAt.UnixNano()); err != nil {
 		return Domain{}, fmt.Errorf("add domain: %w", err)
 	}
 	return d, tx.Commit()
@@ -111,6 +115,19 @@ func (s *Store) VerifyDomain(projectID, host string) error {
 		return ErrHostTaken
 	}
 	return err
+}
+
+// SetDomainsReach records for each host of projectID in here whether it points
+// at this box. Hosts that are not in it keep what they have.
+func (s *Store) SetDomainsReach(projectID string, here map[string]bool) error {
+	return s.tx(func(tx *sql.Tx) error {
+		for host, reaches := range here {
+			if _, err := tx.Exec(`UPDATE domains SET reaches = ? WHERE project_id = ? AND host = ? AND verified_at != 0`, reaches, projectID, host); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // DeleteDomain removes projectID's claim on host, verified or not.

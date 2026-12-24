@@ -198,6 +198,7 @@ func migrate(db *sql.DB) error {
 		{"env", "generated", "INTEGER NOT NULL DEFAULT 0"},
 		{"services", "left_commit", "TEXT NOT NULL DEFAULT ''"},
 		{"deploys", "plain_env", "TEXT NOT NULL DEFAULT '[]'"},
+		{"domains", "reaches", "INTEGER NOT NULL DEFAULT 0"},
 	}); err != nil {
 		return err
 	}

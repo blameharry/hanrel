@@ -291,8 +291,11 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request, tok store.
 	var deps []store.Deploy
 	host := ""
 	if prod {
-		dep, derr := s.d.PrepareUpload(svc, u)
-		deps, err = []store.Deploy{dep}, derr
+		if err = s.d.CheckDomains(r.Context(), p); err == nil {
+			var dep store.Deploy
+			dep, err = s.d.PrepareUpload(svc, u)
+			deps = []store.Deploy{dep}
+		}
 	} else if host, err = s.d.UploadHost(p, u); err == nil {
 		s.closing.RLock()
 		if err = errClosedMeanwhile; !closedMeanwhile(ctx) {

@@ -99,9 +99,10 @@ type Deployer struct {
 	// AppURL is where a public host is reached, with the port if it is not the
 	// scheme's own; nil means https://host.
 	AppURL func(host string) string
-	// DomainReaches reports whether requests for a project's verified custom
-	// domain arrive at this box; nil: none do. See domains.Manager.
-	DomainReaches func(ctx context.Context, p store.Project, host string) bool
+	// PointHere asks DNS which of a project's custom domains point at this box;
+	// one without a definite answer is left out. nil: nothing is asked. See
+	// domains.Manager and CheckDomains.
+	PointHere func(ctx context.Context, p store.Project) (map[string]bool, error)
 	// DrainDelay is how long a replaced container always keeps running before
 	// hanrel waits for its open requests: 2 s in serve. 0 (unit tests) stops
 	// it synchronously without waiting.
@@ -293,6 +294,13 @@ func redact(s string, vals [][]byte) string {
 // Deploy builds ref for the primary service and swaps it in. On failure the deploy is marked failed,
 // its container is stopped, and the route and live deploy are untouched.
 func (d *Deployer) Deploy(ctx context.Context, projectID, ref string) (store.Deploy, error) {
+	p, err := d.Store.ProjectByID(projectID)
+	if err != nil {
+		return store.Deploy{}, err
+	}
+	if err := d.CheckDomains(ctx, p); err != nil {
+		return store.Deploy{}, err
+	}
 	dep, err := d.Prepare(projectID, ref)
 	if err != nil {
 		return store.Deploy{}, err

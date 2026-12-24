@@ -447,6 +447,7 @@ CREATE TABLE IF NOT EXISTS domains (
   challenge   TEXT NOT NULL CHECK (challenge IN ('http-01', 'dns-01')),
   token       TEXT NOT NULL,
   verified_at INTEGER NOT NULL DEFAULT 0,
+  reaches     INTEGER NOT NULL DEFAULT 0, -- DNS last said that the host points at this box
   created_at  INTEGER NOT NULL,
   PRIMARY KEY (project_id, host)
 );

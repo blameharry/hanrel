@@ -224,6 +224,9 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 	}
 	// Two releases of a project never interleave their files.
 	defer d.lock("release/" + p.ID)()
+	if err := d.CheckDomains(ctx, p); err != nil {
+		return out, err
+	}
 	primary, err := d.Store.PrimaryService(p.ID)
 	if err != nil {
 		return out, err
@@ -304,6 +307,7 @@ func (d *Deployer) PrepareRelease(ctx context.Context, projectID, ref, commit st
 		}
 		svcs = append(svcs, rest...)
 	}
+	defer d.lock(domainsKey(p))()
 	for _, svc := range svcs {
 		if svc.LeftBlueprint == got {
 			continue // this commit is the one that let go of it

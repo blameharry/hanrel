@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blameharry/hanrel/internal/store"
 )
@@ -134,14 +136,14 @@ func TestServiceAddresses(t *testing.T) {
 	}
 }
 
-// In production a verified custom domain that leads here is the primary
+// In production a verified custom domain that points here is the primary
 // service's address: the shortest one, then the first by name. Previews never see it.
 func TestServiceAddressCustomDomain(t *testing.T) {
 	e := setup(t)
 	e.b.SetFile("", siteAndAPI)
 	e.release(t, sha("a")) // a domain keeps a file from changing what kind of service it serves
 	here := map[string]bool{}
-	e.d.DomainReaches = func(_ context.Context, p store.Project, host string) bool { return p.ID == e.p.ID && here[host] }
+	e.d.PointHere = func(context.Context, store.Project) (map[string]bool, error) { return maps.Clone(here), nil }
 	origin := func(commit string) string {
 		t.Helper()
 		deps := e.release(t, sha(commit))
@@ -171,7 +173,7 @@ func TestServiceAddressCustomDomain(t *testing.T) {
 		}
 		if x.verify { // the TXT record comes first, the switch of the DNS later
 			if got := origin("a"); got == "https://"+x.host {
-				t.Fatalf("%s is used before it leads here", x.host)
+				t.Fatalf("%s is used before it points here", x.host)
 			}
 		}
 		here[x.host] = true
@@ -181,6 +183,75 @@ func TestServiceAddressCustomDomain(t *testing.T) {
 	}
 	if got := e.opened(t, e.previewAll(t, PreviewDeploy{Preview: store.Preview{Branch: "feat"}, SHA: sha("b")})["api"])["WEB_ORIGIN"]; got != "https://app-git-feat.example.test" {
 		t.Fatalf("preview: %s", got)
+	}
+}
+
+// A release asks DNS once and gives every service the same origin, whatever DNS
+// says next. No answer changes nothing, in either direction; a hang ends with
+// the release's context, before anything is recorded.
+func TestServiceAddressDomainState(t *testing.T) {
+	e := setup(t)
+	e.b.SetFile("", siteAndAPI)
+	e.release(t, sha("a"))
+	const host = "shop.example"
+	if _, err := e.d.Store.AddDomain(e.p.ID, host, store.ChallengeDNS); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.Store.VerifyDomain(e.p.ID, host); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	var answer map[string]bool
+	e.d.PointHere = func(context.Context, store.Project) (map[string]bool, error) {
+		asked++
+		if asked > 1 {
+			return map[string]bool{host: !answer[host]}, nil // what a second question would get
+		}
+		return answer, nil
+	}
+	for i, x := range []struct {
+		answer map[string]bool
+		want   string
+	}{
+		{nil, "app.example.test"}, // never asked with success: not here yet
+		{map[string]bool{host: true}, host},
+		{nil, host}, // a failure does not take it away
+		{map[string]bool{host: false}, "app.example.test"},
+		{nil, "app.example.test"}, // nor bring it back
+	} {
+		asked, answer = 0, x.answer
+		deps := e.release(t, sha("b"))
+		web, api := e.opened(t, deps["web"])[store.EnvSelfURL], e.opened(t, deps["api"])["WEB_ORIGIN"]
+		if asked != 1 || web != "https://"+x.want || api != web {
+			t.Fatalf("release %d: asked %d times, the site is %s and its API lets in %s, want %s", i, asked, web, api, x.want)
+		}
+	}
+
+	// A deploy that asks in the middle of a release waits with its answer.
+	e.d.PointHere = func(context.Context, store.Project) (map[string]bool, error) { return map[string]bool{host: true}, nil }
+	unlock := e.d.lock(domainsKey(e.p))
+	done := make(chan error, 1)
+	go func() { done <- e.d.CheckDomains(context.Background(), e.p) }()
+	time.Sleep(50 * time.Millisecond)
+	if x, err := e.d.Store.GetDomain(e.p.ID, host); err != nil || x.Reaches {
+		t.Fatalf("changed under a release: %+v %v", x, err)
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	e.d.PointHere = func(ctx context.Context, _ store.Project) (map[string]bool, error) {
+		<-ctx.Done()
+		return nil, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	if rel, err := e.d.PrepareRelease(ctx, e.p.ID, "main", sha("c"), nil); !errors.Is(err, context.Canceled) || len(rel.Deploys) != 0 {
+		t.Fatalf("cancelled: %+v %v", rel, err)
+	}
+	if x, err := e.d.Store.GetDomain(e.p.ID, host); err != nil || !x.Reaches {
+		t.Fatalf("a cancelled release changed the domain: %+v %v", x, err)
 	}
 }
 

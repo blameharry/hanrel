@@ -7,14 +7,10 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/blameharry/hanrel/internal/secrets"
 	"github.com/blameharry/hanrel/internal/store"
 )
-
-// domainWait bounds looking up where a project's custom domains lead.
-const domainWait = 5 * time.Second
 
 // errNoAddress means a service link leads nowhere, in words for the project's
 // team.
@@ -29,7 +25,7 @@ type addressLink struct {
 
 // address is property of the address s has for as long as it exists: the host
 // its deploys are routed on, never a per-push one, so it is known before s is
-// ever deployed. In production a custom domain that leads here takes the place of the
+// ever deployed. In production a custom domain that points here takes the place of the
 // primary service's host: it is the origin visitors' browsers send.
 func (d *Deployer) address(s slot, property string) (string, error) {
 	if err := store.CheckAddress(s.svc.Type, property); err != nil {
@@ -51,7 +47,7 @@ func (d *Deployer) address(s slot, property string) (string, error) {
 	}
 	host := hosts[0]
 	if s.pv.ID == "" && s.svc.Primary {
-		custom, err := d.customDomain(s.p)
+		custom, err := d.customDomain(s.p.ID)
 		if err != nil {
 			return "", err
 		}
@@ -67,25 +63,41 @@ func (d *Deployer) address(s slot, property string) (string, error) {
 }
 
 // customDomain is the custom domain a project goes by, "" without one: the
-// shortest of those that are verified and lead here, then the first by name, so
-// it is the same at every deploy.
-func (d *Deployer) customDomain(p store.Project) (string, error) {
-	all, err := d.Store.ListDomains(p.ID)
-	if err != nil || d.DomainReaches == nil {
+// shortest of those that are verified and, as CheckDomains last found, point
+// here, then the first by name.
+func (d *Deployer) customDomain(projectID string) (string, error) {
+	all, err := d.Store.ListDomains(projectID)
+	if err != nil {
 		return "", err
 	}
-	slices.SortFunc(all, func(a, b store.Domain) int {
-		return cmp.Or(cmp.Compare(len(a.Host), len(b.Host)), cmp.Compare(a.Host, b.Host))
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), domainWait) // for all of them
-	defer cancel()
-	for _, x := range all {
-		if !x.VerifiedAt.IsZero() && d.DomainReaches(ctx, p, x.Host) {
-			return x.Host, nil
-		}
+	all = slices.DeleteFunc(all, func(x store.Domain) bool { return x.VerifiedAt.IsZero() || !x.Reaches })
+	if len(all) == 0 {
+		return "", nil
 	}
-	return "", nil
+	return slices.MinFunc(all, func(a, b store.Domain) int {
+		return cmp.Or(cmp.Compare(len(a.Host), len(b.Host)), cmp.Compare(a.Host, b.Host))
+	}).Host, nil
 }
+
+// CheckDomains asks DNS once where the project's custom domains point and
+// remembers the definite answers; one that failed changes nothing. Every address
+// is worked out from what is remembered. PrepareRelease does it for a release;
+// call it before PrepareService and PrepareUpload.
+func (d *Deployer) CheckDomains(ctx context.Context, p store.Project) error {
+	if d.PointHere == nil {
+		return nil
+	}
+	here, err := d.PointHere(ctx, p)
+	if err := errors.Join(err, ctx.Err()); err != nil {
+		return fmt.Errorf("custom domains: %w", err)
+	}
+	defer d.lock(domainsKey(p))() // not in the middle of a release
+	return d.Store.SetDomainsReach(p.ID, here)
+}
+
+// domainsKey locks what CheckDomains remembers of p, so that all services of one
+// release get the same addresses.
+func domainsKey(p store.Project) string { return "domains/" + p.ID }
 
 // addAddresses puts links and what s is told about itself into env, sealed. A
 // key env has already keeps its value. It returns the keys it set: none is a
