@@ -632,6 +632,12 @@ func (s *Store) SetSetting(key []byte, name string, value []byte) error {
 	return err
 }
 
+// DropSetting removes setting name, if it is set.
+func (s *Store) DropSetting(name string) error {
+	_, err := s.db.Exec(`DELETE FROM settings WHERE key = ?`, name)
+	return err
+}
+
 // Setting opens setting name; ErrNotFound if it is not set.
 func (s *Store) Setting(key []byte, name string) ([]byte, error) {
 	var sealed []byte

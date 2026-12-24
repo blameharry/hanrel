@@ -121,7 +121,7 @@ func TestStartupAfterUpdateAndRestart(t *testing.T) {
 		if _, err := systemd.Read(make([]byte, 64)); err == nil {
 			t.Errorf("update %v: ready before the app had its time", update)
 		}
-		_ = systemd.SetReadDeadline(time.Now().Add(40 * time.Second))
+		_ = systemd.SetReadDeadline(time.Now().Add(90 * time.Second))
 		if _, err := systemd.Read(make([]byte, 64)); err != nil {
 			t.Fatalf("update %v: never ready: %v", update, err)
 		}

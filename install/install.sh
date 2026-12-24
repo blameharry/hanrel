@@ -265,10 +265,18 @@ install_cmd() {
 # hanrel.service, which also limits how long that may take) and is still the
 # same process 10 s later.
 start_healthy() {
+	since=$(date +%s)
 	systemctl start hanrel.service || return 1
 	pid=$(systemctl show -p MainPID --value hanrel.service)
 	sleep 10
 	systemctl is-active --quiet hanrel.service && [ "$pid" = "$(systemctl show -p MainPID --value hanrel.service)" ]
+}
+
+# apps_word prints what hanrel said, since it was last started here, of apps that
+# do not answer after the update, if anything (internal/serve/apps.go).
+apps_word() {
+	journalctl --sync 2>/dev/null || :
+	journalctl --no-pager -o cat -u hanrel --since "@$since" 2>/dev/null | sed -n 's/.*\(after the update .*\)/\1/p' | tail -n 1
 }
 
 # Everything in hanrel's own directory is done as hanrel: root would follow a
@@ -300,13 +308,14 @@ restore() {
 # revert goes back to $old after $version failed. No step may keep it from
 # the last one, starting the old version, and none needs the network.
 revert() {
-	trouble=''
+	trouble='' why=$(apps_word)
+	[ -z "$why" ] || why=" ($why)"
 	systemctl stop hanrel.service || :
 	use "$old" || trouble="$trouble The link $root/current could not be switched back."
 	restore || trouble="$trouble The database could not be put back: the copy from before the update is $before."
 	sh "$root/$old/install/setup.sh" --offline 9>&- || trouble="$trouble The host setup of $old_version did not finish: once the cause is fixed, run sudo sh $root/current/install/setup.sh."
 	if start_healthy; then
-		die "$version failed its health check; $old_version is running again.${trouble:- Its data is as it was before the update.}"
+		die "$version failed its health check$why; $old_version is running again.${trouble:- Its data is as it was before the update.}"
 	fi
 	die "$version failed and $old_version did not come back either: see journalctl -u hanrel.$trouble"
 }
@@ -363,6 +372,8 @@ update_cmd() {
 	fi
 	if use "$release" && start_healthy; then
 		say "hanrel $version is running"
+		word=$(apps_word)
+		[ -z "$word" ] || say "but $word. Their logs say more: hanrel logs DEPLOY_ID"
 		return
 	fi
 	journalctl --no-pager -n 50 -u hanrel >&2 || :
