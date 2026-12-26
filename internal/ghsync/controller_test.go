@@ -341,6 +341,50 @@ func TestFailedStartOnGitHub(t *testing.T) {
 	}
 }
 
+// The PR comment says which step failed, as the check run does.
+func TestCommentNamesTheFailure(t *testing.T) {
+	const noBuild, noStart = "(build failed)", "(built, but it did not start)"
+	for _, tc := range []struct {
+		name            string
+		build, start    error
+		multi           bool
+		push, checkSays string
+	}{
+		{"one service, no build", errors.New("exit status 1"), nil, false, noBuild, "Last build log lines:"},
+		{"one service, no start", nil, errors.New("unhealthy"), false, noStart, "Built, but it did not start:"},
+		{"two services, no build", errors.New("exit status 1"), nil, true, noBuild, "Last build log lines:"},
+		{"two services, no start", nil, errors.New("unhealthy"), true, noStart, "Built, but it did not start:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			want := []string{"- This push: " + tc.push + "\n"}
+			if tc.multi {
+				if _, err := f.c.Store.CreateService(store.Service{ProjectID: f.p.ID, Name: "api", Type: store.TypeWeb}); err != nil {
+					t.Fatal(err)
+				}
+				want = []string{"https://web-git-feat.preview.test (this push: " + tc.push + ")\n", "https://web-api-git-feat.preview.test (this push: " + tc.push + ")\n"}
+			}
+			f.b.SetErr(tc.build)
+			f.c.Deployer.Runner.(*deploytest.Runner).SetHealthErr(tc.start)
+			f.handle(t, github.Event{Kind: github.EventPROpen, PR: 5, Branch: "main", HeadRef: "feat", SHA: sha("a")})
+			f.push(t, "feat", sha("a"))
+			f.c.wg.Wait()
+			if cr := f.run(t, sha("a")); !strings.Contains(cr.Summary, tc.checkSays) {
+				t.Fatalf("check run has no %q:\n%s", tc.checkSays, cr.Summary)
+			}
+			comments := f.gh.Comments(f.repo, 5)
+			if len(comments) != 1 {
+				t.Fatalf("comments %q", comments)
+			}
+			for _, w := range want {
+				if !strings.Contains(comments[0], w) {
+					t.Errorf("comment has no %q:\n%s", w, comments[0])
+				}
+			}
+		})
+	}
+}
+
 // Each PR from one branch gets and edits its own comment; a closed PR's
 // comment is left alone, and a reopen edits it again.
 func TestTwoPRsOneBranch(t *testing.T) {
