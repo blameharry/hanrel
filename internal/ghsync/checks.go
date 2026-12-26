@@ -255,6 +255,9 @@ func (c *Controller) commentBody(p store.Project, pv store.Preview) string {
 			st, push := state(m.dep.Status), m.push
 			if st == failed {
 				push = "(build failed)"
+				if m.dep.BuiltAt != nil { // as failureSummary tells them apart
+					push = "(built, but it did not start)"
+				}
 			}
 			switch {
 			case len(ms) == 1:
